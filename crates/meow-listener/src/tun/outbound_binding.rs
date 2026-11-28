@@ -37,6 +37,24 @@ use std::io;
 
 use tracing::info;
 
+/// Linux's startup wait expired after observing no automatic IPv4 default.
+/// Explicit-interface errors and route-table read errors are never this marker.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct StartupRoutePending {
+    _private: (),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for StartupRoutePending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no physical IPv4 default route appeared within 10s")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for StartupRoutePending {}
+
 /// One owner of the process-global outbound-interface binding; dropping it
 /// gives the binding up (the newest owner still alive takes over, or it is
 /// cleared when none is left).
@@ -133,7 +151,7 @@ async fn wait_for_linux_default(
         if now >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "no physical IPv4 default route appeared within 10s",
+                StartupRoutePending { _private: () },
             ));
         }
         if let Some(iface) = read()? {
@@ -226,7 +244,7 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod startup_tests {
-    use super::{wait_for_linux_default, OutboundBinding};
+    use super::{wait_for_linux_default, OutboundBinding, StartupRoutePending};
     use std::{cell::Cell, io, time::Duration};
     use tokio::time::{advance, sleep, Instant};
 
@@ -247,15 +265,18 @@ mod startup_tests {
         let start = Instant::now();
         let err = wait_for_linux_default(|| Ok(None)).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.get_ref().unwrap().is::<StartupRoutePending>());
         assert_eq!(start.elapsed(), Duration::from_secs(10));
 
-        // NotFound from an unreadable /proc/net/route is different from a
-        // successful read that found no matching route.
+        // Even the same io::ErrorKind from the reader is not the startup marker.
         let start = Instant::now();
-        let err = wait_for_linux_default(|| Err(io::ErrorKind::NotFound.into()))
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::TimedOut] {
+            let err = wait_for_linux_default(|| Err(kind.into()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert!(err.get_ref().is_none());
+        }
         assert_eq!(start.elapsed(), Duration::ZERO);
 
         assert!(

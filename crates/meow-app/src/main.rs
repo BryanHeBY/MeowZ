@@ -220,8 +220,29 @@ struct Logging {
 
 type ReadyCallback = Box<dyn FnOnce() -> Result<()> + Send>;
 
-fn main() -> Result<()> {
-    // dhat profiler guard — must be the first local, lives for the duration of main().
+fn main() -> std::process::ExitCode {
+    match run_cli() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // Preserve Rust's Result-returning main diagnostic on both exits.
+            eprintln!("Error: {error:?}");
+            #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+            if error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .is_some_and(|cause| cause.is::<meow_listener::tun::StartupRoutePending>())
+            {
+                // EX_TEMPFAIL: a supervisor may wait for the physical route
+                // before starting a new owned generation. No listener is up.
+                return std::process::ExitCode::from(75);
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> Result<()> {
+    // dhat profiler guard — must be the first local, lives for the duration of the CLI invocation.
     // Writes dh_out.json on drop. Active only when compiled with --features dhat-heap.
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();

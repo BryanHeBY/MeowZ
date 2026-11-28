@@ -129,6 +129,8 @@ const TUN_SNIFF_WINDOW: Duration = crate::stream_sniff::STREAM_SNIFF_WINDOW;
 use route::RouteGuard;
 
 pub use outbound_binding::OutboundBinding;
+#[cfg(target_os = "linux")]
+pub use outbound_binding::StartupRoutePending;
 
 /// Process-global serialization point for lwIP generations (issue #514).
 /// `NetStack::new` must not run while a previous core is still tearing
