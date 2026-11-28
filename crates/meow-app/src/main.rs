@@ -230,7 +230,11 @@ fn main() -> std::process::ExitCode {
             if error
                 .downcast_ref::<std::io::Error>()
                 .and_then(std::io::Error::get_ref)
-                .is_some_and(|cause| cause.is::<meow_listener::tun::StartupRoutePending>())
+                .is_some_and(
+                    <dyn std::error::Error + Send + Sync>::is::<
+                        meow_listener::tun::StartupRoutePending,
+                    >,
+                )
             {
                 // EX_TEMPFAIL: a supervisor may wait for the physical route
                 // before starting a new owned generation. No listener is up.
