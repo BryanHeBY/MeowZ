@@ -105,7 +105,9 @@ pub struct AppState {
     /// each accepted document's resolved service config; `None` for
     /// embedders/tests without a supervisor (issue #974).
     pub ntp_reconcile: Option<NtpReconcile>,
-    /// Embedder-owned reader for this run. None is the ordinary controller.
+    /// Effective configuration ownership; independent of the optional DNS reader.
+    pub managed_effective_config: bool,
+    /// Optional embedder-owned fallback GeoIP reader for this run.
     pub managed_fallback_geoip: Option<meow_config::PreparedFallbackGeoIp>,
     /// Live proxy-provider registry — refreshed by background task and PUT endpoint.
     pub proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>>,
@@ -2448,9 +2450,11 @@ async fn commit_raw_candidate(
     );
     // Structural dashboard mutations may rebuild providers/rule bindings,
     // but never overwrite the Android-owned effective DNS or its inputs.
-    if state.managed_fallback_geoip.is_some()
-        && !dns_document_equal(&state.raw_config.read(), &candidate)
-    {
+    if managed_dns_write_rejected(
+        state.config_replacement_is_managed(),
+        &state.raw_config.read(),
+        &candidate,
+    ) {
         return Err((
             StatusCode::CONFLICT,
             "DNS settings are managed by the app for this run".into(),
@@ -5226,6 +5230,58 @@ fn outbound_binding_adopted(
     )
 }
 
+impl AppState {
+    fn config_replacement_is_managed(&self) -> bool {
+        // Preserve the established admission behavior for existing embedders
+        // that opted into managed DNS by supplying a prepared reader.
+        managed_config_policy(
+            self.managed_effective_config,
+            self.managed_fallback_geoip.is_some(),
+        )
+    }
+}
+
+fn managed_config_policy(explicit_ownership: bool, legacy_managed_reader: bool) -> bool {
+    explicit_ownership || legacy_managed_reader
+}
+
+fn managed_dns_write_rejected(managed: bool, old: &RawConfig, candidate: &RawConfig) -> bool {
+    managed && !dns_document_equal(old, candidate)
+}
+
+#[cfg(test)]
+#[test]
+fn embedder_config_admission_does_not_require_a_geoip_reader() {
+    let raw = meow_config::parse_raw_yaml(
+        "dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 28.0.0.0/8}",
+    )
+    .unwrap();
+    let edited_routes = meow_config::parse_raw_yaml(
+        "dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 28.0.0.0/8}\nrules: ['MATCH,DIRECT']",
+    )
+    .unwrap();
+    let different_dns = meow_config::parse_raw_yaml("dns: {enable: false}").unwrap();
+
+    let android_without_reader = managed_config_policy(true, false);
+    assert!(android_without_reader);
+    assert!(!managed_dns_write_rejected(
+        android_without_reader,
+        &raw,
+        &edited_routes
+    ));
+    assert!(managed_dns_write_rejected(
+        android_without_reader,
+        &raw,
+        &different_dns
+    ));
+
+    assert!(managed_config_policy(true, true));
+    assert!(managed_config_policy(false, true));
+    let ordinary = managed_config_policy(false, false);
+    assert!(!ordinary);
+    assert!(!managed_dns_write_rejected(ordinary, &raw, &different_dns));
+}
+
 #[derive(Deserialize)]
 struct PutConfigsBody {
     path: Option<String>,
@@ -5237,7 +5293,7 @@ async fn put_configs(
     Query(params): Query<HashMap<String, String>>,
     request: axum::extract::Request,
 ) -> Response {
-    if state.managed_fallback_geoip.is_some() {
+    if state.config_replacement_is_managed() {
         return reload_rejected(
             StatusCode::CONFLICT,
             "Configuration replacement is managed by the app for this run",
@@ -7802,6 +7858,7 @@ mod outbound_flush_tests {
             proxy_providers: Arc::new(DashMap::new()),
             provider_dialer_registry: Default::default(),
             ntp_reconcile: None,
+            managed_effective_config: false,
             managed_fallback_geoip: None,
             rule_providers: Arc::new(RwLock::new(HashMap::new())),
             rule_provider_refresh: Default::default(),
@@ -8134,6 +8191,7 @@ mod global_route_binding_tests {
             proxy_providers: Arc::new(DashMap::new()),
             provider_dialer_registry: Default::default(),
             ntp_reconcile: None,
+            managed_effective_config: false,
             managed_fallback_geoip: None,
             rule_providers: Arc::new(RwLock::new(HashMap::new())),
             rule_provider_refresh: Default::default(),
@@ -8643,6 +8701,7 @@ mod anytls_listeners_api_tests {
             proxy_providers: Arc::new(DashMap::new()),
             provider_dialer_registry: Default::default(),
             ntp_reconcile: None,
+            managed_effective_config: false,
             managed_fallback_geoip: None,
             rule_providers: Arc::new(RwLock::new(HashMap::new())),
             rule_provider_refresh: Default::default(),

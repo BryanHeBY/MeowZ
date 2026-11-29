@@ -427,11 +427,22 @@ impl ApiServer {
                 ui_storage: Default::default(),
                 provider_dialer_registry,
                 ntp_reconcile,
+                managed_effective_config: false,
                 managed_fallback_geoip: None,
                 listener_gate: None,
                 cors,
             }),
         }
+    }
+
+    /// Keep full configuration replacement and writes to the effective DNS
+    /// document under the embedder's control, even without a prepared reader.
+    #[must_use]
+    pub fn with_managed_effective_config(mut self) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("managed configuration must be installed before constructing the API router")
+            .managed_effective_config = true;
+        self
     }
 
     /// Keep the embedder's private prepared Country reader authoritative on
