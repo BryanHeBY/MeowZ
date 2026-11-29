@@ -40,7 +40,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
 use parking_lot::Mutex as SyncMutex;
@@ -50,7 +50,8 @@ use rand::RngCore;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-use crate::client::{ClientError, DnsProxy, MAX_DOH_RESPONSE_BYTES};
+use crate::client::{connection_generation, ClientError, DnsProxy, MAX_DOH_RESPONSE_BYTES};
+use meow_common::atomic::Uint;
 
 /// Largest UDP datagram we build for one QUIC packet.
 const MAX_DATAGRAM_SIZE: usize = 1350;
@@ -217,11 +218,29 @@ pub(crate) struct QuicUpstream {
     /// Set by `reset_connections` / a proxy attach: the live connection was
     /// dialed under the old configuration and must not be reused.
     stale: AtomicBool,
-    /// Before this instant HTTP/3 must not be attempted again (DoH3 only).
-    h3_parked_until: SyncMutex<Option<std::time::Instant>>,
+    /// A failed HTTP/3 handshake suppresses retries only in its own epoch.
+    h3_health: SyncMutex<H3Health>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct H3Epoch {
+    global: Uint,
+    local: Uint,
+}
+
+#[derive(Default)]
+struct H3Health {
+    local_epoch: Uint,
+    cooldown: Option<H3Cooldown>,
+}
+
+struct H3Cooldown {
+    epoch: H3Epoch,
+    until: Instant,
 }
 
 struct Driver {
+    generation: Uint,
     tx: mpsc::UnboundedSender<Cmd>,
     /// Set by the driver task when it exits; a caller that sees it drops the
     /// stale handle and redials.
@@ -255,7 +274,7 @@ impl QuicUpstream {
             proxy_target: SyncMutex::new(None),
             driver: Mutex::new(None),
             stale: AtomicBool::new(false),
-            h3_parked_until: SyncMutex::new(None),
+            h3_health: SyncMutex::new(H3Health::default()),
         }
     }
 
@@ -281,8 +300,22 @@ impl QuicUpstream {
     /// Retire the live connection without waiting: the next exchange dials a
     /// fresh one. The synchronous counterpart of [`DnsClient::reset_connections`].
     pub(crate) fn mark_stale(&self) {
-        self.stale.store(true, Ordering::Release);
-        if let Ok(guard) = self.driver.try_lock() {
+        self.retire_driver(|| {
+            let mut health = self.h3_health.lock();
+            self.stale.store(true, Ordering::Release);
+            health.local_epoch = health.local_epoch.wrapping_add(1);
+            health.cooldown = None;
+        });
+    }
+
+    fn retire_driver(&self, publish_stale: impl FnOnce()) {
+        // Acquire the optional slot before publication. Otherwise checkout
+        // could consume stale, install a new driver, and then have that new
+        // driver closed by this older reset. A busy slot is left alone: its
+        // next checkout will consume stale.
+        let slot = self.driver.try_lock();
+        publish_stale();
+        if let Ok(guard) = slot {
             if let Some(driver) = guard.as_ref() {
                 driver.closed.store(true, Ordering::Release);
                 driver
@@ -336,7 +369,7 @@ impl QuicUpstream {
                 })
                 .is_err()
             {
-                self.drop_driver().await;
+                self.drop_driver(&tx).await;
                 if attempt == 1 {
                     return Err(last.unwrap_or_else(driver_gone));
                 }
@@ -349,36 +382,70 @@ impl QuicUpstream {
                     if !retryable {
                         return Err(err);
                     }
-                    self.drop_driver().await;
+                    self.drop_driver(&tx).await;
                     last = Some(err);
                 }
                 // The driver answered nothing (it shut down mid-flight).
-                Err(_) => self.drop_driver().await,
+                Err(_) => self.drop_driver(&tx).await,
             }
         }
         Err(last.unwrap_or_else(driver_gone))
     }
 
-    /// Whether this upstream should currently attempt HTTP/3. Only meaningful
-    /// for [`QuicMode::Doh3`]; `false` while a failed handshake is parked.
-    pub(crate) fn h3_available(&self) -> bool {
-        if !matches!(self.mode, QuicMode::Doh3 { .. }) {
-            return false;
-        }
-        match *self.h3_parked_until.lock() {
-            Some(until) => std::time::Instant::now() >= until,
-            None => true,
+    /// Snapshot admission and the epoch allowed to advertise its verdict.
+    pub(crate) fn h3_health(&self) -> (H3Epoch, bool) {
+        self.h3_health_at(connection_generation, Instant::now)
+    }
+
+    fn h3_health_at(
+        &self,
+        current_epoch: impl FnOnce() -> Uint,
+        now: impl FnOnce() -> Instant,
+    ) -> (H3Epoch, bool) {
+        let health = self.h3_health.lock();
+        let epoch = H3Epoch {
+            global: current_epoch(),
+            local: health.local_epoch,
+        };
+        let available = matches!(self.mode, QuicMode::Doh3 { .. })
+            && !health
+                .cooldown
+                .as_ref()
+                .is_some_and(|parked| parked.epoch == epoch && now() < parked.until);
+        (epoch, available)
+    }
+
+    /// Ignore a late handshake verdict from before a connection reset.
+    pub(crate) fn park_h3(&self, epoch: H3Epoch, park: bool) {
+        self.park_h3_at(epoch, park, connection_generation, Instant::now);
+    }
+
+    fn park_h3_at(
+        &self,
+        epoch: H3Epoch,
+        park: bool,
+        current_epoch: impl FnOnce() -> Uint,
+        now: impl FnOnce() -> Instant,
+    ) {
+        let mut health = self.h3_health.lock();
+        if epoch.local == health.local_epoch && epoch.global == current_epoch() {
+            health.cooldown = park.then(|| H3Cooldown {
+                epoch,
+                until: now() + H3_RETRY_COOLDOWN,
+            });
         }
     }
 
-    /// Park (or unpark) HTTP/3 after a handshake verdict.
-    pub(crate) fn park_h3(&self, park: bool) {
-        let mut parked = self.h3_parked_until.lock();
-        *parked = park.then(|| std::time::Instant::now() + H3_RETRY_COOLDOWN);
-    }
-
-    async fn drop_driver(&self) {
+    async fn drop_driver(&self, failed: &mpsc::UnboundedSender<Cmd>) {
         let mut slot = self.driver.lock().await;
+        // An exchange on the previous driver can report failure after a
+        // successful replacement; it must never drop the new driver.
+        if !slot
+            .as_ref()
+            .is_some_and(|driver| driver.tx.same_channel(failed))
+        {
+            return;
+        }
         if let Some(driver) = slot.take() {
             driver.closed.store(true, Ordering::Release);
             // Tell the task to close its connection and exit. Without this the
@@ -396,10 +463,18 @@ impl QuicUpstream {
     /// The live sender, spawning the driver task on first use (or after a
     /// [`Self::mark_stale`] retirement).
     async fn driver(&self) -> Result<mpsc::UnboundedSender<Cmd>, ClientError> {
+        self.driver_in_generation(connection_generation).await
+    }
+
+    async fn driver_in_generation(
+        &self,
+        current_generation: impl FnOnce() -> Uint,
+    ) -> Result<mpsc::UnboundedSender<Cmd>, ClientError> {
         let mut slot = self.driver.lock().await;
+        let generation = current_generation();
         let stale = self.stale.swap(false, Ordering::AcqRel);
         if let Some(driver) = slot.as_ref() {
-            if !stale && !driver.closed.load(Ordering::Acquire) {
+            if !stale && driver.generation == generation && !driver.closed.load(Ordering::Acquire) {
                 return Ok(driver.tx.clone());
             }
         }
@@ -427,6 +502,7 @@ impl QuicUpstream {
         };
         tokio::spawn(task.run(rx));
         *slot = Some(Driver {
+            generation,
             tx: tx.clone(),
             closed,
         });
@@ -1120,4 +1196,145 @@ fn quic_error(e: quiche::Error) -> ClientError {
 
 fn h3_error(e: h3::Error) -> ClientError {
     ClientError::Io(io::Error::other(format!("DoH3: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h3_cooldown_does_not_cross_connection_epochs() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doh3 {
+                path: "/dns-query".into(),
+            },
+            "127.0.0.1:443".parse().expect("fixture address"),
+            "localhost".into(),
+        );
+        let start = Instant::now();
+        let health = |epoch, elapsed| upstream.h3_health_at(|| epoch, || start + elapsed);
+        let verdict = |admitted, park, epoch| {
+            upstream.park_h3_at(admitted, park, || epoch, || start);
+        };
+        let now = Duration::ZERO;
+
+        let (old, available) = health(9, now);
+        assert!(available);
+        verdict(old, true, 9);
+        assert_eq!(health(9, now), (old, false));
+
+        let (new, available) = health(10, now);
+        assert_ne!(new, old);
+        assert_eq!(new.local, old.local);
+        assert!(available, "old cooldown must not block new checkout");
+        verdict(new, false, 10);
+        verdict(old, true, 10);
+        assert_eq!(
+            health(10, now),
+            (new, true),
+            "old failure must not park new path"
+        );
+
+        verdict(new, true, 10);
+        verdict(old, false, 10);
+        assert_eq!(
+            health(10, now),
+            (new, false),
+            "old success must not unpark new path"
+        );
+        assert_eq!(
+            health(10, H3_RETRY_COOLDOWN - Duration::from_nanos(1)),
+            (new, false)
+        );
+        assert_eq!(health(10, H3_RETRY_COOLDOWN), (new, true));
+        verdict(new, false, 10);
+        assert_eq!(health(10, now), (new, true));
+    }
+
+    #[test]
+    fn h3_cooldown_local_retirement_leaves_other_upstreams_untouched() {
+        let new_upstream = || {
+            QuicUpstream::new(
+                QuicMode::Doh3 {
+                    path: "/dns-query".into(),
+                },
+                "127.0.0.1:443".parse().expect("fixture address"),
+                "localhost".into(),
+            )
+        };
+        let upstream = new_upstream();
+        let peer = new_upstream();
+        let now = Instant::now();
+        let health = |entry: &QuicUpstream| entry.h3_health_at(|| 5, || now);
+        let verdict = |entry: &QuicUpstream, epoch, park| {
+            entry.park_h3_at(epoch, park, || 5, || now);
+        };
+
+        let (old, true) = health(&upstream) else {
+            panic!("new upstream must allow H3");
+        };
+        let (peer_epoch, _) = health(&peer);
+        verdict(&upstream, old, true);
+        verdict(&peer, peer_epoch, true);
+        upstream.mark_stale();
+        let (new, available) = health(&upstream);
+        assert_ne!(new, old);
+        assert_eq!(new.global, old.global);
+        assert!(available);
+        assert_eq!(health(&peer), (peer_epoch, false));
+
+        verdict(&upstream, old, true);
+        assert_eq!(health(&upstream), (new, true));
+        verdict(&upstream, new, true);
+        verdict(&upstream, old, false);
+        assert_eq!(health(&upstream), (new, false));
+    }
+
+    #[tokio::test]
+    async fn local_stale_publication_cannot_retire_the_replacement_driver() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doq,
+            "127.0.0.1:853".parse().unwrap(),
+            "fixture.invalid".into(),
+        );
+        let old = upstream.driver_in_generation(|| 42).await.unwrap();
+        upstream.retire_driver(|| {
+            upstream.stale.store(true, Ordering::Release);
+            // Force the critical interleaving: checkout tries to acquire the
+            // slot immediately after stale is published. It cannot progress
+            // until eager retirement has finished on the old sender.
+            assert!(upstream.driver.try_lock().is_err());
+        });
+        let replacement = upstream.driver_in_generation(|| 42).await.unwrap();
+        assert!(!old.same_channel(&replacement));
+        assert!(replacement.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap()));
+
+        // If checkout already owns the slot, do not wait or send Reset to
+        // whichever connection happens to become visible after it releases.
+        let slot = upstream.driver.lock().await;
+        upstream.mark_stale();
+        assert!(!slot.as_ref().unwrap().closed.load(Ordering::Acquire));
+        assert!(upstream.stale.load(Ordering::Acquire));
+        drop(slot);
+        assert!(!replacement.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn quic_driver_checkout_fences_generation_and_late_old_failure() {
+        // Drivers remain idle, so this tests the exact checkout/retirement
+        // path without opening a socket or mutating the process-global epoch.
+        let upstream = QuicUpstream::new(
+            QuicMode::Doq,
+            "127.0.0.1:853".parse().unwrap(),
+            Arc::from("fixture.invalid"),
+        );
+        let old = upstream.driver_in_generation(|| 41).await.unwrap();
+        assert!(old.same_channel(&upstream.driver_in_generation(|| 41).await.unwrap()));
+        let current = upstream.driver_in_generation(|| 42).await.unwrap();
+        assert!(!old.same_channel(&current));
+        upstream.drop_driver(&old).await;
+        assert!(current.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap()));
+        upstream.drop_driver(&current).await;
+        assert!(!current.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap()));
+    }
 }

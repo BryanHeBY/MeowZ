@@ -99,7 +99,8 @@ const REUSED_TLS_MIN_BUDGET: Duration = Duration::from_millis(250);
 #[cfg(feature = "encrypted")]
 const POLITE_CLOSE_BUDGET: Duration = Duration::from_millis(100);
 
-/// Process-wide generation of pooled upstream connections (issue #695).
+/// Process-wide generation of pooled upstream connections and QUIC driver
+/// checkout (issue #695).
 ///
 /// Every pooled `tcp://` stream records the generation current *before* its
 /// socket was created; [`reset_pooled_connections`] bumps it, after which
@@ -110,7 +111,7 @@ const POLITE_CLOSE_BUDGET: Duration = Duration::from_millis(100);
 /// `proxy-server-nameserver` host hook, a retained standalone DNS server).
 static CONNECTION_GENERATION: AtomicU = AtomicU::new(0);
 
-fn connection_generation() -> Uint {
+pub(crate) fn connection_generation() -> Uint {
     CONNECTION_GENERATION.load(Ordering::Acquire)
 }
 
@@ -2154,14 +2155,18 @@ impl DnsClient {
         let upstream = self.quic.as_ref().ok_or(ClientError::Protocol(
             "prefer-h3 transport without an upstream driver",
         ))?;
-        if upstream.h3_available() {
+        // Only an exchange admitted in the current connection epoch can
+        // change H3 health. A reset during its retry window deliberately
+        // leaves the replacement epoch free to make its own decision.
+        let (epoch, h3_available) = upstream.h3_health();
+        if h3_available {
             // Half the budget. A hung QUIC handshake must leave the DoH
             // fallback enough time to answer, or `prefer-h3` would turn a
             // dead UDP path into a dead resolver.
             let budget = self.timeout / 2;
             let failure = match tokio::time::timeout(budget, upstream.exchange(wire)).await {
                 Ok(Ok(response)) => {
-                    upstream.park_h3(false);
+                    upstream.park_h3(epoch, false);
                     return decode_validated_response(&response, expected);
                 }
                 // A certificate failure is a verdict, not a transport
@@ -2187,7 +2192,7 @@ impl DnsClient {
             // HTTP/3, and parking would send the next ten minutes of queries
             // over the DoH fallback for no reason.
             if matches!(failure, ClientError::Io(_) | ClientError::Timeout(_)) {
-                upstream.park_h3(true);
+                upstream.park_h3(epoch, true);
             }
             // Boxed: `exchange` recursing through this helper would otherwise
             // make the async fn infinitely sized. The fallback client is a
@@ -2198,7 +2203,7 @@ impl DnsClient {
             // Parked HTTP/3 on a force-only entry: the cooldown is
             // meaningless without a fallback, so retry QUIC instead of
             // failing a query that a fresh connection could answer.
-            upstream.park_h3(false);
+            upstream.park_h3(epoch, false);
             let response = upstream.exchange(wire).await?;
             return decode_validated_response(&response, expected);
         };
