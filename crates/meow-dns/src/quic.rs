@@ -378,11 +378,9 @@ impl QuicUpstream {
             match rx.await {
                 Ok(Ok(response)) => return Ok(response),
                 Ok(Err(err)) => {
-                    let retryable = matches!(err, ClientError::Io(_) | ClientError::Timeout(_));
-                    if !retryable {
+                    if !self.retire_on_connection_failure(&tx, &err).await {
                         return Err(err);
                     }
-                    self.drop_driver(&tx).await;
                     last = Some(err);
                 }
                 // The driver answered nothing (it shut down mid-flight).
@@ -434,6 +432,18 @@ impl QuicUpstream {
                 until: now() + H3_RETRY_COOLDOWN,
             });
         }
+    }
+
+    async fn retire_on_connection_failure(
+        &self,
+        sender: &mpsc::UnboundedSender<Cmd>,
+        error: &ClientError,
+    ) -> bool {
+        if !is_connection_failure(error) {
+            return false;
+        }
+        self.drop_driver(sender).await;
+        true
     }
 
     async fn drop_driver(&self, failed: &mpsc::UnboundedSender<Cmd>) {
@@ -852,7 +862,13 @@ fn send_doq_query(
     framed.extend_from_slice(wire);
     match conn.stream_send(id, &framed, true) {
         Ok(_) => Ok((id, Pending::new(reply))),
-        Err(e) => Err((quic_error(e), reply)),
+        Err(e) => Err((
+            doq_dispatch_error(
+                e,
+                conn.is_closed() || conn.is_draining() || conn.is_timed_out(),
+            ),
+            reply,
+        )),
     }
 }
 
@@ -879,7 +895,15 @@ fn send_h3_request(
     ];
     let id = match h3_conn.send_request(conn, &headers, false) {
         Ok(id) => id,
-        Err(e) => return Err((h3_error(e), reply)),
+        Err(e) => {
+            return Err((
+                h3_dispatch_error(
+                    e,
+                    conn.is_closed() || conn.is_draining() || conn.is_timed_out(),
+                ),
+                reply,
+            ))
+        }
     };
     let mut body = wire;
     loop {
@@ -899,10 +923,17 @@ fn send_h3_request(
                 entry.unsent = body;
                 return Ok((id, entry));
             }
-            // The request is already on the stream; a body-level failure is
-            // this query's verdict, and the stream is left for the peer to
-            // reset (`drain_h3` reports it).
-            Err(e) => return Err((h3_error(e), reply)),
+            // The request is already on the stream; only recognized live
+            // flow pressure is definitely local to this request.
+            Err(e) => {
+                return Err((
+                    h3_dispatch_error(
+                        e,
+                        conn.is_closed() || conn.is_draining() || conn.is_timed_out(),
+                    ),
+                    reply,
+                ))
+            }
         }
     }
     Ok((id, Pending::new(reply)))
@@ -1187,6 +1218,52 @@ fn tls_error(e: impl std::fmt::Display) -> ClientError {
     ClientError::Tls(format!("quiche: {e}"))
 }
 
+// Distinguish typed request pressure without changing the public error
+// envelope or confusing ordinary I/O and timeout failures with pressure.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct RequestPressure(String);
+
+fn request_pressure(protocol: &str, error: impl std::fmt::Display) -> ClientError {
+    ClientError::Io(io::Error::other(RequestPressure(format!(
+        "{protocol}: {error}"
+    ))))
+}
+
+pub(crate) fn is_connection_failure(error: &ClientError) -> bool {
+    match error {
+        ClientError::Io(error) => error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<RequestPressure>())
+            .is_none(),
+        ClientError::Timeout(_) => true,
+        _ => false,
+    }
+}
+
+fn doq_dispatch_error(error: quiche::Error, terminal: bool) -> ClientError {
+    if !terminal && matches!(error, quiche::Error::Done | quiche::Error::StreamLimit) {
+        request_pressure("quiche", error)
+    } else {
+        quic_error(error)
+    }
+}
+
+fn h3_dispatch_error(error: h3::Error, terminal: bool) -> ClientError {
+    if !terminal
+        && matches!(
+            error,
+            h3::Error::Done
+                | h3::Error::StreamBlocked
+                | h3::Error::TransportError(quiche::Error::Done | quiche::Error::StreamLimit)
+        )
+    {
+        request_pressure("DoH3", error)
+    } else {
+        h3_error(error)
+    }
+}
+
 fn quic_error(e: quiche::Error) -> ClientError {
     match e {
         quiche::Error::TlsFail => ClientError::Tls("QUIC handshake failed".to_string()),
@@ -1201,6 +1278,96 @@ fn h3_error(e: h3::Error) -> ClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_pressure_is_not_a_connection_failure_or_h3_cooldown() {
+        for (pressure, terminal) in [
+            (
+                doq_dispatch_error(quiche::Error::StreamLimit, false),
+                doq_dispatch_error(quiche::Error::StreamLimit, true),
+            ),
+            (
+                h3_dispatch_error(h3::Error::StreamBlocked, false),
+                h3_dispatch_error(h3::Error::StreamBlocked, true),
+            ),
+            (
+                h3_dispatch_error(h3::Error::TransportError(quiche::Error::StreamLimit), false),
+                h3_dispatch_error(h3::Error::TransportError(quiche::Error::StreamLimit), true),
+            ),
+        ] {
+            assert!(!is_connection_failure(&pressure));
+            assert!(is_connection_failure(&terminal));
+        }
+        assert!(!is_connection_failure(&doq_dispatch_error(
+            quiche::Error::Done,
+            false
+        )));
+        assert!(!is_connection_failure(&h3_dispatch_error(
+            h3::Error::Done,
+            false
+        )));
+        assert!(is_connection_failure(&doq_dispatch_error(
+            quiche::Error::InvalidState,
+            false
+        )));
+        assert!(is_connection_failure(&h3_dispatch_error(
+            h3::Error::TransportError(quiche::Error::InvalidState),
+            false,
+        )));
+        assert!(is_connection_failure(&closed_error()));
+        assert!(is_connection_failure(&driver_gone()));
+        assert!(is_connection_failure(&ClientError::Timeout(
+            Duration::from_secs(1)
+        )));
+        assert!(!is_connection_failure(&quic_error(quiche::Error::TlsFail)));
+    }
+
+    #[tokio::test]
+    async fn request_pressure_keeps_the_fake_driver_and_terminal_failure_retires_it() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doq,
+            "127.0.0.1:443".parse().unwrap(),
+            "localhost".into(),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        *upstream.driver.lock().await = Some(Driver {
+            generation: connection_generation(),
+            tx: tx.clone(),
+            closed: closed.clone(),
+        });
+        let pressure = doq_dispatch_error(quiche::Error::StreamLimit, false);
+        assert!(!upstream.retire_on_connection_failure(&tx, &pressure).await);
+        assert!(upstream
+            .driver
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .tx
+            .same_channel(&tx));
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let (old, _old_rx) = mpsc::unbounded_channel();
+        assert!(
+            upstream
+                .retire_on_connection_failure(&old, &closed_error())
+                .await
+        );
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(
+            upstream
+                .retire_on_connection_failure(&tx, &closed_error())
+                .await
+        );
+        assert!(closed.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Reset { .. })));
+        assert!(upstream.driver.lock().await.is_none());
+    }
 
     #[test]
     fn h3_cooldown_does_not_cross_connection_epochs() {

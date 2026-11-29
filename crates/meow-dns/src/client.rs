@@ -2191,7 +2191,7 @@ impl DnsClient {
             // empty body, peer reset) is not evidence that the server lacks
             // HTTP/3, and parking would send the next ten minutes of queries
             // over the DoH fallback for no reason.
-            if matches!(failure, ClientError::Io(_) | ClientError::Timeout(_)) {
+            if crate::quic::is_connection_failure(&failure) {
                 upstream.park_h3(epoch, true);
             }
             // Boxed: `exchange` recursing through this helper would otherwise
