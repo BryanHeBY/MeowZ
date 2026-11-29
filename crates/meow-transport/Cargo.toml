@@ -29,12 +29,13 @@ tls = [
     "dep:foreign-types",
     "dep:rand",
     "dep:webpki-root-certs",
+    "dep:rustls-native-certs",
 ]
 # boring-tls: compatibility alias for `tls` (+ `reality`, which it always
 # implied) so existing `--features boring-tls` invocations and downstream
 # manifests keep building. New code should enable `tls`.
 boring-tls = ["tls", "reality"]
-# reality: xray REALITY client handshake (issue #377). The record layer,
+# reality: xray REALITY client handshake (issue #377) and inbound acceptor. The record layer,
 # the X25519 / HKDF crypto (the hybrid share's ML-KEM-768 comes from
 # boring) and the browser-shaped ClientHello builder (`reality_hello.rs`,
 # issue #708) are all in-tree (`reality_tls.rs`) on top of the
@@ -46,6 +47,8 @@ reality = [
     "boring/mlkem",
     "dep:rand",
     "dep:x25519-dalek",
+    "dep:subtle",
+    "dep:zeroize",
 ]
 ws = [
     "dep:tokio-tungstenite",
@@ -163,6 +166,11 @@ httparse = { version = "1", optional = true }
 
 # reality feature — pure-Rust X25519 for the REALITY handshake.
 x25519-dalek = { workspace = true, optional = true }
+# reality feature — RAII erasure of caller-owned handshake secrets (static
+# and ephemeral X25519 private keys, ECDH/ML-KEM shared secrets, AuthKey, the
+# HKDF chain and Finished intermediates).  zeroize's volatile-write Drop is
+# the part a plain `fill(0)` cannot guarantee the compiler keeps.
+zeroize = { version = "1.9", optional = true }
 
 # kcptun feature — see the `kcptun` feature comment above for why aes is pinned
 # to the cipher-0.5 line while vmess's aes stays on 0.8.
@@ -211,6 +219,11 @@ foreign-types      = { workspace = true, optional = true }
 # parity with rustls and makes verification work uniformly across
 # platforms. Adds ~150 KB of DER blobs to the .rlib.
 webpki-root-certs  = { workspace = true, optional = true }
+# Optional native trust anchors for `TlsLayer::with_system_roots` (internal
+# HTTPS). Loads certificates; BoringSSL still verifies. Not a rustls
+# verifier. Platform discovery is the crate's (schannel / Keychain /
+# openssl-probe) — no hardcoded bundle path.
+rustls-native-certs = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `test-util` enables paused-time tests (start_paused / time::advance) —
@@ -238,6 +251,10 @@ sha1 = { workspace = true }
 
 [[test]]
 name = "boring_tls_test"
+required-features = ["tls"]
+
+[[test]]
+name = "tls_server_test"
 required-features = ["tls"]
 
 [[test]]

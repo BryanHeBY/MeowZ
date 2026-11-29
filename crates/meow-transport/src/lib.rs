@@ -17,7 +17,8 @@
 //! * No dependency on any other workspace crate (`meow-common`, `meow-proxy`,
 //!   `meow-dns`, `meow-config`). This crate is a protocol-agnostic leaf.
 //! * No `anyhow::Error` in any public function signature — only [`TransportError`].
-//! * No server-side code (`accept`/`bind`/`listen`/`TcpListener`) in `src/`.
+//! * Socket ownership (`bind`/`listen`/`TcpListener`) stays out of `src/`; inbound
+//!   stream acceptors are allowed, but only over caller-supplied streams.
 //!   Test helpers in `tests/support/` are whitelisted.
 
 use std::any::Any;
@@ -41,7 +42,14 @@ pub mod tls;
 #[cfg(all(feature = "tls", feature = "reality"))]
 mod reality_hello;
 #[cfg(all(feature = "tls", feature = "reality"))]
+pub mod reality_mirror;
+#[cfg(all(feature = "tls", feature = "reality"))]
+pub mod reality_server;
+#[cfg(all(feature = "tls", feature = "reality"))]
 mod reality_tls;
+
+#[cfg(all(test, feature = "reality"))]
+mod test_alloc;
 
 #[cfg(feature = "ws")]
 pub mod ws;
@@ -168,8 +176,7 @@ pub fn enable_raw_read_passthrough(stream: &mut dyn Stream) -> bool {
         #[cfg(feature = "reality")]
         {
             if let Some(reality) = any.downcast_mut::<reality_tls::RealityTlsStream>() {
-                reality.enable_raw_read_passthrough();
-                return true;
+                return reality.enable_raw_read_passthrough();
             }
         }
         if let Some(boring) = any.downcast_mut::<tls::boring_stream::BoringTlsStream>() {
@@ -183,8 +190,11 @@ pub fn enable_raw_read_passthrough(stream: &mut dyn Stream) -> bool {
 
 /// Switch a TLS stream's writes, one-way, to the raw transport under it
 /// (XTLS-Vision DIRECT); shutdown then closes the transport without a
-/// TLS close_notify.  Call only after every TLS write has completed.
-/// `false` if the stream cannot switch or a TLS record is still pending.
+/// TLS close_notify.  `false` if the stream cannot switch (see
+/// [`supports_raw_passthrough`]) or the backend still holds a sealed write
+/// it cannot order before the raw bytes — BoringSSL refuses there, while
+/// the REALITY record layer always accepts: its pending ciphertext drains
+/// ahead of the first raw byte on every write path.
 pub fn enable_raw_write_passthrough(stream: &mut dyn Stream) -> bool {
     #[cfg(feature = "tls")]
     {
@@ -192,8 +202,7 @@ pub fn enable_raw_write_passthrough(stream: &mut dyn Stream) -> bool {
         #[cfg(feature = "reality")]
         {
             if let Some(reality) = any.downcast_mut::<reality_tls::RealityTlsStream>() {
-                reality.enable_raw_write_passthrough();
-                return true;
+                return reality.enable_raw_write_passthrough();
             }
         }
         if let Some(boring) = any.downcast_mut::<tls::boring_stream::BoringTlsStream>() {

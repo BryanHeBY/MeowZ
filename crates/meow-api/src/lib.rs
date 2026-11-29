@@ -415,6 +415,7 @@ impl ApiServer {
                 provider_dialer_registry,
                 ntp_reconcile,
                 managed_fallback_geoip: None,
+                listener_gate: None,
                 cors,
             }),
         }

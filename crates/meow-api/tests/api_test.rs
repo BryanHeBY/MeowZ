@@ -98,6 +98,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     })
 }
@@ -141,6 +142,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     })
 }
@@ -191,6 +193,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     })
 }
@@ -279,6 +282,521 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
     assert!(body[1].get("udp-timeout").is_none());
 }
 
+fn vless_reality_document() -> &'static str {
+    concat!(
+        "mode: rule\n",
+        "listeners:\n",
+        "  - name: vision-in\n",
+        "    type: vless\n",
+        "    listen: 127.0.0.1\n",
+        "    port: 0\n",
+        "    reality-config:\n",
+        "      dest: \"www.example.com:443\"\n",
+        "      private-key: \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo\"\n",
+        "      short-id: [\"0123456789abcdef\"]\n",
+        "      server-names: [\"www.example.com\"]\n",
+        "    users:\n",
+        "      - username: alice\n",
+        "        uuid: \"11111111-1111-4111-8111-111111111111\"\n",
+        "        flow: xtls-rprx-vision\n",
+        "rules:\n",
+        "  - MATCH,DIRECT\n",
+    )
+}
+
+fn missing_vless_listener_gate(spec: &meow_config::ListenerSpec) -> Option<&'static str> {
+    matches!(spec, meow_config::ListenerSpec::Vless(_)).then_some("listener-vless")
+}
+
+const TEST_TLS_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nMIIBNzCB36ADAgECAgkAqoMW3roW4aowCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJ\nbG9jYWxob3N0MCAXDTI2MTEyNzA3MTgyNFoYDzIxMjYxMTAzMDcxODI0WjAUMRIw\nEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASIGoOq\nLSbzRlVYeSsZVPuRVEVl1vLuy9fwyAeaL3SRkdksE6rZ9tKfs4ccpNw8A0QRAUTo\n2nYqxjRaUSuzhoAqoxgwFjAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0E\nAwIDRwAwRAIgVO92ZOhBj5iaeBEcc28ORj/8DLr1N+l82YVP+hUyKcMCIHvlI+/W\n5TgvSmdKR6y3DejAKXxI8JLvbyNUnmd55Ncs\n-----END CERTIFICATE-----\n";
+const TEST_TLS_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTTqgqtc3lQE45oGc\nyMVp3aW7293O/nrp6irnV1G0qMehRANCAASIGoOqLSbzRlVYeSsZVPuRVEVl1vLu\ny9fwyAeaL3SRkdksE6rZ9tKfs4ccpNw8A0QRAUTo2nYqxjRaUSuzhoAq\n-----END PRIVATE KEY-----\n";
+const TEST_TLS_OTHER_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgDBYCQih1i0LucHMc\nkEgJsSB37HsgJPttBJHT3GNKZyWhRANCAAQ+JSSbwLstC0vrRCw6UuOIhSOXF3Xo\nQEYVASJmRW5WJcO8AfsPNkPJaKY/UwhpRzhHjnUccxQ0VJ7u8eqNxDHq\n-----END PRIVATE KEY-----\n";
+
+fn pem_block(pem: &str) -> String {
+    pem.lines().map(|line| format!("      {line}\n")).collect()
+}
+
+fn vless_tls_document(certificate: &str, private_key: &str) -> String {
+    format!(
+        "mode: rule\nlisteners:\n  - name: vision-tls-in\n    type: vless\n    listen: 127.0.0.1\n    port: 0\n    certificate: |\n{}    private-key: |\n{}    users:\n      - username: alice\n        uuid: \"11111111-1111-4111-8111-111111111111\"\n        flow: xtls-rprx-vision\nrules:\n  - MATCH,DIRECT\n",
+        pem_block(certificate),
+        pem_block(private_key)
+    )
+}
+
+/// The PUT admission gate must run the same security-identity validation
+/// startup runs: a certificate/key pair that cannot form a TLS identity is
+/// not an environment defect `force` can wave through — it can never boot.
+#[tokio::test]
+async fn put_configs_rejects_vless_tls_identity_startup_would_reject() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let certificate = TEST_TLS_CERTIFICATE;
+    let matching_key = TEST_TLS_PRIVATE_KEY;
+    let mismatched_key = TEST_TLS_OTHER_PRIVATE_KEY;
+
+    for query in ["", "?force=true"] {
+        let resp = put_configs_payload(
+            &state,
+            &vless_tls_document(certificate, mismatched_key),
+            query,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "query {query}");
+        let body = body_string(resp).await;
+        assert!(body.contains("vless security"), "{body}");
+        assert!(
+            !body.contains("BEGIN PRIVATE KEY") && !body.contains("BEGIN CERTIFICATE"),
+            "PEM material leaked into the rejection: {body}"
+        );
+    }
+    assert!(
+        state.raw_config.read().listeners.is_none(),
+        "the rejected identity must not commit"
+    );
+
+    let resp =
+        put_configs_payload(&state, &vless_tls_document(certificate, matching_key), "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+/// REALITY's runtime cardinality is part of the security identity the next
+/// boot either can or cannot construct. More than 64 syntactically valid
+/// short IDs must be refused at PUT admission, force included.
+#[tokio::test]
+async fn put_configs_rejects_vless_reality_short_id_overflow_even_force() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let ids = (1..=65)
+        .map(|i| format!("\"{i:02x}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let yaml = vless_reality_document().replace(
+        "short-id: [\"0123456789abcdef\"]",
+        &format!("short-id: [{ids}]"),
+    );
+
+    for query in ["", "?force=true"] {
+        let resp = put_configs_payload(&state, &yaml, query).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "query {query}");
+        let body = body_string(resp).await;
+        assert!(body.contains("short-id"), "{body}");
+        assert!(body.contains("64"), "{body}");
+    }
+    assert!(
+        state.raw_config.read().listeners.is_none(),
+        "the overflowing identity must not commit"
+    );
+}
+
+/// `decryption` can carry sensitive Xray inbound material in imported
+/// configurations. The rejection is allowed to name the field and the sole
+/// supported value, never the operator-supplied secret.
+#[tokio::test]
+async fn put_configs_vless_decryption_rejection_never_echoes_value() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let secret = "xray_inbound_private_key_9f8e7d6c5b4a";
+    let yaml = vless_reality_document().replace(
+        "    type: vless\n",
+        &format!("    type: vless\n    decryption: {secret}\n"),
+    );
+
+    let resp = put_configs_payload(&state, &yaml, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(body.contains("decryption"), "{body}");
+    assert!(body.contains("none"), "{body}");
+    assert!(
+        !body.contains(secret),
+        "decryption value leaked into the API response: {body}"
+    );
+}
+
+/// `type: vless` is one of the persistence-hard feature gates: even
+/// `?force=true` must not write a listener this binary cannot serve,
+/// because the next startup would fail its unservable-inbound check.
+#[tokio::test]
+async fn put_configs_force_rejects_vless_when_listener_feature_is_missing() {
+    use base64::Engine as _;
+
+    let mut state = test_state_default();
+    let config_path = state.config_path.clone().unwrap();
+    Arc::get_mut(&mut state).unwrap().listener_gate = Some(missing_vless_listener_gate);
+    let payload = base64::engine::general_purpose::STANDARD.encode(vless_reality_document());
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs?force=true")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "payload": payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains("type vless") && message.contains("listener-vless"),
+        "unexpected rejection: {message}"
+    );
+    assert!(
+        state.raw_config.read().listeners.is_none(),
+        "the rejected candidate must not mutate the live raw config"
+    );
+    assert!(
+        !std::path::Path::new(&config_path).exists(),
+        "the force path must not persist an unservable vless listener"
+    );
+}
+
+fn vless_reality_named_listener(
+    name: &str,
+    first_port: u16,
+    second_port: Option<u16>,
+) -> meow_config::NamedListener {
+    use meow_config::{
+        ListenerBind, ListenerSpec, NamedListener, RealityLimitFallback, VlessListenerConfig,
+        VlessRealityConfig, VlessSecurity, VlessUser,
+    };
+
+    let mut addresses = vec![ListenerBind {
+        listen: "127.0.0.1".into(),
+        port: first_port,
+    }];
+    if let Some(port) = second_port {
+        addresses.push(ListenerBind {
+            listen: "127.0.0.2".into(),
+            port,
+        });
+    }
+    NamedListener {
+        name: name.into(),
+        spec: ListenerSpec::Vless(VlessListenerConfig {
+            users: vec![VlessUser {
+                username: "alice".into(),
+                uuid: [
+                    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x41, 0x11, 0x81, 0x11, 0x11, 0x11, 0x11,
+                    0x11, 0x11, 0x11,
+                ],
+            }],
+            security: VlessSecurity::Reality(VlessRealityConfig {
+                dest: "www.example.com:443".into(),
+                dest_host: "www.example.com".into(),
+                dest_port: 443,
+                private_key: [0x42; 32],
+                short_ids: vec![[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]],
+                server_names: vec!["www.example.com".into()],
+                max_time_difference_us: 120_000_000,
+                limit_fallback_upload: RealityLimitFallback::default(),
+                limit_fallback_download: RealityLimitFallback::default(),
+                mimic: meow_common::VlessRealityMimicSpec::default(),
+            }),
+            udp: true,
+            addresses,
+        }),
+        port: first_port,
+        listen: "127.0.0.1".into(),
+        max_connections: 256,
+        route_override: None,
+        routing_mark: None,
+    }
+}
+
+/// `GET /listeners` is an endpoint snapshot, not a config dump: VLESS
+/// credentials (`users[].uuid`, REALITY `private-key` and `short-id`) must
+/// never cross the API boundary, while multi-bind entries disclose only
+/// their bound endpoints.
+#[tokio::test]
+async fn listeners_endpoint_redacts_vless_credentials() {
+    use base64::Engine as _;
+
+    let mut state = test_state_default();
+    Arc::get_mut(&mut state).unwrap().listeners =
+        vec![vless_reality_named_listener("vision-in", 18443, None)];
+    let resp = create_router(state)
+        .oneshot(
+            Request::get("/listeners")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    let reality_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]);
+    for leaked in [
+        "11111111-1111-4111-8111-111111111111",
+        "0123456789abcdef",
+        reality_key.as_str(),
+        "private-key",
+        "short-id",
+        "mimic",
+        "users",
+        "uuid",
+    ] {
+        assert!(
+            !body.contains(leaked),
+            "GET /listeners leaked {leaked}: {body}"
+        );
+    }
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let mut keys = json[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, ["listen", "name", "port", "type"]);
+}
+
+/// The startup path rewrites `port: 0` to every OS-assigned endpoint
+/// before constructing this snapshot (meow-app's multi-bind publish).
+/// The API must report that complete snapshot without collapsing the
+/// multi-address entry back to one address or exposing the configured zero.
+#[tokio::test]
+async fn listeners_endpoint_publishes_vless_ephemeral_multi_bind_snapshot() {
+    let mut state = test_state_default();
+    Arc::get_mut(&mut state).unwrap().listeners = vec![vless_reality_named_listener(
+        "vision-in",
+        32443,
+        Some(32444),
+    )];
+    let resp = create_router(state)
+        .oneshot(
+            Request::get("/listeners")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body[0]["port"], 32443);
+    assert_ne!(body[0]["port"], 0);
+    assert_eq!(
+        body[0]["addresses"],
+        serde_json::json!([
+            { "listen": "127.0.0.1", "port": 32443 },
+            { "listen": "127.0.0.2", "port": 32444 },
+        ])
+    );
+}
+
+/// A committed document can carry REALITY private key material. The
+/// end-to-end API persistence path must therefore land owner-only both
+/// the replacement config and the backup of the file it replaced.
+#[cfg(unix)]
+#[tokio::test]
+async fn put_configs_persists_vless_secrets_with_owner_only_file_modes() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let config_path = std::path::PathBuf::from(state.config_path.clone().unwrap());
+    std::fs::write(&config_path, "mode: rule\n").unwrap();
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let payload = base64::engine::general_purpose::STANDARD.encode(vless_reality_document());
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "payload": payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = create_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo"),
+        "the test document must really persist secret-bearing material"
+    );
+    for path in [config_path.clone(), config_path.with_extension("yaml.bak")] {
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{} must be owner-only",
+            path.display()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(config_path.with_extension("yaml.bak")).unwrap(),
+        "mode: rule\n"
+    );
+}
+
+/// `reality-config.mimic` is REALITY runtime configuration, not an
+/// environment defect. Both plain and forced PUT admission use the same
+/// typed parser startup uses, so malformed or out-of-range values can
+/// never be persisted into the next boot.
+#[tokio::test]
+async fn put_configs_rejects_vless_reality_mimic_even_force() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    for mimic in [
+        "      mimic: null\n",
+        "      mimic:\n        mode: sideways\n",
+        "      mimic:\n        probe-timeout-ms: 499\n",
+        "      mimic:\n        mode: off\n        max-concurrent-probes: 0\n",
+        "      mimic:\n        quiescence-min-ms: 41\n        quiescence-max-ms: 40\n",
+    ] {
+        let yaml = vless_reality_document().replace(
+            "      server-names: [\"www.example.com\"]\n",
+            &format!("      server-names: [\"www.example.com\"]\n{mimic}"),
+        );
+        for query in ["", "?force=true"] {
+            let resp = put_configs_payload(&state, &yaml, query).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{mimic} {query}");
+            let body = body_string(resp).await;
+            assert!(body.contains("mimic"), "{body}");
+        }
+    }
+    assert!(
+        state.raw_config.read().listeners.is_none(),
+        "every malformed mimic candidate must be refused before commit"
+    );
+}
+
+/// Listener comparison is semantic after normalization: absent, `{}` and
+/// explicit default mimic are the same startup snapshot, while a real
+/// mode change still earns the restart warning. The test observes the
+/// warning itself rather than inferring it from a deserialized enum.
+#[test]
+fn put_configs_vless_mimic_equivalence_and_restart_warning() {
+    #[derive(Clone)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    let with_mimic = |mimic: &str| {
+        vless_reality_document().replace(
+            "      server-names: [\"www.example.com\"]\n",
+            &format!("      server-names: [\"www.example.com\"]\n{mimic}"),
+        )
+    };
+    let explicit_defaults = with_mimic(
+        "      mimic:\n        mode: dial-first\n        probe-timeout-ms: 3000\n        quiescence-min-ms: 15\n        quiescence-max-ms: 40\n        max-concurrent-probes: 64\n",
+    );
+    let empty = with_mimic("      mimic: {}\n");
+    let numeric_only = with_mimic("      mimic:\n        probe-timeout-ms: 4000\n");
+    let off = with_mimic("      mimic:\n        mode: off\n");
+
+    let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _globals_lane = process_globals_lane().await;
+                let mut state = test_state_default();
+                Arc::get_mut(&mut state).unwrap().listeners =
+                    vec![vless_reality_named_listener("running-vision", 18443, None)];
+                assert_eq!(
+                    put_configs_payload(&state, vless_reality_document(), "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                sink.0.lock().unwrap().clear();
+
+                for equivalent in [empty, explicit_defaults] {
+                    assert_eq!(
+                        put_configs_payload(&state, &equivalent, "").await.status(),
+                        StatusCode::NO_CONTENT
+                    );
+                    let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                    assert!(
+                        !logs.contains("listeners: changed"),
+                        "equivalent normalized mimic must not warn: {logs}"
+                    );
+                    sink.0.lock().unwrap().clear();
+                }
+
+                assert_eq!(
+                    put_configs_payload(&state, &numeric_only, "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    "a numeric-only mimic change must produce the restart warning: {logs}"
+                );
+                sink.0.lock().unwrap().clear();
+
+                assert_eq!(
+                    put_configs_payload(&state, vless_reality_document(), "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                sink.0.lock().unwrap().clear();
+                assert_eq!(
+                    put_configs_payload(&state, &off, "").await.status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    "mode off must produce the startup-snapshot restart warning: {logs}"
+                );
+
+                // These assertions are the narrow witness available here:
+                // AppState still publishes the original startup listener row's
+                // name and bound port. They do not attempt to prove socket
+                // ownership or every typed field.
+                assert_eq!(state.listeners.len(), 1);
+                assert_eq!(state.listeners[0].name, "running-vision");
+                assert_eq!(state.listeners[0].port, 18443);
+            });
+    });
+}
+
 #[tokio::test]
 async fn ui_wildcard_serves_same_html() {
     let state = test_state_default();
@@ -344,6 +862,7 @@ async fn external_ui_serves_static_directory() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     });
     let app = create_router(state);
@@ -5271,6 +5790,7 @@ mod delay_support {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            listener_gate: None,
             cors: Default::default(),
         })
     }
@@ -5333,6 +5853,7 @@ mod delay_support {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            listener_gate: None,
             cors: Default::default(),
         })
     }
@@ -6722,6 +7243,7 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     })
 }
@@ -6892,6 +7414,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        listener_gate: None,
         cors: Default::default(),
     });
 
