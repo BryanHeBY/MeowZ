@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real Linux CLI regression. Requires iproute2, curl, /dev/net/tun and user namespaces.
+# Real Linux CLI regression. Requires iproute2, curl, Python 3, /dev/net/tun and user namespaces.
 # The only route/adapter mutations occur in a new user+network namespace;
 # the synthetic uplink has no peer outside it.
 set -euo pipefail
@@ -39,13 +39,38 @@ trap cleanup EXIT
 test -c /dev/net/tun
 ip link set lo up
 ip link add uplink type veth peer name peer
+# Do not let the kernel insert tentative/generated link-local routes
+# after our baseline. IPv6 stays enabled, with static sentinels below.
+ip link set dev uplink addrgenmode none
+ip link set dev peer addrgenmode none
 ip addr add 192.0.2.2/24 dev uplink
 ip link set uplink up
 ip link set peer up
-ip -j -4 route show table all > "$work/routes.before"
-ip -j -6 route show table all > "$work/routes6.before"
-ip -j -4 rule show > "$work/rules.before"
-ip -j -6 rule show > "$work/rules6.before"
+ip -6 addr add 2001:db8:1::2/64 dev uplink nodad
+ip -6 route add 2001:db8:2::/64 dev uplink table 4242
+ip -6 rule add pref 4242 to 2001:db8:2::/64 table 4242
+snapshot() {
+    # Preserve every field and duplicate record; only normalize key and
+    # record ordering, which can vary across iproute2 dumps.
+    ip -j "$@" | python3 -c '
+import json, sys
+for row in sorted(json.dumps(item, sort_keys=True) for item in json.load(sys.stdin)):
+    print(row)
+'
+}
+capture_snapshot() {
+    local suffix=$1
+    snapshot -4 route show table all > "$work/routes.$suffix" || return 1
+    snapshot -6 route show table all > "$work/routes6.$suffix" || return 1
+    snapshot -4 rule show > "$work/rules.$suffix" || return 1
+    snapshot -6 rule show > "$work/rules6.$suffix" || return 1
+}
+capture_snapshot before
+grep -q '2001:db8:2::/64' "$work/routes6.before"
+python3 -c 'import json, sys
+if not any(str(json.loads(line).get("priority")) == "4242" for line in sys.stdin):
+    sys.exit("missing IPv6 policy sentinel")
+' < "$work/rules6.before"
 cat > "$work/config.yaml" <<'YAML'
 log-level: info
 mode: direct
@@ -64,15 +89,17 @@ start() {
     child=$!
 }
 assert_no_capture() {
-    test ! -e "$work/control.sock"
+    test ! -e "$work/control.sock" || return 1
     if ip link show dev meow-wait >/dev/null 2>&1; then
         echo 'Unexpected TUN interface while startup is pending' >&2
         return 1
     fi
-    ip -j -4 route show table all | cmp "$work/routes.before"
-    ip -j -6 route show table all | cmp "$work/routes6.before"
-    ip -j -4 rule show | cmp "$work/rules.before"
-    ip -j -6 rule show | cmp "$work/rules6.before"
+    # Explicit propagation keeps tests strict even in a conditional caller.
+    capture_snapshot now || return 1
+    local table
+    for table in routes routes6 rules rules6; do
+        diff -u "$work/$table.before" "$work/$table.now" || return 1
+    done
 }
 start
 rc=0
