@@ -8838,6 +8838,134 @@ mod managed_fallback_geoip_tests {
         reply[reply.len() - 4..].try_into().unwrap()
     }
 
+    async fn managed_router_without_reader(
+        raw: RawConfig,
+    ) -> (axum::Router, Tunnel, Arc<RwLock<RawConfig>>) {
+        let initial = meow_config::build_config(raw, None).await.unwrap();
+        let tunnel = Tunnel::new(Arc::clone(&initial.dns.resolver));
+        let raw = Arc::new(RwLock::new(initial.raw));
+        let api = crate::ApiServer::new(
+            tunnel.clone(),
+            None,
+            Some("test-managed".into()),
+            Default::default(),
+            None,
+            Arc::clone(&raw),
+            broadcast::channel(8).0,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            vec![],
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+        )
+        .with_managed_effective_config();
+        (api.router(), tunnel, raw)
+    }
+
+    #[tokio::test]
+    async fn managed_effective_config_without_reader_keeps_authenticated_warm_edits() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let initial = meow_config::parse_raw_yaml(
+            "mode: rule\nipv6: false\ndns:\n  enable: true\n  use-system-hosts: false\n  nameserver: ['udp://127.0.0.1:1053']\nhosts: {local.test: 192.0.2.7}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let expected_dns = serde_json::to_value(&initial.dns).unwrap();
+        let expected_hosts = serde_json::to_value(&initial.hosts).unwrap();
+        let (router, tunnel, raw) = managed_router_without_reader(initial).await;
+        let original = tunnel.resolver();
+        let request = |method, uri, authorized, body| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json");
+            if authorized {
+                builder = builder.header("authorization", "Bearer test-managed");
+            }
+            router.clone().oneshot(builder.body(body).unwrap())
+        };
+
+        let replacement = serde_json::json!({
+            "payload": STANDARD.encode(
+                "dns: {enable: false}\nrules: ['MATCH,REJECT']\n"
+            )
+        })
+        .to_string();
+        for uri in ["/configs", "/configs?force=true"] {
+            let unauthorized = request("PUT", uri, false, Body::from(replacement.clone()))
+                .await
+                .unwrap();
+            assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            let denied = request("PUT", uri, true, Body::from(replacement.clone()))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::CONFLICT, "{uri}");
+            let body = axum::body::to_bytes(denied.into_body(), 1024)
+                .await
+                .unwrap();
+            let rejection: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                rejection["message"],
+                "Configuration replacement is managed by the app for this run"
+            );
+        }
+        assert_eq!(
+            request("PUT", "/configs", true, Body::from("not JSON"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert!(Arc::ptr_eq(&original, &tunnel.resolver()));
+        assert_eq!(raw.read().rules.as_deref().unwrap(), ["MATCH,DIRECT"]);
+
+        let patch = request(
+            "PATCH",
+            "/configs",
+            true,
+            Body::from(r#"{"mode":"global"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(patch.status(), StatusCode::NO_CONTENT);
+        let append = request(
+            "POST",
+            "/rules/append",
+            true,
+            Body::from(r#"{"rule":"DOMAIN,managed.test,DIRECT"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(append.status(), StatusCode::NO_CONTENT);
+
+        let current = request("GET", "/configs", true, Body::empty())
+            .await
+            .unwrap();
+        assert_eq!(current.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(current.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let current: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(current["mode"], "global");
+        let committed = raw.read();
+        assert_eq!(
+            committed.rules.as_deref().unwrap(),
+            ["MATCH,DIRECT", "DOMAIN,managed.test,DIRECT"]
+        );
+        assert_eq!(serde_json::to_value(&committed.dns).unwrap(), expected_dns);
+        assert_eq!(
+            serde_json::to_value(&committed.hosts).unwrap(),
+            expected_hosts
+        );
+        assert_eq!(committed.ipv6, Some(false));
+        assert!(committed.geodata.is_none());
+        assert!(Arc::ptr_eq(&original, &tunnel.resolver()));
+    }
+
     #[tokio::test]
     async fn managed_fallback_geoip_blocks_replacement_but_keeps_warm_edits() {
         let local = tempfile::tempdir().unwrap();
