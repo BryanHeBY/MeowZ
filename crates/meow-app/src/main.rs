@@ -3963,7 +3963,7 @@ mod tests {
                 "tun:\n  enable: true\n  auto-route: bogus\n  outbound-interface: LO\n",
             ] {
                 assert!(
-                    preinstall_global_route_binding(&raw(yaml))
+                    preinstall_global_route_binding(&raw(yaml), false)
                         .await
                         .unwrap()
                         .is_none(),
@@ -3976,7 +3976,7 @@ mod tests {
             // its existing listener retry. Neither installs a binding.
             let missing = "tun:\n  enable: true\n  auto-route: global\n  \
                            outbound-interface: no-such-iface-zz9\n";
-            let missing = preinstall_global_route_binding(&raw(missing)).await;
+            let missing = preinstall_global_route_binding(&raw(missing), false).await;
             #[cfg(target_os = "linux")]
             assert!(missing.is_err());
             #[cfg(target_os = "macos")]
@@ -3988,7 +3988,7 @@ mod tests {
                 "tun:\n  enable: true\n  auto-route: true\n  outbound-interface: LO\n",
                 "tun:\n  enable: true\n  auto-route: global\n  outbound-interface: LO\n",
             ] {
-                let binding = preinstall_global_route_binding(&raw(global))
+                let binding = preinstall_global_route_binding(&raw(global), false)
                     .await
                     .expect("valid explicit interface")
                     .expect("global route scope pre-installs the binding");
