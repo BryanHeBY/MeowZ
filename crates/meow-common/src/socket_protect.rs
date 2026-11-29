@@ -131,6 +131,22 @@ pub fn clear_host_resolver() {
     *RESOLVER.write() = None;
 }
 
+/// Remove a resolver only if this exact installation still owns the slot.
+pub fn clear_host_resolver_if_current(owner: &Arc<dyn HostResolver>) -> bool {
+    let retired = {
+        let mut current = RESOLVER.write();
+        if !current
+            .as_ref()
+            .is_some_and(|hook| Arc::ptr_eq(hook, owner))
+        {
+            return false;
+        }
+        current.take()
+    };
+    drop(retired);
+    true
+}
+
 /// Snapshot of the currently-installed host resolver.
 pub fn host_resolver() -> Option<Arc<dyn HostResolver>> {
     RESOLVER.read().clone()
@@ -2493,6 +2509,22 @@ mod tests {
 
         clear_host_resolver();
         assert!(host_resolver().is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_host_resolver_preserves_a_replacement() {
+        let _g = LOCK.lock().await;
+        clear_host_resolver();
+        let old: Arc<dyn HostResolver> = FixedResolver::new(IpAddr::from([127, 0, 0, 1]));
+        let new: Arc<dyn HostResolver> = FixedResolver::new(IpAddr::from([127, 0, 0, 1]));
+        assert!(!clear_host_resolver_if_current(&old));
+        set_host_resolver(Arc::clone(&old));
+        set_host_resolver(Arc::clone(&new));
+        assert!(!clear_host_resolver_if_current(&old));
+        assert!(Arc::ptr_eq(&host_resolver().unwrap(), &new));
+        assert!(clear_host_resolver_if_current(&new));
+        assert!(host_resolver().is_none());
+        assert!(!clear_host_resolver_if_current(&new));
     }
 
     /// Stands in for a `#PROXY`-tagged nameserver: answering a lookup means
