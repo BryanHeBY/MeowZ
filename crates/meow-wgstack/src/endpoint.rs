@@ -1204,6 +1204,54 @@ impl Drop for ProxyEndpoint {
 /// channel exactly once before backpressure parks the `send` anyway.
 const RX_WAKE_CAP: usize = BRIDGE_RX_QUEUE;
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[derive(Debug, PartialEq, Eq)]
+enum RxPollAction {
+    Stop,
+    Retry,
+    Idle,
+    Drain { error_ready: bool },
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn rx_poll_action(
+    stopping: bool,
+    wake_events: libc::c_short,
+    socket_events: libc::c_short,
+    result: io::Result<libc::c_int>,
+) -> RxPollAction {
+    if stopping || wake_events != 0 {
+        return RxPollAction::Stop;
+    }
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => RxPollAction::Retry,
+        Err(_) => RxPollAction::Stop,
+        Ok(0) => RxPollAction::Idle,
+        Ok(_) if socket_events & (libc::POLLHUP | libc::POLLNVAL) != 0 => RxPollAction::Stop,
+        Ok(_) if socket_events & (libc::POLLIN | libc::POLLERR) != 0 => RxPollAction::Drain {
+            error_ready: socket_events & libc::POLLERR != 0,
+        },
+        Ok(_) => RxPollAction::Idle,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const RX_ERROR_BACKOFF_MS: libc::c_int = 25;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const RX_ERROR_STREAK_LIMIT: u8 = 4;
+
+/// A single UDP error can be transient. Only retire a socket that
+/// repeatedly wakes in error without making any receive progress.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn rx_error_streak(streak: &mut u8, error_ready: bool, received: usize) -> bool {
+    if !error_ready || received != 0 {
+        *streak = 0;
+        return false;
+    }
+    *streak = streak.saturating_add(1);
+    *streak >= RX_ERROR_STREAK_LIMIT
+}
+
 /// The RX channel's depth — deliberately deeper than the TX side's
 /// `PROXY_ENDPOINT_QUEUE`. Channel-buffered datagrams can never be
 /// lost (a full channel just parks the bridge's `send` and pushes
@@ -1464,16 +1512,11 @@ impl BridgedEndpoint {
                             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
                             WIRE_DRAIN_BUDGET
                         ];
+                    let mut error_streak = 0;
                     'outer: loop {
-                        // Wait on the fd itself *and* the wake edge;
-                        // the timeout only bounds how often the
-                        // shutdown flag is re-checked if the byte is
-                        // ever lost. `poll` returns early with `-1` on
-                        // a caught signal — re-poll on EINTR instead of
-                        // falling through to a WouldBlock drain
-                        // round-trip. POLLERR/POLLHUP/POLLNVAL
-                        // deliberately fall through: `try_recv*` below
-                        // surfaces a persistent fd error as terminal.
+                        // The timeout bounds shutdown rechecks if a
+                        // wake byte is lost. Do not drain on a timeout,
+                        // interrupted poll, or a terminal descriptor.
                         let mut pfds = [
                             libc::pollfd {
                                 fd: ep.raw_fd(),
@@ -1486,20 +1529,28 @@ impl BridgedEndpoint {
                                 revents: 0,
                             },
                         ];
-                        while unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) } < 0 {
-                            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                                break;
+                        // SAFETY: both borrowed descriptors remain
+                        // owned for the duration of this two-entry poll.
+                        let polled = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+                        let result = if polled < 0 {
+                            Err(io::Error::last_os_error())
+                        } else {
+                            Ok(polled)
+                        };
+                        let error_ready = match rx_poll_action(
+                            shutdown.flag.load(Ordering::Relaxed),
+                            pfds[1].revents,
+                            pfds[0].revents,
+                            result,
+                        ) {
+                            RxPollAction::Stop => break,
+                            RxPollAction::Retry => continue,
+                            RxPollAction::Idle => {
+                                error_streak = 0;
+                                continue;
                             }
-                            for p in &mut pfds {
-                                p.revents = 0;
-                            }
-                        }
-
-                        if shutdown.flag.load(Ordering::Relaxed)
-                            || pfds[1].revents & libc::POLLIN != 0
-                        {
-                            break;
-                        }
+                            RxPollAction::Drain { error_ready } => error_ready,
+                        };
                         let mut spent = 0usize;
                         while spent < RX_WAKE_CAP {
                             if shutdown.flag.load(Ordering::Relaxed) {
@@ -1541,6 +1592,38 @@ impl BridgedEndpoint {
                                 if n < staged.len() {
                                     rx_coalesce();
                                 }
+                            }
+                        }
+                        if rx_error_streak(&mut error_streak, error_ready, spent) {
+                            tracing::debug!("wireguard endpoint receive error did not clear");
+                            break;
+                        }
+                        if error_streak != 0 {
+                            // A short batch can't distinguish an empty
+                            // queue from a pending socket error. Clear
+                            // SO_ERROR (a UDP ICMP error need not kill
+                            // the socket), then yield only on the wake
+                            // fd: a sticky socket event cannot spin.
+                            if let Err(e) = ep.inner.take_error() {
+                                tracing::debug!(
+                                    "wireguard endpoint socket error query failed: {e}"
+                                );
+                            }
+                            let mut wake = libc::pollfd {
+                                fd: wake_r,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            // SAFETY: the thread owns this one wake fd
+                            // until it reaches the close below.
+                            let waited = unsafe { libc::poll(&mut wake, 1, RX_ERROR_BACKOFF_MS) };
+                            if shutdown.flag.load(Ordering::Relaxed)
+                                || wake.revents != 0
+                                || (waited < 0
+                                    && io::Error::last_os_error().kind()
+                                        != io::ErrorKind::Interrupted)
+                            {
+                                break;
                             }
                         }
                     }
@@ -2069,6 +2152,63 @@ mod tests {
     //! the per-datagram loop.
     use super::*;
     use crate::enlarge_recv_buffer;
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn unix_rx_poll_prioritizes_shutdown_and_distinguishes_udp_errors() {
+        assert_eq!(
+            rx_poll_action(true, 0, libc::POLLIN | libc::POLLERR, Ok(1)),
+            RxPollAction::Stop
+        );
+        assert_eq!(
+            rx_poll_action(false, libc::POLLIN, libc::POLLIN, Ok(2)),
+            RxPollAction::Stop
+        );
+        for event in [libc::POLLHUP, libc::POLLNVAL] {
+            assert_eq!(
+                rx_poll_action(false, 0, event | libc::POLLIN, Ok(1)),
+                RxPollAction::Stop
+            );
+        }
+        assert_eq!(
+            rx_poll_action(false, 0, 0, Err(io::Error::from_raw_os_error(libc::EINTR))),
+            RxPollAction::Retry
+        );
+        assert_eq!(
+            rx_poll_action(false, 0, 0, Err(io::Error::from_raw_os_error(libc::EBADF))),
+            RxPollAction::Stop
+        );
+        assert_eq!(rx_poll_action(false, 0, 0, Ok(0)), RxPollAction::Idle);
+        assert_eq!(
+            rx_poll_action(false, 0, libc::POLLIN | libc::POLLERR, Ok(1)),
+            RxPollAction::Drain { error_ready: true }
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn unix_rx_only_retires_a_persistent_error_without_receive_progress() {
+        let mut streak = 0;
+        assert!(
+            !rx_error_streak(&mut streak, true, 0),
+            "one UDP error is transient"
+        );
+        assert!(
+            !rx_error_streak(&mut streak, true, 1),
+            "mixed readiness delivered data"
+        );
+        assert_eq!(streak, 0);
+        assert!(!rx_error_streak(&mut streak, true, 0));
+        assert!(
+            !rx_error_streak(&mut streak, false, 0),
+            "healthy readiness resets"
+        );
+        assert_eq!(streak, 0);
+        for _ in 1..RX_ERROR_STREAK_LIMIT {
+            assert!(!rx_error_streak(&mut streak, true, 0));
+        }
+        assert!(rx_error_streak(&mut streak, true, 0));
+    }
 
     fn std_sock() -> std::net::UdpSocket {
         let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
