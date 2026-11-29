@@ -4,14 +4,33 @@
 # the synthetic uplink has no peer outside it.
 set -euo pipefail
 test "$#" = 1
-meow=$(realpath -- "$1")
-test -x "$meow"
-work=$(mktemp -d)
+source_meow=$(realpath -e -- "$1")
+test -f "$source_meow"
+test -x "$source_meow"
+# Use /tmp explicitly: hosted checkout ancestors may not be traversable
+# after entering a user namespace, even when the outer executable check succeeds.
+work=$(mktemp -d /tmp/meow-tun-offline.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
+meow="$work/meow"
+install -m 0700 -- "$source_meow" "$meow"
+digest=$(sha256sum < "$source_meow")
+test "$(sha256sum < "$meow")" = "$digest"
+printf 'Staged CLI SHA-256: %s\n' "${digest%% *}"
+if ! "$meow" --version; then
+    id >&2
+    findmnt -n -T "$meow" -o TARGET,OPTIONS >&2
+    exit 1
+fi
 unshare --user --map-root-user --net bash -se -- "$meow" "$work" <<'NS'
 set -euo pipefail
 meow=$1
 work=$2
+if ! "$meow" --version; then
+    id >&2
+    namei -om "$meow" >&2
+    findmnt -n -T "$meow" -o TARGET,OPTIONS >&2
+    exit 1
+fi
 child=
 cleanup() {
     if [[ -n "$child" ]]; then kill "$child" 2>/dev/null || true; wait "$child" || true; fi
