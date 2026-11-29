@@ -319,6 +319,16 @@ jobs:
       - name: Build
         run: cargo build --tests
 
+      # Reuse the normal CLI Cargo builds for meow-app's integration tests.
+      # The disposable Ubuntu runner may restrict unprivileged userns; the
+      # fixture immediately isolates its veth, routes and TUN in a fresh netns.
+      - name: Linux TUN offline-start recovery
+        timeout-minutes: 2
+        run: |
+          if [ ! -c /dev/net/tun ]; then sudo -n modprobe tun; fi
+          test -x target/debug/meow
+          sudo -n bash scripts/verify-tun-offline-startup.sh target/debug/meow
+
       - name: Cache TrustTunnel endpoint
         id: cache-trusttunnel
         uses: actions/cache@v4
