@@ -55,6 +55,17 @@ impl std::fmt::Display for StartupRoutePending {
 #[cfg(target_os = "linux")]
 impl std::error::Error for StartupRoutePending {}
 
+/// Startup wait for an automatically selected Linux uplink.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub enum StartupRouteWait {
+    /// Keep the legacy ten-second startup budget.
+    #[default]
+    Limited,
+    /// Keep startup pending until an IPv4 default is available or the process stops.
+    UntilAvailable,
+}
+
 /// One owner of the process-global outbound-interface binding; dropping it
 /// gives the binding up (the newest owner still alive takes over, or it is
 /// cleared when none is left).
@@ -102,10 +113,20 @@ impl OutboundBinding {
     /// wait; it owns no task and changes no routing state while waiting.
     #[cfg(target_os = "linux")]
     pub async fn install_for_startup(outbound_interface: Option<&str>) -> io::Result<Self> {
+        Self::install_for_startup_with_wait(outbound_interface, StartupRouteWait::Limited).await
+    }
+
+    /// Linux startup only: select how long a missing automatic default may remain pending.
+    /// Explicit interface and route read/bind errors still return immediately.
+    #[cfg(target_os = "linux")]
+    pub async fn install_for_startup_with_wait(
+        outbound_interface: Option<&str>,
+        wait: StartupRouteWait,
+    ) -> io::Result<Self> {
         if let Some(name) = outbound_interface {
             return Self::install_interface(name);
         }
-        let iface = wait_for_linux_default(super::route::linux_default_interface).await?;
+        let iface = wait_for_linux_default(super::route::linux_default_interface, wait).await?;
         Self::install_interface(&iface)
     }
 
@@ -134,21 +155,24 @@ impl OutboundBinding {
 }
 
 // Startup can race network-manager/DHCP after boot or reconnect. Keep
-// the window short and scoped to startup, never an API config transaction.
+// this wait scoped to startup, never an API config transaction.
 #[cfg(target_os = "linux")]
 async fn wait_for_linux_default(
     mut read: impl FnMut() -> io::Result<Option<String>>,
+    wait: StartupRouteWait,
 ) -> io::Result<String> {
     use std::time::Duration;
     use tokio::time::{sleep_until, Instant};
 
     const LIMIT: Duration = Duration::from_secs(10);
     const TICK: Duration = Duration::from_millis(250);
-    let deadline = Instant::now() + LIMIT;
+    const MAX_TICK: Duration = Duration::from_secs(2);
+    let deadline = matches!(wait, StartupRouteWait::Limited).then(|| Instant::now() + LIMIT);
+    let mut tick = TICK;
 
     loop {
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|deadline| now >= deadline) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 StartupRoutePending { _private: () },
@@ -157,7 +181,11 @@ async fn wait_for_linux_default(
         if let Some(iface) = read()? {
             return Ok(iface);
         }
-        sleep_until((now + TICK).min(deadline)).await;
+        let next = now + tick;
+        sleep_until(deadline.map_or(next, |deadline| next.min(deadline))).await;
+        if deadline.is_none() {
+            tick = (tick * 2).min(MAX_TICK);
+        }
     }
 }
 
@@ -244,16 +272,17 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod startup_tests {
-    use super::{wait_for_linux_default, OutboundBinding, StartupRoutePending};
+    use super::{wait_for_linux_default, OutboundBinding, StartupRoutePending, StartupRouteWait};
     use std::{cell::Cell, io, time::Duration};
     use tokio::time::{advance, sleep, Instant};
 
     #[tokio::test(start_paused = true)]
     async fn startup_waits_for_dhcp_without_opening_an_unbound_path() {
         let start = Instant::now();
-        let bound = wait_for_linux_default(|| {
-            Ok((start.elapsed() >= Duration::from_secs(4)).then(|| "eth-test".into()))
-        })
+        let bound = wait_for_linux_default(
+            || Ok((start.elapsed() >= Duration::from_secs(4)).then(|| "eth-test".into())),
+            StartupRouteWait::Limited,
+        )
         .await
         .unwrap();
         assert_eq!(bound, "eth-test");
@@ -263,41 +292,71 @@ mod startup_tests {
     #[tokio::test(start_paused = true)]
     async fn deadline_and_permanent_errors_are_distinct() {
         let start = Instant::now();
-        let err = wait_for_linux_default(|| Ok(None)).await.unwrap_err();
+        let err = wait_for_linux_default(|| Ok(None), StartupRouteWait::Limited)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(err.get_ref().unwrap().is::<StartupRoutePending>());
         assert_eq!(start.elapsed(), Duration::from_secs(10));
 
         // Even the same io::ErrorKind from the reader is not the startup marker.
         let start = Instant::now();
-        for kind in [io::ErrorKind::NotFound, io::ErrorKind::TimedOut] {
-            let err = wait_for_linux_default(|| Err(kind.into()))
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), kind);
-            assert!(err.get_ref().is_none());
+        for wait in [StartupRouteWait::Limited, StartupRouteWait::UntilAvailable] {
+            for kind in [io::ErrorKind::NotFound, io::ErrorKind::TimedOut] {
+                let err = wait_for_linux_default(|| Err(kind.into()), wait)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), kind);
+                assert!(err.get_ref().is_none());
+            }
         }
         assert_eq!(start.elapsed(), Duration::ZERO);
 
-        assert!(
-            OutboundBinding::install_for_startup(Some("no-such-iface-test"))
-                .await
-                .is_err()
-        );
+        assert!(OutboundBinding::install_for_startup_with_wait(
+            Some("no-such-iface-test"),
+            StartupRouteWait::UntilAvailable
+        )
+        .await
+        .is_err());
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opted_in_start_waits_past_legacy_deadline_with_bounded_polling() {
+        let start = Instant::now();
+        let mut samples = Vec::new();
+        let iface = wait_for_linux_default(
+            || {
+                samples.push(start.elapsed());
+                Ok((start.elapsed() >= Duration::from_secs(24)).then(|| "eth-test".into()))
+            },
+            StartupRouteWait::UntilAvailable,
+        )
+        .await
+        .unwrap();
+        assert_eq!(iface, "eth-test");
+        assert!(start.elapsed() >= Duration::from_secs(24));
+        assert!(start.elapsed() < Duration::from_secs(26));
+        assert_eq!(samples[..4], [0, 250, 750, 1750].map(Duration::from_millis));
+        assert!(samples[3..]
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == Duration::from_secs(2)));
     }
 
     #[tokio::test(start_paused = true)]
     async fn dropped_startup_cannot_observe_the_returning_route() {
         let reads = Cell::new(0);
         let ready = Cell::new(false);
-        let mut old = Box::pin(wait_for_linux_default(|| {
-            reads.set(reads.get() + 1);
-            Ok(ready.get().then(|| "eth-test".into()))
-        }));
+        let mut old = Box::pin(wait_for_linux_default(
+            || {
+                reads.set(reads.get() + 1);
+                Ok(ready.get().then(|| "eth-test".into()))
+            },
+            StartupRouteWait::UntilAvailable,
+        ));
         tokio::select! {
             result = &mut old => panic!("old launch completed unexpectedly: {result:?}"),
-            () = sleep(Duration::from_millis(600)) => {}
+            () = sleep(Duration::from_secs(12)) => {}
         }
         drop(old);
         let reads_on_stop = reads.get();
@@ -306,9 +365,12 @@ mod startup_tests {
         advance(Duration::from_secs(4)).await;
         assert_eq!(reads.get(), reads_on_stop);
         assert_eq!(
-            wait_for_linux_default(|| Ok(ready.get().then(|| "eth-test".into())))
-                .await
-                .unwrap(),
+            wait_for_linux_default(
+                || Ok(ready.get().then(|| "eth-test".into())),
+                StartupRouteWait::UntilAvailable
+            )
+            .await
+            .unwrap(),
             "eth-test",
         );
     }

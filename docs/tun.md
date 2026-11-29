@@ -364,6 +364,15 @@ curl 'http://[2606:4700:4700::1111]/' # IPv6 literal — captured (the reply nee
 { ip rule; ip -6 rule; } | grep -c '^92'   # → 0
 ```
 
+On Linux, before starting a global-route TUN with an automatically selected
+outbound interface, Meow normally waits up to ten seconds for a physical
+IPv4 default route and exits with status 75 if it is still missing. The
+opt-in CLI flag `--wait-for-physical-route` keeps startup pending with
+capped polling backoff instead, including after a longer DHCP delay.
+No controller, data listeners, TUN routes or config-build network fetches
+start while waiting. Stop the process to cancel. An explicit interface
+or a route read/bind error does not enter this wait; reload is unchanged.
+
 ### What was verified on Linux
 
 Run for #375 in privileged containers (Docker on a Linux 6.8 aarch64 VM,

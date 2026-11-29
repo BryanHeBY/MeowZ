@@ -130,7 +130,7 @@ use route::RouteGuard;
 
 pub use outbound_binding::OutboundBinding;
 #[cfg(target_os = "linux")]
-pub use outbound_binding::StartupRoutePending;
+pub use outbound_binding::{StartupRoutePending, StartupRouteWait};
 
 /// Process-global serialization point for lwIP generations (issue #514).
 /// `NetStack::new` must not run while a previous core is still tearing

@@ -264,10 +264,23 @@ fn requested_global_route_interface(
 pub async fn wait_for_startup_global_route_binding(
     raw: &RawConfig,
 ) -> std::io::Result<Option<meow_listener::OutboundBinding>> {
+    wait_for_startup_global_route_binding_with_wait(
+        raw,
+        meow_listener::tun::StartupRouteWait::Limited,
+    )
+    .await
+}
+
+/// Linux-only startup wait for embedders that explicitly opt into remaining offline.
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+pub async fn wait_for_startup_global_route_binding_with_wait(
+    raw: &RawConfig,
+    wait: meow_listener::tun::StartupRouteWait,
+) -> std::io::Result<Option<meow_listener::OutboundBinding>> {
     let Some(iface) = requested_global_route_interface(raw, PreinstallScope::Startup) else {
         return Ok(None);
     };
-    meow_listener::OutboundBinding::install_for_startup(iface.as_deref())
+    meow_listener::OutboundBinding::install_for_startup_with_wait(iface.as_deref(), wait)
         .await
         .map(Some)
 }

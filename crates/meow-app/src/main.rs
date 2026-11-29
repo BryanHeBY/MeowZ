@@ -69,6 +69,12 @@ struct Args {
     #[arg(short = 't', long = "test")]
     test: bool,
 
+    /// Wait for the automatic physical IPv4 default before launching Linux global TUN.
+    /// While pending no controller, listeners or capture routes are started.
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    #[arg(long)]
+    wait_for_physical_route: bool,
+
     /// Set geodata mode
     #[arg(short = 'm', long = "geodata-mode")]
     geodata_mode: bool,
@@ -693,7 +699,11 @@ fn run_application_inner(
         // No process can reach irreversible TUN setup before its own
         // startup await completes. The service still stops an unpublished
         // Linux child by terminating it; no detached retry survives that.
-        let early_binding = preinstall_global_route_binding(&raw).await?;
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        let wait_for_physical_route = args.wait_for_physical_route;
+        #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+        let wait_for_physical_route = false;
+        let early_binding = preinstall_global_route_binding(&raw, wait_for_physical_route).await?;
         let mut config = if args.config_string.is_some() {
             let config = meow_config::build_config(raw, None)
                 .await
@@ -838,11 +848,20 @@ type EarlyOutboundBinding = Option<std::convert::Infallible>;
 /// their existing pre-installation and listener retry behavior.
 fn preinstall_global_route_binding(
     raw: &meow_config::raw::RawConfig,
+    wait_for_physical_route: bool,
 ) -> impl std::future::Future<Output = Result<EarlyOutboundBinding>> + '_ {
+    #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+    let _ = wait_for_physical_route;
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     {
-        async {
-            meow_api::wait_for_startup_global_route_binding(raw)
+        async move {
+            use meow_listener::tun::StartupRouteWait;
+            let wait = if wait_for_physical_route {
+                StartupRouteWait::UntilAvailable
+            } else {
+                StartupRouteWait::Limited
+            };
+            meow_api::wait_for_startup_global_route_binding_with_wait(raw, wait)
                 .await
                 .context("TUN startup: cannot bind a physical outbound interface; no global routes installed")
         }
