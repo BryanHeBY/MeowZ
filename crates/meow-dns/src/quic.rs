@@ -1502,7 +1502,7 @@ mod tests {
         *upstream.driver.lock().await = Some(Driver {
             generation: connection_generation(),
             tx: tx.clone(),
-            closed: closed.clone(),
+            closed: Arc::clone(&closed),
         });
         let pressure = doq_dispatch_error(quiche::Error::StreamLimit, false);
         assert!(!upstream.retire_on_connection_failure(&tx, &pressure).await);
