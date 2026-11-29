@@ -46,7 +46,10 @@ start() {
 }
 assert_no_capture() {
     test ! -e "$work/control.sock"
-    ! ip link show dev meow-wait >/dev/null 2>&1
+    if ip link show dev meow-wait >/dev/null 2>&1; then
+        echo 'Unexpected TUN interface while startup is pending' >&2
+        return 1
+    fi
     ip -j -4 route show table all | cmp "$work/routes.before"
     ip -j -6 route show table all | cmp "$work/routes6.before"
     ip -j -4 rule show | cmp "$work/rules.before"
