@@ -177,6 +177,7 @@ fn fixture_state(secret: Option<&str>) -> AppState {
         ui_storage: Default::default(),
         ntp_reconcile: None,
         managed_fallback_geoip: None,
+        listener_gate: None,
         cors: Default::default(),
     }
 }
