@@ -855,13 +855,11 @@ fn send_doq_query(
             reply,
         ));
     }
-    let id = *next_stream_id;
-    *next_stream_id += 4; // next client-initiated bidirectional stream
     let mut framed = Vec::with_capacity(wire.len() + 2);
     framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
     framed.extend_from_slice(wire);
-    match conn.stream_send(id, &framed, true) {
-        Ok(_) => Ok((id, Pending::new(reply))),
+    match submit_doq_stream(next_stream_id, |id| conn.stream_send(id, &framed, true)) {
+        Ok(id) => Ok((id, Pending::new(reply))),
         Err(e) => Err((
             doq_dispatch_error(
                 e,
@@ -869,6 +867,22 @@ fn send_doq_query(
             ),
             reply,
         )),
+    }
+}
+
+fn submit_doq_stream(
+    next_stream_id: &mut u64,
+    send: impl FnOnce(u64) -> Result<usize, quiche::Error>,
+) -> Result<u64, quiche::Error> {
+    let id = *next_stream_id;
+    match send(id) {
+        // quiche did not open this stream. Preserve the cursor so the next
+        // query can use the first ID when the peer grants more capacity.
+        Err(quiche::Error::StreamLimit) => Err(quiche::Error::StreamLimit),
+        result => {
+            *next_stream_id += 4;
+            result.map(|_| id)
+        }
     }
 }
 
@@ -897,7 +911,7 @@ fn send_h3_request(
         Ok(id) => id,
         Err(e) => {
             return Err((
-                h3_dispatch_error(
+                h3_request_admission_error(
                     e,
                     conn.is_closed() || conn.is_draining() || conn.is_timed_out(),
                 ),
@@ -923,17 +937,9 @@ fn send_h3_request(
                 entry.unsent = body;
                 return Ok((id, entry));
             }
-            // The request is already on the stream; only recognized live
-            // flow pressure is definitely local to this request.
-            Err(e) => {
-                return Err((
-                    h3_dispatch_error(
-                        e,
-                        conn.is_closed() || conn.is_draining() || conn.is_timed_out(),
-                    ),
-                    reply,
-                ))
-            }
+            // HEADERS were accepted and this stream is live. Preserve the
+            // old driver failure handling for unclassified body errors.
+            Err(e) => return Err((h3_error(e), reply)),
         }
     }
     Ok((id, Pending::new(reply)))
@@ -1242,20 +1248,18 @@ pub(crate) fn is_connection_failure(error: &ClientError) -> bool {
 }
 
 fn doq_dispatch_error(error: quiche::Error, terminal: bool) -> ClientError {
-    if !terminal && matches!(error, quiche::Error::Done | quiche::Error::StreamLimit) {
+    if !terminal && matches!(error, quiche::Error::StreamLimit) {
         request_pressure("quiche", error)
     } else {
         quic_error(error)
     }
 }
 
-fn h3_dispatch_error(error: h3::Error, terminal: bool) -> ClientError {
+fn h3_request_admission_error(error: h3::Error, terminal: bool) -> ClientError {
     if !terminal
         && matches!(
             error,
-            h3::Error::Done
-                | h3::Error::StreamBlocked
-                | h3::Error::TransportError(quiche::Error::Done | quiche::Error::StreamLimit)
+            h3::Error::StreamBlocked | h3::Error::TransportError(quiche::Error::StreamLimit)
         )
     {
         request_pressure("DoH3", error)
@@ -1287,22 +1291,28 @@ mod tests {
                 doq_dispatch_error(quiche::Error::StreamLimit, true),
             ),
             (
-                h3_dispatch_error(h3::Error::StreamBlocked, false),
-                h3_dispatch_error(h3::Error::StreamBlocked, true),
+                h3_request_admission_error(h3::Error::StreamBlocked, false),
+                h3_request_admission_error(h3::Error::StreamBlocked, true),
             ),
             (
-                h3_dispatch_error(h3::Error::TransportError(quiche::Error::StreamLimit), false),
-                h3_dispatch_error(h3::Error::TransportError(quiche::Error::StreamLimit), true),
+                h3_request_admission_error(
+                    h3::Error::TransportError(quiche::Error::StreamLimit),
+                    false,
+                ),
+                h3_request_admission_error(
+                    h3::Error::TransportError(quiche::Error::StreamLimit),
+                    true,
+                ),
             ),
         ] {
             assert!(!is_connection_failure(&pressure));
             assert!(is_connection_failure(&terminal));
         }
-        assert!(!is_connection_failure(&doq_dispatch_error(
+        assert!(is_connection_failure(&doq_dispatch_error(
             quiche::Error::Done,
             false
         )));
-        assert!(!is_connection_failure(&h3_dispatch_error(
+        assert!(is_connection_failure(&h3_request_admission_error(
             h3::Error::Done,
             false
         )));
@@ -1310,7 +1320,7 @@ mod tests {
             quiche::Error::InvalidState,
             false
         )));
-        assert!(is_connection_failure(&h3_dispatch_error(
+        assert!(is_connection_failure(&h3_request_admission_error(
             h3::Error::TransportError(quiche::Error::InvalidState),
             false,
         )));
@@ -1320,6 +1330,29 @@ mod tests {
             Duration::from_secs(1)
         )));
         assert!(!is_connection_failure(&quic_error(quiche::Error::TlsFail)));
+    }
+
+    #[test]
+    fn unopened_doq_stream_does_not_consume_the_first_available_id() {
+        let mut next_id = 8;
+        for _ in 0..2 {
+            assert_eq!(
+                submit_doq_stream(&mut next_id, |id| {
+                    assert_eq!(id, 8);
+                    Err(quiche::Error::StreamLimit)
+                }),
+                Err(quiche::Error::StreamLimit),
+            );
+            assert_eq!(next_id, 8);
+        }
+        assert_eq!(submit_doq_stream(&mut next_id, |_| Ok(12)), Ok(8));
+        assert_eq!(next_id, 12);
+        assert_eq!(
+            submit_doq_stream(&mut next_id, |_| Err(quiche::Error::Done)),
+            Err(quiche::Error::Done),
+        );
+        // Done may follow an allocated stream, unlike StreamLimit.
+        assert_eq!(next_id, 16);
     }
 
     #[tokio::test]
