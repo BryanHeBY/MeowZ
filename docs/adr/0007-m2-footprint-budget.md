@@ -647,3 +647,19 @@ Consequences:
   file-size-via-`metadata().len()` measurement; reuse in CI gate.
 - `docs/ci-status.md` — CI baseline this ADR's release workflow lands
   into.
+
+## Fork addendum (2026-11-29): ARM64 musl minimal hard budget
+
+The fork enforces a hard cap of **8,552,448 B (8 MiB + 160 KiB)** for
+`aarch64-unknown-linux-musl` `minimal` only. The upstream 8 MiB budget
+and other target/bundle budgets above are unchanged. Both fork CI and the
+release build read the existing single matrix entry; neither skips the check.
+
+On the same hosted Size gate, the fork measured 8,294,496 B at `90237c44`
+and 8,448,224 B after upstream integration at `a70ade20`
+([run 46230567389](https://github.com/BryanHeBY/meow-rs/actions/runs/46230567389)).
+The 153,728 B increase coincides with newly linked provider filter compatibility
+and internal HTTPS native trust support; the amount attributable to each
+change was not measured separately. The new cap gives the measured build
+104,224 B of headroom, comparable to 94,112 B before integration, without
+removing a supported behavior or changing compiler/profile settings.
