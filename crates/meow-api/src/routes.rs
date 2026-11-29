@@ -3191,16 +3191,13 @@ pub fn install_resolver_everywhere(
     // DNS is enabled, unconditionally on VPN platforms where it is the
     // only thing keeping proxy-server lookups off libc `getaddrinfo`.
     const VPN_PLATFORM: bool = cfg!(any(target_os = "android", target_os = "ios"));
-    if dns.enabled || VPN_PLATFORM {
-        meow_common::set_host_resolver(Arc::new(
-            meow_dns::ResolverHostHook::new_with_proxy_resolver(
-                Arc::clone(&dns.resolver),
-                dns.proxy_resolver.clone(),
-            ),
-        ));
-    } else {
-        meow_common::clear_host_resolver();
-    }
+    let host_hook = (dns.enabled || VPN_PLATFORM).then(|| {
+        Arc::new(meow_dns::ResolverHostHook::new_with_proxy_resolver(
+            Arc::clone(&dns.resolver),
+            dns.proxy_resolver.clone(),
+        )) as Arc<dyn meow_common::HostResolver>
+    });
+    tunnel.publish_host_resolver(host_hook);
 
     if let Some(h) = dns_server.read().as_ref() {
         *h.resolver_slot.write() = meow_dns::ResolverGen {

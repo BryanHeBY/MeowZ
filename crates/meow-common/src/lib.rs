@@ -112,7 +112,7 @@ pub use tcp_opts::{
 // Host-resolver hook is cross-platform (iOS installs it without a protector).
 pub use socket_protect::{
     clear_host_resolver, clear_host_resolver_if_current, host_resolver, set_host_resolver,
-    HostResolver,
+    HostResolver, HostResolverLease, HostResolverPublisher,
 };
 // Socket protector is Android / OpenHarmony only (raw-fd `protect(fd)`).
 #[cfg(any(target_os = "android", target_env = "ohos"))]

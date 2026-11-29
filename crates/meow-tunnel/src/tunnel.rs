@@ -188,6 +188,7 @@ pub struct OutboundFlush {
 }
 
 pub struct TunnelInner {
+    host_resolver_publisher: std::sync::OnceLock<meow_common::HostResolverPublisher>,
     pub mode: RwLock<TunnelMode>,
     /// Current route table (rules + domain index + proxies), replaced
     /// wholesale on config reload. Readers clone the `Arc` and drop the
@@ -1864,6 +1865,7 @@ impl Tunnel {
         meow_common::traffic_ledger::register(Arc::downgrade(&source));
         Self {
             inner: Arc::new(TunnelInner {
+                host_resolver_publisher: std::sync::OnceLock::new(),
                 mode: RwLock::new(TunnelMode::Rule),
                 route: RwLock::new(Arc::new(RouteTable::empty())),
                 resolver,
@@ -1885,6 +1887,26 @@ impl Tunnel {
                 connection_notes: AtomicBool::new(false),
                 tcp_idle_timeout: AtomicU64::new(0),
             }),
+        }
+    }
+
+    /// Attach the embedded engine's publisher before sharing the tunnel.
+    pub fn set_host_resolver_publisher(
+        &mut self,
+        publisher: meow_common::HostResolverPublisher,
+    ) -> bool {
+        self.inner.host_resolver_publisher.set(publisher).is_ok()
+    }
+
+    /// Publish using the embedded engine's authority when scoped. Never fall
+    /// through to the global standalone path if the lease was retired.
+    pub fn publish_host_resolver(&self, hook: Option<Arc<dyn meow_common::HostResolver>>) {
+        if let Some(publisher) = self.inner.host_resolver_publisher.get() {
+            publisher.publish(hook);
+        } else if let Some(hook) = hook {
+            meow_common::set_host_resolver(hook);
+        } else {
+            meow_common::clear_host_resolver();
         }
     }
 

@@ -90,7 +90,79 @@ pub trait HostResolver: Send + Sync {
     }
 }
 
-static RESOLVER: RwLock<Option<Arc<dyn HostResolver>>> = RwLock::new(None);
+struct ResolverInstallation {
+    hook: Option<Arc<dyn HostResolver>>,
+    owner: Option<Arc<ResolverOwner>>,
+}
+
+struct ResolverOwner;
+
+static RESOLVER: RwLock<Option<ResolverInstallation>> = RwLock::new(None);
+
+/// A publisher may outlive an embedding engine, but loses the ability to
+/// publish when that engine drops its lease. It cannot acquire the slot.
+#[derive(Clone)]
+pub struct HostResolverPublisher(Arc<ResolverOwner>);
+
+impl HostResolverPublisher {
+    pub fn publish(&self, hook: Option<Arc<dyn HostResolver>>) -> bool {
+        let replaced = {
+            let mut slot = RESOLVER.write();
+            let Some(current) = slot.as_mut().filter(|current| self.owns(current)) else {
+                return false;
+            };
+            std::mem::replace(&mut current.hook, hook)
+        };
+        drop(replaced);
+        true
+    }
+
+    fn owns(&self, installation: &ResolverInstallation) -> bool {
+        installation
+            .owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.0))
+    }
+}
+
+/// Exclusive lifetime guard for one embedded engine's host resolver.
+pub struct HostResolverLease(HostResolverPublisher);
+
+impl HostResolverLease {
+    /// Claim an empty slot without replacing any existing resolver.
+    pub fn claim(hook: Arc<dyn HostResolver>) -> io::Result<Self> {
+        let mut slot = RESOLVER.write();
+        if slot.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the process-wide host resolver is already owned",
+            ));
+        }
+        let owner = Arc::new(ResolverOwner);
+        *slot = Some(ResolverInstallation {
+            hook: Some(hook),
+            owner: Some(Arc::clone(&owner)),
+        });
+        Ok(Self(HostResolverPublisher(owner)))
+    }
+
+    pub fn publisher(&self) -> HostResolverPublisher {
+        self.0.clone()
+    }
+}
+
+impl Drop for HostResolverLease {
+    fn drop(&mut self) {
+        let retired = {
+            let mut slot = RESOLVER.write();
+            if !slot.as_ref().is_some_and(|current| self.0.owns(current)) {
+                return;
+            }
+            slot.take()
+        };
+        drop(retired);
+    }
+}
 
 /// OpenHarmony's stand-in for the system resolver (see
 /// [`set_bootstrap_host_resolver`]).
@@ -122,13 +194,18 @@ pub fn clear_bootstrap_host_resolver() {
 /// meow-rs `Resolver` is built. Safe to re-install (e.g. config reload) — the
 /// new resolver takes effect on the next hostname dial.
 pub fn set_host_resolver(resolver: Arc<dyn HostResolver>) {
-    *RESOLVER.write() = Some(resolver);
+    let retired = RESOLVER.write().replace(ResolverInstallation {
+        hook: Some(resolver),
+        owner: None,
+    });
+    drop(retired);
 }
 
 /// Remove the currently installed host resolver, if any. Subsequent
 /// hostname dials fall back to the system resolver.
 pub fn clear_host_resolver() {
-    *RESOLVER.write() = None;
+    let retired = RESOLVER.write().take();
+    drop(retired);
 }
 
 /// Remove a resolver only if this exact installation still owns the slot.
@@ -137,6 +214,7 @@ pub fn clear_host_resolver_if_current(owner: &Arc<dyn HostResolver>) -> bool {
         let mut current = RESOLVER.write();
         if !current
             .as_ref()
+            .and_then(|installation| installation.hook.as_ref())
             .is_some_and(|hook| Arc::ptr_eq(hook, owner))
         {
             return false;
@@ -149,7 +227,7 @@ pub fn clear_host_resolver_if_current(owner: &Arc<dyn HostResolver>) -> bool {
 
 /// Snapshot of the currently-installed host resolver.
 pub fn host_resolver() -> Option<Arc<dyn HostResolver>> {
-    RESOLVER.read().clone()
+    RESOLVER.read().as_ref().and_then(|slot| slot.hook.clone())
 }
 
 tokio::task_local! {
@@ -1288,12 +1366,16 @@ async fn resolve_addrs_system(host: &str, port: u16) -> io::Result<Vec<SocketAdd
     // embedder's physical-network resolver stands in for it (fail-closed).
     #[cfg(target_env = "ohos")]
     let addrs: Vec<SocketAddr> = {
-        let bootstrap = BOOTSTRAP_RESOLVER.read().clone().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotConnected,
-                "OpenHarmony bootstrap resolver is not initialized",
-            )
-        })?;
+        let bootstrap = BOOTSTRAP_RESOLVER
+            .read()
+            .as_ref()
+            .and_then(|slot| slot.hook.clone())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "OpenHarmony bootstrap resolver is not initialized",
+                )
+            })?;
         resolve_via_hook(bootstrap.as_ref(), host, port).await?
     };
     #[cfg(not(target_env = "ohos"))]
@@ -2509,6 +2591,35 @@ mod tests {
 
         clear_host_resolver();
         assert!(host_resolver().is_none());
+    }
+
+    #[tokio::test]
+    async fn retired_host_resolver_publisher_cannot_replace_a_new_owner() {
+        let _guard = LOCK.lock().await;
+        clear_host_resolver();
+        let hook = || Arc::new(FailingResolver) as Arc<dyn HostResolver>;
+        let old = HostResolverLease::claim(hook()).unwrap();
+        let old_publisher = old.publisher();
+        assert!(HostResolverLease::claim(hook()).is_err());
+        assert!(old_publisher.publish(None));
+        assert!(host_resolver().is_none());
+        assert!(HostResolverLease::claim(hook()).is_err());
+        drop(old);
+
+        let next_hook = hook();
+        let next = HostResolverLease::claim(next_hook.clone()).unwrap();
+        assert!(!old_publisher.publish(Some(hook())));
+        assert!(!old_publisher.publish(None));
+        assert!(Arc::ptr_eq(&host_resolver().unwrap(), &next_hook));
+
+        let foreign = hook();
+        let next_publisher = next.publisher();
+        set_host_resolver(foreign.clone());
+        assert!(!next_publisher.publish(None));
+        drop(next);
+        assert!(Arc::ptr_eq(&host_resolver().unwrap(), &foreign));
+        assert!(HostResolverLease::claim(hook()).is_err());
+        clear_host_resolver();
     }
 
     #[tokio::test]
