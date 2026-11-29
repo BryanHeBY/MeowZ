@@ -118,6 +118,7 @@ struct Pending {
     /// limited).  Non-empty only between a `send_body` → `h3::Error::Done`
     /// and the next successful flush of the connection.  Empty for DoQ entries.
     unsent: Vec<u8>,
+    doq_write: Option<DoqWrite>,
 }
 
 impl Pending {
@@ -126,6 +127,52 @@ impl Pending {
             reply,
             buf: Vec::new(),
             unsent: Vec::new(),
+            doq_write: None,
+        }
+    }
+
+    fn resume_doq(
+        &mut self,
+        id: u64,
+        send: impl FnOnce(u64, &[u8], bool) -> Result<usize, quiche::Error>,
+    ) -> Result<(), quiche::Error> {
+        if self.reply.is_closed() {
+            return Ok(());
+        }
+        if let Some(write) = self.doq_write.as_mut() {
+            if write.resume(id, send)? {
+                self.doq_write = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DoqWrite {
+    frame: Vec<u8>,
+    offset: usize,
+}
+
+impl DoqWrite {
+    fn after_send(frame: Vec<u8>, written: usize) -> Option<Self> {
+        (written < frame.len()).then_some(Self {
+            frame,
+            offset: written,
+        })
+    }
+
+    fn resume(
+        &mut self,
+        id: u64,
+        send: impl FnOnce(u64, &[u8], bool) -> Result<usize, quiche::Error>,
+    ) -> Result<bool, quiche::Error> {
+        match send(id, &self.frame[self.offset..], true) {
+            Ok(count) => {
+                self.offset += count;
+                Ok(self.offset == self.frame.len())
+            }
+            Err(quiche::Error::Done) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 }
@@ -677,6 +724,12 @@ impl DriverTask {
                 }
             }
 
+            if matches!(self.mode, QuicMode::Doq) {
+                drain_doq(&mut conn, pending, &mut tmp);
+                prune_abandoned(&self.mode, &mut conn, pending);
+                resume_doq_writes(&mut conn, pending)?;
+            }
+            // Flush bytes appended by a resumed DoQ stream before waiting.
             flush(&mut conn, &io, &mut out).await?;
             // Retry any DoH3 body bytes that were flow-control limited in
             // send_h3_request or a previous iteration.  After flush, quiche
@@ -706,8 +759,10 @@ impl DriverTask {
                     }
                 }
             }
-            drain(&self.mode, &mut conn, h3_conn.as_mut(), pending, &mut tmp);
-            prune_abandoned(&self.mode, &mut conn, pending);
+            if !matches!(self.mode, QuicMode::Doq) {
+                drain(&self.mode, &mut conn, h3_conn.as_mut(), pending, &mut tmp);
+                prune_abandoned(&self.mode, &mut conn, pending);
+            }
 
             if conn.is_closed() || conn.is_timed_out() {
                 // A verdict, not a redial: report it so queued queries get
@@ -859,7 +914,11 @@ fn send_doq_query(
     framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
     framed.extend_from_slice(wire);
     match submit_doq_stream(next_stream_id, |id| conn.stream_send(id, &framed, true)) {
-        Ok(id) => Ok((id, Pending::new(reply))),
+        Ok((id, written)) => {
+            let mut entry = Pending::new(reply);
+            entry.doq_write = DoqWrite::after_send(framed, written);
+            Ok((id, entry))
+        }
         Err(e) => Err((
             doq_dispatch_error(
                 e,
@@ -873,7 +932,7 @@ fn send_doq_query(
 fn submit_doq_stream(
     next_stream_id: &mut u64,
     send: impl FnOnce(u64) -> Result<usize, quiche::Error>,
-) -> Result<u64, quiche::Error> {
+) -> Result<(u64, usize), quiche::Error> {
     let id = *next_stream_id;
     match send(id) {
         // quiche did not open this stream. Preserve the cursor so the next
@@ -881,7 +940,7 @@ fn submit_doq_stream(
         Err(quiche::Error::StreamLimit) => Err(quiche::Error::StreamLimit),
         result => {
             *next_stream_id += 4;
-            result.map(|_| id)
+            result.map(|written| (id, written))
         }
     }
 }
@@ -980,10 +1039,40 @@ fn prune_abandoned(
             return true;
         }
         if matches!(mode, QuicMode::Doq) {
-            let _ = conn.stream_shutdown(*id, quiche::Shutdown::Read, 0);
+            stop_doq_stream(conn, *id, entry.doq_write.is_some());
         }
         false
     });
+}
+
+fn stop_doq_stream(conn: &mut quiche::Connection, id: u64, unfinished_write: bool) {
+    let _ = conn.stream_shutdown(id, quiche::Shutdown::Read, 0);
+    if unfinished_write {
+        let _ = conn.stream_shutdown(id, quiche::Shutdown::Write, 0);
+    }
+}
+
+fn resume_doq_writes(
+    conn: &mut quiche::Connection,
+    pending: &mut HashMap<u64, Pending>,
+) -> Result<(), ClientError> {
+    let mut stopped = Vec::new();
+    for (&id, entry) in pending.iter_mut() {
+        match entry.resume_doq(id, |stream, tail, fin| conn.stream_send(stream, tail, fin)) {
+            Ok(()) => {}
+            Err(quiche::Error::StreamStopped(_)) => stopped.push(id),
+            Err(error) => return Err(quic_error(error)),
+        }
+    }
+    for id in stopped {
+        stop_doq_stream(conn, id, true);
+        if let Some(entry) = pending.remove(&id) {
+            let _ = entry
+                .reply
+                .send(Err(ClientError::Protocol("DoQ request stream stopped")));
+        }
+    }
+    Ok(())
 }
 
 fn drain_doq(conn: &mut quiche::Connection, pending: &mut HashMap<u64, Pending>, tmp: &mut [u8]) {
@@ -1014,6 +1103,13 @@ fn drain_doq(conn: &mut quiche::Connection, pending: &mut HashMap<u64, Pending>,
         let Some(entry) = pending.remove(&id) else {
             continue;
         };
+        if entry.doq_write.is_some() {
+            stop_doq_stream(conn, id, true);
+            let _ = entry.reply.send(Err(ClientError::Protocol(
+                "DoQ response ended before request was sent",
+            )));
+            continue;
+        }
         // Strip the two-octet length prefix; the body is the DNS message.
         if entry.buf.len() < 2 {
             let _ = entry
@@ -1345,7 +1441,7 @@ mod tests {
             );
             assert_eq!(next_id, 8);
         }
-        assert_eq!(submit_doq_stream(&mut next_id, |_| Ok(12)), Ok(8));
+        assert_eq!(submit_doq_stream(&mut next_id, |_| Ok(12)), Ok((8, 12)));
         assert_eq!(next_id, 12);
         assert_eq!(
             submit_doq_stream(&mut next_id, |_| Err(quiche::Error::Done)),
@@ -1353,6 +1449,45 @@ mod tests {
         );
         // Done may follow an allocated stream, unlike StreamLimit.
         assert_eq!(next_id, 16);
+    }
+
+    #[test]
+    fn doq_short_write_resumes_only_the_unaccepted_suffix() {
+        let frame = vec![0, 4, 10, 20, 30, 40];
+        assert!(DoqWrite::after_send(frame.clone(), frame.len()).is_none());
+        let mut write = DoqWrite::after_send(frame, 2).unwrap();
+        let mut accepted = vec![0, 4];
+        for (expected, result) in [
+            (&[10, 20, 30, 40][..], Err(quiche::Error::Done)),
+            (&[10, 20, 30, 40][..], Ok(2)),
+            (&[30, 40][..], Ok(2)),
+        ] {
+            let complete = write
+                .resume(8, |id, tail, fin| {
+                    assert_eq!(id, 8);
+                    assert!(fin);
+                    assert_eq!(tail, expected);
+                    if let Ok(count) = result {
+                        accepted.extend_from_slice(&tail[..count]);
+                    }
+                    result
+                })
+                .unwrap();
+            assert_eq!(complete, expected.len() == 2);
+        }
+        assert_eq!(accepted, [0, 4, 10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn cancelled_doq_write_never_calls_the_sender() {
+        let (reply, rx) = oneshot::channel();
+        let mut pending = Pending::new(reply);
+        pending.doq_write = DoqWrite::after_send(vec![0, 2, 10, 20], 2);
+        drop(rx);
+        pending
+            .resume_doq(8, |_, _, _| panic!("cancelled stream wrote bytes"))
+            .unwrap();
+        assert_eq!(pending.doq_write.unwrap().offset, 2);
     }
 
     #[tokio::test]
