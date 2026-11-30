@@ -150,8 +150,13 @@ pub struct DnsServer {
 
 impl DnsServer {
     pub fn new(resolver: Arc<Resolver>, listen_addr: SocketAddr) -> Self {
+        Self::from_resolver_slot(new_resolver_slot(resolver), listen_addr)
+    }
+
+    /// Create a listener from the owner's live resolver slot.
+    pub fn from_resolver_slot(resolver: ResolverSlot, listen_addr: SocketAddr) -> Self {
         Self {
-            resolver: new_resolver_slot(resolver),
+            resolver,
             listen_addr,
         }
     }

@@ -73,7 +73,7 @@ mod direct_udp;
 mod dns;
 #[cfg(target_os = "linux")]
 mod linux_cleanup;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod local_dns;
 mod outbound_binding;
 #[cfg(target_os = "linux")]
@@ -962,9 +962,13 @@ impl TunListener {
         #[cfg(target_os = "windows")]
         let local_dns_sockets = if cfg.dns_hijack && cfg.auto_route && geometry.v4_gateway.is_some()
         {
-            Some(local_dns::bind().await.map_err(|e| {
-                io::Error::other(format!("loopback DNS server startup failed: {e}"))
-            })?)
+            Some(
+                local_dns::bind(self.tunnel.resolver_slot())
+                    .await
+                    .map_err(|e| {
+                        io::Error::other(format!("loopback DNS server startup failed: {e}"))
+                    })?,
+            )
         } else {
             None
         };
@@ -1080,10 +1084,7 @@ impl TunListener {
         // pipeline as the TUN dns-hijack path, returning fake IPs.
         #[cfg(target_os = "windows")]
         if let Some(sockets) = local_dns_sockets {
-            let resolver = self.tunnel.resolver_slot();
-            tasks.spawn(async move {
-                local_dns::run(sockets, resolver).await;
-            });
+            tasks.spawn(local_dns::run(sockets));
         }
 
         // Nothing past here fails: the listener is up, and its binding is
