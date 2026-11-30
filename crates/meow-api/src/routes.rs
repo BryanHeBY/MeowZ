@@ -1520,6 +1520,18 @@ async fn update_configs(
     State(state): State<Arc<AppState>>,
     Json(mut body): Json<UpdateConfigRequest>,
 ) -> Response {
+    // These fields belong to the embedder's network lifecycle, not the live
+    // rule/general configuration API. Refuse the complete request before
+    // any ordinary fields can mutate alongside the managed fields.
+    if state.managed_effective_config
+        && (body.tun.is_some() || body.interface_name.is_some() || body.routing_mark.is_some())
+    {
+        return msg_err(
+            StatusCode::CONFLICT,
+            "TUN and outbound routing are managed by the app for this run",
+        );
+    }
+
     // Validate every field first so we never partially apply on error.
     let mode = body.mode.map(|s| s.parse::<TunnelMode>());
     if let Some(Err(_)) = mode {
@@ -8861,6 +8873,37 @@ mod managed_fallback_geoip_tests {
         )
         .with_managed_effective_config();
         (api.router(), tunnel, raw)
+    }
+
+    #[tokio::test]
+    async fn managed_patch_rejects_owned_egress_fields_without_applying_other_fields() {
+        let initial = meow_config::parse_raw_yaml("mode: rule\nrules: ['MATCH,DIRECT']\n").unwrap();
+        let (router, _, raw) = managed_router_without_reader(initial).await;
+        for body in [
+            r#"{"mode":"global","tun":{"enable":true}}"#,
+            r#"{"mode":"global","interface-name":""}"#,
+            r#"{"mode":"global","routing-mark":17}"#,
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri("/configs")
+                        .header("content-type", "application/json")
+                        .header("authorization", "Bearer test-managed")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+            let current = raw.read();
+            assert_eq!(serde_json::to_value(&*current).unwrap()["mode"], "rule");
+            assert!(current.tun.is_none());
+            assert!(current.interface_name.is_none());
+            assert!(current.routing_mark.is_none());
+        }
     }
 
     #[tokio::test]
