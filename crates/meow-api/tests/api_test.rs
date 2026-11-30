@@ -9248,6 +9248,7 @@ fn fake_tun_handle_owned(
         }),
         owner,
         core_done: None,
+        retirement: None,
         udp_flows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     (handle, flag)

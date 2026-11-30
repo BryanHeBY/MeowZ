@@ -41,13 +41,22 @@ impl RouteGuard {
     }
 }
 
-impl Drop for RouteGuard {
-    fn drop(&mut self) {
-        for route in &self.installed {
-            if let Err(e) = self.manager.delete(route) {
-                warn!("tun auto-route: failed to remove {route}: {e}");
+impl RouteGuard {
+    pub(super) fn release(&mut self) -> std::io::Result<()> {
+        let mut first_error = None;
+        for route in self.installed.drain(..) {
+            if let Err(error) = self.manager.delete(&route) {
+                warn!("tun auto-route: failed to remove {route}: {error}");
+                first_error.get_or_insert(error);
             }
         }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        let _ = self.release();
     }
 }
 

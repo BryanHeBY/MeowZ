@@ -4438,12 +4438,13 @@ async fn spawn_tun_from_raw(
     // device creation fails (e.g. os error 5 / permission denied). The
     // timeout guards against a genuinely stuck startup path; immediate
     // failures are reported through `TunReady::Failed` without delay.
-    let (core_done, udp_flows) =
+    let (core_done, udp_flows, retirement) =
         match tokio::time::timeout(crate::TUN_STARTUP_TIMEOUT, ready_rx).await {
             Ok(Ok(meow_listener::TunReady::Ready {
                 core_done,
                 udp_flows,
-            })) => (core_done, udp_flows),
+                retirement,
+            })) => (core_done, udp_flows, retirement),
             Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
                 tracing::error!(
                     "TUN listener failed to start: {msg} \
@@ -4478,6 +4479,7 @@ async fn spawn_tun_from_raw(
         task: handle,
         owner: meow_tunnel::TunOwner::TopLevel,
         core_done: Some(core_done),
+        retirement,
         udp_flows,
     }))
 }
@@ -4818,6 +4820,21 @@ async fn swap_config_and_reconcile_tun(
     // compiled out — the netstack answers `:53` internally — so nothing
     // collides.
     let tun_will_spawn = new_enable && (!old_enable || fake_ip_changed || tun_changed);
+    // The installed Linux generation owns its cleanup until all required
+    // releases are positively acknowledged. Holding CONFIG_MUTATION means
+    // no peer mutation can publish a different generation during the wait.
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if tun_will_spawn || old_enable && !new_enable {
+        let cleanup = state.tunnel.retire_linux_tun().await;
+        if !cleanup.allows_replacement() || !meow_listener::tun::linux_tun_admission_available() {
+            return PublishReceipt {
+                dropped: 0,
+                tun: Err(format!(
+                    "installed TUN cleanup {cleanup:?}; retaining current config"
+                )),
+            };
+        }
+    }
     let windows_local_dns =
         cfg!(target_os = "windows") && tun_wants_local_dns_bind(&candidate, &setup_resolver);
     let held_listen = state.dns_server.read().as_ref().map(|h| h.listen);
@@ -8492,6 +8509,7 @@ mod global_route_binding_tests {
                 }),
                 owner: meow_tunnel::TunOwner::TopLevel,
                 core_done: None,
+                retirement: None,
                 udp_flows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             })
             .await;

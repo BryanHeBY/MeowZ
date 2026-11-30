@@ -13,6 +13,8 @@ pub mod rule_stats;
 mod sniff;
 pub mod statistics;
 pub mod tcp;
+#[doc(hidden)]
+pub mod tun_retirement;
 pub mod tunnel;
 pub mod udp;
 

@@ -303,36 +303,46 @@ impl PolicyRoutes {
     }
 }
 
-impl Drop for PolicyRoutes {
-    fn drop(&mut self) {
-        // A newer generation already replaced the rules: they are its own.
+impl PolicyRoutes {
+    /// The caller must retain admission ownership for this generation.
+    /// An ACK timeout or a lost owner is not proof of removal.
+    pub(super) fn release(&mut self) -> io::Result<()> {
+        let rules = std::mem::take(&mut self.rules);
+        let routes = std::mem::take(&mut self.routes);
         let owner = RULES_OWNER
             .compare_exchange(self.generation, 0, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok();
-        if self.rules.is_empty() && self.routes.is_empty() {
-            return;
+        if rules.is_empty() && routes.is_empty() {
+            return Ok(());
         }
-        let mut nl = match Netlink::open() {
-            Ok(nl) => nl,
-            Err(e) => {
-                warn!("tun auto-route: cannot remove the policy routing: {e}");
-                return;
-            }
-        };
+        let mut nl = Netlink::open()?;
+        let mut first_error = (!owner && !rules.is_empty())
+            .then(|| io::Error::other("policy routing ownership changed before removal"));
         if owner {
-            for rule in self.rules.iter().rev() {
-                if let Err(e) = nl.request(RouteNetlinkMessage::DelRule(rule.message()), NLM_F_ACK)
+            for rule in rules.iter().rev() {
+                if let Err(error) =
+                    nl.request(RouteNetlinkMessage::DelRule(rule.message()), NLM_F_ACK)
                 {
-                    warn!("tun auto-route: failed to remove rule {rule:?}: {e}");
+                    warn!("tun auto-route: failed to remove rule {rule:?}: {error}");
+                    first_error.get_or_insert(error);
                 }
             }
         }
-        // Matches our device only, so a route a newer generation put in
-        // its place stays. The kernel also drops it with the device.
-        for route in &self.routes {
-            if let Err(e) = nl.request(RouteNetlinkMessage::DelRoute(route.clone()), NLM_F_ACK) {
-                debug!("tun auto-route: table {TABLE} route already gone: {e}");
+        // Matches our device only; never delete a replacement's route.
+        for route in routes {
+            if let Err(error) = nl.request(RouteNetlinkMessage::DelRoute(route), NLM_F_ACK) {
+                debug!("tun auto-route: table {TABLE} route release not confirmed: {error}");
+                first_error.get_or_insert(error);
             }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for PolicyRoutes {
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            warn!("tun auto-route: policy routing release not confirmed: {error}");
         }
     }
 }

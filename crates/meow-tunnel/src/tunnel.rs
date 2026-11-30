@@ -302,6 +302,8 @@ pub struct TunHandle {
     /// Flips `true` once this generation's lwIP core finished teardown.
     /// `None` for non-lwIP/test handles that have no core to await.
     pub core_done: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Cooperative Linux stop confirmation carried by this exact generation.
+    pub retirement: Option<Arc<crate::tun_retirement::InstalledTunRetirement>>,
     /// Live TUN UDP flow-table occupancy (issue #515). A stub zeroed
     /// gauge for non-lwIP/test handles.
     pub udp_flows: Arc<std::sync::atomic::AtomicUsize>,
@@ -328,6 +330,13 @@ async fn await_core_done(mut rx: tokio::sync::watch::Receiver<bool>) {
 /// `set_tun_handle`'s previous-generation teardown, and
 /// `teardown_tun_handle` for handles that were never stored.
 async fn teardown_tun(handle: TunHandle) {
+    if let Some(retirement) = handle.retirement.as_ref() {
+        let proof = retirement.quiesce(TUN_TEARDOWN_WAIT).await;
+        if !proof.allows_replacement() {
+            warn!(?proof, "unstored TUN cleanup remains unconfirmed");
+        }
+        return;
+    }
     let TunHandle {
         task, core_done, ..
     } = handle;
@@ -2546,14 +2555,19 @@ impl Tunnel {
     /// the caller detaches — a config mutation's publish section holds
     /// the document write guard and may not await (issue #974 review).
     pub fn install_tun_handle(&self, handle: TunHandle) -> Option<TunHandle> {
-        self.inner.tun_handle.write().replace(handle)
+        let mut slot = self.inner.tun_handle.write();
+        if slot.as_ref().is_some_and(|old| old.retirement.is_some()) {
+            // The caller reaps this refused newer candidate, not the old owner.
+            return Some(handle);
+        }
+        slot.replace(handle)
     }
 
     /// Store a running TUN listener handle. If a previous TUN listener was
     /// running, it is aborted and awaited — including its lwIP core's
     /// teardown — before this returns (issue #514).
     pub async fn set_tun_handle(&self, handle: TunHandle) {
-        let prev = self.inner.tun_handle.write().replace(handle);
+        let prev = self.install_tun_handle(handle);
         // parking_lot RwLock write guard is dropped here — safe to .await
         if let Some(prev) = prev {
             teardown_tun(prev).await;
@@ -2572,6 +2586,57 @@ impl Tunnel {
         info!("discarded a stale TUN listener");
     }
 
+    /// Request a cooperative top-level stop without taking the installed
+    /// owner out of the slot until that same generation proves cleanup.
+    #[doc(hidden)]
+    pub async fn retire_linux_tun(&self) -> crate::tun_retirement::CleanupProof {
+        self.retire_linux_tun_with_budget(TUN_TEARDOWN_WAIT).await
+    }
+
+    async fn retire_linux_tun_with_budget(
+        &self,
+        budget: std::time::Duration,
+    ) -> crate::tun_retirement::CleanupProof {
+        use crate::tun_retirement::CleanupProof;
+        let retirement = {
+            let slot = self.inner.tun_handle.read();
+            match slot.as_ref() {
+                None => return CleanupProof::NoResource,
+                Some(handle) if handle.owner == TunOwner::TopLevel => {
+                    let Some(retirement) = handle.retirement.clone() else {
+                        return CleanupProof::Unconfirmed;
+                    };
+                    retirement
+                }
+                _ => return CleanupProof::Unconfirmed,
+            }
+        };
+        self.retire_linux_tun_owner(retirement, budget).await
+    }
+
+    async fn retire_linux_tun_owner(
+        &self,
+        retirement: Arc<crate::tun_retirement::InstalledTunRetirement>,
+        budget: std::time::Duration,
+    ) -> crate::tun_retirement::CleanupProof {
+        use crate::tun_retirement::{CleanupProof, InstalledTunRetirement};
+        let proof = retirement.quiesce(budget).await;
+        if proof != CleanupProof::Restored {
+            return proof;
+        }
+        let mut slot = self.inner.tun_handle.write();
+        if slot
+            .as_ref()
+            .and_then(|handle| handle.retirement.as_ref())
+            .is_some_and(|current| InstalledTunRetirement::same_generation(current, &retirement))
+        {
+            slot.take();
+            return CleanupProof::Restored;
+        }
+        // A late acknowledgement does not release a different owner.
+        CleanupProof::Unconfirmed
+    }
+
     /// Abort the running top-level `tun:` listener, if that is what the
     /// slot holds, and wait for teardown — including the lwIP core's
     /// `core_done`, so a successor `NetStack::new` can never overlap this
@@ -2580,13 +2645,23 @@ impl Tunnel {
     /// may stop (the PUT/PATCH admission gates keep a top-level enable
     /// from ever targeting the named owner's slot).
     pub async fn stop_tun(&self) {
-        let handle = {
+        let (cooperative, handle) = {
             let mut slot = self.inner.tun_handle.write();
             match slot.as_ref() {
-                Some(h) if h.owner == TunOwner::TopLevel => slot.take(),
-                _ => None,
+                Some(h) if h.owner == TunOwner::TopLevel => match h.retirement.clone() {
+                    Some(owner) => (Some(owner), None),
+                    None => (None, slot.take()),
+                },
+                _ => (None, None),
             }
         };
+        if let Some(owner) = cooperative {
+            let proof = self.retire_linux_tun_owner(owner, TUN_TEARDOWN_WAIT).await;
+            if !proof.allows_replacement() {
+                warn!(?proof, "TUN cleanup remains unconfirmed");
+            }
+            return;
+        }
         // parking_lot RwLock write guard is dropped here — safe to .await
         if let Some(handle) = handle {
             teardown_tun(handle).await;
@@ -2858,8 +2933,123 @@ mod tests {
             task,
             owner: TunOwner::TopLevel,
             core_done: None,
+            retirement: None,
             udp_flows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    #[tokio::test]
+    async fn installed_cleanup_wait_retains_exact_slot_and_rejects_unproved_replacement() {
+        use crate::tun_retirement::{CleanupProof, InstalledTunRetirement, Release};
+        let tunnel = test_tunnel();
+        let budget = std::time::Duration::ZERO;
+        assert_eq!(
+            tunnel.retire_linux_tun_with_budget(budget).await,
+            CleanupProof::NoResource
+        );
+        let (retirement, worker) = InstalledTunRetirement::pair();
+        let mut old = task_handle(tokio::spawn(async {}));
+        old.retirement = Some(Arc::clone(&retirement));
+        assert!(tunnel.install_tun_handle(old).is_none());
+        assert_eq!(
+            tunnel.retire_linux_tun_with_budget(budget).await,
+            CleanupProof::Pending
+        );
+        assert!(tunnel
+            .install_tun_handle(task_handle(tokio::spawn(async {})))
+            .is_some());
+        assert!(InstalledTunRetirement::same_generation(
+            tunnel
+                .inner
+                .tun_handle
+                .read()
+                .as_ref()
+                .unwrap()
+                .retirement
+                .as_ref()
+                .unwrap(),
+            &retirement,
+        ));
+        worker.complete(
+            Release::Acknowledged,
+            Release::Acknowledged,
+            Release::NotAcquired,
+            Release::Acknowledged,
+        );
+        assert_eq!(
+            tunnel.retire_linux_tun_with_budget(budget).await,
+            CleanupProof::Restored
+        );
+        assert!(tunnel.inner.tun_handle.read().is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_stop_never_requests_or_detaches_new_owner() {
+        use crate::tun_retirement::{wait_for_stop, CleanupProof, InstalledTunRetirement, Release};
+        use std::time::Duration;
+
+        let tunnel = test_tunnel();
+        let (old, mut old_worker) = InstalledTunRetirement::pair();
+        let mut handle = task_handle(tokio::spawn(async {}));
+        handle.retirement = Some(Arc::clone(&old));
+        assert!(tunnel.install_tun_handle(handle).is_none());
+
+        let stopper = tokio::spawn({
+            let tunnel = tunnel.clone();
+            async move { tunnel.stop_tun().await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), wait_for_stop(Some(&mut old_worker)))
+            .await
+            .expect("stop asks the installed worker");
+        // A cooperative stop cannot temporarily empty the reserved slot.
+        assert!(InstalledTunRetirement::same_generation(
+            tunnel
+                .inner
+                .tun_handle
+                .read()
+                .as_ref()
+                .unwrap()
+                .retirement
+                .as_ref()
+                .unwrap(),
+            &old,
+        ));
+        assert!(!stopper.is_finished());
+        old_worker.complete(
+            Release::Acknowledged,
+            Release::Acknowledged,
+            Release::NotAcquired,
+            Release::Acknowledged,
+        );
+        stopper.await.unwrap();
+
+        let (next, mut next_worker) = InstalledTunRetirement::pair();
+        let mut handle = task_handle(tokio::spawn(async {}));
+        handle.retirement = Some(Arc::clone(&next));
+        assert!(tunnel.install_tun_handle(handle).is_none());
+        // Model a second stop that snapshotted the old owner before the
+        // first stop removed it. It must not re-read or quiesce the new one.
+        assert_eq!(
+            tunnel.retire_linux_tun_owner(old, Duration::ZERO).await,
+            CleanupProof::Unconfirmed
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, wait_for_stop(Some(&mut next_worker)))
+                .await
+                .is_err()
+        );
+        assert!(InstalledTunRetirement::same_generation(
+            tunnel
+                .inner
+                .tun_handle
+                .read()
+                .as_ref()
+                .unwrap()
+                .retirement
+                .as_ref()
+                .unwrap(),
+            &next,
+        ));
     }
 
     /// Issue #515: `tun_udp_flow_count` reads the live gauge only while the
@@ -2958,6 +3148,7 @@ mod tests {
                 task,
                 owner: TunOwner::TopLevel,
                 core_done: Some(done_rx),
+                retirement: None,
                 udp_flows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             })
             .await;
@@ -3058,6 +3249,7 @@ mod tests {
             }),
             owner: TunOwner::TopLevel,
             core_done: Some(done_rx),
+            retirement: None,
             udp_flows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let _ = exit_tx.send(());

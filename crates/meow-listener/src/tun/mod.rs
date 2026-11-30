@@ -71,6 +71,8 @@
 mod device;
 mod direct_udp;
 mod dns;
+#[cfg(target_os = "linux")]
+mod linux_cleanup;
 #[cfg(target_os = "windows")]
 mod local_dns;
 mod outbound_binding;
@@ -272,6 +274,21 @@ pub enum TunRouteScope {
     Global,
 }
 
+use meow_tunnel::tun_retirement::{wait_for_stop, InstalledTunRetirement, TunCleanupWorker};
+#[cfg(target_os = "linux")]
+use meow_tunnel::tun_retirement::{LinuxTunAdmission, LinuxTunPermit};
+
+#[cfg(target_os = "linux")]
+static LINUX_TUN_ADMISSION: LinuxTunAdmission = LinuxTunAdmission::new();
+
+/// Advisory preflight only; the listener acquires the definitive reserve
+/// before beginning any setup. A poisoned reserve remains unavailable.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn linux_tun_admission_available() -> bool {
+    LINUX_TUN_ADMISSION.available()
+}
+
 /// Outcome of TUN listener startup, sent through the readiness channel.
 /// Allows callers to distinguish immediate setup failure from a timeout
 /// without waiting for the full `TUN_STARTUP_TIMEOUT`.
@@ -286,6 +303,7 @@ pub enum TunReady {
         /// loop's table (each applies only its own deltas), readable at
         /// any time for observability (issue #515).
         udp_flows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        retirement: Option<std::sync::Arc<InstalledTunRetirement>>,
     },
     /// Setup failed before reaching the accept loop.  The String carries
     /// the underlying error message so callers can surface it directly.
@@ -315,11 +333,13 @@ impl ReadyNotifier {
         mut self,
         core_done: tokio::sync::watch::Receiver<bool>,
         udp_flows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        retirement: Option<std::sync::Arc<InstalledTunRetirement>>,
     ) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(TunReady::Ready {
                 core_done,
                 udp_flows,
+                retirement,
             });
         } else {
             tracing::warn!("ReadyNotifier::ready called but tx was already None");
@@ -488,7 +508,34 @@ impl TunListener {
         // failure — either way no timeout wait.
         let mut notifier = self.ready.take().map(ReadyNotifier::new);
         let preinstalled = self.outbound_binding.take();
-        let result = self.run_inner(&mut notifier, preinstalled).await;
+        #[cfg(target_os = "linux")]
+        let mut admission = match LINUX_TUN_ADMISSION.acquire() {
+            Some(permit) => permit,
+            None => {
+                let message =
+                    "prior Linux TUN startup or retirement owns the host; refusing overlap";
+                if let Some(notifier) = notifier.take() {
+                    notifier.fail(message.into());
+                }
+                return Err(io::Error::other(message).into());
+            }
+        };
+        let (retirement, worker) = if cfg!(target_os = "linux") {
+            let (retirement, worker) = InstalledTunRetirement::pair();
+            (Some(retirement), Some(worker))
+        } else {
+            (None, None)
+        };
+        let result = self
+            .run_inner(
+                &mut notifier,
+                preinstalled,
+                retirement,
+                worker,
+                #[cfg(target_os = "linux")]
+                &mut admission,
+            )
+            .await;
         if let Err(e) = &result {
             if let Some(n) = notifier.take() {
                 n.fail(e.to_string());
@@ -501,6 +548,9 @@ impl TunListener {
         &self,
         notifier: &mut Option<ReadyNotifier>,
         preinstalled: Option<OutboundBinding>,
+        retirement: Option<std::sync::Arc<InstalledTunRetirement>>,
+        mut cleanup_worker: Option<TunCleanupWorker>,
+        #[cfg(target_os = "linux")] admission: &mut LinuxTunPermit<'_>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let t0 = Instant::now();
         info!("TUN listener '{}' starting...", self.name);
@@ -589,6 +639,8 @@ impl TunListener {
             // device-create failure into a bogus "offload unavailable"
             // warn-and-retry.
             let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
+            #[cfg(target_os = "linux")]
+            admission.before_host_mutation();
             match tokio::task::spawn_blocking(move || -> io::Result<(tun_rs::AsyncDevice, u32, bool)> {
                 #[cfg(target_os = "linux")]
                 let already_present = name_for_closure
@@ -1042,6 +1094,8 @@ impl TunListener {
         } else {
             (udp::UdpIo::Lwip(udp_socket), None)
         };
+        #[cfg(target_os = "linux")]
+        let cleanup_device = cleanup_worker.as_ref().map(|_| Arc::clone(&device));
         let (mut pump_in, mut pump_out) = device::spawn_pumps(
             device,
             stack,
@@ -1110,7 +1164,7 @@ impl TunListener {
         // return from this function sends `TunReady::Failed` (with the
         // real error) from `run` instead.
         if let Some(notifier) = notifier.take() {
-            notifier.ready(core_done.clone(), udp_flows);
+            notifier.ready(core_done.clone(), udp_flows, retirement);
             debug!("TUN listener '{}' readiness signalled", self.name);
         }
 
@@ -1147,8 +1201,11 @@ impl TunListener {
             &self.name,
         ));
 
+        let mut joined_input = false;
+        let mut joined_output = false;
         let result = loop {
             tokio::select! {
+                _ = wait_for_stop(cleanup_worker.as_mut()) => break Ok(()),
                 accepted = lwip_accept_fut.as_mut() => {
                     let (listener, accepted) = accepted;
                     lwip_accept_fut.set(accept_lwip(
@@ -1325,9 +1382,11 @@ impl TunListener {
                     }
                 },
                 joined = &mut pump_in => {
+                    joined_input = true;
                     break Err(pump_error("device→stack", joined).into());
                 }
                 joined = &mut pump_out => {
+                    joined_output = true;
                     break Err(pump_error("stack→device", joined).into());
                 }
             }
@@ -1347,14 +1406,66 @@ impl TunListener {
         // that is still running. abort() on a finished task is a no-op.
         pump_in.abort();
         pump_out.abort();
-        if !pump_in.is_finished() {
+        if !joined_input {
             let _ = pump_in.await;
         }
-        if !pump_out.is_finished() {
+        if !joined_output {
             let _ = pump_out.await;
         }
         tasks.shutdown().await;
         drop(lwip_accept_fut);
+
+        #[cfg(target_os = "linux")]
+        if let (Some(worker), Some(device)) = (cleanup_worker, cleanup_device) {
+            use linux_cleanup::{host_cleanup, LinuxHostCleanup, OwnedRelease};
+            use meow_tunnel::tun_retirement::Release;
+            // At this point both pumps have actually terminated and all
+            // owned flow futures are gone. A lost core signal is not proof.
+            let mut done = core_done;
+            let core = if done.wait_for(|done| *done).await.is_ok() {
+                Release::Acknowledged
+            } else {
+                Release::Unconfirmed
+            };
+            let dns_attempted = cfg.dns_hijack && cfg.auto_route && fake_ip_gateway.is_some();
+            let policy_attempted = cfg.auto_route && cfg.route_scope == TunRouteScope::Global;
+            let released = tokio::task::spawn_blocking(move || {
+                let dns = match _dns_guard {
+                    Some(mut guard) => OwnedRelease::Attempted(guard.release_linux()),
+                    None if dns_attempted => OwnedRelease::Unknown,
+                    None => OwnedRelease::NotAcquired,
+                };
+                let Ok(mut owned) = Arc::try_unwrap(device) else {
+                    return (Release::Unconfirmed, Release::Unconfirmed);
+                };
+                let policy = match owned.policy_routes.as_mut() {
+                    Some(guard) => OwnedRelease::Attempted(guard.release()),
+                    None if policy_attempted => OwnedRelease::Unknown,
+                    None => OwnedRelease::NotAcquired,
+                };
+                // By readiness, main routing was either installed
+                // successfully or never attempted because its plan was empty.
+                let routes = match owned.route_guard.as_mut() {
+                    Some(guard) => OwnedRelease::Attempted(guard.release()),
+                    None => OwnedRelease::NotAcquired,
+                };
+                let host = match host_cleanup(&dns, &policy, &routes) {
+                    LinuxHostCleanup::Released => Release::Acknowledged,
+                    LinuxHostCleanup::Unconfirmed => Release::Unconfirmed,
+                };
+                drop(owned);
+                (host, Release::Acknowledged)
+            })
+            .await
+            .unwrap_or((Release::Unconfirmed, Release::Unconfirmed));
+            if core == Release::Acknowledged
+                && released == (Release::Acknowledged, Release::Acknowledged)
+            {
+                // Publish the terminal receipt only after dropping admission.
+                admission.confirm_released();
+            }
+            worker.complete(Release::Acknowledged, core, released.0, released.1);
+        }
         result
     }
 }

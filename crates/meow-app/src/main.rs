@@ -2636,6 +2636,7 @@ async fn run(
                 Ok(Ok(meow_listener::TunReady::Ready {
                     core_done,
                     udp_flows,
+                    retirement,
                 })) => {
                     publish_tun_if_committed(
                         &tunnel,
@@ -2645,6 +2646,7 @@ async fn run(
                             task: handle,
                             owner: meow_tunnel::TunOwner::TopLevel,
                             core_done: Some(core_done),
+                            retirement,
                             udp_flows,
                         },
                     )
@@ -2942,12 +2944,13 @@ async fn spawn_named_tun(
         }
     });
 
-    let (core_done, udp_flows) =
+    let (core_done, udp_flows, retirement) =
         match tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx).await {
             Ok(Ok(meow_listener::TunReady::Ready {
                 core_done,
                 udp_flows,
-            })) => (core_done, udp_flows),
+                retirement,
+            })) => (core_done, udp_flows, retirement),
             Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
                 handle.abort();
                 let _ = handle.await;
@@ -2972,6 +2975,7 @@ async fn spawn_named_tun(
         task: handle,
         owner: meow_tunnel::TunOwner::Named(name.to_string()),
         core_done: Some(core_done),
+        retirement,
         udp_flows,
     };
     if tun_handle.task.is_finished() {
@@ -3721,6 +3725,7 @@ mod tests {
                 }),
                 owner: meow_tunnel::TunOwner::TopLevel,
                 core_done: None,
+                retirement: None,
                 udp_flows: Arc::new(AtomicUsize::new(0)),
             };
             (handle, rx)
@@ -3856,6 +3861,7 @@ mod tests {
                 task: tokio::spawn(async {}),
                 owner: meow_tunnel::TunOwner::TopLevel,
                 core_done: None,
+                retirement: None,
                 udp_flows: Arc::new(AtomicUsize::new(0)),
             }
         }
