@@ -43,12 +43,36 @@ pub(super) struct LinkDns {
     program: &'static str,
 }
 
+#[derive(Debug)]
+pub(super) enum InstallError {
+    Untouched(io::Error),
+    Unknown(io::Error),
+}
+
+enum CommandError {
+    NotStarted(io::Error),
+    Started(io::Error),
+}
+
+impl CommandError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::NotStarted(error) | Self::Started(error) => error,
+        }
+    }
+}
+
 impl LinkDns {
-    pub(super) fn install(if_index: u32, dns: IpAddr) -> io::Result<Self> {
+    pub(super) fn install(if_index: u32, dns: IpAddr) -> Result<Self, InstallError> {
         let program = ["/usr/bin/resolvectl", "/bin/resolvectl"]
             .into_iter()
             .find(|name| Path::new(name).is_file())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "resolvectl is unavailable"))?;
+            .ok_or_else(|| {
+                InstallError::Untouched(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "resolvectl is unavailable",
+                ))
+            })?;
         let index = if_index.to_string();
         let dns = dns.to_string();
         configure(&index, &dns, |args| call(program, args))?;
@@ -56,32 +80,35 @@ impl LinkDns {
     }
 
     pub(super) fn restore(&self) -> io::Result<()> {
-        call(self.program, &["revert", &self.index])
+        call(self.program, &["revert", &self.index]).map_err(CommandError::into_io)
     }
 }
 
 fn configure(
     index: &str,
     dns: &str,
-    mut run: impl FnMut(&[&str]) -> io::Result<()>,
-) -> io::Result<()> {
-    let result = (|| {
-        run(&["dns", index, dns])?;
-        run(&["domain", index, "~."])?;
-        run(&["default-route", index, "yes"])
-    })();
+    mut run: impl FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<(), InstallError> {
+    let result = match run(&["dns", index, dns]) {
+        Err(CommandError::NotStarted(error)) => return Err(InstallError::Untouched(error)),
+        Err(error) => Err(error),
+        Ok(()) => {
+            run(&["domain", index, "~."]).and_then(|()| run(&["default-route", index, "yes"]))
+        }
+    };
     if let Err(error) = result {
-        // A timeout can follow a successful D-Bus write. Revert even if the
-        // first command did not return success. This is only our TUN link.
+        // A command that started may have changed D-Bus state before
+        // failing; a later spawn error cannot undo an earlier command.
         if let Err(rollback) = run(&["revert", index]) {
+            let rollback = rollback.into_io();
             tracing::warn!("tun dns-guard: resolved rollback of link {index} failed: {rollback}");
         }
-        return Err(error);
+        return Err(InstallError::Unknown(error.into_io()));
     }
     Ok(())
 }
 
-fn call(program: &str, args: &[&str]) -> io::Result<()> {
+fn call(program: &str, args: &[&str]) -> Result<(), CommandError> {
     let mut child = Command::new(program)
         .env_clear()
         .env("LANG", "C")
@@ -89,27 +116,28 @@ fn call(program: &str, args: &[&str]) -> io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(CommandError::NotStarted)?;
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(io::Error::other(format!(
+                return Err(CommandError::Started(io::Error::other(format!(
                     "resolvectl {}: {status}",
                     args[0]
-                )));
+                ))));
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
             outcome => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(outcome.err().unwrap_or_else(|| {
+                return Err(CommandError::Started(outcome.err().unwrap_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!("resolvectl {} did not complete", args[0]),
                     )
-                }));
+                })));
             }
         }
     }
@@ -149,19 +177,51 @@ mod tests {
     }
 
     #[test]
+    fn only_first_spawn_failure_proves_no_resolved_mutation() {
+        for failed in [1, 2] {
+            let mut calls = Vec::new();
+            let error = configure("42", "198.18.0.2", |args| {
+                calls.push(args[0].to_owned());
+                if calls.len() == failed {
+                    Err(CommandError::NotStarted(io::ErrorKind::NotFound.into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            if failed == 1 {
+                assert!(
+                    matches!(error, InstallError::Untouched(error) if error.kind() == io::ErrorKind::NotFound)
+                );
+                assert_eq!(calls, ["dns"]);
+            } else {
+                assert!(
+                    matches!(error, InstallError::Unknown(error) if error.kind() == io::ErrorKind::NotFound)
+                );
+                assert_eq!(calls, ["dns", "domain", "revert"]);
+            }
+        }
+    }
+
+    #[test]
     fn every_failed_step_reverts_only_its_own_link() {
         for step in 1..=3 {
             let mut calls = Vec::new();
             let error = configure("42", "198.18.0.2", |args| {
                 calls.push(args.join(" "));
                 if calls.len() == step {
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "injected"))
+                    Err(CommandError::Started(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "injected",
+                    )))
                 } else {
                     Ok(())
                 }
             })
             .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                matches!(error, InstallError::Unknown(error) if error.kind() == io::ErrorKind::TimedOut)
+            );
             assert_eq!(calls.len(), step + 1);
             assert_eq!(calls.last().unwrap(), "revert 42");
         }

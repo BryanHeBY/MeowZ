@@ -186,11 +186,13 @@ impl DnsGuard {
                         backup: Some(LinuxRestore::Resolved(link)),
                     })
                 }
-                Err(error) => {
+                Err(failure) => {
+                    let (error, outcome) = match failure {
+                        resolved_linux::InstallError::Untouched(error) => (error, NotAcquired),
+                        resolved_linux::InstallError::Unknown(error) => (error, Unknown),
+                    };
                     warn!("tun dns-guard: failed to configure systemd-resolved link {if_index}: {error}");
-                    // LinkDns::install can fail after a command changed
-                    // the link. Its current error does not prove rollback.
-                    Unknown
+                    outcome
                 }
             };
         }
@@ -1093,6 +1095,19 @@ mod linux {
         })
     }
 
+    fn remove_owned_sidecar(
+        expected: &[u8],
+        observed: io::Result<Vec<u8>>,
+        remove: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match observed {
+            Ok(bytes) if bytes == expected => remove(),
+            Ok(_) => Ok(()), // another generation's bytes are not ours
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn restore(backup: &ResolvConfBackup) -> io::Result<RestoreOutcome> {
         let mut file = fs::OpenOptions::new()
             .read(true)
@@ -1113,10 +1128,33 @@ mod linux {
         }
         replace_file_contents(&mut file, &backup.content)?;
         // Leave a different/new generation's recovery data untouched.
-        if fs::read(SIDECAR).is_ok_and(|current| current == backup.content) {
-            fs::remove_file(SIDECAR)?;
-        }
+        remove_owned_sidecar(&backup.content, fs::read(SIDECAR), || {
+            fs::remove_file(SIDECAR)
+        })?;
         Ok(RestoreOutcome::Restored)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn resolver_sidecar_requires_absence_or_readable_identity() {
+        use io::ErrorKind;
+
+        let unexpected_remove = || panic!("unowned or unobserved sidecar must not be deleted");
+        assert!(
+            remove_owned_sidecar(b"ours", Err(ErrorKind::NotFound.into()), unexpected_remove,)
+                .is_ok()
+        );
+        assert!(remove_owned_sidecar(b"ours", Ok(b"theirs".to_vec()), unexpected_remove).is_ok());
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Interrupted] {
+            let error =
+                remove_owned_sidecar(b"ours", Err(kind.into()), unexpected_remove).unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
+        let removal = remove_owned_sidecar(b"ours", Ok(b"ours".to_vec()), || {
+            Err(ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(removal.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(remove_owned_sidecar(b"ours", Ok(b"ours".to_vec()), || Ok(())).is_ok());
     }
 
     #[cfg(test)]
