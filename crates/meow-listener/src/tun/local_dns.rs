@@ -3,6 +3,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use meow_dns::server::{BoundDnsServer, DnsServer, ResolverSlot};
 
@@ -31,7 +32,7 @@ async fn complete_pair(
 
 async fn bind_pair(addresses: [SocketAddr; 2], resolver: ResolverSlot) -> io::Result<Sockets> {
     let [v4_addr, v6_addr] = addresses;
-    let v4 = bind_endpoint(v4_addr, resolver.clone()).await?;
+    let v4 = bind_endpoint(v4_addr, Arc::clone(&resolver)).await?;
     complete_pair(v4, v6_addr, resolver).await
 }
 
@@ -58,7 +59,6 @@ pub(super) async fn run(sockets: Sockets) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -83,7 +83,9 @@ mod tests {
     #[tokio::test]
     async fn second_endpoint_tcp_conflict_releases_both_ports() {
         let resolver = fixture_slot(vec![]);
-        let first = bind_endpoint(loopback(), resolver.clone()).await.unwrap();
+        let first = bind_endpoint(loopback(), Arc::clone(&resolver))
+            .await
+            .unwrap();
         let first_addr = first.local_addr().unwrap();
 
         // Prove the second port works over UDP despite Windows' separate
@@ -153,7 +155,7 @@ mod tests {
         reply[7] = 1;
         reply.extend_from_slice(&[0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 0, 60]);
         reply.extend_from_slice(&603u16.to_be_bytes());
-        for value in [b'a', b'b', b'c'] {
+        for &value in b"abc" {
             reply.push(200);
             reply.extend_from_slice(&[value; 200]);
         }
@@ -170,7 +172,7 @@ mod tests {
                 loopback(),
                 SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
             ],
-            resolver.clone(),
+            Arc::clone(&resolver),
         )
         .await
         .unwrap();
