@@ -73,7 +73,7 @@ pub async fn wait_for_stop(worker: Option<&mut TunCleanupWorker>) {
             return;
         }
     }
-    std::future::pending().await
+    std::future::pending::<()>().await;
 }
 
 impl TunCleanupWorker {
