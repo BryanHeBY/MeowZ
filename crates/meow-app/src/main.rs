@@ -2777,6 +2777,12 @@ async fn run(
 
             #[cfg(target_os = "linux")]
             let (listener, startup_owner) = listener.with_startup_retirement();
+            #[cfg(target_os = "linux")]
+            if let Some(owner) = startup_owner.as_ref() {
+                if !tunnel.register_starting_linux_tun(owner) {
+                    anyhow::bail!("Linux TUN process shutdown has begun");
+                }
+            }
             let handle = tokio::spawn(async move {
                 if let Err(e) = listener.run().await {
                     error!("TUN listener error: {}", e);
@@ -3009,13 +3015,30 @@ async fn linux_final_tun_cleanup(
     fence: impl Fn() -> bool,
 ) -> Option<meow_tunnel::tun_retirement::CleanupProof> {
     use meow_tunnel::tun_retirement::CleanupProof;
+    let provisional = tunnel.fence_starting_linux_tuns();
     let unowned_at_fence = fence();
+    let mut provisional_failure = None;
+    let had_provisional = !provisional.is_empty();
+    for owner in provisional {
+        let initial = owner.quiesce(std::time::Duration::from_secs(10)).await;
+        let proof = if initial == CleanupProof::Pending {
+            warn!("provisional TUN cleanup pending; retaining the runtime");
+            owner.wait_for_terminal().await
+        } else {
+            initial
+        };
+        if !proof.allows_replacement() {
+            provisional_failure = Some(proof);
+        }
+    }
     let proof = match tunnel.retire_linux_tun_at_process_exit().await {
-        CleanupProof::NoResource if !unowned_at_fence => CleanupProof::Unconfirmed,
+        CleanupProof::NoResource if !unowned_at_fence && !(had_provisional && fence()) => {
+            CleanupProof::Unconfirmed
+        }
         CleanupProof::Restored if !fence() => CleanupProof::Unconfirmed,
         observed => observed,
     };
-    (!proof.allows_replacement()).then_some(proof)
+    provisional_failure.or_else(|| (!proof.allows_replacement()).then_some(proof))
 }
 
 /// Holds the previously-after-TUN listeners' exact sockets without
@@ -3310,6 +3333,21 @@ async fn publish_tun_if_committed(
         rollback_committed_enable(tunnel, raw_config);
         return;
     }
+    #[cfg(target_os = "linux")]
+    {
+        let previous = match tunnel.begin_linux_tun_commit(tun_handle.retirement.as_ref()) {
+            Some(mut permit) => {
+                let previous = tunnel.install_tun_handle(tun_handle);
+                tunnel.confirm_linux_tun_publication(&mut permit);
+                previous
+            }
+            None => Some(tun_handle),
+        };
+        if let Some(previous) = previous {
+            tunnel.teardown_tun_handle(previous).await;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     tunnel.set_tun_handle(tun_handle).await;
 }
 
@@ -4264,6 +4302,52 @@ mod tests {
                 Some(CleanupProof::Unconfirmed)
             );
             assert!(unpublished.acquire().is_none());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn final_shutdown_drains_registered_unpublished_tun_and_blocks_commit() {
+            use meow_tunnel::tun_retirement::{
+                wait_for_stop, InstalledTunRetirement, LinuxTunAdmission, Release,
+            };
+
+            let tunnel = test_tunnel();
+            let admission = Arc::new(LinuxTunAdmission::new());
+            let (owner, mut worker) = InstalledTunRetirement::pair();
+            assert!(tunnel.register_starting_linux_tun(&owner));
+            let (claimed, claimed_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn({
+                let admission = Arc::clone(&admission);
+                async move {
+                    let mut lease = admission.acquire().unwrap();
+                    lease.before_host_mutation();
+                    claimed.send(()).unwrap();
+                    wait_for_stop(Some(&mut worker)).await;
+                    assert!(admission.acquire().is_none());
+                    lease.confirm_released();
+                    worker.complete(
+                        Release::NotAcquired,
+                        Release::NotAcquired,
+                        Release::Acknowledged,
+                        Release::Acknowledged,
+                    );
+                }
+            });
+            claimed_rx.await.unwrap();
+            assert!(owner.try_ready());
+            assert!(!tunnel.has_tun(), "Ready was not committed to the slot");
+            let proof = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                crate::linux_final_tun_cleanup(&tunnel, || admission.begin_final_shutdown()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(proof, None);
+            task.await.unwrap();
+            assert!(tunnel.begin_linux_tun_commit(Some(&owner)).is_none());
+            let (late, _worker) = InstalledTunRetirement::pair();
+            assert!(!tunnel.register_starting_linux_tun(&late));
+            assert!(admission.acquire().is_none());
         }
 
         #[cfg(target_os = "linux")]

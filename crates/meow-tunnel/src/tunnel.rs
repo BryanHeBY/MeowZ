@@ -237,6 +237,8 @@ pub struct TunnelInner {
     /// Handle to the running TUN listener (if any). Abort + await it to
     /// stop TUN. Stored so `put_configs` can start/stop TUN at runtime.
     pub tun_handle: RwLock<Option<TunHandle>>,
+    #[cfg(target_os = "linux")]
+    startup_tun: crate::tun_retirement::LinuxTunStartupRegistry,
     /// Health-check task set keyed by group name; reconciled on every
     /// config commit so checks appear/disappear/respawn with the config
     /// (issue #514).
@@ -1889,6 +1891,8 @@ impl Tunnel {
                 #[cfg(test)]
                 process_lookup_hook: Mutex::new(None),
                 tun_handle: RwLock::new(None),
+                #[cfg(target_os = "linux")]
+                startup_tun: crate::tun_retirement::LinuxTunStartupRegistry::default(),
                 dialer_registry: std::sync::OnceLock::new(),
                 dns_outbound_cell: std::sync::OnceLock::new(),
                 selection_backing: std::sync::OnceLock::new(),
@@ -2555,6 +2559,46 @@ impl Tunnel {
             udp::DEFAULT_UDP_IDLE,
             udp::DEFAULT_SWEEP_INTERVAL,
         );
+    }
+
+    /// Register the actual owner before spawning any work that can mutate hosts.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn register_starting_linux_tun(
+        &self,
+        owner: &Arc<crate::tun_retirement::InstalledTunRetirement>,
+    ) -> bool {
+        self.inner.startup_tun.register(owner)
+    }
+
+    /// A synchronous publication section may not outrun the process fence.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn begin_linux_tun_commit(
+        &self,
+        owner: Option<&Arc<crate::tun_retirement::InstalledTunRetirement>>,
+    ) -> Option<crate::tun_retirement::LinuxTunStartupCommit<'_>> {
+        self.inner.startup_tun.commit(owner)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn confirm_linux_tun_publication(
+        &self,
+        commit: &mut crate::tun_retirement::LinuxTunStartupCommit<'_>,
+    ) {
+        let slot = self.inner.tun_handle.read();
+        commit.published(slot.as_ref().and_then(|handle| handle.retirement.as_ref()));
+    }
+
+    /// Fence provisional owners in addition to the separate process-wide
+    /// listener gate. Returned records represent exact unpublished workers.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn fence_starting_linux_tuns(
+        &self,
+    ) -> Vec<Arc<crate::tun_retirement::InstalledTunRetirement>> {
+        self.inner.startup_tun.close()
     }
 
     /// The commit-section half of [`Self::set_tun_handle`]: store the

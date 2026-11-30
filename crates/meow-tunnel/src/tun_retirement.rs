@@ -156,6 +156,88 @@ impl TunCleanupWorker {
     }
 }
 
+/// Separate from the listener's process-wide host permit. This fence orders
+/// unpublished caller-owned generations against synchronous config/slot commit.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct LinuxTunStartupRegistry(parking_lot::Mutex<LinuxTunStartupState>);
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxTunStartupState {
+    closing: bool,
+    owners: Vec<Arc<InstalledTunRetirement>>,
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub struct LinuxTunStartupCommit<'a> {
+    state: parking_lot::MutexGuard<'a, LinuxTunStartupState>,
+    owner: Option<Arc<InstalledTunRetirement>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxTunStartupRegistry {
+    pub(crate) fn register(&self, owner: &Arc<InstalledTunRetirement>) -> bool {
+        let mut state = self.0.lock();
+        if state.closing {
+            return false;
+        }
+        state
+            .owners
+            .retain(|previous| !previous.proof.borrow().allows_replacement());
+        state.owners.push(Arc::clone(owner));
+        true
+    }
+
+    pub(crate) fn commit(
+        &self,
+        owner: Option<&Arc<InstalledTunRetirement>>,
+    ) -> Option<LinuxTunStartupCommit<'_>> {
+        let state = self.0.lock();
+        if state.closing
+            || owner.is_some_and(|owner| {
+                !state
+                    .owners
+                    .iter()
+                    .any(|registered| InstalledTunRetirement::same_generation(registered, owner))
+            })
+        {
+            return None;
+        }
+        Some(LinuxTunStartupCommit {
+            state,
+            owner: owner.cloned(),
+        })
+    }
+
+    pub(crate) fn close(&self) -> Vec<Arc<InstalledTunRetirement>> {
+        let mut state = self.0.lock();
+        state.closing = true;
+        state
+            .owners
+            .retain(|owner| !owner.proof.borrow().allows_replacement());
+        for owner in &state.owners {
+            owner.request_stop();
+        }
+        state.owners.clone()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxTunStartupCommit<'_> {
+    pub(crate) fn published(&mut self, current: Option<&Arc<InstalledTunRetirement>>) {
+        let (Some(expected), Some(current)) = (self.owner.as_ref(), current) else {
+            return;
+        };
+        if InstalledTunRetirement::same_generation(expected, current) {
+            self.state
+                .owners
+                .retain(|owner| !InstalledTunRetirement::same_generation(owner, expected));
+        }
+    }
+}
+
 /// A process-wide startup reserve must precede any detached host mutation.
 /// If cancellation can leave host work alive, dropping the guard poisons
 /// the reserve instead of silently admitting a second generation.
@@ -237,6 +319,52 @@ mod tests {
     use super::*;
     const ZERO: Duration = Duration::ZERO;
     use Release::{Acknowledged, NotAcquired, Unconfirmed};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn provisional_fence_rejects_queued_ready_late_and_unknown_generations() {
+        let registry = LinuxTunStartupRegistry::default();
+        let (owner, mut worker) = InstalledTunRetirement::pair();
+        let (late, _late_worker) = InstalledTunRetirement::pair();
+        assert!(registry.register(&owner));
+        assert!(owner.try_ready(), "worker notification already queued");
+
+        let snapshot = registry.close();
+        assert_eq!(snapshot.len(), 1);
+        assert!(InstalledTunRetirement::same_generation(
+            &snapshot[0],
+            &owner
+        ));
+        assert!(registry.commit(Some(&owner)).is_none());
+        assert!(!registry.register(&late));
+        tokio::time::timeout(Duration::from_secs(1), wait_for_stop(Some(&mut worker)))
+            .await
+            .unwrap();
+        worker.complete_no_resource();
+        assert!(registry.close().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provisional_install_retires_only_the_exact_published_generation() {
+        let registry = LinuxTunStartupRegistry::default();
+        let (installed, _installed_worker) = InstalledTunRetirement::pair();
+        let (unpublished, _unpublished_worker) = InstalledTunRetirement::pair();
+        assert!(registry.register(&installed));
+        assert!(registry.register(&unpublished));
+        {
+            let mut commit = registry.commit(Some(&installed)).unwrap();
+            commit.published(Some(&unpublished)); // wrong slot
+            assert_eq!(commit.state.owners.len(), 2);
+            commit.published(Some(&installed));
+        }
+        let snapshot = registry.close();
+        assert_eq!(snapshot.len(), 1);
+        assert!(InstalledTunRetirement::same_generation(
+            &snapshot[0],
+            &unpublished
+        ));
+    }
 
     #[test]
     fn final_shutdown_fences_new_acquisition_and_keeps_pending_or_poisoned_ownership() {

@@ -4437,6 +4437,12 @@ async fn spawn_tun_from_raw(
     }
 
     let (listener, startup_owner) = listener.with_startup_retirement();
+    #[cfg(target_os = "linux")]
+    if let Some(owner) = startup_owner.as_ref() {
+        if !tunnel.register_starting_linux_tun(owner) {
+            return Err("Linux TUN process shutdown has begun".into());
+        }
+    }
     let handle = tokio::spawn(async move {
         if let Err(e) = listener.run().await {
             tracing::error!("TUN listener error: {e}");
@@ -5013,6 +5019,25 @@ async fn swap_config_and_reconcile_tun(
     let dns = dns.zip(dns_plan);
     let mut dropped = 0;
     {
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        let mut startup_commit = if let Some(handle) = tun_handle.as_ref() {
+            let Some(permit) = state
+                .tunnel
+                .begin_linux_tun_commit(handle.retirement.as_ref())
+            else {
+                if let Some(owner) = handle.retirement.as_ref() {
+                    owner.request_stop();
+                }
+                return PublishReceipt {
+                    dropped: 0,
+                    tun: Ok(()),
+                    blocked: Some("Linux TUN startup fenced; retaining current config".into()),
+                };
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let mut guard = state.raw_config.write();
         // (mihomo re-applies `routing-mark` on every load); a change
         // under pinned managed rules was refused before this.
@@ -5130,6 +5155,10 @@ async fn swap_config_and_reconcile_tun(
                     tunnel.teardown_tun_handle(prev).await;
                 });
             }
+        }
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        if let Some(permit) = startup_commit.as_mut() {
+            state.tunnel.confirm_linux_tun_publication(permit);
         }
         // The adopted binding's flush closes the sessions that predate
         // its interface — after the provider registries so provider
