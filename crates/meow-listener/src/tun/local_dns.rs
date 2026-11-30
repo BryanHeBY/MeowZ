@@ -107,7 +107,10 @@ mod tests {
         let blocker = blocker.expect("neither allocator found a shared ephemeral port");
         let second_addr = blocker.local_addr().unwrap();
         assert_ne!(first_addr, second_addr);
-        let error = complete_pair(first, second_addr, resolver).await.err().unwrap();
+        let error = complete_pair(first, second_addr, resolver)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
         assert!(error.to_string().contains(&second_addr.to_string()));
 
@@ -163,7 +166,10 @@ mod tests {
         let upstream_addr = upstream.local_addr().unwrap();
         let resolver = fixture_slot(vec![upstream_addr]);
         let sockets = bind_pair(
-            [loopback(), SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))],
+            [
+                loopback(),
+                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+            ],
             resolver.clone(),
         )
         .await
@@ -190,7 +196,9 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             for (id, addr) in [10, 11].into_iter().zip(endpoints) {
                 let query = txt_query(id);
-                let udp = UdpSocket::bind(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let udp = UdpSocket::bind(SocketAddr::new(addr.ip(), 0))
+                    .await
+                    .unwrap();
                 udp.send_to(&query, addr).await.unwrap();
                 let mut response = [0; 512];
                 let (len, from) = udp.recv_from(&mut response).await.unwrap();
@@ -218,7 +226,9 @@ mod tests {
         server.abort();
         mock.abort();
         let _ = server.await;
-        let mock_error = mock.await.expect_err("synthetic DNS mock exited unexpectedly");
+        let mock_error = mock
+            .await
+            .expect_err("synthetic DNS mock exited unexpectedly");
         assert!(
             mock_error.is_cancelled(),
             "synthetic DNS mock failed: {mock_error}"
