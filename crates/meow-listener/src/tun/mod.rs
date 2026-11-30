@@ -509,16 +509,12 @@ impl TunListener {
         let mut notifier = self.ready.take().map(ReadyNotifier::new);
         let preinstalled = self.outbound_binding.take();
         #[cfg(target_os = "linux")]
-        let mut admission = match LINUX_TUN_ADMISSION.acquire() {
-            Some(permit) => permit,
-            None => {
-                let message =
-                    "prior Linux TUN startup or retirement owns the host; refusing overlap";
-                if let Some(notifier) = notifier.take() {
-                    notifier.fail(message.into());
-                }
-                return Err(io::Error::other(message).into());
+        let Some(mut admission) = LINUX_TUN_ADMISSION.acquire() else {
+            let message = "prior Linux TUN startup or retirement owns the host; refusing overlap";
+            if let Some(notifier) = notifier.take() {
+                notifier.fail(message.into());
             }
+            return Err(io::Error::other(message).into());
         };
         let (retirement, worker) = if cfg!(target_os = "linux") {
             let (retirement, worker) = InstalledTunRetirement::pair();
