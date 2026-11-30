@@ -666,50 +666,28 @@ fn apply_brutal_rate(stream: &std::net::TcpStream, rate_bps: u64) -> io::Result<
 // collapses that burst to a single lookup. Gated to the VPN platforms so
 // desktop / CI dial behaviour is byte-for-byte unchanged.
 
-/// How long a system-resolver result is reused before re-querying.
-#[cfg(any(target_os = "android", target_os = "ios"))]
-const SYS_DNS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+mod system_dns_cache;
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn sys_dns_cache(
-) -> &'static RwLock<std::collections::HashMap<String, (Vec<IpAddr>, std::time::Instant)>> {
-    static C: std::sync::OnceLock<
-        RwLock<std::collections::HashMap<String, (Vec<IpAddr>, std::time::Instant)>>,
-    > = std::sync::OnceLock::new();
-    C.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
+fn system_dns_cache() -> &'static RwLock<system_dns_cache::SystemDnsCache> {
+    static CACHE: std::sync::OnceLock<RwLock<system_dns_cache::SystemDnsCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(system_dns_cache::SystemDnsCache::default()))
 }
 
-/// Cached system-resolver addresses for `host`, or `None` on miss/expiry.
+/// Retire system answers captured on the old mobile outbound path.
+/// This does not close any DNS or application connections.
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn sys_cache_get(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-    let guard = sys_dns_cache().read();
-    let (ips, at) = guard.get(host)?;
-    if at.elapsed() > SYS_DNS_TTL {
-        return None;
-    }
-    Some(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+pub fn invalidate_system_dns_cache() {
+    system_dns_cache().write().invalidate();
 }
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn sys_cache_get(_host: &str, _port: u16) -> Option<Vec<SocketAddr>> {
-    None
-}
-
-/// Record a fresh system-resolver result for `host`.
-#[cfg(any(target_os = "android", target_os = "ios"))]
-fn sys_cache_put(host: &str, addrs: &[SocketAddr]) {
-    let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
-    sys_dns_cache()
-        .write()
-        .insert(host.to_string(), (ips, std::time::Instant::now()));
-}
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn sys_cache_put(_host: &str, _addrs: &[SocketAddr]) {}
 
 /// Drop any cached entry for `host` (called when every candidate failed to
 /// connect, so the next dial re-resolves instead of reusing a dead address).
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn sys_cache_evict(host: &str) {
-    sys_dns_cache().write().remove(host);
+    system_dns_cache().write().evict(host);
 }
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn sys_cache_evict(_host: &str) {}
@@ -1346,7 +1324,10 @@ pub fn apply_ip_version_filter(
 /// hook — libc's resolver sockets cannot be protected), then cache the
 /// answer. Never returns an empty `Vec`.
 async fn resolve_addrs_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    if let Some(cached) = sys_cache_get(host, port) {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (epoch, cached) = system_dns_cache().read().lookup(host, port);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Some(cached) = cached {
         return Ok(cached);
     }
 
@@ -1382,7 +1363,8 @@ async fn resolve_addrs_system(host: &str, port: u16) -> io::Result<Vec<SocketAdd
             format!("resolve: no address for {host}:{port}"),
         ));
     }
-    sys_cache_put(host, &addrs);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    system_dns_cache().write().publish(epoch, host, &addrs);
     Ok(addrs)
 }
 

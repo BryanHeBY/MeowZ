@@ -2393,6 +2393,8 @@ impl Tunnel {
         I: IntoIterator<Item = Arc<dyn Proxy>>,
     {
         let _publication = meow_common::route_check::publishing();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        meow_common::socket_protect::invalidate_system_dns_cache();
         let route = self.inner.route();
         let adapters = meow_common::reset_sessions_reachable(
             route.proxies.values().cloned().chain(extra_roots),
