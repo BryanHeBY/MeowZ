@@ -1646,11 +1646,7 @@ fn drain_h3(
 /// The GOAWAY ID is the lowest client request stream not processed by the
 /// server. Older sibling requests remain on their current connection.
 fn declined_h3_requests(pending: &mut HashMap<u64, Pending>, cutoff: u64) -> Vec<(u64, Pending)> {
-    let declined: Vec<_> = pending.keys().copied().filter(|id| *id >= cutoff).collect();
-    declined
-        .into_iter()
-        .filter_map(|id| pending.remove(&id).map(|entry| (id, entry)))
-        .collect()
+    pending.extract_if(|id, _| *id >= cutoff).collect()
 }
 
 /// Record peer FIN without abandoning an upload the peer still accepts.
