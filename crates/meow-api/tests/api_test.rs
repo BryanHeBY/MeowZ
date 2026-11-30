@@ -10515,6 +10515,89 @@ async fn put_configs_tun_enable_off_stops_listener() {
     );
 }
 
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+#[tokio::test]
+async fn api_boot_hold_rejects_tun_acquire_but_not_unrelated_config_edits() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.tun = Some(serde_saphyr::from_str("enable: false").unwrap());
+    let state = test_state(raw);
+    state.tunnel.hold_linux_tun_for_app_boot();
+
+    let binding_before = meow_common::outbound_interface().map(|iface| iface.to_string());
+    let mode_before = state.raw_config.read().mode.clone();
+    let runtime_mode_before = state.tunnel.mode();
+    let rejected_patch = patch_configs(
+        &state,
+        serde_json::json!({
+            "tun": {
+                "enable": true,
+                "auto-route": "global",
+                "outbound-interface": "meow-fixture-absent-interface",
+            },
+            "mode": "global",
+        }),
+    )
+    .await;
+    for response in [
+        rejected_patch,
+        put_configs_payload(
+            &state,
+            concat!(
+                "mode: global\nrules:\n  - MATCH,DIRECT\n",
+                "tun:\n  enable: true\n  auto-route: global\n",
+                "  outbound-interface: meow-fixture-absent-interface\n",
+            ),
+            "",
+        )
+        .await,
+        put_configs_payload(
+            &state,
+            concat!(
+                "mode: global\nrules:\n  - MATCH,DIRECT\n",
+                "tun:\n  enable: true\n  auto-route: global\n",
+                "  outbound-interface: meow-fixture-absent-interface\n",
+            ),
+            "?force=true",
+        )
+        .await,
+    ] {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        use http_body_util::BodyExt as _;
+        let raw = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&raw)
+            .unwrap()
+            .contains("not accepting new owners"));
+        assert_eq!(
+            meow_common::outbound_interface().map(|iface| iface.to_string()),
+            binding_before
+        );
+        assert_eq!(state.raw_config.read().mode, mode_before);
+        assert_eq!(state.tunnel.mode(), runtime_mode_before);
+    }
+    assert!(state
+        .raw_config
+        .read()
+        .tun
+        .as_ref()
+        .is_some_and(|tun| !tun.enable));
+    assert!(!state.tunnel.has_tun());
+    assert_eq!(
+        patch_configs(&state, serde_json::json!({"mode": "global"}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        patch_configs(&state, serde_json::json!({"tun": {"enable": false}}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(state.tunnel.release_linux_tun_app_boot());
+    assert!(state.tunnel.linux_tun_startup_available());
+}
+
 /// Lost cleanup proof must not yield a success for an uncommitted PUT/PATCH.
 #[cfg(all(target_os = "linux", feature = "listener-tun"))]
 #[tokio::test]

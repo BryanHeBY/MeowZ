@@ -1726,6 +1726,18 @@ async fn run(
     // Share the DNS config's resolver slot so runtime `set_resolver` swaps
     // reach the map's DIRECT adapters built from this slot (issue #514).
     let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    let hold_api_tun_until_ready = !config.tun.enable
+        && !config
+            .listeners
+            .named
+            .iter()
+            .any(|listener| matches!(listener.spec, meow_config::ListenerSpec::Tun(_)))
+        && api_endpoint_servable(&config.api);
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if hold_api_tun_until_ready {
+        tunnel.hold_linux_tun_for_app_boot();
+    }
     // The config-scoped `profile.store-selected` persistence owner — every
     // rebuild lane (API PUT, subscription/geodata republish) attaches
     // through it so groups share the startup store and enable epoch.
@@ -3018,6 +3030,21 @@ async fn run(
     if let Some(on_ready) = on_ready {
         on_ready()?;
     }
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if hold_api_tun_until_ready {
+        let sigterm = startup_sigterm.insert(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        )?);
+        // A queued stop wins over opening admission, even if the remainder
+        // of app startup can complete immediately. After this point any
+        // acquired API generation is covered by this same consumer.
+        if !release_api_tun_after_boot(&tunnel, receive_startup_sigterm(sigterm)).await? {
+            finish_tun_startup_stop(&tunnel, &ntp_supervisor).await?;
+            meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested("SIGTERM"));
+            return Ok(());
+        }
+    }
+
     info!("meow-rs is running");
 
     // Wait for shutdown signal
@@ -3174,6 +3201,23 @@ fn launch_tcp_controller(
 #[cfg(all(target_os = "linux", feature = "listener-tun"))]
 async fn receive_startup_sigterm(sigterm: &mut tokio::signal::unix::Signal) {
     let _ = sigterm.recv().await;
+}
+
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+async fn release_api_tun_after_boot(
+    tunnel: &Tunnel,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<bool> {
+    if startup_readiness_or_shutdown(std::future::ready(()), stop)
+        .await
+        .is_none()
+    {
+        return Ok(false);
+    }
+    if !tunnel.release_linux_tun_app_boot() {
+        anyhow::bail!("Linux TUN admission closed before the controller became ready");
+    }
+    Ok(true)
 }
 
 #[cfg(all(target_os = "linux", feature = "listener-tun"))]
@@ -4731,6 +4775,34 @@ mod tests {
             );
             observed.await.unwrap();
             assert!(owner.stopped_before_ready());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn api_only_boot_keeps_tun_hold_when_stop_beats_ready() {
+            let tunnel = test_tunnel();
+            tunnel.hold_linux_tun_for_app_boot();
+            assert!(
+                !crate::release_api_tun_after_boot(&tunnel, std::future::ready(()))
+                    .await
+                    .unwrap()
+            );
+            assert!(!tunnel.linux_tun_startup_available());
+            assert!(tunnel.fence_starting_linux_tuns().is_empty());
+            assert!(
+                crate::release_api_tun_after_boot(&tunnel, std::future::pending::<()>())
+                    .await
+                    .is_err()
+            );
+
+            let ready = test_tunnel();
+            ready.hold_linux_tun_for_app_boot();
+            assert!(
+                crate::release_api_tun_after_boot(&ready, std::future::pending::<()>())
+                    .await
+                    .unwrap()
+            );
+            assert!(ready.linux_tun_startup_available());
         }
 
         fn raw_with_tun(yaml: &str) -> Arc<RwLock<RawConfig>> {

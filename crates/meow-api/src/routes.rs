@@ -2415,10 +2415,28 @@ async fn apply_raw_to_tunnel(
     ))
 }
 
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+const TUN_ACQUISITION_HELD: &str =
+    "Linux TUN startup is not accepting new owners; retaining current config";
+
 fn prepare_mutation_outbound_binding(
     state: &AppState,
     candidate: &RawConfig,
 ) -> Result<PreinstalledBinding, (StatusCode, String)> {
+    // Shared by PATCH, PUT and warm rebuilds: reject a held off->on
+    // acquisition before installing a binding or starting candidate I/O.
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if candidate.tun.as_ref().is_some_and(|tun| tun.enable)
+        && !state.tunnel.linux_tun_startup_available()
+        && !state
+            .raw_config
+            .read()
+            .tun
+            .as_ref()
+            .is_some_and(|tun| tun.enable)
+    {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, TUN_ACQUISITION_HELD.into()));
+    }
     preinstall_mutation_binding(
         candidate,
         matches!(
@@ -4844,6 +4862,14 @@ async fn swap_config_and_reconcile_tun(
     // compiled out — the netstack answers `:53` internally — so nothing
     // collides.
     let tun_will_spawn = new_enable && (!old_enable || fake_ip_changed || tun_changed);
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if tun_will_spawn && !state.tunnel.linux_tun_startup_available() {
+        return PublishReceipt {
+            dropped: 0,
+            tun: Ok(()),
+            blocked: Some(TUN_ACQUISITION_HELD.into()),
+        };
+    }
     // The installed Linux generation owns its cleanup until all required
     // releases are positively acknowledged. Holding CONFIG_MUTATION means
     // no peer mutation can publish a different generation during the wait.

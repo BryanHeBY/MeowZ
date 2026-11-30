@@ -166,6 +166,7 @@ pub(crate) struct LinuxTunStartupRegistry(parking_lot::Mutex<LinuxTunStartupStat
 #[derive(Default)]
 struct LinuxTunStartupState {
     closing: bool,
+    app_boot_held: bool,
     owners: Vec<Arc<InstalledTunRetirement>>,
 }
 
@@ -178,9 +179,27 @@ pub struct LinuxTunStartupCommit<'a> {
 
 #[cfg(target_os = "linux")]
 impl LinuxTunStartupRegistry {
-    pub(crate) fn register(&self, owner: &Arc<InstalledTunRetirement>) -> bool {
+    pub(crate) fn hold_for_app_boot(&self) {
+        self.0.lock().app_boot_held = true;
+    }
+
+    pub(crate) fn release_app_boot(&self) -> bool {
         let mut state = self.0.lock();
         if state.closing {
+            return false;
+        }
+        state.app_boot_held = false;
+        true
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        let state = self.0.lock();
+        !state.closing && !state.app_boot_held
+    }
+
+    pub(crate) fn register(&self, owner: &Arc<InstalledTunRetirement>) -> bool {
+        let mut state = self.0.lock();
+        if state.closing || state.app_boot_held {
             return false;
         }
         state
@@ -319,6 +338,27 @@ mod tests {
     use super::*;
     const ZERO: Duration = Duration::ZERO;
     use Release::{Acknowledged, NotAcquired, Unconfirmed};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provisional_boot_hold_is_opt_in_and_cannot_reopen_final_fence() {
+        let embedded = LinuxTunStartupRegistry::default();
+        let (embedded_owner, _embedded_worker) = InstalledTunRetirement::pair();
+        assert!(embedded.available());
+        assert!(embedded.register(&embedded_owner));
+
+        let app = LinuxTunStartupRegistry::default();
+        let (owner, _worker) = InstalledTunRetirement::pair();
+        app.hold_for_app_boot();
+        assert!(!app.available());
+        assert!(!app.register(&owner));
+        assert!(app.release_app_boot());
+        assert!(app.available());
+        assert!(app.register(&owner));
+        assert_eq!(app.close().len(), 1);
+        assert!(!app.release_app_boot());
+        assert!(!app.available());
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

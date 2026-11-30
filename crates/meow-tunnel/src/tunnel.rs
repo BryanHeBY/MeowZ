@@ -2561,6 +2561,28 @@ impl Tunnel {
         );
     }
 
+    /// Opt-in for the Linux CLI before its controller can accept requests.
+    /// Standalone Tunnel/API users do not inherit this hold.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn hold_linux_tun_for_app_boot(&self) {
+        self.inner.startup_tun.hold_for_app_boot();
+    }
+
+    /// The application must have armed its normal shutdown consumer before
+    /// releasing this hold. A final process fence cannot be reopened.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn release_linux_tun_app_boot(&self) -> bool {
+        self.inner.startup_tun.release_app_boot()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn linux_tun_startup_available(&self) -> bool {
+        self.inner.startup_tun.available()
+    }
+
     /// Register the actual owner before spawning any work that can mutate hosts.
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
