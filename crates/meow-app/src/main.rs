@@ -2466,27 +2466,48 @@ async fn run(
     // TUN can acquire host resources. Do not serve the controller until the
     // named listener reports ready; its API ownership contract is unchanged.
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+    let mut named_sigterm = None;
+    #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+    let mut named_startup_stopped = false;
+    #[cfg(all(feature = "listener-tun", target_os = "linux"))]
     let named_controller_socket = if let Some((cfg, name, route_override)) = deferred_named_tun {
         prepare_named_tun_startup(
             async {
-                match config.api.external_controller {
-                    Some(addr) => bind_tcp_controller(addr).await.map(Some),
-                    None => Ok(None),
+                let tcp = match config.api.external_controller {
+                    Some(addr) => Some(bind_tcp_controller(addr).await?),
+                    None => None,
+                };
+                if api_endpoint_servable(&config.api) {
+                    // This can download and unzip. Do not arm the named TUN
+                    // signal handler until this unrelated work has finished.
+                    prepare_external_ui(&config.api).await;
                 }
+                Ok(tcp)
             },
             async {
-                if let Err(msg) = spawn_named_tun(
+                // Named startup is the only path armed here. Providers and
+                // fatal socket reservations already finished; no controller
+                // can race a replacement while this generation starts.
+                let sigterm = named_sigterm.insert(tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::terminate(),
+                )?);
+                match spawn_named_tun(
                     &tunnel,
                     &cfg,
                     &name,
                     route_override,
                     Arc::clone(&sniffer_runtime),
                     early_binding.take(),
+                    sigterm,
                 )
                 .await
                 {
-                    listener_failed(&name, &format!("TUN failed to start: {msg}"));
-                    anyhow::bail!("listener '{name}': TUN failed to start: {msg}");
+                    Ok(NamedTunStartupOutcome::Ready) => {}
+                    Ok(NamedTunStartupOutcome::Stopped) => named_startup_stopped = true,
+                    Err(msg) => {
+                        listener_failed(&name, &format!("TUN failed to start: {msg}"));
+                        anyhow::bail!("listener '{name}': TUN failed to start: {msg}");
+                    }
                 }
                 Ok(())
             },
@@ -2496,9 +2517,20 @@ async fn run(
         None
     };
 
-    // Prefix listeners started as before; suffix tasks now take over the
-    // bound sockets only after the named TUN has actually reported Ready.
-    named_activation.release();
+    #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+    if named_startup_stopped {
+        info!("Shutting down (SIGTERM during named TUN startup)...");
+        ntp_supervisor.shutdown().await;
+        meow_common::traffic_ledger::uninstall();
+        return Ok(());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    let named_was_prepared = named_sigterm.is_some();
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    let mut deferred_tcp_controller = None;
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    let mut deferred_unix_controller = None;
 
     // Start REST API if configured. Runs after the listener bind phase so the
     // `GET /listeners` snapshot reports OS-assigned ports for `port: 0`
@@ -2532,152 +2564,192 @@ async fn run(
     // outbound path. Publish its diagnostic generation once that settles.
     let startup_route_publication = (cfg!(feature = "listener-tun") && config.tun.enable)
         .then(meow_common::route_check::publishing);
-    if api_endpoint_servable(&config.api) {
-        // `external-ui-url` auto-download is gated behind the optional
-        // `external-ui-download` feature (it pulls in the `zip` crate, against
-        // the ADR-0007 size caps). Without the feature we just hint the user to
-        // populate the directory manually. See issue #223.
-        if let (Some(url), Some(dir)) = (&config.api.external_ui_url, &config.api.external_ui) {
-            if !dir.is_dir() {
-                // Auto-download is gated behind `external-ui-download` AND is
-                // force-disabled on iOS/Android (mobile ships its own UI).
-                #[cfg(all(
-                    feature = "external-ui-download",
-                    not(any(target_os = "ios", target_os = "android"))
-                ))]
-                {
-                    if let Err(e) = meow_config::external_ui::download_external_ui(url, dir).await {
-                        warn!("failed to download external-ui from {url}: {e:#}");
-                    }
+    let controller_startup = async {
+        if api_endpoint_servable(&config.api) {
+            #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+            if !named_was_prepared {
+                prepare_external_ui(&config.api).await;
+            }
+            #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+            prepare_external_ui(&config.api).await;
+            let api_server = std::sync::Arc::new(ApiServer::new(
+                tunnel.clone(),
+                config.api.external_controller,
+                config.api.secret.clone(),
+                config.api.cors.clone(),
+                config_path.clone(),
+                Arc::clone(&raw_config),
+                log_tx.clone(),
+                Arc::clone(&proxy_providers),
+                Arc::clone(&rule_providers),
+                Arc::clone(&rule_provider_refresh),
+                Arc::clone(&proxy_provider_refresh),
+                named_listeners.clone(),
+                config.api.external_ui.as_deref(),
+                Arc::clone(&dns_server_handle),
+                config.provider_dialer_registry.clone(),
+                Some({
+                    let supervisor = Arc::clone(&ntp_supervisor);
+                    Arc::new(move |cfg| supervisor.reconcile(cfg)) as meow_api::routes::NtpReconcile
+                }),
+            ));
+            // Every configured endpoint attempts its own bind: the plain TCP
+            // controller stays startup-fatal (issue #641), while the TLS/unix/
+            // pipe listeners are best-effort — a bad one is logged and skipped
+            // so the rest still serve (issue #974).
+            let mut bound_any = false;
+            if let Some(api_addr) = config.api.external_controller {
+                #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+                let socket = match named_controller_socket {
+                    Some(socket) => socket,
+                    None => bind_tcp_controller(api_addr).await?,
+                };
+                #[cfg(not(all(feature = "listener-tun", target_os = "linux")))]
+                let socket = bind_tcp_controller(api_addr).await?;
+                bound_any = true;
+                let server = std::sync::Arc::clone(&api_server);
+                #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+                if named_was_prepared {
+                    deferred_tcp_controller = Some((socket, server));
+                } else {
+                    controller_file = launch_tcp_controller(
+                        socket,
+                        server,
+                        config.api.secret.as_deref(),
+                        config_path.as_deref(),
+                    );
                 }
-                #[cfg(not(all(
-                    feature = "external-ui-download",
-                    not(any(target_os = "ios", target_os = "android"))
-                )))]
+                #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
                 {
-                    warn!(
-                        "external-ui-url ({url}) is set but auto-download is unavailable in this \
-                         build; download and extract the UI into {} manually",
-                        dir.display()
+                    controller_file = launch_tcp_controller(
+                        socket,
+                        server,
+                        config.api.secret.as_deref(),
+                        config_path.as_deref(),
                     );
                 }
             }
-        }
-        let api_server = std::sync::Arc::new(ApiServer::new(
-            tunnel.clone(),
-            config.api.external_controller,
-            config.api.secret.clone(),
-            config.api.cors.clone(),
-            config_path.clone(),
-            Arc::clone(&raw_config),
-            log_tx.clone(),
-            Arc::clone(&proxy_providers),
-            Arc::clone(&rule_providers),
-            Arc::clone(&rule_provider_refresh),
-            Arc::clone(&proxy_provider_refresh),
-            named_listeners.clone(),
-            config.api.external_ui.as_deref(),
-            Arc::clone(&dns_server_handle),
-            config.provider_dialer_registry.clone(),
-            Some({
-                let supervisor = Arc::clone(&ntp_supervisor);
-                Arc::new(move |cfg| supervisor.reconcile(cfg)) as meow_api::routes::NtpReconcile
-            }),
-        ));
-        // Every configured endpoint attempts its own bind: the plain TCP
-        // controller stays startup-fatal (issue #641), while the TLS/unix/
-        // pipe listeners are best-effort — a bad one is logged and skipped
-        // so the rest still serve (issue #974).
-        let mut bound_any = false;
-        if let Some(api_addr) = config.api.external_controller {
-            #[cfg(all(feature = "listener-tun", target_os = "linux"))]
-            let socket = match named_controller_socket {
-                Some(socket) => socket,
-                None => bind_tcp_controller(api_addr).await?,
-            };
-            #[cfg(not(all(feature = "listener-tun", target_os = "linux")))]
-            let socket = bind_tcp_controller(api_addr).await?;
-            controller_file = publish_controller(
-                &socket,
-                config.api.secret.as_deref(),
-                config_path.as_deref(),
-            );
-            bound_any = true;
-            let server = std::sync::Arc::clone(&api_server);
-            tokio::spawn(async move {
-                if let Err(e) = server.run_on(socket).await {
-                    error!("API server error: {}", e);
-                }
-            });
-        }
-        // On builds without `api-tls` the field is dead config — the warn
-        // above already named it; this arm is what the feature compiles.
-        #[cfg(feature = "api-tls")]
-        if let Some(ref tls_addr) = config.api.external_controller_tls {
-            match meow_api::endpoint::bind_tls(
-                tls_addr,
-                config.api.tls_certificate.as_deref(),
-                config.api.tls_private_key.as_deref(),
-            )
-            .await
-            {
-                Ok(endpoint) => {
-                    bound_any = true;
-                    info!("REST API (TLS) listening on https://{}", endpoint.addr());
-                    let server = std::sync::Arc::clone(&api_server);
-                    tokio::spawn(async move {
-                        if let Err(e) = server.serve_tls_on(endpoint).await {
-                            error!("API TLS server error: {e}");
-                        }
-                    });
-                }
-                Err(e) => {
-                    error!("external-controller-tls {tls_addr}: {e:#} — endpoint skipped");
+            // On builds without `api-tls` the field is dead config — the warn
+            // above already named it; this arm is what the feature compiles.
+            #[cfg(feature = "api-tls")]
+            if let Some(ref tls_addr) = config.api.external_controller_tls {
+                match meow_api::endpoint::bind_tls(
+                    tls_addr,
+                    config.api.tls_certificate.as_deref(),
+                    config.api.tls_private_key.as_deref(),
+                )
+                .await
+                {
+                    Ok(endpoint) => {
+                        bound_any = true;
+                        info!("REST API (TLS) listening on https://{}", endpoint.addr());
+                        let server = std::sync::Arc::clone(&api_server);
+                        let launch = move || {
+                            tokio::spawn(async move {
+                                if let Err(e) = server.serve_tls_on(endpoint).await {
+                                    error!("API TLS server error: {e}");
+                                }
+                            });
+                        };
+                        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+                        named_activation.launch(launch);
+                        #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+                        launch();
+                    }
+                    Err(e) => {
+                        error!("external-controller-tls {tls_addr}: {e:#} — endpoint skipped");
+                    }
                 }
             }
-        }
-        #[cfg(unix)]
-        if let Some(ref unix_path) = config.api.external_controller_unix {
-            match meow_api::endpoint::bind_unix(unix_path).await {
-                Ok((endpoint, guard)) => {
+            #[cfg(unix)]
+            if let Some(ref unix_path) = config.api.external_controller_unix {
+                #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+                let defer_unix = named_was_prepared;
+                #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+                let defer_unix = false;
+                if defer_unix {
+                    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+                    {
+                        deferred_unix_controller =
+                            Some((unix_path, Arc::clone(&api_server), bound_any));
+                    }
+                    // Only report all endpoints unavailable after this late
+                    // reservation has actually been attempted.
                     bound_any = true;
-                    info!("REST API listening on unix://{}", guard.path().display());
-                    _unix_socket_guard = Some(guard);
-                    let server = std::sync::Arc::clone(&api_server);
-                    tokio::spawn(async move {
-                        if let Err(e) = server.serve_on(endpoint).await {
-                            error!("API unix server error: {e}");
+                } else {
+                    match meow_api::endpoint::bind_unix(unix_path).await {
+                        Ok((endpoint, guard)) => {
+                            bound_any = true;
+                            _unix_socket_guard = Some(launch_unix_controller(
+                                endpoint,
+                                guard,
+                                Arc::clone(&api_server),
+                            ));
                         }
-                    });
+                        Err(e) => {
+                            error!(
+                                "external-controller-unix {unix_path}: {e:#} — endpoint skipped"
+                            );
+                        }
+                    }
                 }
-                Err(e) => {
-                    error!("external-controller-unix {unix_path}: {e:#} — endpoint skipped");
+            }
+
+            #[cfg(windows)]
+            if let Some(ref pipe_name) = config.api.external_controller_pipe {
+                match meow_api::endpoint::bind_pipe(pipe_name) {
+                    Ok(endpoint) => {
+                        bound_any = true;
+                        info!("REST API listening on named pipe {pipe_name}");
+                        let server = std::sync::Arc::clone(&api_server);
+                        tokio::spawn(async move {
+                            if let Err(e) = server.serve_on(endpoint).await {
+                                error!("API pipe server error: {e}");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        error!("external-controller-pipe '{pipe_name}': {e:#} — endpoint skipped");
+                    }
                 }
+            }
+            if !bound_any {
+                error!(
+                    "external-controller endpoints are configured but no controller is available"
+                );
             }
         }
 
-        #[cfg(windows)]
-        if let Some(ref pipe_name) = config.api.external_controller_pipe {
-            match meow_api::endpoint::bind_pipe(pipe_name) {
-                Ok(endpoint) => {
-                    bound_any = true;
-                    info!("REST API listening on named pipe {pipe_name}");
-                    let server = std::sync::Arc::clone(&api_server);
-                    tokio::spawn(async move {
-                        if let Err(e) = server.serve_on(endpoint).await {
-                            error!("API pipe server error: {e}");
-                        }
-                    });
-                }
-                Err(e) => {
-                    error!("external-controller-pipe '{pipe_name}': {e:#} — endpoint skipped");
-                }
+        Ok::<(), anyhow::Error>(())
+    };
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if let Some(sigterm) = named_sigterm.as_mut() {
+        match named_readiness_or_shutdown(controller_startup, receive_named_sigterm(sigterm)).await
+        {
+            None => {
+                drop((
+                    named_activation,
+                    deferred_tcp_controller,
+                    _unix_socket_guard,
+                ));
+                return finish_named_late_stop(&tunnel, &ntp_supervisor).await;
             }
+            Some(Err(error)) => {
+                drop((
+                    named_activation,
+                    deferred_tcp_controller,
+                    _unix_socket_guard,
+                ));
+                finish_named_late_stop(&tunnel, &ntp_supervisor).await?;
+                return Err(error);
+            }
+            Some(Ok(())) => {}
         }
-        if !bound_any {
-            error!("external-controller endpoints are configured but no controller is available");
-        }
+    } else {
+        controller_startup.await?;
     }
+    #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+    controller_startup.await?;
 
     // TUN inbound (issue #326) — spawned from the top-level `tun:` section,
     // not the `listeners:` array (mihomo layout).
@@ -2813,7 +2885,7 @@ async fn run(
     // document. A committed document always resolves (PUT admission
     // gates `resolve_ntp`); on a defect leave the worker stopped and
     // say so.
-    {
+    let settle_ntp = async {
         let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
         // Arm the supervisor only now that readiness settled: a PUT
         // committed while the TUN wait was open already fired its own
@@ -2824,6 +2896,68 @@ async fn run(
             Ok(ntp) => ntp_supervisor.reconcile(ntp),
             Err(e) => warn!("startup ntp resolution failed; worker left stopped: {e}"),
         }
+    };
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if let Some(sigterm) = named_sigterm.as_mut() {
+        if named_readiness_or_shutdown(settle_ntp, receive_named_sigterm(sigterm))
+            .await
+            .is_none()
+        {
+            drop((
+                named_activation,
+                deferred_tcp_controller,
+                _unix_socket_guard,
+            ));
+            return finish_named_late_stop(&tunnel, &ntp_supervisor).await;
+        }
+    } else {
+        settle_ntp.await;
+    }
+    #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+    settle_ntp.await;
+
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if let (Some(sigterm), Some((path, server, other_bound))) =
+        (named_sigterm.as_mut(), deferred_unix_controller)
+    {
+        // MVR uses socket-path existence as a readiness hint. Preserve the
+        // narrow bind-to-serving handoff: place the inode only after the
+        // other startup waits, and schedule its exact server before any
+        // synchronous suffix activation. There is no atomic inode/serve.
+        match named_readiness_or_shutdown(
+            meow_api::endpoint::bind_unix(path),
+            receive_named_sigterm(sigterm),
+        )
+        .await
+        {
+            None => {
+                drop((named_activation, deferred_tcp_controller));
+                return finish_named_late_stop(&tunnel, &ntp_supervisor).await;
+            }
+            Some(Ok((endpoint, guard))) => {
+                _unix_socket_guard = Some(launch_unix_controller(endpoint, guard, server));
+            }
+            Some(Err(e)) => {
+                error!("external-controller-unix {path}: {e:#} — endpoint skipped");
+                if !other_bound {
+                    error!("external-controller endpoints are configured but no controller is available");
+                }
+            }
+        }
+    }
+
+    // Named reservations other than the Unix endpoint are not advertised
+    // until all cancellable startup waits finish.
+
+    named_activation.release();
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if let Some((socket, server)) = deferred_tcp_controller {
+        controller_file = launch_tcp_controller(
+            socket,
+            server,
+            config.api.secret.as_deref(),
+            config_path.as_deref(),
+        );
     }
 
     // Only now: a signal before `shutdown.wait()` installs its handler
@@ -2835,6 +2969,15 @@ async fn run(
     info!("meow-rs is running");
 
     // Wait for shutdown signal
+    #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+    let by = match named_sigterm {
+        Some(mut sigterm) => tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = sigterm.recv() => "SIGTERM",
+        },
+        None => shutdown.wait().await?,
+    };
+    #[cfg(not(all(feature = "listener-tun", target_os = "linux")))]
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
@@ -2898,6 +3041,92 @@ impl NamedListenerActivation {
             launch();
         }
     }
+}
+
+async fn prepare_external_ui(api: &meow_config::ApiConfig) {
+    if let (Some(url), Some(dir)) = (&api.external_ui_url, &api.external_ui) {
+        if !dir.is_dir() {
+            // Auto-download is gated behind `external-ui-download` AND is
+            // force-disabled on iOS/Android (mobile ships its own UI).
+            #[cfg(all(
+                feature = "external-ui-download",
+                not(any(target_os = "ios", target_os = "android"))
+            ))]
+            {
+                if let Err(e) = meow_config::external_ui::download_external_ui(url, dir).await {
+                    warn!("failed to download external-ui from {url}: {e:#}");
+                }
+            }
+            #[cfg(not(all(
+                feature = "external-ui-download",
+                not(any(target_os = "ios", target_os = "android"))
+            )))]
+            {
+                warn!(
+                    "external-ui-url ({url}) is set but auto-download is unavailable in this \
+                     build; download and extract the UI into {} manually",
+                    dir.display()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn launch_unix_controller(
+    endpoint: meow_api::endpoint::UnixEndpoint,
+    guard: meow_api::endpoint::UnixSocketGuard,
+    server: Arc<ApiServer>,
+) -> meow_api::endpoint::UnixSocketGuard {
+    info!("REST API listening on unix://{}", guard.path().display());
+    tokio::spawn(async move {
+        if let Err(e) = server.serve_on(endpoint).await {
+            error!("API unix server error: {e}");
+        }
+    });
+    guard
+}
+
+fn launch_tcp_controller(
+    socket: tokio::net::TcpListener,
+    server: Arc<ApiServer>,
+    secret: Option<&str>,
+    config_path: Option<&str>,
+) -> Option<meow_common::controller_file::Published> {
+    let published = publish_controller(&socket, secret, config_path);
+    tokio::spawn(async move {
+        if let Err(e) = server.run_on(socket).await {
+            error!("API server error: {}", e);
+        }
+    });
+    published
+}
+
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+async fn receive_named_sigterm(sigterm: &mut tokio::signal::unix::Signal) {
+    let _ = sigterm.recv().await;
+}
+
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+async fn finish_named_late_stop(tunnel: &Tunnel, ntp: &ntp::NtpSupervisor) -> Result<()> {
+    use meow_tunnel::tun_retirement::CleanupProof;
+    let proof = loop {
+        match linux_final_tun_cleanup(tunnel, meow_listener::tun::begin_linux_tun_process_shutdown)
+            .await
+        {
+            Some(CleanupProof::Pending) => {
+                warn!("named TUN startup cancellation cleanup pending; retaining the runtime");
+            }
+            terminal => break terminal,
+        }
+    };
+    ntp.shutdown().await;
+    meow_common::traffic_ledger::uninstall();
+    if let Some(proof) = proof {
+        anyhow::bail!("Linux TUN cleanup {proof:?} for named startup cancellation");
+    }
+    info!("Shutting down (SIGTERM during named TUN application startup)...");
+    Ok(())
 }
 
 async fn bind_tcp_controller(
@@ -3084,6 +3313,25 @@ async fn publish_tun_if_committed(
     tunnel.set_tun_handle(tun_handle).await;
 }
 
+#[cfg(feature = "listener-tun")]
+enum NamedTunStartupOutcome {
+    Ready,
+    #[cfg(target_os = "linux")]
+    Stopped,
+}
+
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
+async fn named_readiness_or_shutdown<T>(
+    readiness: impl std::future::Future<Output = T>,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = shutdown => None,
+        result = readiness => Some(result),
+    }
+}
+
 /// Spawn a named `listeners: type: tun` device and publish it as the
 /// effective TUN ([`meow_tunnel::TunOwner::Named`]). Unlike the top-level
 /// section's spawn there is no committed-config re-validation and no
@@ -3101,7 +3349,8 @@ async fn spawn_named_tun(
     route_override: Option<meow_common::InboundRouteOverride>,
     sniffer: Arc<SnifferRuntime>,
     binding: Option<meow_listener::OutboundBinding>,
-) -> Result<(), String> {
+    #[cfg(target_os = "linux")] sigterm: &mut tokio::signal::unix::Signal,
+) -> Result<NamedTunStartupOutcome, String> {
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut listener = TunListener::new(
         tunnel.clone(),
@@ -3125,50 +3374,72 @@ async fn spawn_named_tun(
         }
     });
 
-    let (core_done, udp_flows, retirement) =
-        match tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx).await {
-            Ok(Ok(meow_listener::TunReady::Ready {
-                core_done,
-                udp_flows,
-                retirement,
-            })) => (core_done, udp_flows, retirement),
-            Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
-                #[cfg(target_os = "linux")]
-                drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
-                    .await;
-                #[cfg(not(target_os = "linux"))]
-                {
-                    handle.abort();
-                    let _ = handle.await;
-                }
-                return Err(msg);
+    let readiness = tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx);
+    #[cfg(target_os = "linux")]
+    let Some(result) = named_readiness_or_shutdown(readiness, receive_named_sigterm(sigterm)).await
+    else {
+        // Make process exit irreversible before quiescing the exact owner.
+        meow_listener::tun::begin_linux_tun_process_shutdown();
+        let proof =
+            drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
+                .await;
+        if !proof.allows_replacement() {
+            return Err(format!(
+                "SIGTERM during named TUN startup: cleanup {proof:?}"
+            ));
+        }
+        if !meow_listener::tun::begin_linux_tun_process_shutdown() {
+            return Err(
+                "SIGTERM during named TUN startup: Linux TUN admission is not clean".into(),
+            );
+        }
+        return Ok(NamedTunStartupOutcome::Stopped);
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = readiness.await;
+    let (core_done, udp_flows, retirement) = match result {
+        Ok(Ok(meow_listener::TunReady::Ready {
+            core_done,
+            udp_flows,
+            retirement,
+        })) => (core_done, udp_flows, retirement),
+        Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
+            #[cfg(target_os = "linux")]
+            drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
+                .await;
+            #[cfg(not(target_os = "linux"))]
+            {
+                handle.abort();
+                let _ = handle.await;
             }
-            Ok(Err(_)) => {
-                #[cfg(target_os = "linux")]
-                drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
-                    .await;
-                #[cfg(not(target_os = "linux"))]
-                {
-                    handle.abort();
-                    let _ = handle.await;
-                }
-                return Err("TUN readiness signal dropped unexpectedly".into());
+            return Err(msg);
+        }
+        Ok(Err(_)) => {
+            #[cfg(target_os = "linux")]
+            drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
+                .await;
+            #[cfg(not(target_os = "linux"))]
+            {
+                handle.abort();
+                let _ = handle.await;
             }
-            Err(_) => {
-                #[cfg(target_os = "linux")]
-                drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
-                    .await;
-                #[cfg(not(target_os = "linux"))]
-                {
-                    handle.abort();
-                    let _ = handle.await;
-                }
-                return Err(format!(
-                    "TUN startup timed out after {} s",
-                    meow_api::TUN_STARTUP_TIMEOUT.as_secs()
-                ));
+            return Err("TUN readiness signal dropped unexpectedly".into());
+        }
+        Err(_) => {
+            #[cfg(target_os = "linux")]
+            drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
+                .await;
+            #[cfg(not(target_os = "linux"))]
+            {
+                handle.abort();
+                let _ = handle.await;
             }
-        };
+            return Err(format!(
+                "TUN startup timed out after {} s",
+                meow_api::TUN_STARTUP_TIMEOUT.as_secs()
+            ));
+        }
+    };
 
     let tun_handle = meow_tunnel::TunHandle {
         task: handle,
@@ -3184,7 +3455,7 @@ async fn spawn_named_tun(
         return Err("TUN listener exited after reporting ready".into());
     }
     tunnel.set_tun_handle(tun_handle).await;
-    Ok(())
+    Ok(NamedTunStartupOutcome::Ready)
 }
 
 /// Named startup is fatal. In contrast with top-level startup, returning
@@ -3195,7 +3466,7 @@ async fn drain_failed_named_tun(
     task: tokio::task::JoinHandle<()>,
     owner: &meow_tunnel::tun_retirement::InstalledTunRetirement,
     report_after: std::time::Duration,
-) {
+) -> meow_tunnel::tun_retirement::CleanupProof {
     use meow_tunnel::tun_retirement::CleanupProof;
 
     let initial = owner.quiesce(report_after).await;
@@ -3212,7 +3483,9 @@ async fn drain_failed_named_tun(
     // the owner as the last action of this fatal runtime.
     if let Err(error) = task.await {
         warn!(%error, "named TUN startup cleanup task did not exit normally");
+        return CleanupProof::Unconfirmed;
     }
+    proof
 }
 
 #[cfg(test)]
@@ -4159,6 +4432,77 @@ mod tests {
             );
             exit_tx.send(()).unwrap();
             drain.await.unwrap();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn named_sigterm_wins_simultaneous_readiness_before_publication() {
+            // Readiness was already queued by the worker; a simultaneously
+            // queued stop prevents the coordinator from publishing it.
+            let (send, receive) = tokio::sync::oneshot::channel();
+            send.send(11).unwrap();
+            assert!(
+                crate::named_readiness_or_shutdown(receive, std::future::ready(()))
+                    .await
+                    .is_none()
+            );
+            assert_eq!(
+                crate::named_readiness_or_shutdown(
+                    std::future::ready(11),
+                    std::future::pending::<()>(),
+                )
+                .await,
+                Some(11),
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn named_sigterm_cancels_stalled_late_setup_without_activation() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            struct Reservation(Arc<AtomicBool>);
+            impl Drop for Reservation {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_worker = Arc::clone(&dropped);
+            let published = Arc::new(AtomicBool::new(false));
+            let published_worker = Arc::clone(&published);
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let late = tokio::spawn(async move {
+                let mut activation = crate::NamedListenerActivation {
+                    defer: true,
+                    pending: Vec::new(),
+                };
+                let reservation = Reservation(dropped_worker);
+                activation.launch(move || {
+                    let _exact_reservation = reservation;
+                    published_worker.store(true, Ordering::Relaxed);
+                });
+                let setup = async {
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                };
+                if crate::named_readiness_or_shutdown(setup, async { stopped.await.unwrap() })
+                    .await
+                    .is_some()
+                {
+                    activation.release();
+                }
+            });
+            waiting.await.unwrap();
+            assert!(!published.load(Ordering::Relaxed));
+            stop.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), late)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(dropped.load(Ordering::Relaxed));
+            assert!(!published.load(Ordering::Relaxed));
         }
 
         fn raw_with_tun(yaml: &str) -> Arc<RwLock<RawConfig>> {
