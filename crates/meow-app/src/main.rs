@@ -2466,7 +2466,7 @@ async fn run(
     // TUN can acquire host resources. Do not serve the controller until the
     // named listener reports ready; its API ownership contract is unchanged.
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
-    let mut named_sigterm = None;
+    let mut startup_sigterm = None;
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
     let mut named_startup_stopped = false;
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
@@ -2488,7 +2488,7 @@ async fn run(
                 // Named startup is the only path armed here. Providers and
                 // fatal socket reservations already finished; no controller
                 // can race a replacement while this generation starts.
-                let sigterm = named_sigterm.insert(tokio::signal::unix::signal(
+                let sigterm = startup_sigterm.insert(tokio::signal::unix::signal(
                     tokio::signal::unix::SignalKind::terminate(),
                 )?);
                 match spawn_named_tun(
@@ -2526,7 +2526,20 @@ async fn run(
     }
 
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
-    let named_was_prepared = named_sigterm.is_some();
+    let named_was_prepared = startup_sigterm.is_some();
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    let default_tun_startup_armed = config.tun.enable && !named_was_prepared;
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if default_tun_startup_armed {
+        // Dashboard extraction is unrelated and may be blocking; finish
+        // it before installing the early handler or exposing a controller.
+        if api_endpoint_servable(&config.api) {
+            prepare_external_ui(&config.api).await;
+        }
+        startup_sigterm = Some(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        )?);
+    }
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     let mut deferred_tcp_controller = None;
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
@@ -2567,7 +2580,7 @@ async fn run(
     let controller_startup = async {
         if api_endpoint_servable(&config.api) {
             #[cfg(all(target_os = "linux", feature = "listener-tun"))]
-            if !named_was_prepared {
+            if !named_was_prepared && !default_tun_startup_armed {
                 prepare_external_ui(&config.api).await;
             }
             #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
@@ -2723,8 +2736,9 @@ async fn run(
         Ok::<(), anyhow::Error>(())
     };
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
-    if let Some(sigterm) = named_sigterm.as_mut() {
-        match named_readiness_or_shutdown(controller_startup, receive_named_sigterm(sigterm)).await
+    if let Some(sigterm) = startup_sigterm.as_mut() {
+        match startup_readiness_or_shutdown(controller_startup, receive_startup_sigterm(sigterm))
+            .await
         {
             None => {
                 drop((
@@ -2732,7 +2746,7 @@ async fn run(
                     deferred_tcp_controller,
                     _unix_socket_guard,
                 ));
-                return finish_named_late_stop(&tunnel, &ntp_supervisor).await;
+                return finish_tun_startup_stop(&tunnel, &ntp_supervisor).await;
             }
             Some(Err(error)) => {
                 drop((
@@ -2740,7 +2754,7 @@ async fn run(
                     deferred_tcp_controller,
                     _unix_socket_guard,
                 ));
-                finish_named_late_stop(&tunnel, &ntp_supervisor).await?;
+                finish_tun_startup_stop(&tunnel, &ntp_supervisor).await?;
                 return Err(error);
             }
             Some(Ok(())) => {}
@@ -2753,127 +2767,159 @@ async fn run(
 
     // TUN inbound (issue #326) — spawned from the top-level `tun:` section,
     // not the `listeners:` array (mihomo layout).
-    if config.tun.enable {
-        #[cfg(feature = "listener-tun")]
-        {
-            // Snapshot the TunConfig this generation is built from — the
-            // Ready arm re-validates against the *committed* config.
-            let startup_tun = config.tun.clone();
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let mut listener = TunListener::new(
-                tunnel.clone(),
-                tun_config_to_listener_config(&config.tun),
-                "meow-tun".to_string(),
-            )
-            .with_readiness_signal(ready_tx)
-            .with_sniffer(Arc::clone(&sniffer_runtime))
-            .with_tcp_dns_hijack(config.tun.dns_hijack);
-            // The global-route binding installed before the config build
-            // moves into the listener, which clears it with its routes —
-            // or right away if startup fails (issue #695).
-            if let Some(binding) = early_binding.take() {
-                listener = listener.with_outbound_binding(binding);
-            }
+    let top_level_tun_startup = async {
+        if config.tun.enable {
+            #[cfg(feature = "listener-tun")]
+            {
+                // Snapshot the TunConfig this generation is built from — the
+                // Ready arm re-validates against the *committed* config.
+                let startup_tun = config.tun.clone();
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                let mut listener = TunListener::new(
+                    tunnel.clone(),
+                    tun_config_to_listener_config(&config.tun),
+                    "meow-tun".to_string(),
+                )
+                .with_readiness_signal(ready_tx)
+                .with_sniffer(Arc::clone(&sniffer_runtime))
+                .with_tcp_dns_hijack(config.tun.dns_hijack);
+                // The global-route binding installed before the config build
+                // moves into the listener, which clears it with its routes —
+                // or right away if startup fails (issue #695).
+                if let Some(binding) = early_binding.take() {
+                    listener = listener.with_outbound_binding(binding);
+                }
 
-            #[cfg(target_os = "linux")]
-            let (listener, startup_owner) = listener.with_startup_retirement();
-            #[cfg(target_os = "linux")]
-            if let Some(owner) = startup_owner.as_ref() {
-                if !tunnel.register_starting_linux_tun(owner) {
-                    anyhow::bail!("Linux TUN process shutdown has begun");
-                }
-            }
-            let handle = tokio::spawn(async move {
-                if let Err(e) = listener.run().await {
-                    error!("TUN listener error: {}", e);
-                }
-            });
-
-            // Await device readiness before treating TUN as "running".
-            // If device creation fails (permission denied, etc.) the
-            // notifier sends `TunReady::Failed` immediately — no timeout
-            // wait.  Only a genuinely stuck setup hits the timeout.
-            match tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx).await {
-                Ok(Ok(meow_listener::TunReady::Ready {
-                    core_done,
-                    udp_flows,
-                    retirement,
-                })) => {
-                    publish_tun_if_committed(
-                        &tunnel,
-                        &raw_config,
-                        &startup_tun,
-                        meow_tunnel::TunHandle {
-                            task: handle,
-                            owner: meow_tunnel::TunOwner::TopLevel,
-                            core_done: Some(core_done),
-                            retirement,
-                            udp_flows,
-                        },
-                    )
-                    .await;
-                }
-                Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
-                    if msg.contains("wintun.dll") {
-                        error!("TUN listener failed to start: {msg}");
-                    } else {
-                        error!(
-                            "TUN listener failed to start: {msg} — \
-                             check permissions / admin / CAP_NET_ADMIN"
-                        );
+                #[cfg(target_os = "linux")]
+                let (listener, startup_owner) = listener.with_startup_retirement();
+                #[cfg(target_os = "linux")]
+                if let Some(owner) = startup_owner.as_ref() {
+                    if !tunnel.register_starting_linux_tun(owner) {
+                        anyhow::bail!("Linux TUN process shutdown has begun");
                     }
-                    meow_api::routes::tun_failed(format!(
-                        "TUN failed to start and was turned off: {msg}"
-                    ));
-                    #[cfg(target_os = "linux")]
-                    meow_tunnel::tun_retirement::settle_startup_failure(
-                        handle,
-                        startup_owner.as_deref(),
-                    )
-                    .await;
-                    #[cfg(not(target_os = "linux"))]
-                    handle.abort();
-                    rollback_tun_enable(&tunnel, &raw_config).await;
                 }
-                Ok(Err(_)) => {
-                    error!("TUN listener readiness signal dropped unexpectedly");
-                    meow_api::routes::tun_failed(
-                        "TUN failed to start and was turned off: the listener exited".into(),
-                    );
-                    #[cfg(target_os = "linux")]
-                    meow_tunnel::tun_retirement::settle_startup_failure(
-                        handle,
-                        startup_owner.as_deref(),
-                    )
-                    .await;
-                    #[cfg(not(target_os = "linux"))]
-                    handle.abort();
-                    rollback_tun_enable(&tunnel, &raw_config).await;
-                }
-                Err(_) => {
-                    let timeout = meow_api::TUN_STARTUP_TIMEOUT.as_secs();
-                    error!("TUN listener startup timed out after {timeout} s");
-                    meow_api::routes::tun_failed(format!(
-                        "TUN failed to start and was turned off: timed out after {timeout} s"
-                    ));
-                    #[cfg(target_os = "linux")]
-                    meow_tunnel::tun_retirement::settle_startup_failure(
-                        handle,
-                        startup_owner.as_deref(),
-                    )
-                    .await;
-                    #[cfg(not(target_os = "linux"))]
-                    handle.abort();
-                    rollback_tun_enable(&tunnel, &raw_config).await;
+                let handle = tokio::spawn(async move {
+                    if let Err(e) = listener.run().await {
+                        error!("TUN listener error: {}", e);
+                    }
+                });
+
+                // Await device readiness before treating TUN as "running".
+                // If device creation fails (permission denied, etc.) the
+                // notifier sends `TunReady::Failed` immediately — no timeout
+                // wait.  Only a genuinely stuck setup hits the timeout.
+                match tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx).await {
+                    Ok(Ok(meow_listener::TunReady::Ready {
+                        core_done,
+                        udp_flows,
+                        retirement,
+                    })) => {
+                        publish_tun_if_committed(
+                            &tunnel,
+                            &raw_config,
+                            &startup_tun,
+                            meow_tunnel::TunHandle {
+                                task: handle,
+                                owner: meow_tunnel::TunOwner::TopLevel,
+                                core_done: Some(core_done),
+                                retirement,
+                                udp_flows,
+                            },
+                        )
+                        .await;
+                    }
+                    Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
+                        if msg.contains("wintun.dll") {
+                            error!("TUN listener failed to start: {msg}");
+                        } else {
+                            error!(
+                                "TUN listener failed to start: {msg} — \
+                             check permissions / admin / CAP_NET_ADMIN"
+                            );
+                        }
+                        meow_api::routes::tun_failed(format!(
+                            "TUN failed to start and was turned off: {msg}"
+                        ));
+                        #[cfg(target_os = "linux")]
+                        meow_tunnel::tun_retirement::settle_startup_failure(
+                            handle,
+                            startup_owner.as_deref(),
+                        )
+                        .await;
+                        #[cfg(not(target_os = "linux"))]
+                        handle.abort();
+                        rollback_tun_enable(&tunnel, &raw_config).await;
+                    }
+                    Ok(Err(_)) => {
+                        error!("TUN listener readiness signal dropped unexpectedly");
+                        meow_api::routes::tun_failed(
+                            "TUN failed to start and was turned off: the listener exited".into(),
+                        );
+                        #[cfg(target_os = "linux")]
+                        meow_tunnel::tun_retirement::settle_startup_failure(
+                            handle,
+                            startup_owner.as_deref(),
+                        )
+                        .await;
+                        #[cfg(not(target_os = "linux"))]
+                        handle.abort();
+                        rollback_tun_enable(&tunnel, &raw_config).await;
+                    }
+                    Err(_) => {
+                        let timeout = meow_api::TUN_STARTUP_TIMEOUT.as_secs();
+                        error!("TUN listener startup timed out after {timeout} s");
+                        meow_api::routes::tun_failed(format!(
+                            "TUN failed to start and was turned off: timed out after {timeout} s"
+                        ));
+                        #[cfg(target_os = "linux")]
+                        meow_tunnel::tun_retirement::settle_startup_failure(
+                            handle,
+                            startup_owner.as_deref(),
+                        )
+                        .await;
+                        #[cfg(not(target_os = "linux"))]
+                        handle.abort();
+                        rollback_tun_enable(&tunnel, &raw_config).await;
+                    }
                 }
             }
+            #[cfg(not(feature = "listener-tun"))]
+            {
+                let _ = early_binding;
+                warn!("tun.enable is set but this build lacks the 'listener-tun' feature");
+            }
         }
-        #[cfg(not(feature = "listener-tun"))]
+        Ok::<(), anyhow::Error>(())
+    };
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if let Some(sigterm) = startup_sigterm
+        .as_mut()
+        .filter(|_| default_tun_startup_armed)
+    {
+        // Cancel the coordinator, not its worker. A provisional owner is
+        // registered synchronously before spawn; if it already committed,
+        // the installed ownership slot is covered by the same final fence.
+        match startup_readiness_or_shutdown(top_level_tun_startup, receive_startup_sigterm(sigterm))
+            .await
         {
-            let _ = early_binding;
-            warn!("tun.enable is set but this build lacks the 'listener-tun' feature");
+            None => {
+                drop(controller_file);
+                drop(_unix_socket_guard);
+                return finish_tun_startup_stop(&tunnel, &ntp_supervisor).await;
+            }
+            Some(Err(error)) => {
+                drop(controller_file);
+                drop(_unix_socket_guard);
+                finish_tun_startup_stop(&tunnel, &ntp_supervisor).await?;
+                return Err(error);
+            }
+            Some(Ok(())) => {}
         }
+    } else {
+        top_level_tun_startup.await?;
     }
+    #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+    top_level_tun_startup.await?;
 
     drop(startup_route_publication);
 
@@ -2904,8 +2950,8 @@ async fn run(
         }
     };
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
-    if let Some(sigterm) = named_sigterm.as_mut() {
-        if named_readiness_or_shutdown(settle_ntp, receive_named_sigterm(sigterm))
+    if let Some(sigterm) = startup_sigterm.as_mut() {
+        if startup_readiness_or_shutdown(settle_ntp, receive_startup_sigterm(sigterm))
             .await
             .is_none()
         {
@@ -2914,7 +2960,7 @@ async fn run(
                 deferred_tcp_controller,
                 _unix_socket_guard,
             ));
-            return finish_named_late_stop(&tunnel, &ntp_supervisor).await;
+            return finish_tun_startup_stop(&tunnel, &ntp_supervisor).await;
         }
     } else {
         settle_ntp.await;
@@ -2924,21 +2970,21 @@ async fn run(
 
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     if let (Some(sigterm), Some((path, server, other_bound))) =
-        (named_sigterm.as_mut(), deferred_unix_controller)
+        (startup_sigterm.as_mut(), deferred_unix_controller)
     {
         // MVR uses socket-path existence as a readiness hint. Preserve the
         // narrow bind-to-serving handoff: place the inode only after the
         // other startup waits, and schedule its exact server before any
         // synchronous suffix activation. There is no atomic inode/serve.
-        match named_readiness_or_shutdown(
+        match startup_readiness_or_shutdown(
             meow_api::endpoint::bind_unix(path),
-            receive_named_sigterm(sigterm),
+            receive_startup_sigterm(sigterm),
         )
         .await
         {
             None => {
                 drop((named_activation, deferred_tcp_controller));
-                return finish_named_late_stop(&tunnel, &ntp_supervisor).await;
+                return finish_tun_startup_stop(&tunnel, &ntp_supervisor).await;
             }
             Some(Ok((endpoint, guard))) => {
                 _unix_socket_guard = Some(launch_unix_controller(endpoint, guard, server));
@@ -2976,7 +3022,7 @@ async fn run(
 
     // Wait for shutdown signal
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
-    let by = match named_sigterm {
+    let by = match startup_sigterm {
         Some(mut sigterm) => tokio::select! {
             _ = tokio::signal::ctrl_c() => "SIGINT",
             _ = sigterm.recv() => "SIGTERM",
@@ -3126,19 +3172,19 @@ fn launch_tcp_controller(
 }
 
 #[cfg(all(target_os = "linux", feature = "listener-tun"))]
-async fn receive_named_sigterm(sigterm: &mut tokio::signal::unix::Signal) {
+async fn receive_startup_sigterm(sigterm: &mut tokio::signal::unix::Signal) {
     let _ = sigterm.recv().await;
 }
 
 #[cfg(all(target_os = "linux", feature = "listener-tun"))]
-async fn finish_named_late_stop(tunnel: &Tunnel, ntp: &ntp::NtpSupervisor) -> Result<()> {
+async fn finish_tun_startup_stop(tunnel: &Tunnel, ntp: &ntp::NtpSupervisor) -> Result<()> {
     use meow_tunnel::tun_retirement::CleanupProof;
     let proof = loop {
         match linux_final_tun_cleanup(tunnel, meow_listener::tun::begin_linux_tun_process_shutdown)
             .await
         {
             Some(CleanupProof::Pending) => {
-                warn!("named TUN startup cancellation cleanup pending; retaining the runtime");
+                warn!("TUN startup cancellation cleanup pending; retaining the runtime");
             }
             terminal => break terminal,
         }
@@ -3146,9 +3192,9 @@ async fn finish_named_late_stop(tunnel: &Tunnel, ntp: &ntp::NtpSupervisor) -> Re
     ntp.shutdown().await;
     meow_common::traffic_ledger::uninstall();
     if let Some(proof) = proof {
-        anyhow::bail!("Linux TUN cleanup {proof:?} for named startup cancellation");
+        anyhow::bail!("Linux TUN cleanup {proof:?} for startup cancellation");
     }
-    info!("Shutting down (SIGTERM during named TUN application startup)...");
+    info!("Shutting down (SIGTERM during TUN application startup)...");
     Ok(())
 }
 
@@ -3359,7 +3405,7 @@ enum NamedTunStartupOutcome {
 }
 
 #[cfg(all(feature = "listener-tun", target_os = "linux"))]
-async fn named_readiness_or_shutdown<T>(
+async fn startup_readiness_or_shutdown<T>(
     readiness: impl std::future::Future<Output = T>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Option<T> {
@@ -3414,7 +3460,8 @@ async fn spawn_named_tun(
 
     let readiness = tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx);
     #[cfg(target_os = "linux")]
-    let Some(result) = named_readiness_or_shutdown(readiness, receive_named_sigterm(sigterm)).await
+    let Some(result) =
+        startup_readiness_or_shutdown(readiness, receive_startup_sigterm(sigterm)).await
     else {
         // Make process exit irreversible before quiescing the exact owner.
         meow_listener::tun::begin_linux_tun_process_shutdown();
@@ -4526,12 +4573,12 @@ mod tests {
             let (send, receive) = tokio::sync::oneshot::channel();
             send.send(11).unwrap();
             assert!(
-                crate::named_readiness_or_shutdown(receive, std::future::ready(()))
+                crate::startup_readiness_or_shutdown(receive, std::future::ready(()))
                     .await
                     .is_none()
             );
             assert_eq!(
-                crate::named_readiness_or_shutdown(
+                crate::startup_readiness_or_shutdown(
                     std::future::ready(11),
                     std::future::pending::<()>(),
                 )
@@ -4571,7 +4618,7 @@ mod tests {
                     started.send(()).unwrap();
                     std::future::pending::<()>().await;
                 };
-                if crate::named_readiness_or_shutdown(setup, async { stopped.await.unwrap() })
+                if crate::startup_readiness_or_shutdown(setup, async { stopped.await.unwrap() })
                     .await
                     .is_some()
                 {
@@ -4587,6 +4634,103 @@ mod tests {
                 .unwrap();
             assert!(dropped.load(Ordering::Relaxed));
             assert!(!published.load(Ordering::Relaxed));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn default_startup_stop_drains_provisional_api_owner_without_publication() {
+            use meow_tunnel::tun_retirement::{
+                wait_for_stop, InstalledTunRetirement, LinuxTunAdmission, Release,
+            };
+            let tunnel = test_tunnel();
+            let admission = Arc::new(LinuxTunAdmission::new());
+            let (owner, mut worker) = InstalledTunRetirement::pair();
+            assert!(tunnel.register_starting_linux_tun(&owner));
+            let (claimed, claimed_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn({
+                let admission = Arc::clone(&admission);
+                async move {
+                    let mut lease = admission.acquire().unwrap();
+                    lease.before_host_mutation();
+                    claimed.send(()).unwrap();
+                    wait_for_stop(Some(&mut worker)).await;
+                    lease.confirm_released();
+                    worker.complete(
+                        Release::NotAcquired,
+                        Release::NotAcquired,
+                        Release::Acknowledged,
+                        Release::Acknowledged,
+                    );
+                }
+            });
+            claimed_rx.await.unwrap();
+            assert!(owner.try_ready());
+            let top_level = async {
+                panic!("queued stop must beat the top-level startup coordinator");
+            };
+            let result: Option<()> =
+                crate::startup_readiness_or_shutdown(top_level, std::future::ready(())).await;
+            assert!(result.is_none());
+            assert_eq!(
+                crate::linux_final_tun_cleanup(&tunnel, || admission.begin_final_shutdown()).await,
+                None
+            );
+            task.await.unwrap();
+            assert!(tunnel.begin_linux_tun_commit(Some(&owner)).is_none());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn default_startup_stop_cancels_polled_coordinator_not_its_worker() {
+            use meow_tunnel::tun_retirement::{
+                wait_for_stop, InstalledTunRetirement, LinuxTunAdmission,
+            };
+
+            let tunnel = test_tunnel();
+            let (owner, mut worker) = InstalledTunRetirement::pair();
+            assert!(tunnel.register_starting_linux_tun(&owner));
+            let (stopped, observed) = tokio::sync::oneshot::channel();
+            let worker_task = tokio::spawn(async move {
+                wait_for_stop(Some(&mut worker)).await;
+                stopped.send(()).unwrap();
+                worker.complete_no_resource();
+            });
+
+            let (waiting, entered) = tokio::sync::oneshot::channel();
+            let (signal, signal_rx) = tokio::sync::oneshot::channel();
+            let coordinator = tokio::spawn(async move {
+                crate::startup_readiness_or_shutdown(
+                    async move {
+                        // Keep the real JoinHandle with the coordinator; losing
+                        // the select drops the handle but must not abort its worker.
+                        let _worker = worker_task;
+                        let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
+                        waiting.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    },
+                    async { signal_rx.await.unwrap() },
+                )
+                .await
+            });
+            entered.await.unwrap();
+            assert!(!owner.stopped_before_ready());
+            signal.send(()).unwrap();
+            assert!(coordinator.await.unwrap().is_none());
+            let mutation = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                meow_api::routes::CONFIG_MUTATION.lock(),
+            )
+            .await
+            .expect("cancelled top-level coordinator left CONFIG_MUTATION locked");
+            drop(mutation);
+
+            let admission = LinuxTunAdmission::new();
+            assert_eq!(
+                crate::linux_final_tun_cleanup(&tunnel, || admission.begin_final_shutdown()).await,
+                None
+            );
+            observed.await.unwrap();
+            assert!(owner.stopped_before_ready());
         }
 
         fn raw_with_tun(yaml: &str) -> Arc<RwLock<RawConfig>> {
