@@ -553,17 +553,84 @@ pub(super) fn mutate_main_route(route: &RouteMessage, op: MainRouteMutation) -> 
     packet.finalize();
     let mut bytes = vec![0; packet.header.length as usize];
     packet.serialize(&mut bytes);
-    match nl.socket.send(&bytes, 0) {
+    match nl.socket.send(&bytes, libc::MSG_DONTWAIT) {
         Ok(sent) if sent == bytes.len() => {}
         Ok(_) => return MainRouteAck::Unknown(io::ErrorKind::WriteZero.into()),
         // A failed datagram send didn't submit the mutation.
         Err(error) => return MainRouteAck::Rejected(error),
     }
-    match nl.socket.recv_from_full() {
-        Ok((reply, sender)) => {
-            classify_main_route_ack(&reply, sender, SEQUENCE, packet.header.message_type)
+    let deadline = std::time::Instant::now() + MAIN_ROUTE_ACK_BUDGET;
+    receive_main_route_ack_until(&nl.socket, deadline, SEQUENCE, packet.header.message_type)
+}
+
+const MAIN_ROUTE_ACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn main_route_ack_poll_timeout(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> io::Result<libc::c_int> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    // poll takes integer milliseconds; rounding down to zero would
+    // busy-spin near the absolute deadline.
+    let millis = remaining.as_nanos().div_ceil(1_000_000);
+    Ok(libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX))
+}
+
+fn receive_main_route_ack_until(
+    socket: &Socket,
+    deadline: std::time::Instant,
+    sequence: u32,
+    request_type: u16,
+) -> MainRouteAck {
+    use std::os::fd::AsRawFd;
+    // Only the bounded echoed request with optional extended ACK attributes
+    // is expected; reject oversized datagrams rather than parsing a prefix.
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let timeout = match main_route_ack_poll_timeout(deadline, std::time::Instant::now()) {
+            Ok(millis) => millis,
+            Err(error) => return MainRouteAck::Unknown(error),
+        };
+        let mut fd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd points to one initialized pollfd; the socket outlives the call.
+        let ready = unsafe { libc::poll(&raw mut fd, 1, timeout) };
+        if ready == 0 {
+            return MainRouteAck::Unknown(io::ErrorKind::TimedOut.into());
         }
-        Err(error) => MainRouteAck::Unknown(error),
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return MainRouteAck::Unknown(error);
+        }
+        if fd.revents & libc::POLLIN == 0 {
+            return MainRouteAck::Unknown(io::Error::other("route ACK socket not readable"));
+        }
+        match socket.recv_from(&mut &mut buffer[..], libc::MSG_DONTWAIT | libc::MSG_TRUNC) {
+            Ok((len, sender)) if len <= buffer.len() => {
+                return classify_main_route_ack(&buffer[..len], sender, sequence, request_type);
+            }
+            Ok(_) => {
+                return MainRouteAck::Unknown(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "route ACK datagram truncated",
+                ));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return MainRouteAck::Unknown(error),
+        }
     }
 }
 
@@ -742,6 +809,24 @@ impl Netlink {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn main_route_ack_budget_rounds_without_extending_after_retry() {
+        use std::time::{Duration, Instant};
+        let begin = Instant::now();
+        let deadline = begin + MAIN_ROUTE_ACK_BUDGET;
+        assert_eq!(main_route_ack_poll_timeout(deadline, begin).unwrap(), 2000);
+        let retry = begin + Duration::from_millis(1250);
+        assert_eq!(main_route_ack_poll_timeout(deadline, retry).unwrap(), 750);
+        let last = deadline - Duration::from_micros(1);
+        assert_eq!(main_route_ack_poll_timeout(deadline, last).unwrap(), 1);
+        assert_eq!(
+            main_route_ack_poll_timeout(deadline, deadline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 
     #[test]
     fn main_route_ack_requires_matching_kernel_reply_and_preserves_errno() {
