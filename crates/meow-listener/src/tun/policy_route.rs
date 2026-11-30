@@ -249,13 +249,69 @@ pub(super) struct PolicyRoutes {
     routes: Vec<RouteMessage>,
 }
 
+pub(super) enum PolicySetupError {
+    BeforeMutation(io::Error),
+    MutationPossible(io::Error),
+}
+
+/// Keep evidence from Linux policy setup with the device through cleanup.
+pub(super) enum PolicySetup {
+    Installed(PolicyRoutes),
+    NotAcquired,
+    Unknown,
+}
+
+impl PolicySetup {
+    pub(super) fn from_error(error: PolicySetupError) -> (io::Error, Self) {
+        match error {
+            PolicySetupError::BeforeMutation(error) => (error, Self::NotAcquired),
+            PolicySetupError::MutationPossible(error) => (error, Self::Unknown),
+        }
+    }
+
+    pub(super) fn installed(&self) -> bool {
+        matches!(self, Self::Installed(_))
+    }
+
+    pub(super) fn release(&mut self) -> super::linux_cleanup::OwnedRelease {
+        use super::linux_cleanup::OwnedRelease;
+        match self {
+            Self::Installed(guard) => OwnedRelease::Attempted(guard.release()),
+            Self::NotAcquired => OwnedRelease::NotAcquired,
+            Self::Unknown => OwnedRelease::Unknown,
+        }
+    }
+}
+
+fn setup_with_socket<S, T>(
+    open: impl FnOnce() -> io::Result<S>,
+    install: impl FnOnce(S) -> io::Result<T>,
+) -> Result<T, PolicySetupError> {
+    // Before this gate no policy lookup, generation publication, or
+    // mutation was submitted. Any subsequent error can be partial.
+    let socket = open().map_err(PolicySetupError::BeforeMutation)?;
+    install(socket).map_err(PolicySetupError::MutationPossible)
+}
+
 impl PolicyRoutes {
     /// Route everything the host originates into device `if_index` on
     /// `v4` (and `v6`). Rules a previous run left behind are replaced.
-    /// Fails — with nothing left installed — when the kernel has no policy
-    /// routing (`CONFIG_IP_MULTIPLE_TABLES`) or refuses a rule; the caller
-    /// then falls back to split default routes.
-    pub(super) fn setup(if_index: u32, v4: Ipv4Net, v6: Option<Ipv6Net>) -> io::Result<Self> {
+    /// An unsupported kernel or failed command leaves either no owned
+    /// effects or a partially failed setup; only the former is clean.
+    pub(super) fn setup(
+        if_index: u32,
+        v4: Ipv4Net,
+        v6: Option<Ipv6Net>,
+    ) -> Result<Self, PolicySetupError> {
+        setup_with_socket(Netlink::open, |nl| Self::install(nl, if_index, v4, v6))
+    }
+
+    fn install(
+        mut nl: Netlink,
+        if_index: u32,
+        v4: Ipv4Net,
+        v6: Option<Ipv6Net>,
+    ) -> io::Result<Self> {
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         RULES_OWNER.store(generation, Ordering::Relaxed);
         let mut this = Self {
@@ -263,7 +319,6 @@ impl PolicyRoutes {
             rules: Vec::new(),
             routes: Vec::new(),
         };
-        let mut nl = Netlink::open()?;
         nl.purge_rules()?;
         // Replace, not create: a previous generation's device may still
         // hold the table's default route while it tears down.
@@ -809,6 +864,55 @@ impl Netlink {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn policy_open_failure_is_untouched_but_inflight_failure_is_unconfirmed() {
+        use super::super::linux_cleanup::{host_cleanup, LinuxHostCleanup, OwnedRelease};
+        let mut calls = 0;
+        let untouched = setup_with_socket(
+            || Err::<(), _>(io::ErrorKind::PermissionDenied.into()),
+            |()| {
+                calls += 1;
+                Ok(())
+            },
+        );
+        let Err(error) = untouched else {
+            panic!("socket open rejection must fail setup");
+        };
+        assert_eq!(calls, 0);
+        let (error, mut state) = PolicySetup::from_error(error);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            host_cleanup(
+                &OwnedRelease::NotAcquired,
+                &state.release(),
+                &OwnedRelease::NotAcquired
+            ),
+            LinuxHostCleanup::Released
+        );
+
+        let ambiguous = setup_with_socket(
+            || Ok(()),
+            |()| {
+                calls += 1;
+                Err::<(), _>(io::ErrorKind::TimedOut.into())
+            },
+        );
+        let Err(error) = ambiguous else {
+            panic!("lost apply acknowledgment must fail setup");
+        };
+        assert_eq!(calls, 1);
+        let (error, mut state) = PolicySetup::from_error(error);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            host_cleanup(
+                &OwnedRelease::NotAcquired,
+                &state.release(),
+                &OwnedRelease::NotAcquired
+            ),
+            LinuxHostCleanup::Unconfirmed
+        );
+    }
 
     #[test]
     fn main_route_ack_budget_rounds_without_extending_after_retry() {

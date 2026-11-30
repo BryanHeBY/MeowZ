@@ -378,8 +378,7 @@ struct TunDevice {
     /// Global scope's policy routing on Linux, removed first: while its
     /// rules stand, the outbound binding (`iface_guard`) must hold.
     #[cfg(target_os = "linux")]
-    #[allow(dead_code, reason = "held only for its Drop side effect")]
-    policy_routes: Option<policy_route::PolicyRoutes>,
+    policy_routes: policy_route::PolicySetup,
     /// Held only for its `Drop` side effect — routes are deleted when
     /// this field is dropped, before `device` is destroyed.
     #[allow(dead_code)]
@@ -819,15 +818,16 @@ impl TunListener {
             })
             .await
             {
-                Ok(Ok(routes)) => Some(routes),
-                Ok(Err(e)) => {
+                Ok(Ok(routes)) => policy_route::PolicySetup::Installed(routes),
+                Ok(Err(error)) => {
+                    let (e, outcome) = policy_route::PolicySetup::from_error(error);
                     warn!(
                         "tun '{}': policy routing unavailable ({e}); routing everything \
                          through the main table instead, which also sends the replies on \
                          connections accepted from other networks into '{dev_name}'",
                         self.name
                     );
-                    None
+                    outcome
                 }
                 Err(join_err) => {
                     return Err(Box::new(io::Error::other(format!(
@@ -836,10 +836,10 @@ impl TunListener {
                 }
             }
         } else {
-            None
+            policy_route::PolicySetup::NotAcquired
         };
         #[cfg(target_os = "linux")]
-        let policy_routed = policy_routes.is_some();
+        let policy_routed = policy_routes.installed();
         #[cfg(not(target_os = "linux"))]
         let policy_routed = false;
 
@@ -1436,17 +1436,12 @@ impl TunListener {
             } else {
                 Release::Unconfirmed
             };
-            let policy_attempted = cfg.auto_route && cfg.route_scope == TunRouteScope::Global;
             let released = tokio::task::spawn_blocking(move || {
                 let dns = _dns_guard.into_release();
                 let Ok(mut owned) = Arc::try_unwrap(device) else {
                     return (Release::Unconfirmed, Release::Unconfirmed);
                 };
-                let policy = match owned.policy_routes.as_mut() {
-                    Some(guard) => OwnedRelease::Attempted(guard.release()),
-                    None if policy_attempted => OwnedRelease::Unknown,
-                    None => OwnedRelease::NotAcquired,
-                };
+                let policy = owned.policy_routes.release();
                 // By readiness, main routing was either installed
                 // successfully or never attempted because its plan was empty.
                 let routes = match owned.route_guard.as_mut() {
