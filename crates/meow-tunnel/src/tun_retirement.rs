@@ -96,6 +96,17 @@ impl InstalledTunRetirement {
         }
     }
 
+    /// Await terminal ownership evidence after a caller has requested stop.
+    /// A missing producer remains unconfirmed, never restored.
+    pub async fn wait_for_terminal(&self) -> CleanupProof {
+        let mut proof = self.proof.clone();
+        let result = proof.wait_for(|p| *p != CleanupProof::Pending).await;
+        match result {
+            Ok(value) => *value,
+            Err(_) => CleanupProof::Unconfirmed,
+        }
+    }
+
     pub fn same_generation(left: &Arc<Self>, right: &Arc<Self>) -> bool {
         Arc::ptr_eq(left, right)
     }

@@ -3119,6 +3119,10 @@ async fn spawn_named_tun(
     if let Some(binding) = binding {
         listener = listener.with_outbound_binding(binding);
     }
+    #[cfg(target_os = "linux")]
+    let (listener, Some(startup_owner)) = listener.with_startup_retirement() else {
+        return Err("named Linux TUN startup has no retirement owner".into());
+    };
     let task_name = name.to_string();
     let handle = tokio::spawn(async move {
         if let Err(e) = listener.run().await {
@@ -3134,18 +3138,36 @@ async fn spawn_named_tun(
                 retirement,
             })) => (core_done, udp_flows, retirement),
             Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
-                handle.abort();
-                let _ = handle.await;
+                #[cfg(target_os = "linux")]
+                drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
+                    .await;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
                 return Err(msg);
             }
             Ok(Err(_)) => {
-                handle.abort();
-                let _ = handle.await;
+                #[cfg(target_os = "linux")]
+                drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
+                    .await;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
                 return Err("TUN readiness signal dropped unexpectedly".into());
             }
             Err(_) => {
-                handle.abort();
-                let _ = handle.await;
+                #[cfg(target_os = "linux")]
+                drain_failed_named_tun(handle, &startup_owner, std::time::Duration::from_secs(10))
+                    .await;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
                 return Err(format!(
                     "TUN startup timed out after {} s",
                     meow_api::TUN_STARTUP_TIMEOUT.as_secs()
@@ -3168,6 +3190,34 @@ async fn spawn_named_tun(
     }
     tunnel.set_tun_handle(tun_handle).await;
     Ok(())
+}
+
+/// Named startup is fatal. In contrast with top-level startup, returning
+/// while the worker is Pending would tear down the only Tokio runtime that
+/// can complete its owned cleanup. The budget is for reporting, not abort.
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
+async fn drain_failed_named_tun(
+    task: tokio::task::JoinHandle<()>,
+    owner: &meow_tunnel::tun_retirement::InstalledTunRetirement,
+    report_after: std::time::Duration,
+) {
+    use meow_tunnel::tun_retirement::CleanupProof;
+
+    let initial = owner.quiesce(report_after).await;
+    let proof = if initial == CleanupProof::Pending {
+        warn!("named TUN startup failed; cleanup is pending, retaining the runtime");
+        owner.wait_for_terminal().await
+    } else {
+        initial
+    };
+    if !proof.allows_replacement() {
+        warn!(?proof, "named TUN startup cleanup remains unconfirmed");
+    }
+    // A terminal report does not substitute for task exit; do not detach
+    // the owner as the last action of this fatal runtime.
+    if let Err(error) = task.await {
+        warn!(%error, "named TUN startup cleanup task did not exit normally");
+    }
 }
 
 #[cfg(test)]
@@ -4056,6 +4106,52 @@ mod tests {
                 }
             }
             assert_eq!(drop_count.load(Ordering::Relaxed), 2);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn failed_named_tun_drain_retains_runtime_past_pending_until_worker_exit() {
+            use meow_tunnel::tun_retirement::{wait_for_stop, InstalledTunRetirement};
+
+            let (owner, mut worker) = InstalledTunRetirement::pair();
+            let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+            let (reported_tx, reported_rx) = tokio::sync::oneshot::channel();
+            let worker_task = tokio::spawn(async move {
+                wait_for_stop(Some(&mut worker)).await;
+                observed_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                worker.complete_no_resource();
+                reported_tx.send(()).unwrap();
+                exit_rx.await.unwrap();
+            });
+            let mut drain = tokio::spawn(async move {
+                crate::drain_failed_named_tun(worker_task, &owner, std::time::Duration::ZERO).await;
+            });
+            observed_rx.await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut drain)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                !drain.is_finished(),
+                "pending cleanup must keep runtime alive"
+            );
+            release_tx.send(()).unwrap();
+            reported_rx.await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut drain)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                !drain.is_finished(),
+                "terminal proof must not detach the worker"
+            );
+            exit_tx.send(()).unwrap();
+            drain.await.unwrap();
         }
 
         fn raw_with_tun(yaml: &str) -> Arc<RwLock<RawConfig>> {
