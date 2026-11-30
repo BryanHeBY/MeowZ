@@ -950,7 +950,10 @@ impl TunListener {
                         #[cfg(target_os = "linux")]
                         let setup = dns::DnsGuard::setup_linux(addrs, if_index, preexisting_link);
                         #[cfg(not(target_os = "linux"))]
-                        let setup = dns::DnsGuard::setup(addrs);
+                        let setup = {
+                            let _ = preexisting_link;
+                            dns::DnsGuard::setup(addrs)
+                        };
                         (setup, dns_device)
                     })
                     .await

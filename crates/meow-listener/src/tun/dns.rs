@@ -144,6 +144,13 @@ impl LinuxDnsSetup {
         matches!(self, Self::Owned(_))
     }
 
+    fn from_file_error(error: linux::SetupError) -> (std::io::Error, Self) {
+        match error {
+            linux::SetupError::BeforeWrite(error) => (error, Self::NotAcquired),
+            linux::SetupError::MutationPossible(error) => (error, Self::Unknown),
+        }
+    }
+
     pub(super) fn into_release(self) -> super::linux_cleanup::OwnedRelease {
         use super::linux_cleanup::OwnedRelease;
         match self {
@@ -195,10 +202,7 @@ impl DnsGuard {
                 })
             }
             Err(error) => {
-                let (error, outcome) = match error {
-                    linux::SetupError::BeforeWrite(error) => (error, NotAcquired),
-                    linux::SetupError::MutationPossible(error) => (error, Unknown),
-                };
+                let (error, outcome) = LinuxDnsSetup::from_file_error(error);
                 warn!("tun dns-guard: failed to configure DNS: {error}");
                 outcome
             }
@@ -227,15 +231,27 @@ impl DnsGuard {
 #[cfg(all(target_os = "linux", test))]
 #[test]
 fn dns_skip_and_uncertain_setup_stay_distinct_at_cleanup() {
-    use super::linux_cleanup::OwnedRelease;
-    assert!(matches!(
-        LinuxDnsSetup::NotAcquired.into_release(),
-        OwnedRelease::NotAcquired
+    use super::linux_cleanup::{host_cleanup, LinuxHostCleanup, OwnedRelease};
+    use std::io::ErrorKind;
+
+    let (error, before) = LinuxDnsSetup::from_file_error(linux::SetupError::BeforeWrite(
+        ErrorKind::PermissionDenied.into(),
     ));
-    assert!(matches!(
-        LinuxDnsSetup::Unknown.into_release(),
-        OwnedRelease::Unknown
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    let (error, after) = LinuxDnsSetup::from_file_error(linux::SetupError::MutationPossible(
+        ErrorKind::WriteZero.into(),
     ));
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+
+    let untouched = OwnedRelease::NotAcquired;
+    assert_eq!(
+        host_cleanup(&before.into_release(), &untouched, &untouched),
+        LinuxHostCleanup::Released
+    );
+    assert_eq!(
+        host_cleanup(&after.into_release(), &untouched, &untouched),
+        LinuxHostCleanup::Unconfirmed
+    );
 }
 
 // Restore runs synchronously in Drop — deliberately. `Tunnel::stop_tun`
