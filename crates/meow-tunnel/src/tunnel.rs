@@ -2593,16 +2593,25 @@ impl Tunnel {
         info!("discarded a stale TUN listener");
     }
 
-    /// Named listeners are startup-only and keep their reserved slot
-    /// even after their task ends. Do not use the live owner API to
-    /// choose process shutdown policy for a stored named generation.
+    /// Process-exit path only. The caller must close Linux TUN admission
+    /// permanently first. Unlike a config mutation, this can retire the
+    /// exact stored named generation, including a task that already ended.
     #[doc(hidden)]
-    pub fn has_stored_named_tun(&self) -> bool {
-        self.inner
-            .tun_handle
-            .read()
-            .as_ref()
-            .is_some_and(|handle| matches!(handle.owner, TunOwner::Named(_)))
+    #[cfg(target_os = "linux")]
+    pub async fn retire_linux_tun_at_process_exit(&self) -> crate::tun_retirement::CleanupProof {
+        use crate::tun_retirement::CleanupProof;
+        let retirement = {
+            let slot = self.inner.tun_handle.read();
+            let Some(handle) = slot.as_ref() else {
+                return CleanupProof::NoResource;
+            };
+            let Some(retirement) = handle.retirement.clone() else {
+                return CleanupProof::Unconfirmed;
+            };
+            retirement
+        };
+        self.retire_linux_tun_owner(retirement, TUN_TEARDOWN_WAIT)
+            .await
     }
 
     /// Request a cooperative top-level stop without taking the installed

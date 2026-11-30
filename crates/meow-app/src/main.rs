@@ -2858,21 +2858,16 @@ async fn run(
 }
 
 /// Post-Ready process shutdown is distinct from an API config change.
-/// Only top-level TUN is handled here; the named/fatal startup policy is
-/// unchanged. A missing slot is not clean while setup may still own it.
+/// Top-level and named owners both retire from the exact stored slot.
+/// A missing slot is not clean while setup may still own it.
 #[cfg(all(target_os = "linux", feature = "listener-tun"))]
 async fn linux_final_tun_cleanup(
     tunnel: &Tunnel,
     fence: impl Fn() -> bool,
 ) -> Option<meow_tunnel::tun_retirement::CleanupProof> {
     use meow_tunnel::tun_retirement::CleanupProof;
-    // A named owner is only allocated during boot. At normal
-    // post-Ready shutdown it cannot appear after this snapshot.
-    if tunnel.has_stored_named_tun() {
-        return None;
-    }
     let unowned_at_fence = fence();
-    let proof = match tunnel.retire_linux_tun().await {
+    let proof = match tunnel.retire_linux_tun_at_process_exit().await {
         CleanupProof::NoResource if !unowned_at_fence => CleanupProof::Unconfirmed,
         CleanupProof::Restored if !fence() => CleanupProof::Unconfirmed,
         observed => observed,
@@ -3939,42 +3934,53 @@ mod tests {
                 wait_for_stop, CleanupProof, InstalledTunRetirement, LinuxTunAdmission, Release,
             };
             let tunnel = test_tunnel();
-            let admission = Arc::new(LinuxTunAdmission::new());
-            let (owner, mut worker) = InstalledTunRetirement::pair();
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-            let task = tokio::spawn({
-                let admission = Arc::clone(&admission);
-                async move {
-                    let mut lease = admission.acquire().unwrap();
-                    lease.before_host_mutation();
-                    started_tx.send(()).unwrap();
-                    wait_for_stop(Some(&mut worker)).await;
-                    assert!(admission.acquire().is_none());
-                    lease.confirm_released();
-                    worker.complete(
-                        Release::NotAcquired,
-                        Release::NotAcquired,
-                        Release::Acknowledged,
-                        Release::Acknowledged,
-                    );
+            for kind in [
+                meow_tunnel::TunOwner::TopLevel,
+                meow_tunnel::TunOwner::Named("active-named".into()),
+            ] {
+                let admission = Arc::new(LinuxTunAdmission::new());
+                let (owner, mut worker) = InstalledTunRetirement::pair();
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let task = tokio::spawn({
+                    let admission = Arc::clone(&admission);
+                    async move {
+                        let mut lease = admission.acquire().unwrap();
+                        lease.before_host_mutation();
+                        started_tx.send(()).unwrap();
+                        wait_for_stop(Some(&mut worker)).await;
+                        assert!(admission.acquire().is_none());
+                        lease.confirm_released();
+                        worker.complete(
+                            Release::NotAcquired,
+                            Release::NotAcquired,
+                            Release::Acknowledged,
+                            Release::Acknowledged,
+                        );
+                    }
+                });
+                started_rx.await.unwrap();
+                assert!(tunnel
+                    .install_tun_handle(TunHandle {
+                        task,
+                        owner: kind.clone(),
+                        core_done: None,
+                        retirement: Some(Arc::clone(&owner)),
+                        udp_flows: Arc::new(AtomicUsize::new(0)),
+                    })
+                    .is_none());
+                if matches!(kind, meow_tunnel::TunOwner::Named(_)) {
+                    assert_eq!(tunnel.retire_linux_tun().await, CleanupProof::Unconfirmed);
+                    assert!(!owner.stopped_before_ready());
+                    assert_eq!(tunnel.tun_owner(), Some(kind));
                 }
-            });
-            started_rx.await.unwrap();
-            assert!(tunnel
-                .install_tun_handle(TunHandle {
-                    task,
-                    owner: meow_tunnel::TunOwner::TopLevel,
-                    core_done: None,
-                    retirement: Some(owner),
-                    udp_flows: Arc::new(AtomicUsize::new(0)),
-                })
-                .is_none());
-            assert_eq!(
-                crate::linux_final_tun_cleanup(&tunnel, || admission.begin_final_shutdown()).await,
-                None
-            );
-            assert!(!tunnel.has_tun());
-            assert!(admission.acquire().is_none());
+                assert_eq!(
+                    crate::linux_final_tun_cleanup(&tunnel, || admission.begin_final_shutdown())
+                        .await,
+                    None
+                );
+                assert!(!tunnel.has_tun());
+                assert!(admission.acquire().is_none());
+            }
 
             let unpublished = LinuxTunAdmission::new();
             let mut started = unpublished.acquire().unwrap();
@@ -3989,13 +3995,17 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         #[tokio::test]
-        async fn final_shutdown_keeps_legacy_policy_for_finished_named_slot() {
+        async fn final_shutdown_requires_proof_even_for_finished_named_slot() {
+            use meow_tunnel::tun_retirement::{
+                CleanupProof, InstalledTunRetirement, LinuxTunAdmission,
+            };
             let tunnel = test_tunnel();
             let task = tokio::spawn(async {});
             while !task.is_finished() {
                 tokio::task::yield_now().await;
             }
-            let (owner, _worker) = meow_tunnel::tun_retirement::InstalledTunRetirement::pair();
+            let (owner, worker) = InstalledTunRetirement::pair();
+            drop(worker); // Closed is not proof of host cleanup.
             let installed = tunnel.install_tun_handle(TunHandle {
                 task,
                 owner: meow_tunnel::TunOwner::Named("finished-named".into()),
@@ -4004,16 +4014,13 @@ mod tests {
                 udp_flows: Arc::new(AtomicUsize::new(0)),
             });
             assert!(installed.is_none());
-            assert!(tunnel.has_stored_named_tun());
             assert_eq!(tunnel.tun_owner(), None);
+            let admission = LinuxTunAdmission::new();
             assert_eq!(
-                crate::linux_final_tun_cleanup(&tunnel, || {
-                    panic!("legacy named generation must not trigger default shutdown fence")
-                })
-                .await,
-                None
+                crate::linux_final_tun_cleanup(&tunnel, || admission.begin_final_shutdown()).await,
+                Some(CleanupProof::Unconfirmed)
             );
-            assert!(tunnel.has_stored_named_tun());
+            assert!(admission.acquire().is_none());
         }
 
         #[cfg(target_os = "linux")]
