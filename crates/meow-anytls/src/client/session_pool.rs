@@ -57,6 +57,10 @@ pub struct SessionPool {
     // Cleanup task handle
     cleanup_task: Arc<Mutex<Option<JoinHandle<()>>>>,
 
+    // Bound eviction to one finite detached batch per pool, including if a
+    // cleanup caller or the automatic scheduler is cancelled mid-close.
+    cleanup_flight: Arc<Mutex<()>>,
+
     // Bumped by `reset`; sessions from an older generation are never handed
     // out again. Compared for equality only, so the MIPS32 wrap is harmless.
     generation: Arc<AtomicU>,
@@ -81,6 +85,7 @@ impl SessionPool {
             next_seq: Arc::new(AtomicU::new(1)),
             config,
             cleanup_task: Arc::new(Mutex::new(None)),
+            cleanup_flight: Arc::new(Mutex::new(())),
             generation: Arc::new(AtomicU::new(0)),
         };
 
@@ -233,6 +238,7 @@ impl SessionPool {
 
     /// Clean up expired idle sessions
     pub async fn cleanup_expired(&self) {
+        let flight = Arc::clone(&self.cleanup_flight).lock_owned().await;
         let now = Instant::now();
         let mut sessions = self.idle_sessions.write().await;
 
@@ -295,27 +301,25 @@ impl SessionPool {
             to_remove.push(*seq);
         }
 
-        // Remove expired sessions
-        for seq in &to_remove {
-            if let Some(pooled) = sessions.remove(seq) {
-                // Close the session
-                if let Err(e) = pooled.session.close().await {
-                    tracing::warn!("[SessionPool] Failed to close session {}: {}", seq, e);
-                }
-            }
-        }
+        let retired: Vec<_> = to_remove
+            .iter()
+            .filter_map(|seq| sessions.remove(seq))
+            .collect();
+        let remaining = sessions.len();
+        drop(sessions);
 
-        let removed = to_remove.len();
+        let removed = retired.len();
         if removed > 0 {
             tracing::debug!(
                 "[SessionPool] Cleaned up {} expired sessions ({} -> {} idle)",
                 removed,
                 initial_count,
-                sessions.len()
+                remaining
             );
         }
         cleanup_span.record("removed", removed as u64);
-        cleanup_span.record("remaining", sessions.len() as u64);
+        cleanup_span.record("remaining", remaining as u64);
+        close_retired_sessions(retired, flight).await;
     }
 
     /// Start automatic cleanup task
@@ -325,6 +329,7 @@ impl SessionPool {
         let idle_timeout = self.config.idle_timeout;
         let min_idle = self.config.min_idle_sessions;
         let cleanup_task_handle = Arc::clone(&self.cleanup_task);
+        let cleanup_flight = Arc::clone(&self.cleanup_flight);
 
         let handle = tokio::spawn(async move {
             let mut interval_timer = interval(check_interval);
@@ -340,6 +345,7 @@ impl SessionPool {
                 interval_timer.tick().await;
 
                 // Perform cleanup
+                let flight = Arc::clone(&cleanup_flight).lock_owned().await;
                 let now = Instant::now();
                 let mut sessions = idle_sessions.write().await;
 
@@ -377,20 +383,18 @@ impl SessionPool {
                     to_remove.push(*seq);
                 }
 
-                if !to_remove.is_empty() {
-                    for seq in &to_remove {
-                        if let Some(pooled) = sessions.remove(seq)
-                            && let Err(e) = pooled.session.close().await
-                        {
-                            tracing::warn!("[SessionPool] Failed to close session {}: {}", seq, e);
-                        }
-                    }
-
+                let retired: Vec<_> = to_remove
+                    .iter()
+                    .filter_map(|seq| sessions.remove(seq))
+                    .collect();
+                drop(sessions);
+                if !retired.is_empty() {
                     tracing::debug!(
                         "[SessionPool] Auto-cleanup: removed {} expired sessions",
-                        to_remove.len()
+                        retired.len()
                     );
                 }
+                close_retired_sessions(retired, flight).await;
             }
         });
 
@@ -410,6 +414,33 @@ impl SessionPool {
     }
 }
 
+/// The first poll transfers the already-detached batch to an owned task before
+/// awaiting anything. Cancelling its caller cannot skip later entries; holding
+/// the flight token in the task prevents concurrent sweeps from spawning a
+/// second batch for this pool. Reset keeps its existing generation path.
+async fn close_retired_sessions(
+    retired: Vec<PooledSession>,
+    flight: tokio::sync::OwnedMutexGuard<()>,
+) {
+    if retired.is_empty() {
+        return;
+    }
+    let task = tokio::spawn(async move {
+        let _flight = flight;
+        for pooled in retired {
+            if let Err(error) = pooled.session.close().await {
+                tracing::warn!(
+                    "[SessionPool] Failed to close session {}: {error}",
+                    pooled.seq
+                );
+            }
+        }
+    });
+    if let Err(error) = task.await {
+        tracing::warn!("[SessionPool] Expired-session cleanup task failed: {error}");
+    }
+}
+
 impl Drop for SessionPool {
     fn drop(&mut self) {
         // Attempt to stop cleanup task
@@ -425,6 +456,10 @@ impl Drop for SessionPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+    use tokio::sync::oneshot;
 
     #[test]
     fn test_default_config() {
@@ -481,6 +516,129 @@ mod tests {
         ));
         session.set_seq(seq);
         session
+    }
+
+    struct ParkedShutdown {
+        entered: Option<oneshot::Sender<()>>,
+        release: oneshot::Receiver<()>,
+        finished: Option<oneshot::Sender<()>>,
+    }
+
+    impl AsyncWrite for ParkedShutdown {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            match std::future::Future::poll(Pin::new(&mut self.release), cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(())) => {
+                    if let Some(finished) = self.finished.take() {
+                        let _ = finished.send(());
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_close_releases_pool_lock_and_survives_sweep_cancellation() {
+        for automatic in [false, true] {
+            tokio::time::timeout(Duration::from_secs(5), check_expiry_cancel(automatic))
+                .await
+                .expect("expiry cancellation fixture must finish under virtual time");
+        }
+    }
+
+    async fn check_expiry_cancel(automatic: bool) {
+        let pool = Arc::new(SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(3600),
+            idle_timeout: Duration::from_secs(1),
+            min_idle_sessions: 1,
+        }));
+        pool.stop_cleanup_task().await;
+        let (entered, writer_entered) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let (finished, writer_finished) = oneshot::channel();
+        let parked = Arc::new(Session::new_client(
+            tokio::io::empty(),
+            ParkedShutdown {
+                entered: Some(entered),
+                release: released,
+                finished: Some(finished),
+            },
+            crate::padding::PaddingFactory::default().into_shared(),
+            None,
+        ));
+        parked.set_seq(2);
+        let retained = test_session(1);
+        let tail = test_session(3);
+        pool.add_idle_session(Arc::clone(&retained)).await;
+        pool.add_idle_session(Arc::clone(&parked)).await;
+        pool.add_idle_session(Arc::clone(&tail)).await;
+        {
+            let mut map = pool.idle_sessions.write().await;
+            for pooled in map.values_mut() {
+                pooled.idle_since = Instant::now() - Duration::from_secs(2);
+            }
+        }
+
+        let manual = if automatic {
+            pool.start_cleanup_task();
+            None
+        } else {
+            let working = Arc::clone(&pool);
+            Some(tokio::spawn(async move { working.cleanup_expired().await }))
+        };
+        writer_entered
+            .await
+            .expect("retired close must reach the mock writer");
+        {
+            let rows = pool
+                .idle_sessions
+                .try_read()
+                .expect("close held the pool lock");
+            assert_eq!(rows.keys().copied().collect::<Vec<_>>(), vec![1]);
+        }
+        let fresh = test_session(4);
+        pool.add_idle_session(Arc::clone(&fresh)).await;
+        assert!(Arc::ptr_eq(&pool.get_idle_session().await.unwrap(), &fresh));
+        if let Some(manual) = manual {
+            manual.abort();
+            assert!(manual.await.unwrap_err().is_cancelled());
+        } else {
+            pool.stop_cleanup_task().await;
+        }
+        assert!(pool.cleanup_flight.try_lock().is_err());
+        release.send(()).unwrap();
+        // The mock must finish before the real writer's one-second shutdown deadline.
+        tokio::time::timeout(Duration::from_millis(500), writer_finished)
+            .await
+            .expect("released mock writer should finish without the production timeout")
+            .expect("mock completion sender disappeared");
+        let flight = pool.cleanup_flight.lock().await;
+        assert!(
+            tail.is_closed(),
+            "cancellation skipped the next detached session"
+        );
+        assert!(!retained.is_closed());
+        drop(flight);
     }
 
     /// meow-rs issue #695: a reset stops handing out pooled sessions at once,
