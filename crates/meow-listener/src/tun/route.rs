@@ -9,65 +9,93 @@
 //! case some platforms report "route exists").
 
 use ipnet::IpNet;
+#[cfg(not(target_os = "linux"))]
 use route_manager::{Route, RouteManager};
 use tracing::{debug, warn};
 
 #[cfg(target_os = "linux")]
-use super::startup_host::AcquisitionEvidence;
+use super::{
+    policy_route::{main_route_message, mutate_main_route, MainRouteAck, MainRouteMutation},
+    startup_host::AcquisitionEvidence,
+};
 
 pub(super) struct RouteGuard {
+    #[cfg(not(target_os = "linux"))]
     manager: RouteManager,
+    #[cfg(not(target_os = "linux"))]
     installed: Vec<Route>,
+    #[cfg(target_os = "linux")]
+    installed: Vec<netlink_packet_route::route::RouteMessage>,
     #[cfg(target_os = "linux")]
     acquisition: AcquisitionEvidence,
 }
 
 impl RouteGuard {
-    /// Install one on-link route per net through interface `if_index`.
-    /// Individual failures are logged and skipped so a pre-existing
-    /// equivalent route does not abort listener startup.
+    /// Install one route per net. Ignore explicit rejections, but keep
+    /// uncertain acquisition evidence for Linux cooperative cleanup.
+    #[cfg_attr(
+        target_os = "linux",
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "same setup signature as the other platform adapters"
+        )
+    )]
     pub(super) fn setup(if_index: u32, nets: &[IpNet]) -> std::io::Result<Self> {
-        let mut manager = RouteManager::new()?;
-        let mut installed = Vec::with_capacity(nets.len());
-        #[cfg(target_os = "linux")]
-        let mut acquisition = AcquisitionEvidence::default();
+        let mut guard = Self {
+            #[cfg(not(target_os = "linux"))]
+            manager: RouteManager::new()?,
+            installed: Vec::with_capacity(nets.len()),
+            #[cfg(target_os = "linux")]
+            acquisition: AcquisitionEvidence::default(),
+        };
         for net in nets {
-            let route = Route::new(net.network(), net.prefix_len()).with_if_index(if_index);
-            match manager.add(&route) {
-                Ok(()) => {
-                    debug!("tun auto-route: added {net} via if_index {if_index}");
-                    installed.push(route);
-                }
-                Err(e) => {
-                    warn!(
-                        "tun auto-route: failed to add {net} via if_index {if_index}: {e} \
-                         (continuing — the device subnet may already cover it)"
-                    );
-                    // Linux route_manager sends CREATE|EXCL and then
-                    // receives an ACK. EEXIST is a definitive non-owner;
-                    // an I/O error can instead mean the ACK was lost.
-                    #[cfg(target_os = "linux")]
-                    if e.raw_os_error() != Some(libc::EEXIST) {
-                        acquisition.record_uncertain(e);
-                    }
-                }
+            guard.add(if_index, net);
+        }
+        Ok(guard)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn add(&mut self, if_index: u32, net: &IpNet) {
+        let route = Route::new(net.network(), net.prefix_len()).with_if_index(if_index);
+        match self.manager.add(&route) {
+            Ok(()) => {
+                debug!("tun auto-route: added {net} via if_index {if_index}");
+                self.installed.push(route);
+            }
+            Err(e) => warn!(
+                "tun auto-route: failed to add {net} via if_index {if_index}: {e} \
+                 (continuing — the device subnet may already cover it)"
+            ),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn add(&mut self, if_index: u32, net: &IpNet) {
+        let route = main_route_message(net, if_index);
+        match mutate_main_route(&route, MainRouteMutation::Add) {
+            MainRouteAck::Accepted => {
+                debug!("tun auto-route: added {net} via if_index {if_index}");
+                self.installed.push(route);
+            }
+            MainRouteAck::Rejected(error) => {
+                warn!("tun auto-route: add {net} via if_index {if_index} rejected: {error}");
+            }
+            MainRouteAck::Unknown(error) => {
+                warn!("tun auto-route: add {net} via if_index {if_index} unconfirmed: {error}");
+                self.acquisition.record_uncertain(error);
             }
         }
-        Ok(Self {
-            manager,
-            installed,
-            #[cfg(target_os = "linux")]
-            acquisition,
-        })
     }
-}
 
-impl RouteGuard {
     pub(super) fn release(&mut self) -> std::io::Result<()> {
         let mut first_error = None;
         for route in self.installed.drain(..) {
-            if let Err(error) = self.manager.delete(&route) {
-                warn!("tun auto-route: failed to remove {route}: {error}");
+            #[cfg(not(target_os = "linux"))]
+            let result = self.manager.delete(&route);
+            #[cfg(target_os = "linux")]
+            let result = mutate_main_route(&route, MainRouteMutation::Delete).into_result();
+            if let Err(error) = result {
+                warn!("tun auto-route: failed to remove owned route {route:?}: {error}");
                 first_error.get_or_insert(error);
             }
         }

@@ -55,7 +55,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use netlink_packet_core::{
     NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_DUMP_INTR, NLM_F_REPLACE, NLM_F_REQUEST,
+    NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 use netlink_packet_route::route::{
     RouteAttribute, RouteFlags, RouteMessage, RouteProtocol, RouteScope, RouteType,
@@ -450,6 +450,107 @@ fn validate_ipv6_dump_message(
     Ok(())
 }
 
+pub(super) enum MainRouteMutation {
+    Add,
+    Delete,
+}
+
+/// Exact mutation receipt. Only the kernel ACK decides accepted/rejected;
+/// a transport/parse error after submission does not answer that question.
+#[derive(Debug)]
+pub(super) enum MainRouteAck {
+    Accepted,
+    Rejected(io::Error),
+    Unknown(io::Error),
+}
+
+impl MainRouteAck {
+    pub(super) fn into_result(self) -> io::Result<()> {
+        match self {
+            Self::Accepted => Ok(()),
+            Self::Rejected(error) | Self::Unknown(error) => Err(error),
+        }
+    }
+}
+
+pub(super) fn main_route_message(net: &IpNet, if_index: u32) -> RouteMessage {
+    let mut route = RouteMessage::default();
+    route.header.address_family = family(net.network().is_ipv6());
+    route.header.destination_prefix_length = net.prefix_len();
+    route.header.protocol = RouteProtocol::Static;
+    route.header.scope = RouteScope::Universe;
+    route.header.kind = RouteType::Unicast;
+    route.header.table = RT_TABLE_MAIN;
+    route
+        .attributes
+        .push(RouteAttribute::Destination(net.network().into()));
+    route.attributes.push(RouteAttribute::Oif(if_index));
+    route
+}
+
+fn classify_main_route_ack(bytes: &[u8], sender: SocketAddr, sequence: u32) -> MainRouteAck {
+    let bad_data = || io::Error::new(io::ErrorKind::InvalidData, "missing matching route ACK");
+    if sender.port_number() != 0 {
+        return MainRouteAck::Unknown(bad_data());
+    }
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let Ok(msg) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(remaining) else {
+            break;
+        };
+        let len = msg.header.length as usize;
+        if len < 16 || len > remaining.len() {
+            break;
+        }
+        if msg.header.sequence_number == sequence {
+            if let NetlinkPayload::Error(ack) = msg.payload {
+                return if ack.code.is_none() {
+                    MainRouteAck::Accepted
+                } else {
+                    MainRouteAck::Rejected(ack.to_io())
+                };
+            }
+        }
+        let Some(next) = remaining.get(((len + 3) & !3)..) else {
+            break;
+        };
+        remaining = next;
+    }
+    MainRouteAck::Unknown(bad_data())
+}
+
+pub(super) fn mutate_main_route(route: &RouteMessage, op: MainRouteMutation) -> MainRouteAck {
+    let nl = match Netlink::open() {
+        Ok(nl) => nl,
+        Err(error) => return MainRouteAck::Rejected(error),
+    };
+    const SEQUENCE: u32 = 1;
+    let mut header = NetlinkHeader::default();
+    header.sequence_number = SEQUENCE;
+    header.flags = NLM_F_REQUEST | NLM_F_ACK;
+    let payload = match op {
+        MainRouteMutation::Add => {
+            header.flags |= NLM_F_CREATE | NLM_F_EXCL;
+            RouteNetlinkMessage::NewRoute(route.clone())
+        }
+        MainRouteMutation::Delete => RouteNetlinkMessage::DelRoute(route.clone()),
+    };
+    let mut packet = NetlinkMessage::new(header, NetlinkPayload::from(payload));
+    packet.finalize();
+    let mut bytes = vec![0; packet.header.length as usize];
+    packet.serialize(&mut bytes);
+    match nl.socket.send(&bytes, 0) {
+        Ok(sent) if sent == bytes.len() => {}
+        Ok(_) => return MainRouteAck::Unknown(io::ErrorKind::WriteZero.into()),
+        // A failed datagram send didn't submit the mutation.
+        Err(error) => return MainRouteAck::Rejected(error),
+    }
+    match nl.socket.recv_from_full() {
+        Ok((reply, sender)) => classify_main_route_ack(&reply, sender, SEQUENCE),
+        Err(error) => MainRouteAck::Unknown(error),
+    }
+}
+
 /// A blocking rtnetlink socket.
 struct Netlink {
     socket: Socket,
@@ -625,6 +726,47 @@ impl Netlink {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn main_route_ack_requires_matching_kernel_reply_and_preserves_errno() {
+        use netlink_packet_core::ErrorMessage;
+        use std::num::NonZeroI32;
+        fn ack(sequence: u32, code: i32) -> Vec<u8> {
+            let mut header = NetlinkHeader::default();
+            header.sequence_number = sequence;
+            let mut error = ErrorMessage::default();
+            error.code = NonZeroI32::new(-code);
+            let mut packet =
+                NetlinkMessage::<RouteNetlinkMessage>::new(header, NetlinkPayload::Error(error));
+            packet.finalize();
+            let mut bytes = vec![0; packet.header.length as usize];
+            packet.serialize(&mut bytes);
+            bytes
+        }
+        let kernel = SocketAddr::new(0, 0);
+        assert!(matches!(
+            classify_main_route_ack(&ack(1, 0), kernel, 1),
+            MainRouteAck::Accepted
+        ));
+        for errno in [libc::EEXIST, libc::ENETUNREACH, libc::EPERM] {
+            let MainRouteAck::Rejected(error) = classify_main_route_ack(&ack(1, errno), kernel, 1)
+            else {
+                panic!("matched kernel rejection was not recognized");
+            };
+            assert_eq!(error.raw_os_error(), Some(errno));
+        }
+        for (data, origin) in [
+            (ack(2, 0), kernel),
+            (ack(1, 0), SocketAddr::new(123, 0)),
+            (ack(1, 0)[..10].to_vec(), kernel),
+            (Vec::new(), kernel),
+        ] {
+            assert!(matches!(
+                classify_main_route_ack(&data, origin, 1),
+                MainRouteAck::Unknown(_)
+            ));
+        }
+    }
 
     #[test]
     fn ipv6_default_candidate_excludes_policy_table_and_non_default_routes() {
