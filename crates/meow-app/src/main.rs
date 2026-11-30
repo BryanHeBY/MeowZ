@@ -2756,12 +2756,45 @@ async fn run(
     // Wait for shutdown signal
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    let tun_cleanup_failure = linux_final_tun_cleanup(
+        &tunnel,
+        meow_listener::tun::begin_linux_tun_process_shutdown,
+    )
+    .await;
     ntp_supervisor.shutdown().await;
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if let Some(proof) = tun_cleanup_failure {
+        meow_common::traffic_ledger::uninstall();
+        drop(controller_file);
+        anyhow::bail!("Linux TUN cleanup {proof:?} at process shutdown");
+    }
     meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested(by));
     meow_common::traffic_ledger::uninstall();
     drop(controller_file);
 
     Ok(())
+}
+
+/// Post-Ready process shutdown is distinct from an API config change.
+/// Only top-level TUN is handled here; the named/fatal startup policy is
+/// unchanged. A missing slot is not clean while setup may still own it.
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+async fn linux_final_tun_cleanup(
+    tunnel: &Tunnel,
+    fence: impl Fn() -> bool,
+) -> Option<meow_tunnel::tun_retirement::CleanupProof> {
+    use meow_tunnel::tun_retirement::CleanupProof;
+    if matches!(tunnel.tun_owner(), Some(meow_tunnel::TunOwner::Named(_))) {
+        return None;
+    }
+    let unowned_at_fence = fence();
+    let proof = match tunnel.retire_linux_tun().await {
+        CleanupProof::NoResource if !unowned_at_fence => CleanupProof::Unconfirmed,
+        CleanupProof::Restored if !fence() => CleanupProof::Unconfirmed,
+        observed => observed,
+    };
+    (!proof.allows_replacement()).then_some(proof)
 }
 
 /// Tell `meow-cli` where this meow's API is, in a file only this user can
@@ -3721,6 +3754,61 @@ mod tests {
                 true,
                 true,
             )))
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn final_shutdown_drains_exact_installed_owner_and_rejects_inflight_no_slot() {
+            use meow_tunnel::tun_retirement::{
+                wait_for_stop, CleanupProof, InstalledTunRetirement, LinuxTunAdmission, Release,
+            };
+            let tunnel = test_tunnel();
+            let admission = Arc::new(LinuxTunAdmission::new());
+            let (owner, mut worker) = InstalledTunRetirement::pair();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn({
+                let admission = Arc::clone(&admission);
+                async move {
+                    let mut lease = admission.acquire().unwrap();
+                    lease.before_host_mutation();
+                    started_tx.send(()).unwrap();
+                    wait_for_stop(Some(&mut worker)).await;
+                    assert!(admission.acquire().is_none());
+                    lease.confirm_released();
+                    worker.complete(
+                        Release::NotAcquired,
+                        Release::NotAcquired,
+                        Release::Acknowledged,
+                        Release::Acknowledged,
+                    );
+                }
+            });
+            started_rx.await.unwrap();
+            assert!(tunnel
+                .install_tun_handle(TunHandle {
+                    task,
+                    owner: meow_tunnel::TunOwner::TopLevel,
+                    core_done: None,
+                    retirement: Some(owner),
+                    udp_flows: Arc::new(AtomicUsize::new(0)),
+                })
+                .is_none());
+            assert_eq!(
+                crate::linux_final_tun_cleanup(&tunnel, || admission.begin_final_shutdown()).await,
+                None
+            );
+            assert!(!tunnel.has_tun());
+            assert!(admission.acquire().is_none());
+
+            let unpublished = LinuxTunAdmission::new();
+            let mut started = unpublished.acquire().unwrap();
+            started.before_host_mutation();
+            assert_eq!(
+                crate::linux_final_tun_cleanup(&tunnel, || unpublished.begin_final_shutdown())
+                    .await,
+                Some(CleanupProof::Unconfirmed)
+            );
+            assert!(unpublished.acquire().is_none());
         }
 
         fn raw_with_tun(yaml: &str) -> Arc<RwLock<RawConfig>> {

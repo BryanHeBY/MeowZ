@@ -291,6 +291,14 @@ pub fn linux_tun_admission_available() -> bool {
     LINUX_TUN_ADMISSION.available()
 }
 
+/// Native CLI process exit: refuse every subsequent reservation even if
+/// an existing owner acknowledges cleanup concurrently.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn begin_linux_tun_process_shutdown() -> bool {
+    LINUX_TUN_ADMISSION.begin_final_shutdown()
+}
+
 /// Outcome of TUN listener startup, sent through the readiness channel.
 /// Allows callers to distinguish immediate setup failure from a timeout
 /// without waiting for the full `TUN_STARTUP_TIMEOUT`.

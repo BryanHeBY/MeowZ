@@ -149,7 +149,9 @@ impl TunCleanupWorker {
 /// If cancellation can leave host work alive, dropping the guard poisons
 /// the reserve instead of silently admitting a second generation.
 #[derive(Debug, Default)]
-pub struct LinuxTunAdmission(std::sync::atomic::AtomicU8);
+pub struct LinuxTunAdmission(AtomicU8);
+
+const FINAL_SHUTDOWN: u8 = 1 << 7;
 
 pub struct LinuxTunPermit<'a> {
     admission: &'a LinuxTunAdmission,
@@ -171,6 +173,12 @@ impl LinuxTunAdmission {
         self.0.load(std::sync::atomic::Ordering::Acquire) == 0
     }
 
+    /// Forever prevent new host acquisitions. True only if no generation
+    /// owned (or might still own) host resources at the fence.
+    pub fn begin_final_shutdown(&self) -> bool {
+        self.0.fetch_or(FINAL_SHUTDOWN, Ordering::AcqRel) & !FINAL_SHUTDOWN == 0
+    }
+
     pub fn acquire(&self) -> Option<LinuxTunPermit<'_>> {
         use std::sync::atomic::Ordering;
         self.0
@@ -190,9 +198,10 @@ impl LinuxTunPermit<'_> {
 
     pub fn confirm_released(&mut self) {
         self.stage = AdmissionStage::Released;
+        // Never reopen process admission if shutdown raced the release.
         self.admission
             .0
-            .store(0, std::sync::atomic::Ordering::Release);
+            .fetch_and(FINAL_SHUTDOWN, Ordering::Release);
     }
 }
 
@@ -203,9 +212,12 @@ impl Drop for LinuxTunPermit<'_> {
             AdmissionStage::HostMayBeOwned => 2,
             AdmissionStage::Released => return,
         };
-        self.admission
+        let _ = self
+            .admission
             .0
-            .store(next, std::sync::atomic::Ordering::Release);
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
+                Some((state & FINAL_SHUTDOWN) | next)
+            });
     }
 }
 
@@ -214,6 +226,39 @@ mod tests {
     use super::*;
     const ZERO: Duration = Duration::ZERO;
     use Release::{Acknowledged, NotAcquired, Unconfirmed};
+
+    #[test]
+    fn final_shutdown_fences_new_acquisition_and_keeps_pending_or_poisoned_ownership() {
+        let empty = LinuxTunAdmission::new();
+        assert!(empty.begin_final_shutdown());
+        assert!(!empty.available());
+        assert!(empty.acquire().is_none());
+
+        let pending = LinuxTunAdmission::new();
+        let mut lease = pending.acquire().unwrap();
+        lease.before_host_mutation();
+        assert!(!pending.begin_final_shutdown());
+        assert!(pending.acquire().is_none());
+        lease.confirm_released();
+        drop(lease);
+        assert!(pending.begin_final_shutdown());
+        assert!(pending.acquire().is_none());
+
+        let poisoned = LinuxTunAdmission::new();
+        let mut lease = poisoned.acquire().unwrap();
+        lease.before_host_mutation();
+        assert!(!poisoned.begin_final_shutdown());
+        drop(lease);
+        assert!(!poisoned.begin_final_shutdown());
+        assert!(poisoned.acquire().is_none());
+
+        let ownerless = LinuxTunAdmission::new();
+        let lease = ownerless.acquire().unwrap();
+        assert!(!ownerless.begin_final_shutdown());
+        drop(lease);
+        assert!(ownerless.begin_final_shutdown());
+        assert!(ownerless.acquire().is_none());
+    }
 
     #[tokio::test]
     async fn startup_stop_wins_before_ready_and_waits_for_owned_drain() {
