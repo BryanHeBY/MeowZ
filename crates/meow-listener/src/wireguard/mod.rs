@@ -24,9 +24,10 @@ mod demux;
 mod inner_udp;
 mod peer;
 
-use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{io, net::SocketAddr};
 
 use meow_tunnel::Tunnel;
 use smol_str::SmolStr;
@@ -120,7 +121,185 @@ pub struct WireGuardListener {
 /// listener-level failure.
 pub struct WireGuardListenerGuard {
     shutdown: tokio::sync::mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<ListenerStop>,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    health: tokio::sync::watch::Receiver<WireGuardListenerHealth>,
+}
+
+#[derive(Default)]
+pub(super) struct ListenerStop(AtomicBool);
+
+impl ListenerStop {
+    fn request(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn requested(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Lifecycle of the actual WireGuard listener endpoint, not just its config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireGuardListenerHealth {
+    Starting(SocketAddr),
+    Ready(SocketAddr),
+    Recovering(SocketAddr),
+    Draining(SocketAddr),
+    Stopped,
+    Failed(SocketAddr, io::ErrorKind),
+}
+
+pub(super) fn publish_listener_active(
+    health: &tokio::sync::watch::Sender<WireGuardListenerHealth>,
+    stop: &ListenerStop,
+    shutdown: &mut tokio::sync::mpsc::Receiver<()>,
+    next: WireGuardListenerHealth,
+) -> bool {
+    if listener_stop_pending(stop, shutdown) {
+        request_listener_draining(health);
+        return false;
+    }
+    let mut active = false;
+    health.send_if_modified(|state| {
+        // An observer may have held a watch read lock while the caller
+        // recorded stop. Make the readiness decision only after the owner
+        // obtains the watch write lock, without asking the caller to wait.
+        if stop.requested() {
+            return mark_listener_draining(state);
+        }
+        match state {
+            WireGuardListenerHealth::Starting(_)
+            | WireGuardListenerHealth::Ready(_)
+            | WireGuardListenerHealth::Recovering(_) => {
+                *state = next;
+                active = true;
+                true
+            }
+            _ => false,
+        }
+    });
+    active
+}
+
+fn listener_stop_pending(
+    stop: &ListenerStop,
+    shutdown: &mut tokio::sync::mpsc::Receiver<()>,
+) -> bool {
+    // Receiving a direct stop or losing the owner channel also latches
+    // stop. Only the owner thread publishes the watch state.
+    if !matches!(
+        shutdown.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ) {
+        stop.request();
+    }
+    stop.requested()
+}
+
+pub(super) fn request_listener_draining(
+    health: &tokio::sync::watch::Sender<WireGuardListenerHealth>,
+) {
+    health.send_if_modified(mark_listener_draining);
+}
+
+fn mark_listener_draining(state: &mut WireGuardListenerHealth) -> bool {
+    match *state {
+        WireGuardListenerHealth::Starting(addr)
+        | WireGuardListenerHealth::Ready(addr)
+        | WireGuardListenerHealth::Recovering(addr) => {
+            *state = WireGuardListenerHealth::Draining(addr);
+            true
+        }
+        _ => false,
+    }
+}
+
+struct TerminalHealth {
+    addr: SocketAddr,
+    status: Option<tokio::sync::watch::Sender<WireGuardListenerHealth>>,
+}
+
+impl TerminalHealth {
+    fn complete(mut self, result: &io::Result<()>) {
+        if let Some(status) = self.status.take() {
+            status.send_replace(match result {
+                Ok(()) => WireGuardListenerHealth::Stopped,
+                Err(error) => WireGuardListenerHealth::Failed(self.addr, error.kind()),
+            });
+        }
+    }
+}
+
+impl Drop for TerminalHealth {
+    fn drop(&mut self) {
+        if let Some(status) = self.status.take() {
+            // An unexpected unwind must not preserve stale Ready.
+            status.send_replace(WireGuardListenerHealth::Failed(
+                self.addr,
+                io::ErrorKind::Other,
+            ));
+        }
+    }
+}
+
+const RECOVERY_CHURN_WINDOW: Duration = Duration::from_secs(10);
+const REBIND_RETRY_START: Duration = Duration::from_millis(50);
+const REBIND_RETRY_CAP: Duration = Duration::from_millis(800);
+const REBIND_ATTEMPTS: usize = 6;
+pub(super) const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(super) struct RecoveryBudget {
+    last: Option<tokio::time::Instant>,
+    consecutive: u8,
+}
+
+impl RecoveryBudget {
+    pub(super) fn start(&mut self, now: tokio::time::Instant) -> Option<Duration> {
+        if self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= RECOVERY_CHURN_WINDOW)
+        {
+            self.consecutive = 0;
+        }
+        self.last = Some(now);
+        self.consecutive = self.consecutive.saturating_add(1);
+        match self.consecutive {
+            1 => Some(Duration::ZERO),
+            2 => Some(Duration::from_millis(100)),
+            3 => Some(Duration::from_millis(200)),
+            _ => None,
+        }
+    }
+}
+
+/// A single owner retries one exact assigned address. A stop received while
+/// waiting must prevent any further bind, including the first one.
+pub(super) async fn rebind_owned<T>(
+    addr: SocketAddr,
+    shutdown: &mut tokio::sync::mpsc::Receiver<()>,
+    mut wait: Duration,
+    mut bind: impl FnMut(SocketAddr) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let mut delay = REBIND_RETRY_START;
+    let mut attempts = 0;
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return Ok(None),
+            _ = tokio::time::sleep(wait) => {}
+        }
+        attempts += 1;
+        match bind(addr) {
+            Ok(endpoint) => return Ok(Some(endpoint)),
+            Err(error) if attempts == REBIND_ATTEMPTS => return Err(error),
+            Err(_) => {
+                wait = delay;
+                delay = (delay * 2).min(REBIND_RETRY_CAP);
+            }
+        }
+    }
 }
 
 impl WireGuardListener {
@@ -172,57 +351,87 @@ impl WireGuardListener {
 
     /// Spawn the dedicated actor thread. Everything smoltcp or `Tunn`
     /// touches is built inside the thread (the `spawn_pump` precedent);
-    /// only the connected std socket and plain data cross.
+    /// only the bound std socket and plain data cross. If the bridge
+    /// terminates unexpectedly, the actor rebinds the assigned address
+    /// with [`Self::bind`] defaults, retaining its peer and flow state.
+    /// Datagrams during the transition can be lost.
     pub fn spawn(self, std_sock: std::net::UdpSocket) -> std::io::Result<WireGuardListenerGuard> {
-        let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-        // `Handle::current` is the app runtime: routing and DNS work
-        // spawned by the actor lands on the multi-thread pool rather
-        // than serializing behind the single-threaded wire loop.
-        let main_rt = tokio::runtime::Handle::current();
+        // Routing/DNS tasks use the app runtime, not the actor's wire loop.
+        let main_rt = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+        let bound = std_sock.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (health_tx, health_rx) =
+            tokio::sync::watch::channel(WireGuardListenerHealth::Starting(bound));
+        let stop = Arc::new(ListenerStop::default());
+        let actor_stop = Arc::clone(&stop);
         let thread_name = format!("wg-listener-{}", self.name);
         let name = self.name.clone();
         let thread = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                // Two workers, not one: the actor's `service()` pass and the
-                // `CryptoPool` join are synchronous/blocked on the `block_on`
-                // driver thread — on a single-threaded runtime the
-                // `BridgedEndpoint` RX/TX tasks could never be scheduled mid-
-                // pass, so wire bursts overflowed the kernel receive buffer.
-                // One extra worker keeps socket I/O draining independently.
-                let rt = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        tracing::warn!(
-                            "wireguard listener '{name}': tokio runtime build failed: {e}"
-                        );
-                        return;
-                    }
+                let terminal_health = TerminalHealth {
+                    addr: bound,
+                    status: Some(health_tx.clone()),
                 };
-                rt.block_on(async move {
-                    match actor::WgActor::new(self, std_sock, shutdown_rx, main_rt) {
-                        Ok(actor) => actor.run().await,
-                        Err(e) => {
-                            tracing::warn!("wireguard listener '{name}': init failed: {e}");
-                        }
+                let result = (|| {
+                    if listener_stop_pending(&actor_stop, &mut shutdown_rx) {
+                        request_listener_draining(&health_tx);
+                        return Ok(());
                     }
-                });
+                    // Two workers, not one: the actor's `service()` pass and the
+                    // `CryptoPool` join are synchronous/blocked on the `block_on`
+                    // driver thread — on a single-threaded runtime the
+                    // `BridgedEndpoint` RX/TX tasks could never be scheduled mid-
+                    // pass, so wire bursts overflowed the kernel receive buffer.
+                    // One extra worker keeps socket I/O draining independently.
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                        .map_err(|e| {
+                            std::io::Error::new(
+                                e.kind(),
+                                format!("'{name}': tokio runtime build failed: {e}"),
+                            )
+                        })?;
+                    rt.block_on(async move {
+                        actor::WgActor::new(
+                            self,
+                            std_sock,
+                            shutdown_rx,
+                            main_rt,
+                            health_tx,
+                            actor_stop,
+                        )
+                        .map_err(|e| {
+                            std::io::Error::new(e.kind(), format!("'{name}': init failed: {e}"))
+                        })?
+                        .run()
+                        .await
+                    })
+                })();
+                terminal_health.complete(&result);
+                result
             })?;
         Ok(WireGuardListenerGuard {
             shutdown: shutdown_tx,
+            stop,
             thread: Some(thread),
+            health: health_rx,
         })
     }
 }
 
 impl WireGuardListenerGuard {
-    /// Ask the actor to stop — nonblocking and idempotent. The actor's
-    /// own `Drop` closes every conn channel and UDP flow with it.
+    /// Subscribe to readiness, socket recovery and terminal state.
+    pub fn subscribe_health(&self) -> tokio::sync::watch::Receiver<WireGuardListenerHealth> {
+        self.health.clone()
+    }
+
+    /// Ask the actor to stop without waiting or writing its health watch.
+    /// The actor publishes Draining and terminal state itself.
     pub fn shutdown(&self) {
+        self.stop.request();
         let _ = self.shutdown.try_send(());
     }
 
@@ -233,7 +442,7 @@ impl WireGuardListenerGuard {
             return Ok(());
         };
         match tokio::task::spawn_blocking(move || thread.join()).await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(std::io::Error::other("wireguard listener actor panicked")),
             Err(e) => Err(std::io::Error::other(format!(
                 "wireguard listener join failed: {e}"
@@ -248,11 +457,20 @@ impl Drop for WireGuardListenerGuard {
         if let Some(thread) = self.thread.take() {
             // A blocking join inside a tokio worker would stall it — the
             // pump reaps its thread on a throwaway thread instead.
-            std::thread::spawn(move || {
-                if let Err(e) = thread.join() {
-                    debug!("wireguard listener actor join failed: {e:?}");
-                }
-            });
+            if let Err(error) = std::thread::Builder::new()
+                .name("wg-listener-reaper".into())
+                .spawn(move || match thread.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("wireguard listener stopped with an error: {e}"),
+                    Err(e) => debug!("wireguard listener actor join failed: {e:?}"),
+                })
+            {
+                // The failed spawn drops its closure and owning join
+                // handle, detaching an actor that has already been signaled.
+                tracing::warn!(
+                    "could not spawn WireGuard listener reaper; stopping actor detached: {error}"
+                );
+            }
         }
     }
 }
@@ -260,6 +478,214 @@ impl Drop for WireGuardListenerGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wait_distinguishes_terminal_endpoint_failure_from_shutdown() {
+        let (shutdown, _rx) = tokio::sync::mpsc::channel(1);
+        let (_status, health) = tokio::sync::watch::channel(WireGuardListenerHealth::Stopped);
+        let failed = WireGuardListenerGuard {
+            shutdown: shutdown.clone(),
+            stop: Arc::new(ListenerStop::default()),
+            thread: Some(std::thread::spawn(|| {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            })),
+            health: health.clone(),
+        };
+        assert_eq!(
+            failed.wait().await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        let stopped = WireGuardListenerGuard {
+            shutdown,
+            stop: Arc::new(ListenerStop::default()),
+            thread: Some(std::thread::spawn(|| Ok(()))),
+            health,
+        };
+        stopped.wait().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebind_retries_only_the_assigned_address_and_is_bounded() {
+        let (keep_running, mut shutdown) = tokio::sync::mpsc::channel(1);
+        let addr = "127.0.0.1:51820".parse().unwrap();
+        let mut tried = Vec::new();
+        let result = rebind_owned(addr, &mut shutdown, Duration::ZERO, |attempt| {
+            assert_eq!(attempt, addr);
+            tried.push(tokio::time::Instant::now());
+            Err::<(), _>(io::ErrorKind::AddrInUse.into())
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(tried.len(), REBIND_ATTEMPTS);
+        assert!(tried
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= REBIND_RETRY_START));
+        drop(keep_running);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebind_shutdown_preempts_next_attempt() {
+        let (shutdown, mut stop) = tokio::sync::mpsc::channel(1);
+        let (first_failed, observe_failure) = tokio::sync::oneshot::channel();
+        let mut first_failed = Some(first_failed);
+        let addr = "127.0.0.1:51820".parse().unwrap();
+        let retry = rebind_owned(addr, &mut stop, Duration::ZERO, |attempt| {
+            assert_eq!(attempt, addr);
+            first_failed
+                .take()
+                .expect("no bind after stop")
+                .send(())
+                .unwrap();
+            Err::<(), _>(io::ErrorKind::AddrInUse.into())
+        });
+        let stopper = async {
+            observe_failure.await.unwrap();
+            shutdown.send(()).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(retry, stopper);
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_stop_blocks_initial_and_recovered_readiness() {
+        let addr = "127.0.0.1:51820".parse().unwrap();
+        let (health, observer) =
+            tokio::sync::watch::channel(WireGuardListenerHealth::Starting(addr));
+        let (stop, mut shutdown) = tokio::sync::mpsc::channel(1);
+        let stop_latch = ListenerStop::default();
+        stop.try_send(()).unwrap();
+        assert!(!publish_listener_active(
+            &health,
+            &stop_latch,
+            &mut shutdown,
+            WireGuardListenerHealth::Ready(addr)
+        ));
+        assert_eq!(*observer.borrow(), WireGuardListenerHealth::Draining(addr));
+
+        health.send_replace(WireGuardListenerHealth::Recovering(addr));
+        let stop_latch = ListenerStop::default();
+        let replacement = rebind_owned(addr, &mut shutdown, Duration::ZERO, |bound| {
+            // The stop wins while the modeled synchronous bind is in progress.
+            stop.try_send(()).unwrap();
+            Ok(bound)
+        })
+        .await
+        .unwrap();
+        assert_eq!(replacement, Some(addr));
+        assert!(!publish_listener_active(
+            &health,
+            &stop_latch,
+            &mut shutdown,
+            WireGuardListenerHealth::Ready(addr)
+        ));
+        assert_eq!(*observer.borrow(), WireGuardListenerHealth::Draining(addr));
+
+        // A public guard can latch the stop before sending its wake.
+        health.send_replace(WireGuardListenerHealth::Recovering(addr));
+        let stop_latch = ListenerStop::default();
+        stop_latch.request();
+        assert!(!publish_listener_active(
+            &health,
+            &stop_latch,
+            &mut shutdown,
+            WireGuardListenerHealth::Ready(addr)
+        ));
+    }
+
+    #[test]
+    fn shutdown_and_drop_do_not_wait_for_a_borrowed_health_watch() {
+        let addr = "127.0.0.1:51820".parse().unwrap();
+        let (_status, health) = tokio::sync::watch::channel(WireGuardListenerHealth::Ready(addr));
+        let observer = health.clone();
+        let borrowed = observer.borrow();
+        let (shutdown, mut wake) = tokio::sync::mpsc::channel(1);
+        let stop = Arc::new(ListenerStop::default());
+        let listener = std::thread::spawn(move || {
+            assert_eq!(wake.blocking_recv(), Some(()));
+            Ok(())
+        });
+        let guard = WireGuardListenerGuard {
+            shutdown,
+            stop: Arc::clone(&stop),
+            thread: Some(listener),
+            health,
+        };
+        let (progress, done) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            guard.shutdown();
+            progress.send("shutdown").unwrap();
+            drop(guard);
+            progress.send("drop").unwrap();
+        });
+        let returned_from_shutdown = done.recv_timeout(Duration::from_secs(5));
+        let returned_from_drop = returned_from_shutdown
+            .as_ref()
+            .ok()
+            .map(|_| done.recv_timeout(Duration::from_secs(5)));
+        // Release and join before asserting, so a regressed implementation
+        // fails the test instead of deadlocking the runner.
+        drop(borrowed);
+        caller.join().unwrap();
+        assert_eq!(returned_from_shutdown.unwrap(), "shutdown");
+        assert_eq!(returned_from_drop.unwrap().unwrap(), "drop");
+        assert!(stop.requested());
+    }
+
+    #[test]
+    fn delaying_a_health_publication_cannot_hide_an_already_latched_stop() {
+        let addr = "127.0.0.1:51820".parse().unwrap();
+        let (health, observer) =
+            tokio::sync::watch::channel(WireGuardListenerHealth::Recovering(addr));
+        let borrowed = observer.borrow();
+        let (_keep_open, mut shutdown) = tokio::sync::mpsc::channel(1);
+        let stop = Arc::new(ListenerStop::default());
+        let publishing_stop = Arc::clone(&stop);
+        let (starting, attempted) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            starting.send(()).unwrap();
+            publish_listener_active(
+                &health,
+                &publishing_stop,
+                &mut shutdown,
+                WireGuardListenerHealth::Ready(addr),
+            )
+        });
+        let attempted = attempted.recv_timeout(Duration::from_secs(5));
+        stop.request();
+        drop(borrowed);
+        assert!(!owner.join().unwrap());
+        attempted.unwrap();
+        assert_eq!(*observer.borrow(), WireGuardListenerHealth::Draining(addr));
+    }
+
+    #[test]
+    fn repeated_bridge_loss_is_bounded_but_stable_service_restores_budget() {
+        let mut budget = RecoveryBudget::default();
+        let now = tokio::time::Instant::now();
+        assert_eq!(budget.start(now), Some(Duration::ZERO));
+        assert_eq!(budget.start(now), Some(Duration::from_millis(100)));
+        assert_eq!(budget.start(now), Some(Duration::from_millis(200)));
+        assert_eq!(budget.start(now), None);
+        assert_eq!(
+            budget.start(now + RECOVERY_CHURN_WINDOW),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn terminal_health_cannot_keep_ready_after_owner_unwinds() {
+        let addr = "127.0.0.1:51820".parse().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(WireGuardListenerHealth::Ready(addr));
+        let owner = TerminalHealth {
+            addr,
+            status: Some(tx),
+        };
+        drop(owner);
+        assert_eq!(
+            *rx.borrow(),
+            WireGuardListenerHealth::Failed(addr, io::ErrorKind::Other)
+        );
+    }
 
     /// The hand-rolled `Debug` impls must keep key material out of
     /// logs — a regression to `#[derive(Debug)]` would print

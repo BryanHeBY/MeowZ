@@ -62,6 +62,10 @@ use tracing::{debug, info, trace, warn};
 
 use super::demux::{Action, PeerTable, Verdict};
 use super::inner_udp::{self, UdpFlow, UdpFlowKey};
+use super::{
+    publish_listener_active, rebind_owned, request_listener_draining, ListenerStop, RecoveryBudget,
+    WireGuardListenerHealth, RELEASE_TIMEOUT,
+};
 use crate::sniffer::SnifferRuntime;
 use crate::stream_sniff::{sniff_first_payload, STREAM_SNIFF_GATHER_MAX};
 use crate::wireguard::WireGuardListener;
@@ -219,7 +223,11 @@ pub(super) struct WgActor {
     /// the service pass. Every channel datagram carries its real
     /// source — the demux's peer key.
     endpoint: BridgedEndpoint,
+    bound_addr: SocketAddr,
     bound_port: u16,
+    recovery: RecoveryBudget,
+    health: tokio::sync::watch::Sender<WireGuardListenerHealth>,
+    stop: Arc<ListenerStop>,
     table: PeerTable,
     device: ChannelDevice,
     iface: Interface,
@@ -334,6 +342,8 @@ impl WgActor {
         std_sock: std::net::UdpSocket,
         shutdown_rx: mpsc::Receiver<()>,
         main_rt: tokio::runtime::Handle,
+        health: tokio::sync::watch::Sender<WireGuardListenerHealth>,
+        stop: Arc<ListenerStop>,
     ) -> io::Result<Self> {
         let WireGuardListener {
             tunnel,
@@ -352,15 +362,8 @@ impl WgActor {
         let mtu = usize::from(cfg.mtu);
         let inner_mtu = mtu.saturating_sub(64).max(576);
 
-        let endpoint = tokio::net::UdpSocket::from_std(std_sock)?;
-        enlarge_recv_buffer(&endpoint);
-        // Symmetric: a `poll_burst` pass can stage MiBs of wire-bound
-        // datagrams, flushed to the kernel as `WIRE_DRAIN_BUDGET`-sized
-        // batches back to back — the platform default `SO_SNDBUF`
-        // (9 KiB on macOS) drops the tail of every burst on ENOBUFS.
-        enlarge_send_buffer(&endpoint);
-        let bound_port = endpoint.local_addr()?.port();
-        let endpoint = BridgedEndpoint::unconnected(endpoint);
+        let bound_addr = std_sock.local_addr()?;
+        let endpoint = Self::wrap_wire_socket(std_sock)?;
 
         // AnyIP needs a route resolving to an interface-owned address —
         // both the v4 and v6 defaults point at the interface's own IPs,
@@ -389,7 +392,11 @@ impl WgActor {
         let (inject_tx, inject_rx) = mpsc::channel(INJECT_QUEUE);
 
         Ok(Self {
-            bound_port,
+            bound_addr,
+            bound_port: bound_addr.port(),
+            recovery: RecoveryBudget::default(),
+            health,
+            stop,
             table,
             device,
             iface,
@@ -434,7 +441,85 @@ impl WgActor {
 
     // ── main loop ────────────────────────────────────────────────────
 
-    pub async fn run(mut self) {
+    fn wrap_wire_socket(sock: std::net::UdpSocket) -> io::Result<BridgedEndpoint> {
+        let endpoint = tokio::net::UdpSocket::from_std(sock)?;
+        enlarge_recv_buffer(&endpoint);
+        // A service pass can stage several socket batches; a replacement
+        // gets the same buffer setup as the original assigned socket.
+        enlarge_send_buffer(&endpoint);
+        BridgedEndpoint::unconnected(endpoint)
+    }
+
+    async fn recover_endpoint(&mut self, cause: io::Error) -> io::Result<bool> {
+        let Some(wait) = self.recovery.start(TokioInstant::now()) else {
+            return Err(io::Error::new(
+                cause.kind(),
+                format!("'{}': repeated UDP endpoint failures: {cause}", self.name),
+            ));
+        };
+        if !publish_listener_active(
+            &self.health,
+            &self.stop,
+            &mut self.shutdown_rx,
+            WireGuardListenerHealth::Recovering(self.bound_addr),
+        ) {
+            return Ok(false);
+        }
+        warn!(
+            "wireguard listener '{}': recovering UDP endpoint {}: {cause}",
+            self.name, self.bound_addr
+        );
+        tokio::select! {
+            biased;
+            _ = self.shutdown_rx.recv() => return Ok(false),
+            closed = tokio::time::timeout(RELEASE_TIMEOUT, self.endpoint.release_for_rebind()) => {
+                closed.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "old WireGuard UDP bridge did not release"))??;
+            }
+        }
+        let next = rebind_owned(self.bound_addr, &mut self.shutdown_rx, wait, |addr| {
+            WireGuardListener::bind(addr).and_then(Self::wrap_wire_socket)
+        })
+        .await
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "'{}': could not rebind WireGuard UDP endpoint {}: {error}",
+                    self.name, self.bound_addr
+                ),
+            )
+        })?;
+        let Some(next) = next else {
+            return Ok(false);
+        };
+        // Replace only the wire transport. The peer table (including
+        // replay/handshake state), existing inner flows and route policy
+        // stay owned by the same actor.
+        self.endpoint = next;
+        if !publish_listener_active(
+            &self.health,
+            &self.stop,
+            &mut self.shutdown_rx,
+            WireGuardListenerHealth::Ready(self.bound_addr),
+        ) {
+            return Ok(false);
+        }
+        info!(
+            "wireguard listener '{}': UDP endpoint {} recovered",
+            self.name, self.bound_addr
+        );
+        Ok(true)
+    }
+
+    pub async fn run(mut self) -> io::Result<()> {
+        if !publish_listener_active(
+            &self.health,
+            &self.stop,
+            &mut self.shutdown_rx,
+            WireGuardListenerHealth::Ready(self.bound_addr),
+        ) {
+            return Ok(());
+        }
         info!(
             "wireguard listener '{}': bound :{} ({} peers, inner mtu {})",
             self.name,
@@ -442,13 +527,13 @@ impl WgActor {
             self.table.peers().len(),
             self.inner_mtu
         );
-        loop {
+        let result = loop {
             self.service();
 
             let delay = self.next_delay();
             tokio::select! {
                 biased;
-                _ = self.shutdown_rx.recv() => break,
+                _ = self.shutdown_rx.recv() => break Ok(()),
                 r = self.endpoint.recv_from(&mut self.recv_buf) => {
                     match r {
                         Ok((n, src)) => {
@@ -462,14 +547,13 @@ impl WgActor {
                             self.drain_wire();
                         }
                         Err(e) => {
-                            // `recv_from` now reads the RX bridge's
-                            // channel — an error is a closed channel,
-                            // which happens only when the RX task has
-                            // exited (dead socket): terminal, and
-                            // retrying would just spin at 10 Hz forever
-                            // on a wire that cannot revive.
-                            warn!("wireguard {}: endpoint dead ({e}), actor stopped", self.name);
-                            break;
+                            // The bridge reports only terminal channel
+                            // loss here, never a transient raw socket errno.
+                            match self.recover_endpoint(e).await {
+                                Ok(true) => continue,
+                                Ok(false) => break Ok(()),
+                                Err(error) => break Err(error),
+                            }
                         }
                     }
                 }
@@ -482,8 +566,12 @@ impl WgActor {
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(delay) => {}
             }
+        };
+        if result.is_ok() {
+            request_listener_draining(&self.health);
         }
         debug!("wireguard listener '{}': actor stopped", self.name);
+        result
     }
 
     /// Periodic socket/queue state dump mirroring the pump's C1 gate —
@@ -2351,13 +2439,39 @@ mod tests {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_nonblocking(true).unwrap();
         let (_tx, rx) = mpsc::channel(1);
+        let (health, _observer) = tokio::sync::watch::channel(WireGuardListenerHealth::Starting(
+            sock.local_addr().unwrap(),
+        ));
         WgActor::new(
             WireGuardListener::new(tunnel, spec, "wg-test".into()),
             sock,
             rx,
             tokio::runtime::Handle::current(),
+            health,
+            Arc::new(ListenerStop::default()),
         )
         .expect("actor builds")
+    }
+
+    #[tokio::test]
+    async fn owned_bridge_recovery_keeps_assigned_port_and_peer_endpoint() {
+        let mut actor = test_actor();
+        let (_stop, shutdown) = mpsc::channel(1);
+        actor.shutdown_rx = shutdown;
+        let assigned = actor.endpoint.local_addr().unwrap();
+        let peer_endpoint = "127.0.0.1:51820".parse().unwrap();
+        actor.table.peers_mut()[0].endpoint = Some(peer_endpoint);
+        let recovered = actor
+            .recover_endpoint(io::ErrorKind::ConnectionReset.into())
+            .await
+            .unwrap();
+        assert!(recovered);
+        assert_eq!(actor.endpoint.local_addr().unwrap(), assigned);
+        assert_eq!(actor.table.peers()[0].endpoint, Some(peer_endpoint));
+        assert_eq!(
+            *actor.health.borrow(),
+            WireGuardListenerHealth::Ready(assigned)
+        );
     }
 
     /// A checksummed inner IPv4 TCP segment `src:sport` → `dst:dport`

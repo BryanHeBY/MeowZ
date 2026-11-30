@@ -2613,10 +2613,13 @@ mod tests {
     /// to.
     fn test_endpoint(std_sock: std::net::UdpSocket, peer: SocketAddr) -> Endpoint {
         std_sock.set_nonblocking(true).expect("nonblocking");
-        Endpoint::Batch(BridgedEndpoint::connected(
-            tokio::net::UdpSocket::from_std(std_sock).expect("tokio socket"),
-            peer,
-        ))
+        Endpoint::Batch(
+            BridgedEndpoint::connected(
+                tokio::net::UdpSocket::from_std(std_sock).expect("tokio socket"),
+                peer,
+            )
+            .expect("UDP bridge"),
+        )
     }
 
     /// A pump on a bound-but-idle loopback endpoint socket.

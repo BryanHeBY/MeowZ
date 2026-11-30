@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use common::{direct_tunnel, spawn_echo_server};
 use meow_common::{ConnType, Metadata, Network, ProxyAdapter, ProxyPacketConn};
+use meow_listener::wireguard::WireGuardListenerHealth;
 use meow_listener::{
     SnifferRuntime, WgListenerSpec, WgPeerSpec, WireGuardListener, WireGuardListenerGuard,
 };
@@ -827,6 +828,14 @@ async fn listener_shutdown_drain() {
         0,
         None,
     );
+    let mut health = guard.subscribe_health();
+    timeout(
+        OP_TIMEOUT,
+        health.wait_for(|state| *state == WireGuardListenerHealth::Ready(listen)),
+    )
+    .await
+    .expect("listener health reports readiness")
+    .expect("health observer remains open");
     // Prove the actor was actually up before asking it to stop.
     let client = client_adapter("wg-a", client_priv, srv_pub, listen, Some(CLIENT_V4), None);
     let _echo = spawn_echo_server().await;
@@ -842,6 +851,7 @@ async fn listener_shutdown_drain() {
         .await
         .expect("actor joins within timeout")
         .expect("clean shutdown");
+    assert_eq!(*health.borrow(), WireGuardListenerHealth::Stopped);
 
     // The endpoint socket went with the actor — the port is free.
     UdpSocket::bind(listen)

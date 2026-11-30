@@ -301,7 +301,7 @@ impl WireGuardAdapter {
         Ok(Endpoint::Batch(BridgedEndpoint::connected(
             tokio::net::UdpSocket::from_std(std_sock)?,
             peer,
-        )))
+        )?))
     }
 
     /// The `dialer-proxy` arm of `ensure_pump` (issue #899): open a UDP

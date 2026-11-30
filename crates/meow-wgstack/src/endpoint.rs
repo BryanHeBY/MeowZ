@@ -54,6 +54,37 @@ pub struct BatchEndpoint {
     connected: bool,
 }
 
+#[derive(Default)]
+struct BatchIo {
+    packets: usize,
+    error: Option<io::Error>,
+}
+
+impl BatchIo {
+    fn completed(packets: usize) -> Self {
+        Self {
+            packets,
+            error: None,
+        }
+    }
+
+    fn failed(packets: usize, error: io::Error) -> Self {
+        Self {
+            packets,
+            error: Some(error),
+        }
+    }
+
+    fn count(self) -> usize {
+        if let Some(e) = self.error {
+            if e.kind() != io::ErrorKind::WouldBlock {
+                tracing::debug!("wireguard endpoint batch receive error: {e}");
+            }
+        }
+        self.packets
+    }
+}
+
 impl BatchEndpoint {
     /// `true` when [`send_batch`](Self::send_batch)/
     /// [`send_batch_to`](Self::send_batch_to)/
@@ -176,6 +207,10 @@ impl BatchEndpoint {
     /// would be silently attributed to the bound peer's stream. Debug
     /// builds assert the flag.
     pub fn recv_batch(&self, bufs: &mut [Vec<u8>], budget: usize) -> usize {
+        self.recv_batch_status(bufs, budget).count()
+    }
+
+    fn recv_batch_status(&self, bufs: &mut [Vec<u8>], budget: usize) -> BatchIo {
         debug_assert!(
             self.connected,
             "recv_batch drops source addresses — connected endpoints only"
@@ -201,15 +236,10 @@ impl BatchEndpoint {
                 buf.clear();
                 match self.inner.try_recv_buf(buf) {
                     Ok(_) => got += 1,
-                    Err(e) => {
-                        if e.kind() != io::ErrorKind::WouldBlock {
-                            tracing::debug!("wireguard endpoint recv_batch error: {e}");
-                        }
-                        break;
-                    }
+                    Err(e) => return BatchIo::failed(got, e),
                 }
             }
-            got
+            BatchIo::completed(got)
         }
     }
 
@@ -228,6 +258,15 @@ impl BatchEndpoint {
         addrs: &mut [SocketAddr],
         budget: usize,
     ) -> usize {
+        self.recv_batch_from_status(bufs, addrs, budget).count()
+    }
+
+    fn recv_batch_from_status(
+        &self,
+        bufs: &mut [Vec<u8>],
+        addrs: &mut [SocketAddr],
+        budget: usize,
+    ) -> BatchIo {
         debug_assert!(
             !self.connected,
             "recv_batch_from pays per-datagram names — unconnected endpoints only"
@@ -259,15 +298,10 @@ impl BatchEndpoint {
                         *addr = src;
                         got += 1;
                     }
-                    Err(e) => {
-                        if e.kind() != io::ErrorKind::WouldBlock {
-                            tracing::debug!("wireguard endpoint recv_batch_from error: {e}");
-                        }
-                        break;
-                    }
+                    Err(e) => return BatchIo::failed(got, e),
                 }
             }
-            got
+            BatchIo::completed(got)
         }
     }
 
@@ -275,12 +309,12 @@ impl BatchEndpoint {
     /// `mmsghdr`'s header points at its own `sockaddr_storage`, and
     /// the kernel reports the source the same way `recvmsg` would.
     #[cfg(target_os = "linux")]
-    fn recv_batch_mmsg_from(&self, bufs: &mut [Vec<u8>], addrs: &mut [SocketAddr]) -> usize {
+    fn recv_batch_mmsg_from(&self, bufs: &mut [Vec<u8>], addrs: &mut [SocketAddr]) -> BatchIo {
         use std::os::fd::AsRawFd;
         let n = bufs.len().min(WIRE_DRAIN_BUDGET);
         let bufs = &mut bufs[..n];
         if bufs.is_empty() {
-            return 0;
+            return BatchIo::default();
         }
         // SAFETY: as in `recv_batch_mmsg` — C POD arrays, all-zero
         // valid; the extra `sockaddr_storage` array receives the
@@ -310,13 +344,11 @@ impl BatchEndpoint {
             )
         };
         if ret <= 0 {
-            if ret < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::WouldBlock {
-                    tracing::debug!("wireguard endpoint recvmmsg error: {e}");
-                }
-            }
-            return 0;
+            return if ret < 0 {
+                BatchIo::failed(0, io::Error::last_os_error())
+            } else {
+                BatchIo::default()
+            };
         }
         let got = ret as usize;
         for (j, buf) in bufs[..got].iter_mut().enumerate() {
@@ -325,13 +357,13 @@ impl BatchEndpoint {
             unsafe { buf.set_len(len) };
             addrs[j] = read_sockaddr(&sas[j]);
         }
-        got
+        BatchIo::completed(got)
     }
 
     /// `recv_batch_msgx` with per-message `msg_name` — the unconnected
     /// listener's batched drain on Darwin.
     #[cfg(all(target_os = "macos", not(feature = "no-macos-sendmsg-x")))]
-    fn recv_batch_msgx_from(&self, bufs: &mut [Vec<u8>], addrs: &mut [SocketAddr]) -> usize {
+    fn recv_batch_msgx_from(&self, bufs: &mut [Vec<u8>], addrs: &mut [SocketAddr]) -> BatchIo {
         use std::os::fd::AsRawFd;
         let mut total = 0usize;
         while total < bufs.len() {
@@ -363,10 +395,7 @@ impl BatchEndpoint {
             };
             if ret <= 0 {
                 if ret < 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::WouldBlock {
-                        tracing::debug!("wireguard endpoint recvmsg_x error: {e}");
-                    }
+                    return BatchIo::failed(total, io::Error::last_os_error());
                 }
                 break;
             }
@@ -384,7 +413,7 @@ impl BatchEndpoint {
                 break;
             }
         }
-        total
+        BatchIo::completed(total)
     }
 
     /// Send every datagram to `addr` — `send()` semantics on a
@@ -406,6 +435,10 @@ impl BatchEndpoint {
         self.send_batch_inner(pkts, |(a, b)| (*a, *b))
     }
 
+    fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
+        self.send_batch_status(pkts, get).packets
+    }
+
     /// Batched-syscall platforms (`sendmmsg`/`sendmsg_x` below).
     /// Elsewhere: a `try_send`/`try_send_to` loop that stops at the
     /// first error — the same short-count contract either way.
@@ -413,7 +446,7 @@ impl BatchEndpoint {
         target_os = "linux",
         all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
     )))]
-    fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
+    fn send_batch_status<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> BatchIo {
         let mut sent = 0;
         for t in pkts {
             let (addr, buf) = get(t);
@@ -424,10 +457,10 @@ impl BatchEndpoint {
             };
             match r {
                 Ok(_) => sent += 1,
-                Err(_) => break,
+                Err(error) => return BatchIo::failed(sent, error),
             }
         }
-        sent
+        BatchIo::completed(sent)
     }
 
     /// One or more `sendmmsg` calls over ≤[`WIRE_DRAIN_BUDGET`]-sized
@@ -435,7 +468,7 @@ impl BatchEndpoint {
     /// errors — the kernel reports a partial batch as the sent count,
     /// so the failing datagram always sits at the returned index.
     #[cfg(target_os = "linux")]
-    fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
+    fn send_batch_status<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> BatchIo {
         use std::os::fd::AsRawFd;
         let mut sent = 0usize;
         while sent < pkts.len() {
@@ -473,29 +506,25 @@ impl BatchEndpoint {
                 )
             };
             if ret < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted && sent == 0 {
-                    continue;
-                }
-                break;
+                return BatchIo::failed(sent, io::Error::last_os_error());
             }
             sent += ret as usize;
             if (ret as usize) < n {
                 break;
             }
         }
-        sent
+        BatchIo::completed(sent)
     }
 
     /// One `recvmmsg` into the staged buffers; the kernel stops at the
     /// first empty/error, so a partial batch means the socket is dry.
     #[cfg(target_os = "linux")]
-    fn recv_batch_mmsg(&self, bufs: &mut [Vec<u8>]) -> usize {
+    fn recv_batch_mmsg(&self, bufs: &mut [Vec<u8>]) -> BatchIo {
         use std::os::fd::AsRawFd;
         let n = bufs.len().min(WIRE_DRAIN_BUDGET);
         let bufs = &mut bufs[..n];
         if bufs.is_empty() {
-            return 0;
+            return BatchIo::default();
         }
         // SAFETY: as in `send_batch_inner` — C POD arrays, all-zero
         // valid.
@@ -523,13 +552,11 @@ impl BatchEndpoint {
             )
         };
         if ret <= 0 {
-            if ret < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::WouldBlock {
-                    tracing::debug!("wireguard endpoint recvmmsg error: {e}");
-                }
-            }
-            return 0;
+            return if ret < 0 {
+                BatchIo::failed(0, io::Error::last_os_error())
+            } else {
+                BatchIo::default()
+            };
         }
         let got = ret as usize;
         for (j, buf) in bufs[..got].iter_mut().enumerate() {
@@ -540,7 +567,7 @@ impl BatchEndpoint {
             // them is sound.
             unsafe { buf.set_len(len) };
         }
-        got
+        BatchIo::completed(got)
     }
 
     /// Per-`sendmsg_x`/`recvmsg_x` datagram ceiling: XNU clips each
@@ -564,7 +591,7 @@ impl BatchEndpoint {
     /// destination and the kernel loops `sendit` — still one syscall
     /// per chunk, per-datagram addressing preserved.
     #[cfg(all(target_os = "macos", not(feature = "no-macos-sendmsg-x")))]
-    fn send_batch_inner<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> usize {
+    fn send_batch_status<T>(&self, pkts: &[T], get: impl Fn(&T) -> (SocketAddr, &[u8])) -> BatchIo {
         use std::os::fd::AsRawFd;
         let mut sent = 0usize;
         while sent < pkts.len() {
@@ -604,18 +631,14 @@ impl BatchEndpoint {
                 )
             };
             if ret < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted && sent == 0 {
-                    continue;
-                }
-                break;
+                return BatchIo::failed(sent, io::Error::last_os_error());
             }
             sent += ret as usize;
             if (ret as usize) < n {
                 break;
             }
         }
-        sent
+        BatchIo::completed(sent)
     }
 
     /// One or more `recvmsg_x` rounds into the staged buffers — XNU's
@@ -627,7 +650,7 @@ impl BatchEndpoint {
     /// loops until a short round reports the queue dry; `msgs[..got]`
     /// of each round is the only span the kernel rewrote.
     #[cfg(all(target_os = "macos", not(feature = "no-macos-sendmsg-x")))]
-    fn recv_batch_msgx(&self, bufs: &mut [Vec<u8>]) -> usize {
+    fn recv_batch_msgx(&self, bufs: &mut [Vec<u8>]) -> BatchIo {
         use std::os::fd::AsRawFd;
         let mut total = 0usize;
         while total < bufs.len() {
@@ -659,10 +682,7 @@ impl BatchEndpoint {
             };
             if ret <= 0 {
                 if ret < 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::WouldBlock {
-                        tracing::debug!("wireguard endpoint recvmsg_x error: {e}");
-                    }
+                    return BatchIo::failed(total, io::Error::last_os_error());
                 }
                 break;
             }
@@ -683,7 +703,7 @@ impl BatchEndpoint {
                 break;
             }
         }
-        total
+        BatchIo::completed(total)
     }
 }
 
@@ -847,44 +867,49 @@ impl Drop for NotifyOnDrop {
 /// exited (read end closed) is a harmless `EPIPE`, never a fatal
 /// `SIGPIPE` to the process.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-struct WakeFd(std::os::fd::RawFd);
+struct WakeFd(std::os::unix::net::UnixStream);
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 impl WakeFd {
     /// `(write end, read end)` — write lives in `RxStop`, read is
-    /// handed to the thread (which owns and closes it on exit).
-    fn pair() -> (Arc<Self>, std::os::fd::RawFd) {
-        let mut fds = [0i32; 2];
-        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
-        assert!(rc == 0, "wg-rx wake socketpair");
-        #[cfg(target_os = "macos")]
-        {
-            // Darwin honors `MSG_NOSIGNAL` per-send; `SO_NOSIGPIPE`
-            // on the write end is the platform's canonical knob —
-            // belt-and-suspenders so no call-site flag is load-bearing.
-            let on: i32 = 1;
-            let rc = unsafe {
-                libc::setsockopt(
-                    fds[1],
-                    libc::SOL_SOCKET,
-                    libc::SO_NOSIGPIPE,
-                    &on as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&on) as libc::socklen_t,
-                )
-            };
-            assert!(rc == 0, "SO_NOSIGPIPE on wg-rx wake socket");
-        }
-        (Arc::new(Self(fds[1])), fds[0])
+    /// handed to the thread (which owns and closes it on exit). Both
+    /// are RAII-owned while configuring or starting that thread.
+    fn pair() -> io::Result<(Arc<Self>, std::os::unix::net::UnixStream)> {
+        use std::os::unix::net::UnixStream;
+        let (write, read) = configure_wake_pair(UnixStream::pair()?, |write, read| {
+            write.set_nonblocking(true)?;
+            read.set_nonblocking(true)?;
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::fd::AsRawFd;
+                // Also disable SIGPIPE on the descriptor on Darwin.
+                let on: libc::c_int = 1;
+                let rc = unsafe {
+                    libc::setsockopt(
+                        write.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_NOSIGPIPE,
+                        (&on as *const libc::c_int).cast(),
+                        std::mem::size_of_val(&on) as libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        })?;
+        Ok((Arc::new(Self(write)), read))
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-impl Drop for WakeFd {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.0);
-        }
-    }
+fn configure_wake_pair<T>(
+    pair: (T, T),
+    configure: impl FnOnce(&T, &T) -> io::Result<()>,
+) -> io::Result<(T, T)> {
+    configure(&pair.0, &pair.1)?;
+    Ok(pair)
 }
 
 /// `BridgedEndpoint`'s RX-leg stop edge — every shape at once so the
@@ -918,12 +943,20 @@ impl RxStop {
     }
 
     fn stop(&self) {
-        self.flag.store(true, Ordering::Relaxed);
+        if self.flag.swap(true, Ordering::Relaxed) {
+            return;
+        }
         self.pulse.notify_one();
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         if let Some(w) = &self.wake {
+            use std::os::fd::AsRawFd;
             unsafe {
-                libc::send(w.0, [1u8].as_ptr().cast(), 1, libc::MSG_NOSIGNAL);
+                libc::send(
+                    w.0.as_raw_fd(),
+                    [1u8].as_ptr().cast(),
+                    1,
+                    libc::MSG_NOSIGNAL,
+                );
             }
         }
     }
@@ -1209,6 +1242,7 @@ const RX_WAKE_CAP: usize = BRIDGE_RX_QUEUE;
 enum RxPollAction {
     Stop,
     Retry,
+    Throttle,
     Idle,
     Drain { error_ready: bool },
 }
@@ -1225,6 +1259,7 @@ fn rx_poll_action(
     }
     match result {
         Err(e) if e.kind() == io::ErrorKind::Interrupted => RxPollAction::Retry,
+        Err(e) if temporary_poll_resource(&e) => RxPollAction::Throttle,
         Err(_) => RxPollAction::Stop,
         Ok(0) => RxPollAction::Idle,
         Ok(_) if socket_events & (libc::POLLHUP | libc::POLLNVAL) != 0 => RxPollAction::Stop,
@@ -1236,20 +1271,151 @@ fn rx_poll_action(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-const RX_ERROR_BACKOFF_MS: libc::c_int = 25;
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-const RX_ERROR_STREAK_LIMIT: u8 = 4;
+fn temporary_poll_resource(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOMEM | libc::EAGAIN))
+}
 
-/// A single UDP error can be transient. Only retire a socket that
-/// repeatedly wakes in error without making any receive progress.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-fn rx_error_streak(streak: &mut u8, error_ready: bool, received: usize) -> bool {
-    if !error_ready || received != 0 {
-        *streak = 0;
+fn wait_rx_backoff(wake_fd: std::os::fd::RawFd, shutdown: &RxStop, delay: Duration) -> bool {
+    let stopped = || shutdown.flag.load(Ordering::Relaxed);
+    if stopped() {
         return false;
     }
-    *streak = streak.saturating_add(1);
-    *streak >= RX_ERROR_STREAK_LIMIT
+    let mut wake = libc::pollfd {
+        fd: wake_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = std::time::Instant::now() + delay;
+    // SAFETY: the caller holds the owned wake socket throughout this call.
+    let waited = unsafe { libc::poll(&mut wake, 1, delay.as_millis() as _) };
+    if waited >= 0 {
+        return !stopped() && wake.revents == 0;
+    }
+    let error = io::Error::last_os_error();
+    if !temporary_poll_resource(&error) && error.kind() != io::ErrorKind::Interrupted {
+        return false;
+    }
+    // If even the wake-only poll has no kernel resources, do not spin or
+    // destroy a healthy descriptor. Bound stop latency through the flag.
+    while !stopped() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    false
+}
+
+const RX_RETRY_START: Duration = Duration::from_millis(25);
+const RX_RETRY_CAP: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SocketReceive {
+    Ready,
+    Unexplained,
+    PathError,
+    Closed,
+}
+
+/// Interpret real UDP socket errors here, never the synthetic
+/// ConnectionReset produced by an already-closed bridge channel.
+fn socket_receive(error: &io::Error) -> SocketReceive {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    if matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) {
+        return SocketReceive::Closed;
+    }
+    #[cfg(windows)]
+    if let Some(status) = winsock_udp_receive(error.raw_os_error()) {
+        return status;
+    }
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => SocketReceive::Ready,
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::NetworkDown => SocketReceive::PathError,
+        _ => SocketReceive::Unexplained,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SocketSend {
+    WaitWritable,
+    RetryInterrupted,
+    DropDatagram,
+    RetireEndpoint,
+}
+
+fn socket_send(error: &io::Error) -> SocketSend {
+    match error.kind() {
+        io::ErrorKind::WouldBlock => SocketSend::WaitWritable,
+        io::ErrorKind::Interrupted => SocketSend::RetryInterrupted,
+        // Only raw descriptor/local shutdown verdicts retire this
+        // bridge. UDP ConnectionReset (including WSAECONNRESET on
+        // Windows) and oversized datagrams are not such verdicts.
+        io::ErrorKind::BrokenPipe => SocketSend::RetireEndpoint,
+        _ if socket_receive(error) == SocketReceive::Closed => SocketSend::RetireEndpoint,
+        _ => SocketSend::DropDatagram,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn winsock_udp_receive(raw: Option<i32>) -> Option<SocketReceive> {
+    Some(match raw? {
+        // WSAENOTSOCK / WSAESHUTDOWN: the local descriptor cannot receive.
+        10038 | 10058 => SocketReceive::Closed,
+        // WSAECONNRESET on UDP denotes an earlier ICMP port-unreachable.
+        // WSAEMSGSIZE, WSAENETRESET, WSAE{NET,HOST}UNREACH, WSAECONNREFUSED,
+        // and WSAEHOSTDOWN are individual datagram/path errors.
+        10040 | 10051 | 10052 | 10054 | 10061 | 10064 | 10065 => SocketReceive::PathError,
+        // WSAENETDOWN means the subsystem is unavailable, not that this
+        // descriptor is proved unusable; back off without claiming close.
+        10050 => SocketReceive::Unexplained,
+        _ => return None,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiveNext {
+    Wait,
+    Delay(Duration),
+    Stop,
+}
+
+struct ReceiveRetry {
+    delay: Duration,
+}
+
+impl ReceiveRetry {
+    fn new() -> Self {
+        Self {
+            delay: RX_RETRY_START,
+        }
+    }
+
+    fn next(&mut self, packets: usize, status: SocketReceive) -> ReceiveNext {
+        match status {
+            SocketReceive::Closed => ReceiveNext::Stop,
+            _ if packets > 0 || status == SocketReceive::Ready => {
+                self.delay = RX_RETRY_START;
+                ReceiveNext::Wait
+            }
+            _ => {
+                // Neither repeated ICMP nor POLLERR with no identifiable
+                // errno proves a descriptor invalid. Keep the UDP binding
+                // alive while preventing an error-ready loop from spinning.
+                ReceiveNext::Delay(self.throttle())
+            }
+        }
+    }
+
+    fn throttle(&mut self) -> Duration {
+        let delay = self.delay;
+        self.delay = (self.delay * 2).min(RX_RETRY_CAP);
+        delay
+    }
 }
 
 /// The RX channel's depth — deliberately deeper than the TX side's
@@ -1337,15 +1503,15 @@ pub struct BridgedEndpoint {
     shutdown_tx: Arc<Notify>,
     /// The kernel socket, shared with both bridge halves — also the
     /// `local_addr` source.
-    endpoint: Arc<BatchEndpoint>,
+    endpoint: Option<Arc<BatchEndpoint>>,
     /// The bridge workers; kept so their lifetime reads as owned by
     /// the endpoint (each is self-terminating on channel close or the
     /// shutdown edge). RX is an OS thread where `libc::poll` reaches
     /// the fd (Linux/Android/macOS — the `libc` dependency platforms)
     /// and a tokio task everywhere else; TX is a runtime task. `Drop`
     /// `take`s the RX handle to join it — the socket must actually be
-    /// released when teardown returns, not ~50 ms later.
-    _bridge: (Option<RxJoin>, tokio::task::JoinHandle<()>),
+    /// released after its owner drains both workers before rebinding.
+    _bridge: (Option<RxJoin>, Option<tokio::task::JoinHandle<()>>),
 }
 
 /// The RX leg's join handle — one variant per platform leg:
@@ -1353,11 +1519,6 @@ pub struct BridgedEndpoint {
 /// [`Tokio`](Self::Tokio) the `readable().await` task that runs
 /// where `libc` isn't a dependency (the pre-thread behaviour, so
 /// nothing regresses on platforms the thread never reached).
-#[allow(
-    dead_code,
-    reason = "held for ownership only — dropping the \
-    handle detaches the leg, which is intentional; nothing joins it"
-)]
 enum RxJoin {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     Os(std::thread::JoinHandle<()>),
@@ -1370,28 +1531,29 @@ impl BridgedEndpoint {
     /// `peer` stamps the source reported for every received datagram —
     /// `recv_batch` discards kernel names, and a connected socket can
     /// only have received from that peer anyway.
-    pub fn connected(socket: tokio::net::UdpSocket, peer: SocketAddr) -> Self {
+    pub fn connected(socket: tokio::net::UdpSocket, peer: SocketAddr) -> io::Result<Self> {
         Self::spawn(BatchEndpoint::connected(socket), Some(peer))
     }
 
     /// Bridge an unconnected socket (the inbound listener): every
     /// datagram's real source rides the RX channel for peer demux.
-    pub fn unconnected(socket: tokio::net::UdpSocket) -> Self {
+    pub fn unconnected(socket: tokio::net::UdpSocket) -> io::Result<Self> {
         Self::spawn(BatchEndpoint::unconnected(socket), None)
     }
 
     /// Build the channel pair and spawn both bridge tasks. Must be
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
-    fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>) -> Self {
+    fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>) -> io::Result<Self> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         let ep = Arc::new(ep);
         let (wire_tx, wire_rx) = mpsc::channel(BRIDGE_RX_QUEUE);
         let (pump_tx, pump_rx) = mpsc::channel(PROXY_ENDPOINT_QUEUE);
         let shutdown_tx = Arc::new(Notify::new());
 
-        let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx);
+        let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx)?;
 
-        let tx_task = tokio::spawn({
+        let tx_task = runtime.spawn({
             let ep = Arc::clone(&ep);
             let shutdown = Arc::clone(&shutdown_tx);
             let rx_pulse = RxStopOnDrop(shutdown_rx.clone());
@@ -1414,42 +1576,59 @@ impl BridgedEndpoint {
                     }
                     let mut sent = 0;
                     while sent < count {
-                        sent += ep
-                            .send_batch_inner(&sendq[sent..], |(addr, pkt)| (*addr, pkt.as_ref()));
+                        let BatchIo { packets, error } = ep
+                            .send_batch_status(&sendq[sent..], |(addr, pkt)| (*addr, pkt.as_ref()));
+                        sent += packets;
                         let Some((addr, pkt)) = sendq.get(sent) else {
                             break;
                         };
-                        // The short-count boundary datagram gets the
-                        // per-packet retry — `WouldBlock` parks on
-                        // `writable()` and preserves queue order; any
-                        // real errno drops just this datagram (the
-                        // EMSGSIZE-class rejection `flush_outbox` once
-                        // handled — now reported where it happens).
-                        let boundary = if ep.is_connected() {
-                            ep.try_send(pkt)
-                        } else {
-                            ep.try_send_to(pkt, *addr)
+                        // Retain a concrete batch error. A short batch
+                        // with no errno, or raw WouldBlock, goes through
+                        // the gated send to clear Tokio's cached readiness
+                        // before awaiting a new writable edge.
+                        let boundary = match error {
+                            Some(error) if error.kind() != io::ErrorKind::WouldBlock => Err(error),
+                            _ if ep.is_connected() => ep.try_send(pkt),
+                            _ => ep.try_send_to(pkt, *addr),
                         };
                         match boundary {
                             Ok(_) => {
                                 sent += 1;
                             }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                let w = tokio::select! {
+                            Err(error) => match socket_send(&error) {
+                                SocketSend::WaitWritable => {
+                                    let w = tokio::select! {
+                                        biased;
+                                        _ = shutdown.notified() => break 'outer,
+                                        r = ep.writable() => r,
+                                    };
+                                    if let Err(error) = w {
+                                        tracing::debug!(
+                                            "wireguard UDP transmit readiness ended: {error}"
+                                        );
+                                        break 'outer;
+                                    }
+                                }
+                                SocketSend::RetryInterrupted => tokio::select! {
                                     biased;
                                     _ = shutdown.notified() => break 'outer,
-                                    r = ep.writable() => r,
-                                };
-                                if w.is_err() {
+                                    _ = tokio::task::yield_now() => {}
+                                },
+                                SocketSend::RetireEndpoint => {
+                                    tracing::debug!(
+                                        "wireguard UDP transmit descriptor failed: {error}"
+                                    );
+                                    // RX must close too so the sole owner
+                                    // observes terminal bridge loss/rebinds.
                                     break 'outer;
                                 }
-                            }
-                            Err(e) => {
-                                tracing::debug!(
-                                    "wireguard endpoint send error (datagram dropped): {e}"
-                                );
-                                sent += 1;
-                            }
+                                SocketSend::DropDatagram => {
+                                    tracing::debug!(
+                                        "wireguard endpoint send error (datagram dropped): {error}"
+                                    );
+                                    sent += 1;
+                                }
+                            },
                         }
                     }
                     sendq.clear();
@@ -1457,15 +1636,15 @@ impl BridgedEndpoint {
             }
         });
 
-        Self {
+        Ok(Self {
             rx: wire_rx,
             tx: pump_tx,
             peer,
             shutdown_rx,
             shutdown_tx,
-            endpoint: ep,
-            _bridge: (Some(rx_join), tx_task),
-        }
+            endpoint: Some(ep),
+            _bridge: (Some(rx_join), Some(tx_task)),
+        })
     }
 
     /// RX leg, dedicated-thread variant — everywhere `libc` is a
@@ -1485,12 +1664,13 @@ impl BridgedEndpoint {
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
-    ) -> (RxJoin, RxStop) {
+    ) -> io::Result<(RxJoin, RxStop)> {
+        use std::os::fd::AsRawFd;
         // The wake socketpair lets `stop()` interrupt `poll`
         // immediately — `Drop` joins the thread and teardown cannot
         // return while the socket fd is still owned (the
         // `listener_shutdown_drain` port-rebind contract).
-        let (wake_w, wake_r) = WakeFd::pair();
+        let (wake_w, wake_r) = WakeFd::pair()?;
         let stop = RxStop::with_wake(wake_w);
         let shutdown = stop.clone();
         let join = std::thread::Builder::new()
@@ -1498,6 +1678,7 @@ impl BridgedEndpoint {
             .spawn({
                 let ep = Arc::clone(ep);
                 move || {
+                    let wake_r_fd = wake_r.as_raw_fd();
                     // Both socket shapes batch the kernel drain —
                     // `recv_batch` connected, `recv_batch_from`
                     // unconnected (the listener's demux keeps every
@@ -1512,7 +1693,7 @@ impl BridgedEndpoint {
                             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
                             WIRE_DRAIN_BUDGET
                         ];
-                    let mut error_streak = 0;
+                    let mut retry = ReceiveRetry::new();
                     'outer: loop {
                         // The timeout bounds shutdown rechecks if a
                         // wake byte is lost. Do not drain on a timeout,
@@ -1524,7 +1705,7 @@ impl BridgedEndpoint {
                                 revents: 0,
                             },
                             libc::pollfd {
-                                fd: wake_r,
+                                fd: wake_r_fd,
                                 events: libc::POLLIN,
                                 revents: 0,
                             },
@@ -1545,19 +1726,40 @@ impl BridgedEndpoint {
                         ) {
                             RxPollAction::Stop => break,
                             RxPollAction::Retry => continue,
+                            RxPollAction::Throttle => {
+                                if !wait_rx_backoff(wake_r_fd, &shutdown, retry.throttle()) {
+                                    break;
+                                }
+                                continue;
+                            }
                             RxPollAction::Idle => {
-                                error_streak = 0;
+                                retry.next(0, SocketReceive::Ready);
                                 continue;
                             }
                             RxPollAction::Drain { error_ready } => error_ready,
                         };
+                        // Read SO_ERROR before the batch syscall can consume
+                        // it. A race can still deliver another error through
+                        // recv itself; the batch reports both progress and errno.
+                        let mut status = if error_ready {
+                            match ep.inner.take_error() {
+                                Ok(Some(error)) | Err(error) => socket_receive(&error),
+                                Ok(None) => SocketReceive::Unexplained,
+                            }
+                        } else {
+                            SocketReceive::Ready
+                        };
+                        if status == SocketReceive::Closed {
+                            break;
+                        }
                         let mut spent = 0usize;
                         while spent < RX_WAKE_CAP {
                             if shutdown.flag.load(Ordering::Relaxed) {
                                 break 'outer;
                             }
                             if let Some(peer) = peer {
-                                let n = ep.recv_batch(&mut staged, WIRE_DRAIN_BUDGET);
+                                let BatchIo { packets: n, error } =
+                                    ep.recv_batch_status(&mut staged, WIRE_DRAIN_BUDGET);
                                 spent += n;
                                 for slot in &staged[..n] {
                                     if wire_tx
@@ -1567,6 +1769,10 @@ impl BridgedEndpoint {
                                         break 'outer;
                                     }
                                 }
+                                if let Some(error) = error {
+                                    status = status.max(socket_receive(&error));
+                                    break;
+                                }
                                 if n == 0 {
                                     break;
                                 }
@@ -1574,7 +1780,7 @@ impl BridgedEndpoint {
                                     rx_coalesce();
                                 }
                             } else {
-                                let n = ep.recv_batch_from(
+                                let BatchIo { packets: n, error } = ep.recv_batch_from_status(
                                     &mut staged,
                                     &mut staged_addrs,
                                     WIRE_DRAIN_BUDGET,
@@ -1586,6 +1792,10 @@ impl BridgedEndpoint {
                                         break 'outer;
                                     }
                                 }
+                                if let Some(error) = error {
+                                    status = status.max(socket_receive(&error));
+                                    break;
+                                }
                                 if n == 0 {
                                     break;
                                 }
@@ -1594,49 +1804,21 @@ impl BridgedEndpoint {
                                 }
                             }
                         }
-                        if rx_error_streak(&mut error_streak, error_ready, spent) {
-                            tracing::debug!("wireguard endpoint receive error did not clear");
+                        let delay = match retry.next(spent, status) {
+                            ReceiveNext::Stop => break,
+                            ReceiveNext::Wait => continue,
+                            ReceiveNext::Delay(delay) => delay,
+                        };
+                        if !wait_rx_backoff(wake_r_fd, &shutdown, delay) {
                             break;
                         }
-                        if error_streak != 0 {
-                            // A short batch can't distinguish an empty
-                            // queue from a pending socket error. Clear
-                            // SO_ERROR (a UDP ICMP error need not kill
-                            // the socket), then yield only on the wake
-                            // fd: a sticky socket event cannot spin.
-                            if let Err(e) = ep.inner.take_error() {
-                                tracing::debug!(
-                                    "wireguard endpoint socket error query failed: {e}"
-                                );
-                            }
-                            let mut wake = libc::pollfd {
-                                fd: wake_r,
-                                events: libc::POLLIN,
-                                revents: 0,
-                            };
-                            // SAFETY: the thread owns this one wake fd
-                            // until it reaches the close below.
-                            let waited = unsafe { libc::poll(&mut wake, 1, RX_ERROR_BACKOFF_MS) };
-                            if shutdown.flag.load(Ordering::Relaxed)
-                                || wake.revents != 0
-                                || (waited < 0
-                                    && io::Error::last_os_error().kind()
-                                        != io::ErrorKind::Interrupted)
-                            {
-                                break;
-                            }
-                        }
                     }
-                    // Thread owns the read end — closing it here means
-                    // a later `stop()` write is `EPIPE` (harmless with
-                    // `MSG_NOSIGNAL`), never a stale-fd poll.
-                    unsafe {
-                        libc::close(wake_r);
-                    }
+                    // The owned read end is closed when this thread
+                    // exits (or if the thread failed to spawn).
+                    drop(wake_r);
                 }
-            })
-            .expect("spawn wg-rx-bridge");
-        (RxJoin::Os(join), stop)
+            })?;
+        Ok((RxJoin::Os(join), stop))
     }
 
     /// RX leg, tokio-task variant — the pre-thread shape, kept for
@@ -1650,7 +1832,7 @@ impl BridgedEndpoint {
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
-    ) -> (RxJoin, RxStop) {
+    ) -> io::Result<(RxJoin, RxStop)> {
         let stop = RxStop::new();
         let shutdown = stop.clone();
         let task = tokio::spawn({
@@ -1667,22 +1849,24 @@ impl BridgedEndpoint {
                 let mut staged_addrs: Vec<SocketAddr> =
                     vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0); WIRE_DRAIN_BUDGET];
                 let mut single = vec![0u8; BRIDGE_BUF];
+                let mut retry = ReceiveRetry::new();
                 'outer: loop {
                     let r = tokio::select! {
                         biased;
                         _ = shutdown.pulse.notified() => break,
                         r = ep.readable() => r,
                     };
-                    // A dead fd ends the bridge: dropping `wire_tx`
-                    // closes the channel, and the actor's recv sees
-                    // `ConnectionReset` — the terminal verdict.
+                    // Tokio readiness itself (unlike socket recv) returns
+                    // an error only when the reactor/registration fails.
                     if r.is_err() {
                         break;
                     }
+                    let mut status = SocketReceive::Ready;
                     let mut spent = 0usize;
                     while spent < RX_WAKE_CAP {
                         if let Some(peer) = peer {
-                            let n = ep.recv_batch(&mut staged, WIRE_DRAIN_BUDGET);
+                            let BatchIo { packets: n, error } =
+                                ep.recv_batch_status(&mut staged, WIRE_DRAIN_BUDGET);
                             spent += n;
                             for slot in &staged[..n] {
                                 if wire_tx
@@ -1692,6 +1876,10 @@ impl BridgedEndpoint {
                                 {
                                     break 'outer;
                                 }
+                            }
+                            if let Some(error) = error {
+                                status = socket_receive(&error);
+                                break;
                             }
                             if n < staged.len() {
                                 // `recv_batch` drains through the raw
@@ -1713,12 +1901,14 @@ impl BridgedEndpoint {
                                         }
                                         continue;
                                     }
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                    Err(_) => break 'outer,
+                                    Err(error) => {
+                                        status = socket_receive(&error);
+                                        break;
+                                    }
                                 }
                             }
                         } else {
-                            let n = ep.recv_batch_from(
+                            let BatchIo { packets: n, error } = ep.recv_batch_from_status(
                                 &mut staged,
                                 &mut staged_addrs,
                                 WIRE_DRAIN_BUDGET,
@@ -1733,6 +1923,10 @@ impl BridgedEndpoint {
                                     break 'outer;
                                 }
                             }
+                            if let Some(error) = error {
+                                status = socket_receive(&error);
+                                break;
+                            }
                             if n < staged.len() {
                                 match ep.try_recv_from(&mut single) {
                                     Ok((m, src)) => {
@@ -1743,16 +1937,27 @@ impl BridgedEndpoint {
                                         }
                                         continue;
                                     }
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                    Err(_) => break 'outer,
+                                    Err(error) => {
+                                        status = socket_receive(&error);
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                    match retry.next(spent, status) {
+                        ReceiveNext::Stop => break,
+                        ReceiveNext::Wait => {}
+                        ReceiveNext::Delay(delay) => tokio::select! {
+                            biased;
+                            _ = shutdown.pulse.notified() => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        },
+                    }
                 }
             }
         });
-        (RxJoin::Tokio(task), stop)
+        Ok((RxJoin::Tokio(task), stop))
     }
 
     /// See [`BatchEndpoint::try_recv`]: channel `Empty` maps to
@@ -1899,7 +2104,56 @@ impl BridgedEndpoint {
 
     /// See [`BatchEndpoint::local_addr`].
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.endpoint.local_addr()
+        self.endpoint
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .local_addr()
+    }
+
+    fn request_stop(&mut self) {
+        // Close the receiver first to unblock any full-queue worker.
+        self.rx.close();
+        self.shutdown_rx.stop();
+        self.shutdown_tx.notify_one();
+    }
+
+    /// Release both halves of an owned UDP bridge before rebinding its exact
+    /// address on the same runtime. A mere shutdown request is insufficient:
+    /// an old task can still hold the last socket reference. After caller
+    /// cancellation, abandon this bridge rather than assuming a later call
+    /// can prove its already-detached workers have joined.
+    pub async fn release_for_rebind(&mut self) -> io::Result<()> {
+        if self.endpoint.is_none() {
+            return Ok(());
+        }
+        let Some(rx) = self._bridge.0.take() else {
+            return Err(io::Error::other("previous bridge release did not complete"));
+        };
+        self.request_stop();
+        match rx {
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            RxJoin::Os(join) => {
+                let result = tokio::task::spawn_blocking(move || join.join())
+                    .await
+                    .map_err(io::Error::other)?;
+                if result.is_err() {
+                    tracing::warn!("wireguard UDP receive worker panicked");
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            RxJoin::Tokio(task) => {
+                if let Err(error) = task.await {
+                    tracing::warn!("wireguard UDP receive worker stopped: {error}");
+                }
+            }
+        }
+        if let Some(tx) = self._bridge.1.take() {
+            if let Err(error) = tx.await {
+                tracing::warn!("wireguard UDP transmit worker stopped: {error}");
+            }
+        }
+        drop(self.endpoint.take());
+        Ok(())
     }
 }
 
@@ -1909,13 +2163,11 @@ impl Drop for BridgedEndpoint {
     /// full channel (the receiver field can't drop until this `Drop`
     /// returns — the thread would out-wait `join` without this),
     /// `stop()`'s wake byte pulls the thread out of `poll`
-    /// immediately, and `join` waits it out so the socket fd is
-    /// actually released before teardown returns — the
-    /// port-is-free-on-shutdown contract, not a ~50 ms race.
+    /// immediately, and `join` waits out the OS RX thread. If the
+    /// owner needs to rebind before dropping its runtime, it awaits
+    /// both workers with `release_for_rebind`.
     fn drop(&mut self) {
-        self.rx.close();
-        self.shutdown_rx.stop();
-        self.shutdown_tx.notify_one();
+        self.request_stop();
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         if let Some(RxJoin::Os(join)) = self._bridge.0.take() {
             let _ = join.join();
@@ -2178,6 +2430,13 @@ mod tests {
             rx_poll_action(false, 0, 0, Err(io::Error::from_raw_os_error(libc::EBADF))),
             RxPollAction::Stop
         );
+        for code in [libc::ENOMEM, libc::EAGAIN] {
+            assert!(temporary_poll_resource(&io::Error::from_raw_os_error(code)));
+            assert_eq!(
+                rx_poll_action(false, 0, 0, Err(io::Error::from_raw_os_error(code))),
+                RxPollAction::Throttle
+            );
+        }
         assert_eq!(rx_poll_action(false, 0, 0, Ok(0)), RxPollAction::Idle);
         assert_eq!(
             rx_poll_action(false, 0, libc::POLLIN | libc::POLLERR, Ok(1)),
@@ -2187,27 +2446,140 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[test]
-    fn unix_rx_only_retires_a_persistent_error_without_receive_progress() {
-        let mut streak = 0;
-        assert!(
-            !rx_error_streak(&mut streak, true, 0),
-            "one UDP error is transient"
-        );
-        assert!(
-            !rx_error_streak(&mut streak, true, 1),
-            "mixed readiness delivered data"
-        );
-        assert_eq!(streak, 0);
-        assert!(!rx_error_streak(&mut streak, true, 0));
-        assert!(
-            !rx_error_streak(&mut streak, false, 0),
-            "healthy readiness resets"
-        );
-        assert_eq!(streak, 0);
-        for _ in 1..RX_ERROR_STREAK_LIMIT {
-            assert!(!rx_error_streak(&mut streak, true, 0));
+    fn wake_configuration_failure_releases_both_owned_ends() {
+        use std::sync::atomic::AtomicUsize;
+        struct End(Arc<AtomicUsize>);
+        impl Drop for End {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        assert!(rx_error_streak(&mut streak, true, 0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let result = configure_wake_pair(
+            (End(Arc::clone(&drops)), End(Arc::clone(&drops))),
+            |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn transmit_keeps_packet_errors_local_but_worker_exit_stops_receive() {
+        assert_eq!(
+            socket_send(&io::ErrorKind::WouldBlock.into()),
+            SocketSend::WaitWritable
+        );
+        assert_eq!(
+            socket_send(&io::ErrorKind::Interrupted.into()),
+            SocketSend::RetryInterrupted
+        );
+        assert_eq!(
+            socket_send(&io::ErrorKind::ConnectionReset.into()),
+            SocketSend::DropDatagram
+        );
+        assert_eq!(
+            socket_send(&io::ErrorKind::BrokenPipe.into()),
+            SocketSend::RetireEndpoint
+        );
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        {
+            assert_eq!(
+                socket_send(&io::Error::from_raw_os_error(libc::EMSGSIZE)),
+                SocketSend::DropDatagram
+            );
+            assert_eq!(
+                socket_send(&io::Error::from_raw_os_error(libc::EBADF)),
+                SocketSend::RetireEndpoint
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                socket_send(&io::Error::from_raw_os_error(10054)),
+                SocketSend::DropDatagram
+            );
+            assert_eq!(
+                socket_send(&io::Error::from_raw_os_error(10040)),
+                SocketSend::DropDatagram
+            );
+            assert_eq!(
+                socket_send(&io::Error::from_raw_os_error(10038)),
+                SocketSend::RetireEndpoint
+            );
+        }
+        let rx = RxStop::new();
+        assert!(!rx.flag.load(Ordering::Relaxed));
+        drop(RxStopOnDrop(rx.clone()));
+        assert!(rx.flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn udp_rx_retry_keeps_binding_through_transient_error_and_resets_on_progress() {
+        let mut retry = ReceiveRetry::new();
+        let refused = socket_receive(&io::Error::from(io::ErrorKind::ConnectionRefused));
+        let unreachable = socket_receive(&io::Error::from(io::ErrorKind::NetworkUnreachable));
+        assert_eq!(refused, SocketReceive::PathError);
+        assert_eq!(unreachable, SocketReceive::PathError);
+        assert_eq!(retry.next(0, refused), ReceiveNext::Delay(RX_RETRY_START));
+        assert_eq!(
+            retry.next(0, unreachable),
+            ReceiveNext::Delay(RX_RETRY_START * 2)
+        );
+        // Existing relay gets the next ordinary packet without replacing
+        // the endpoint; it can be valid even if error readiness was also set.
+        assert_eq!(retry.next(1, refused), ReceiveNext::Wait);
+        assert_eq!(retry.next(0, refused), ReceiveNext::Delay(RX_RETRY_START));
+    }
+
+    #[test]
+    fn unidentified_udp_error_is_throttled_but_hard_socket_close_retires() {
+        let mut retry = ReceiveRetry::new();
+        for _ in 0..8 {
+            assert!(matches!(
+                retry.next(0, SocketReceive::Unexplained),
+                ReceiveNext::Delay(delay) if delay >= RX_RETRY_START && delay <= RX_RETRY_CAP
+            ));
+        }
+        assert_eq!(
+            retry.next(0, SocketReceive::Unexplained),
+            ReceiveNext::Delay(RX_RETRY_CAP)
+        );
+        assert_eq!(retry.next(0, SocketReceive::Closed), ReceiveNext::Stop);
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        assert_eq!(
+            socket_receive(&io::Error::from_raw_os_error(libc::EBADF)),
+            SocketReceive::Closed
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                socket_receive(&io::Error::from_raw_os_error(10054)),
+                SocketReceive::PathError
+            );
+            assert_eq!(
+                socket_receive(&io::Error::from_raw_os_error(10038)),
+                SocketReceive::Closed
+            );
+        }
+    }
+
+    #[test]
+    fn winsock_udp_datagram_and_descriptor_failures_have_distinct_disposition() {
+        for code in [10040, 10051, 10052, 10054, 10061, 10064, 10065] {
+            assert_eq!(
+                winsock_udp_receive(Some(code)),
+                Some(SocketReceive::PathError)
+            );
+        }
+        for code in [10038, 10058] {
+            assert_eq!(winsock_udp_receive(Some(code)), Some(SocketReceive::Closed));
+        }
+        assert_eq!(
+            winsock_udp_receive(Some(10050)),
+            Some(SocketReceive::Unexplained)
+        );
+        assert_eq!(winsock_udp_receive(Some(10022)), None);
+        assert_eq!(winsock_udp_receive(None), None);
     }
 
     fn std_sock() -> std::net::UdpSocket {
@@ -3085,7 +3457,10 @@ mod tests {
         // headroom or a burst past `RX_WAKE_CAP` lands-or-drops on the
         // runner's ambient `rmem` tuning, not on bridge semantics.
         enlarge_recv_buffer(&sock);
-        (BridgedEndpoint::connected(sock, peer), receiver)
+        (
+            BridgedEndpoint::connected(sock, peer).expect("UDP bridge"),
+            receiver,
+        )
     }
 
     /// Read `expected` datagrams off a peer socket the bridge sends
@@ -3180,7 +3555,7 @@ mod tests {
         let ep_sock = std_sock();
         let ep_addr = ep_sock.local_addr().expect("addr");
         let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
-        let mut ep = BridgedEndpoint::unconnected(sock);
+        let mut ep = BridgedEndpoint::unconnected(sock).expect("UDP bridge");
 
         let a = std_sock();
         let a_addr = a.local_addr().expect("a addr");
@@ -3215,7 +3590,7 @@ mod tests {
     async fn bridged_unconnected_send_to_routes_per_peer() {
         let ep_sock = std_sock();
         let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
-        let ep = BridgedEndpoint::unconnected(sock);
+        let ep = BridgedEndpoint::unconnected(sock).expect("UDP bridge");
 
         let a = std_sock();
         let a_addr = a.local_addr().expect("a addr");
@@ -3235,7 +3610,7 @@ mod tests {
     async fn bridged_unconnected_try_send_is_not_connected() {
         let ep_sock = std_sock();
         let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
-        let ep = BridgedEndpoint::unconnected(sock);
+        let ep = BridgedEndpoint::unconnected(sock).expect("UDP bridge");
         let err = ep.try_send(b"nowhere").expect_err("unconnected try_send");
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
     }
