@@ -294,10 +294,28 @@ impl DriverSocket {
                     *peer, dest,
                     "injected endpoint must only send to its bound peer"
                 );
-                std::future::poll_fn(|cx| io.poll_send(cx, buf)).await
+                send_injected_datagram(&mut **io, buf).await
             }
         }
     }
+}
+
+// A stalled front association must return control to the driver before its
+// 10-second connect budget expires. No deadline runs while UDP is idle.
+const INJECTED_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn send_injected_datagram(io: &mut dyn SocketIo, buf: &[u8]) -> std::io::Result<usize> {
+    tokio::time::timeout(
+        INJECTED_SEND_TIMEOUT,
+        std::future::poll_fn(|cx| io.poll_send(cx, buf)),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "hysteria2 front association stalled on send",
+        )
+    })?
 }
 
 /// Driver state that is NOT the `quiche::Connection`, so helpers can borrow it

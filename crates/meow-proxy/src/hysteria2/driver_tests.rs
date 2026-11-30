@@ -14,6 +14,61 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// production constant so the 1452-band behaviour stays under test.
 const PEER_SEND_CAP: usize = crate::hysteria2::tls::MAX_SEND_UDP_PAYLOAD + 48;
 
+struct FakeSend(Option<std::io::Result<usize>>);
+
+impl SocketIo for FakeSend {
+    fn poll_send(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.0
+            .take()
+            .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+    }
+
+    fn poll_recv(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn injected_datagram_stall_returns_at_write_deadline() {
+    let peer = "127.0.0.1:1".parse().unwrap();
+    let mut socket = DriverSocket::Io {
+        io: Box::new(FakeSend(None)),
+        peer,
+    };
+    let started = tokio::time::Instant::now();
+    let err = socket.send_to(b"datagram", peer).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), INJECTED_SEND_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn injected_datagram_preserves_ready_value_and_native_error() {
+    let peer = "127.0.0.1:1".parse().unwrap();
+    // Idle time before the driver has a datagram is not a transport stall.
+    sleep(INJECTED_SEND_TIMEOUT * 2).await;
+    let started = tokio::time::Instant::now();
+    let mut ready = DriverSocket::Io {
+        io: Box::new(FakeSend(Some(Ok(8)))),
+        peer,
+    };
+    assert_eq!(ready.send_to(b"datagram", peer).await.unwrap(), 8);
+    let mut failed = DriverSocket::Io {
+        io: Box::new(FakeSend(Some(Err(std::io::Error::from_raw_os_error(12))))),
+        peer,
+    };
+    let err = failed.send_to(b"datagram", peer).await.unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(12));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
 #[tokio::test]
 async fn raw_udp_round_trip_without_http3_datagrams() {
     let peer = peer(true, Some(0), 16).await;
