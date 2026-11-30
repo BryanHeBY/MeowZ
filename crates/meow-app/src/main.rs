@@ -2622,6 +2622,7 @@ async fn run(
                 listener = listener.with_outbound_binding(binding);
             }
 
+            #[cfg(target_os = "linux")]
             let (listener, startup_owner) = listener.with_startup_retirement();
             let handle = tokio::spawn(async move {
                 if let Err(e) = listener.run().await {
@@ -2665,11 +2666,14 @@ async fn run(
                     meow_api::routes::tun_failed(format!(
                         "TUN failed to start and was turned off: {msg}"
                     ));
+                    #[cfg(target_os = "linux")]
                     meow_tunnel::tun_retirement::settle_startup_failure(
                         handle,
                         startup_owner.as_deref(),
                     )
                     .await;
+                    #[cfg(not(target_os = "linux"))]
+                    handle.abort();
                     rollback_tun_enable(&tunnel, &raw_config).await;
                 }
                 Ok(Err(_)) => {
@@ -2677,11 +2681,14 @@ async fn run(
                     meow_api::routes::tun_failed(
                         "TUN failed to start and was turned off: the listener exited".into(),
                     );
+                    #[cfg(target_os = "linux")]
                     meow_tunnel::tun_retirement::settle_startup_failure(
                         handle,
                         startup_owner.as_deref(),
                     )
                     .await;
+                    #[cfg(not(target_os = "linux"))]
+                    handle.abort();
                     rollback_tun_enable(&tunnel, &raw_config).await;
                 }
                 Err(_) => {
@@ -2690,11 +2697,14 @@ async fn run(
                     meow_api::routes::tun_failed(format!(
                         "TUN failed to start and was turned off: timed out after {timeout} s"
                     ));
+                    #[cfg(target_os = "linux")]
                     meow_tunnel::tun_retirement::settle_startup_failure(
                         handle,
                         startup_owner.as_deref(),
                     )
                     .await;
+                    #[cfg(not(target_os = "linux"))]
+                    handle.abort();
                     rollback_tun_enable(&tunnel, &raw_config).await;
                 }
             }
