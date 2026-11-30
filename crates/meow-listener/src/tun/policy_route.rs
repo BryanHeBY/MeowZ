@@ -450,6 +450,7 @@ fn validate_ipv6_dump_message(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum MainRouteMutation {
     Add,
     Delete,
