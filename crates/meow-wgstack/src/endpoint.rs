@@ -1551,7 +1551,10 @@ impl BridgedEndpoint {
         let (pump_tx, pump_rx) = mpsc::channel(PROXY_ENDPOINT_QUEUE);
         let shutdown_tx = Arc::new(Notify::new());
 
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx)?;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        let (rx_join, shutdown_rx) = Self::spawn_rx(&runtime, &ep, peer, wire_tx);
 
         let tx_task = runtime.spawn({
             let ep = Arc::clone(&ep);
@@ -1829,13 +1832,14 @@ impl BridgedEndpoint {
     /// carryover, not a regression.
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     fn spawn_rx(
+        runtime: &tokio::runtime::Handle,
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
-    ) -> io::Result<(RxJoin, RxStop)> {
+    ) -> (RxJoin, RxStop) {
         let stop = RxStop::new();
         let shutdown = stop.clone();
-        let task = tokio::spawn({
+        let task = runtime.spawn({
             let ep = Arc::clone(ep);
             async move {
                 // Both socket shapes batch the kernel drain —
@@ -1957,7 +1961,7 @@ impl BridgedEndpoint {
                 }
             }
         });
-        Ok((RxJoin::Tokio(task), stop))
+        (RxJoin::Tokio(task), stop)
     }
 
     /// See [`BatchEndpoint::try_recv`]: channel `Empty` maps to
