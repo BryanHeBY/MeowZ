@@ -192,6 +192,26 @@ impl Drop for OutboundIfaceGuard {
 /// global-route mode, not a warning. On error the registry is left
 /// untouched.
 pub fn install_outbound_interface(name: &str) -> io::Result<OutboundIfaceGuard> {
+    install_resolved_interface(name, None, interface_index, push_owner)
+}
+
+/// Auto-selection observed the native index with the winning route.
+/// Reject an alias rebound to another interface before publishing a new
+/// owner. A provider without index evidence keeps the legacy alias path.
+#[cfg(target_os = "windows")]
+pub fn install_outbound_interface_matching_index(
+    name: &str,
+    expected_index: Option<u32>,
+) -> io::Result<OutboundIfaceGuard> {
+    install_resolved_interface(name, expected_index, interface_index, push_owner)
+}
+
+fn install_resolved_interface<T>(
+    name: &str,
+    expected_index: Option<u32>,
+    resolve: impl FnOnce(&str) -> io::Result<Option<u32>>,
+    publish: impl FnOnce(Arc<str>, u32) -> T,
+) -> io::Result<T> {
     if name.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -204,13 +224,18 @@ pub fn install_outbound_interface(name: &str) -> io::Result<OutboundIfaceGuard> 
             format!("outbound interface name '{name}' contains a NUL byte"),
         ));
     }
-    let index = interface_index(name)?.ok_or_else(|| {
+    let index = resolve(name)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("outbound interface '{name}' does not exist"),
         )
     })?;
-    Ok(push_owner(Arc::from(name), index))
+    if let Some(expected) = expected_index.filter(|expected| *expected != index) {
+        return Err(io::Error::other(format!(
+            "outbound interface '{name}' changed index before binding ({expected} -> {index})"
+        )));
+    }
+    Ok(publish(Arc::from(name), index))
 }
 
 /// Resolve a NUL-free interface name to its index; `None` = no such
@@ -584,6 +609,30 @@ pub(crate) fn bind_socket_to_name(
 
 #[cfg(test)]
 mod pure_tests {
+    #[test]
+    fn auto_route_rejects_reused_alias_before_publishing_owner() {
+        use super::install_resolved_interface;
+        let publish = |name: std::sync::Arc<str>, index| (name, index);
+        // The same alias still identifies the selected native index.
+        let selected =
+            install_resolved_interface("Uplink", Some(7), |_| Ok(Some(7)), publish).unwrap();
+        assert_eq!(selected, ("Uplink".into(), 7));
+
+        let stale: std::io::Result<()> = install_resolved_interface(
+            "Uplink",
+            Some(7),
+            |_| Ok(Some(9)),
+            |_, _| panic!("a mismatched native index must not replace the incumbent"),
+        );
+        assert!(stale.is_err());
+
+        // Explicit aliases and legacy/provider-unknown selection have
+        // no prior native index to compare against.
+        let fallback =
+            install_resolved_interface("Uplink", None, |_| Ok(Some(9)), publish).unwrap();
+        assert_eq!(fallback, ("Uplink".into(), 9));
+    }
+
     use super::*;
 
     #[test]

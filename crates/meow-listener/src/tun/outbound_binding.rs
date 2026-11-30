@@ -94,16 +94,34 @@ impl OutboundBinding {
                  Windows (#375); use auto-route: fake-ip on this platform",
             ));
         }
-        let iface = match outbound_interface {
-            Some(name) => name.to_owned(),
-            None => super::route::default_interface().map_err(|e| {
-                io::Error::other(format!(
-                    "tun auto-route (global scope): could not auto-detect the physical \
-                     interface ({e}); set tun.outbound-interface explicitly"
-                ))
-            })?,
-        };
-        Self::install_interface(&iface)
+        if let Some(name) = outbound_interface {
+            return Self::install_interface(name);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let (name, index) = super::route::windows_default_route()
+                .map_err(|error| Self::auto_route_error(&error))?;
+            Self::finish_install(
+                &name,
+                meow_common::outbound_iface::install_outbound_interface_matching_index(
+                    &name, index,
+                ),
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let name = super::route::default_interface()
+                .map_err(|error| Self::auto_route_error(&error))?;
+            Self::install_interface(&name)
+        }
+    }
+
+    fn auto_route_error(error: &io::Error) -> io::Error {
+        io::Error::other(format!(
+            "tun auto-route (global scope): could not auto-detect the physical \
+             interface ({error}); set tun.outbound-interface explicitly"
+        ))
     }
 
     /// Wait only for Linux's automatically detected default route.
@@ -130,7 +148,14 @@ impl OutboundBinding {
     }
 
     fn install_interface(iface: &str) -> io::Result<Self> {
-        let guard = meow_common::install_outbound_interface(iface).map_err(|e| {
+        Self::finish_install(iface, meow_common::install_outbound_interface(iface))
+    }
+
+    fn finish_install(
+        iface: &str,
+        installed: io::Result<meow_common::OutboundIfaceGuard>,
+    ) -> io::Result<Self> {
+        let guard = installed.map_err(|e| {
             io::Error::other(format!(
                 "tun auto-route (global scope): outbound interface binding failed ({e}); \
                  refusing to install default routes without loop avoidance"
