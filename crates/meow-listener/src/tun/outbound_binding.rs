@@ -37,7 +37,7 @@ use std::io;
 
 use tracing::info;
 
-/// Linux's startup wait expired after observing no automatic IPv4 default.
+/// Linux's startup wait expired after observing no automatic IPv4 or IPv6 default.
 /// Explicit-interface errors and route-table read errors are never this marker.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
@@ -48,7 +48,7 @@ pub struct StartupRoutePending {
 #[cfg(target_os = "linux")]
 impl std::fmt::Display for StartupRoutePending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("no physical IPv4 default route appeared within 10s")
+        f.write_str("no physical default route appeared within 10s")
     }
 }
 
@@ -62,7 +62,7 @@ pub enum StartupRouteWait {
     /// Keep the legacy ten-second startup budget.
     #[default]
     Limited,
-    /// Keep startup pending until an IPv4 default is available or the process stops.
+    /// Keep startup pending until an eligible default is available or the process stops.
     UntilAvailable,
 }
 
@@ -107,7 +107,7 @@ impl OutboundBinding {
         Self::install_interface(&iface)
     }
 
-    /// Wait only for Linux's automatically detected IPv4 default route.
+    /// Wait only for Linux's automatically detected default route.
     /// An unreadable route table, an invalid explicit interface or a bind
     /// failure is returned immediately. Dropping the future cancels the
     /// wait; it owns no task and changes no routing state while waiting.

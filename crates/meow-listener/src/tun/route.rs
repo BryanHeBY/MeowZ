@@ -51,11 +51,12 @@ impl Drop for RouteGuard {
     }
 }
 
-/// Detect the physical interface carrying the IPv4 default route, for
+/// Detect the physical interface carrying the default route, for
 /// global route scope's outbound-socket binding (#375).
 ///
 /// - Linux reads `/proc/net/route` and returns the interface of the first
-///   lowest-metric UP `0.0.0.0/0` entry.
+///   lowest-metric UP `0.0.0.0/0` entry, falling back to an ordinary
+///   main-table IPv6 default only if IPv4 is absent.
 /// - macOS and Windows list the routing table (`route_manager`) and return
 ///   the interface of the best `0.0.0.0/0` route — see
 ///   [`pick_default_interface`]. On Windows the name is the interface
@@ -72,7 +73,7 @@ pub(super) fn default_interface() -> std::io::Result<String> {
         linux_default_interface()?.ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "no IPv4 default route found in /proc/net/route",
+                "no eligible IPv4 or IPv6 default route found",
             )
         })
     }
@@ -100,7 +101,19 @@ pub(super) fn default_interface() -> std::io::Result<String> {
 /// the kernel's routing table. Only the former is eligible for retry.
 #[cfg(target_os = "linux")]
 pub(super) fn linux_default_interface() -> std::io::Result<Option<String>> {
-    std::fs::read_to_string("/proc/net/route").map(|table| parse_default_interface(&table))
+    let table = std::fs::read_to_string("/proc/net/route")?;
+    prefer_ipv4_default(&table, super::policy_route::main_ipv6_default_interface)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn prefer_ipv4_default(
+    ipv4_table: &str,
+    ipv6: impl FnOnce() -> std::io::Result<Option<String>>,
+) -> std::io::Result<Option<String>> {
+    match parse_default_interface(ipv4_table) {
+        Some(iface) => Ok(Some(iface)),
+        None => ipv6(),
+    }
 }
 
 /// The fields of a routing-table entry that decide default-interface
@@ -195,6 +208,19 @@ fn parse_default_interface(table: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{parse_default_interface, pick_default_interface, DefaultCandidate};
+
+    #[test]
+    fn default_lookup_uses_ipv6_only_if_ipv4_is_absent() {
+        let v4 = "header\neth0 00000000 010200C0 0003 0 0 600 00000000";
+        assert_eq!(
+            super::prefer_ipv4_default(v4, || panic!("IPv6 lookup should be skipped")).unwrap(),
+            Some("eth0".into())
+        );
+        assert_eq!(
+            super::prefer_ipv4_default("header", || Ok(Some("eth6".into()))).unwrap(),
+            Some("eth6".into())
+        );
+    }
 
     fn candidate(net: &str, if_name: &str, scoped: bool, metric: u32) -> DefaultCandidate {
         let net: ipnet::IpNet = net.parse().unwrap();

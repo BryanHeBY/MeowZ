@@ -55,10 +55,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use netlink_packet_core::{
     NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_REPLACE, NLM_F_REQUEST,
+    NLM_F_DUMP_INTR, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 use netlink_packet_route::route::{
-    RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
+    RouteAttribute, RouteFlags, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
 use netlink_packet_route::rule::{
     RuleAction, RuleAttribute, RuleFlags, RuleMessage, RulePortRange,
@@ -337,6 +337,109 @@ impl Drop for PolicyRoutes {
     }
 }
 
+/// Read only the main-table IPv6 default as a fallback for an absent IPv4
+/// default. /proc/net/ipv6_route does not expose the table id; using it here
+/// could pick our own TUN policy default or an unrelated policy-table route.
+pub(super) fn main_ipv6_default_interface() -> io::Result<Option<String>> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut query = RouteMessage::default();
+    query.header.address_family = AddressFamily::Inet6;
+    let mut nl = Netlink::open()?;
+    Ok(nl
+        .request_until(
+            RouteNetlinkMessage::GetRoute(query),
+            NLM_F_DUMP,
+            Some(deadline),
+        )?
+        .iter()
+        .filter_map(|message| match message {
+            RouteNetlinkMessage::NewRoute(route) => main_ipv6_default_candidate(route),
+            _ => None,
+        })
+        .filter_map(|(metric, index)| {
+            let mut name = [0; libc::IF_NAMESIZE];
+            // SAFETY: the writable buffer has the IF_NAMESIZE bytes required
+            // by if_indextoname, which null-terminates any successful result.
+            if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
+                return None; // Interface disappeared during the read.
+            }
+            // SAFETY: a successful if_indextoname null-terminated the buffer.
+            let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+                .to_str()
+                .ok()?;
+            (name != "lo").then(|| (metric, name.to_owned()))
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, name)| name))
+}
+
+fn main_ipv6_default_candidate(route: &RouteMessage) -> Option<(u32, u32)> {
+    let header = &route.header;
+    if header.address_family != AddressFamily::Inet6
+        || header.destination_prefix_length != 0
+        || header.source_prefix_length != 0
+        || header.kind != RouteType::Unicast
+        || header.flags.contains(RouteFlags::Dead)
+    {
+        return None;
+    }
+    let mut table = u32::from(header.table);
+    let mut metric = 0;
+    let mut index = None;
+    for attr in &route.attributes {
+        match attr {
+            RouteAttribute::Table(value) => table = *value,
+            RouteAttribute::Priority(value) => metric = *value,
+            RouteAttribute::Oif(value) => index = Some(*value),
+            _ => {}
+        }
+    }
+    (table == u32::from(RT_TABLE_MAIN))
+        .then_some(index)
+        .flatten()
+        .filter(|index| *index != 0)
+        .map(|index| (metric, index))
+}
+
+fn bounded_dump_datagram_len(len: usize, capacity: usize) -> io::Result<usize> {
+    if len > capacity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "netlink IPv6 route dump datagram was truncated",
+        ));
+    }
+    Ok(len)
+}
+
+fn validate_ipv6_dump_message(
+    flags: u16,
+    payload: &NetlinkPayload<RouteNetlinkMessage>,
+    matching_sequence: bool,
+) -> io::Result<()> {
+    if matches!(payload, NetlinkPayload::Overrun(_)) {
+        return Err(io::Error::other("netlink IPv6 route dump overrun"));
+    }
+    if !matching_sequence {
+        return Ok(());
+    }
+    if flags & NLM_F_DUMP_INTR != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "netlink IPv6 route dump interrupted",
+        ));
+    }
+    if let NetlinkPayload::Done(done) = payload {
+        if done.code != 0 {
+            return Err(io::Error::other(format!(
+                "netlink IPv6 route dump terminated with status {}",
+                done.code
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A blocking rtnetlink socket.
 struct Netlink {
     socket: Socket,
@@ -401,6 +504,15 @@ impl Netlink {
         payload: RouteNetlinkMessage,
         flags: u16,
     ) -> io::Result<Vec<RouteNetlinkMessage>> {
+        self.request_until(payload, flags, None)
+    }
+
+    fn request_until(
+        &mut self,
+        payload: RouteNetlinkMessage,
+        flags: u16,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<Vec<RouteNetlinkMessage>> {
         self.sequence += 1;
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | flags;
@@ -409,13 +521,59 @@ impl Netlink {
         packet.finalize();
         let mut buf = vec![0; packet.header.length as usize];
         packet.serialize(&mut buf);
-        self.socket.send(&buf, 0)?;
+        let send_flags = if deadline.is_some() {
+            libc::MSG_DONTWAIT
+        } else {
+            0
+        };
+        self.socket.send(&buf, send_flags)?;
 
         let mut replies = Vec::new();
         // The kernel sizes a dump's messages to at most 32 KiB.
         let mut buf = vec![0; 64 * 1024];
         loop {
-            let len = self.socket.recv(&mut &mut buf[..], 0)?;
+            let len = if let Some(deadline) = deadline {
+                use std::os::fd::AsRawFd;
+                loop {
+                    let millis = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis();
+                    if millis == 0 {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    let mut fd = libc::pollfd {
+                        fd: self.socket.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: fd points to one initialized pollfd.
+                    let ready = unsafe { libc::poll(&raw mut fd, 1, millis as libc::c_int) };
+                    if ready < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    if ready == 0 {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    match self
+                        .socket
+                        .recv(&mut &mut buf[..], libc::MSG_DONTWAIT | libc::MSG_TRUNC)
+                    {
+                        Ok(len) => break bounded_dump_datagram_len(len, buf.len())?,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                            ) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            } else {
+                self.socket.recv(&mut &mut buf[..], 0)?
+            };
             let mut offset = 0;
             while offset < len {
                 let msg = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&buf[offset..len])
@@ -426,12 +584,20 @@ impl Netlink {
                 }
                 // Netlink messages are 4-byte aligned.
                 offset += (msg_len + 3) & !3;
-                if msg.header.sequence_number != self.sequence {
+                let matching_sequence = msg.header.sequence_number == self.sequence;
+                if deadline.is_some() {
+                    validate_ipv6_dump_message(msg.header.flags, &msg.payload, matching_sequence)?;
+                }
+                if !matching_sequence {
                     continue;
                 }
                 match msg.payload {
                     NetlinkPayload::Done(_) => return Ok(replies),
                     NetlinkPayload::Error(e) => {
+                        // A successful ACK is not the end of a multipart dump.
+                        if deadline.is_some() && e.code.is_none() {
+                            continue;
+                        }
                         return match e.code {
                             None => Ok(replies),
                             Some(_) => Err(e.to_io()),
@@ -449,6 +615,65 @@ impl Netlink {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn ipv6_default_candidate_excludes_policy_table_and_non_default_routes() {
+        let mut route = default_route(true, 7);
+        assert_eq!(main_ipv6_default_candidate(&route), None);
+        route.header.table = RT_TABLE_MAIN;
+        route
+            .attributes
+            .retain(|attr| !matches!(attr, RouteAttribute::Table(_)));
+        route.attributes.push(RouteAttribute::Priority(600));
+        assert_eq!(main_ipv6_default_candidate(&route), Some((600, 7)));
+        let mut dead = route.clone();
+        dead.header.flags.insert(RouteFlags::Dead);
+        dead.attributes.push(RouteAttribute::Priority(100));
+        assert_eq!(
+            [&dead, &route]
+                .into_iter()
+                .filter_map(main_ipv6_default_candidate)
+                .min_by_key(|(metric, _)| *metric),
+            Some((600, 7))
+        );
+        route.header.destination_prefix_length = 1;
+        assert_eq!(main_ipv6_default_candidate(&route), None);
+        route.header.destination_prefix_length = 0;
+        route.header.source_prefix_length = 64;
+        assert_eq!(main_ipv6_default_candidate(&route), None);
+        route.header.source_prefix_length = 0;
+        route.header.kind = RouteType::Unreachable;
+        assert_eq!(main_ipv6_default_candidate(&route), None);
+    }
+
+    #[test]
+    fn bounded_ipv6_dump_rejects_a_truncated_datagram_before_parsing() {
+        assert_eq!(bounded_dump_datagram_len(4096, 4096).unwrap(), 4096);
+        assert_eq!(
+            bounded_dump_datagram_len(4097, 4096).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn bounded_ipv6_dump_rejects_incomplete_results() {
+        let mut done = netlink_packet_core::DoneMessage::default();
+        assert!(validate_ipv6_dump_message(0, &NetlinkPayload::Done(done.clone()), true).is_ok());
+        let route =
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(default_route(true, 7)));
+        assert_eq!(
+            validate_ipv6_dump_message(NLM_F_DUMP_INTR, &route, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(validate_ipv6_dump_message(NLM_F_DUMP_INTR, &route, false).is_ok());
+        done.code = -libc::EINTR;
+        assert!(validate_ipv6_dump_message(0, &NetlinkPayload::Done(done), true).is_err());
+        assert!(
+            validate_ipv6_dump_message(0, &NetlinkPayload::Overrun(Vec::new()), false).is_err()
+        );
+    }
 
     fn v4() -> Ipv4Net {
         "198.18.0.1/30".parse().unwrap()
