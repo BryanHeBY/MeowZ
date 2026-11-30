@@ -1,6 +1,9 @@
 //! Stop and restoration confirmation that belong to one installed TUN generation.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -18,7 +21,12 @@ impl CleanupProof {
     }
 }
 
+const PREPARING: u8 = 0;
+const READY: u8 = 1;
+const STOP_REQUESTED: u8 = 2;
+
 pub struct InstalledTunRetirement {
+    startup: AtomicU8,
     stop: watch::Sender<()>,
     proof: watch::Receiver<CleanupProof>,
 }
@@ -42,7 +50,11 @@ impl InstalledTunRetirement {
         let (stop, stop_rx) = watch::channel(());
         let (report, proof) = watch::channel(CleanupProof::Pending);
         (
-            Arc::new(Self { stop, proof }),
+            Arc::new(Self {
+                startup: AtomicU8::new(PREPARING),
+                stop,
+                proof,
+            }),
             TunCleanupWorker {
                 stop: stop_rx,
                 report,
@@ -50,8 +62,30 @@ impl InstalledTunRetirement {
         )
     }
 
-    pub async fn quiesce(&self, budget: Duration) -> CleanupProof {
+    /// Whether cancellation won before startup could publish Ready.
+    pub fn stopped_before_ready(&self) -> bool {
+        self.startup.load(Ordering::Acquire) == STOP_REQUESTED
+    }
+
+    /// Publish readiness exactly once if a startup stop did not win.
+    pub fn try_ready(&self) -> bool {
+        self.startup
+            .compare_exchange(PREPARING, READY, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn request_stop(&self) {
+        let _ = self.startup.compare_exchange(
+            PREPARING,
+            STOP_REQUESTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.stop.send_replace(());
+    }
+
+    pub async fn quiesce(&self, budget: Duration) -> CleanupProof {
+        self.request_stop();
         let mut proof = self.proof.clone();
         let result =
             tokio::time::timeout(budget, proof.wait_for(|p| *p != CleanupProof::Pending)).await;
@@ -67,6 +101,25 @@ impl InstalledTunRetirement {
     }
 }
 
+/// Linux startup timeout requests owned teardown, never aborts work that
+/// might already be inside a blocking host operation. The listener holds
+/// the admission reserve until proof; dropping its JoinHandle only detaches
+/// it. The legacy no-owner paths retain their original platform behavior.
+pub async fn settle_startup_failure(
+    task: tokio::task::JoinHandle<()>,
+    owner: Option<&InstalledTunRetirement>,
+) {
+    if let Some(owner) = owner {
+        let proof = owner.quiesce(Duration::from_secs(10)).await;
+        if !proof.allows_replacement() {
+            tracing::warn!(?proof, "TUN startup cleanup remains unconfirmed");
+        }
+    } else {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 pub async fn wait_for_stop(worker: Option<&mut TunCleanupWorker>) {
     if let Some(worker) = worker {
         if worker.stop.changed().await.is_ok() {
@@ -77,6 +130,11 @@ pub async fn wait_for_stop(worker: Option<&mut TunCleanupWorker>) {
 }
 
 impl TunCleanupWorker {
+    /// Caller has positively identified that no host setup was attempted.
+    pub fn complete_no_resource(self) {
+        self.report.send_replace(CleanupProof::NoResource);
+    }
+
     pub fn complete(self, children: Release, core: Release, host: Release, device: Release) {
         let result = if [children, core, host, device].contains(&Release::Unconfirmed) {
             CleanupProof::Unconfirmed
@@ -156,6 +214,46 @@ mod tests {
     use super::*;
     const ZERO: Duration = Duration::ZERO;
     use Release::{Acknowledged, NotAcquired, Unconfirmed};
+
+    #[tokio::test]
+    async fn startup_stop_wins_before_ready_and_waits_for_owned_drain() {
+        let (owner, mut worker) = InstalledTunRetirement::pair();
+        let (owned_tx, owned_rx) = tokio::sync::oneshot::channel();
+        let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel();
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+        let listener_owner = Arc::clone(&owner);
+        let task = tokio::spawn(async move {
+            owned_tx.send(()).unwrap();
+            wait_for_stop(Some(&mut worker)).await;
+            stopping_tx.send(()).unwrap();
+            drain_rx.await.unwrap();
+            assert!(!listener_owner.try_ready());
+            worker.complete(
+                Release::NotAcquired,
+                Release::NotAcquired,
+                Release::Acknowledged,
+                Release::Acknowledged,
+            );
+        });
+        owned_rx.await.unwrap();
+        let caller_owner = Arc::clone(&owner);
+        let caller = tokio::spawn(async move {
+            super::settle_startup_failure(task, Some(&caller_owner)).await;
+        });
+        stopping_rx.await.unwrap();
+        assert!(owner.stopped_before_ready());
+        assert_eq!(owner.quiesce(Duration::ZERO).await, CleanupProof::Pending);
+        assert!(!caller.is_finished());
+        drain_tx.send(()).unwrap();
+        caller.await.unwrap();
+        assert_eq!(owner.quiesce(Duration::ZERO).await, CleanupProof::Restored);
+
+        let (ready_first, _) = InstalledTunRetirement::pair();
+        assert!(ready_first.try_ready());
+        ready_first.request_stop();
+        assert!(!ready_first.stopped_before_ready());
+        assert!(!ready_first.try_ready());
+    }
 
     #[tokio::test]
     async fn timeout_retains_owner_and_late_reply_cannot_release_successor() {

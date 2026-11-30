@@ -336,15 +336,17 @@ impl ReadyNotifier {
         core_done: tokio::sync::watch::Receiver<bool>,
         udp_flows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         retirement: Option<std::sync::Arc<InstalledTunRetirement>>,
-    ) {
+    ) -> bool {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(TunReady::Ready {
+            tx.send(TunReady::Ready {
                 core_done,
                 udp_flows,
                 retirement,
-            });
+            })
+            .is_ok()
         } else {
             tracing::warn!("ReadyNotifier::ready called but tx was already None");
+            false
         }
     }
 
@@ -401,6 +403,7 @@ pub struct TunListener {
     /// If the listener fails before reaching that point the notifier's
     /// `Drop` impl sends `TunReady::Failed`, giving callers an immediate
     /// error without waiting for a timeout.
+    startup_retirement: Option<(Arc<InstalledTunRetirement>, TunCleanupWorker)>,
     ready: Option<tokio::sync::oneshot::Sender<TunReady>>,
     /// Global-scope binding installed by the caller before this listener
     /// was built (see [`Self::with_outbound_binding`]).
@@ -435,6 +438,7 @@ impl TunListener {
             tunnel,
             cfg,
             name,
+            startup_retirement: None,
             ready: None,
             outbound_binding: None,
             sniffer: None,
@@ -501,6 +505,19 @@ impl TunListener {
         self
     }
 
+    /// Eagerly create the exact Linux startup owner before the task is
+    /// spawned. Other platforms use their existing readiness path.
+    #[doc(hidden)]
+    pub fn with_startup_retirement(mut self) -> (Self, Option<Arc<InstalledTunRetirement>>) {
+        if cfg!(target_os = "linux") {
+            let (owner, worker) = InstalledTunRetirement::pair();
+            self.startup_retirement = Some((Arc::clone(&owner), worker));
+            (self, Some(owner))
+        } else {
+            (self, None)
+        }
+    }
+
     pub async fn run(mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Extract the readiness sender into a notifier so setup failures
         // reach the caller immediately: an `Err` from `run_inner` sends
@@ -509,19 +526,34 @@ impl TunListener {
         // failure — either way no timeout wait.
         let mut notifier = self.ready.take().map(ReadyNotifier::new);
         let preinstalled = self.outbound_binding.take();
+        let (retirement, worker) = if cfg!(target_os = "linux") {
+            let (owner, worker) = self
+                .startup_retirement
+                .take()
+                .unwrap_or_else(InstalledTunRetirement::pair);
+            if owner.stopped_before_ready() {
+                drop(preinstalled);
+                worker.complete_no_resource();
+                if let Some(notifier) = notifier.take() {
+                    notifier.fail("TUN startup cancelled before host setup".into());
+                }
+                return Ok(());
+            }
+            (Some(owner), Some(worker))
+        } else {
+            (None, None)
+        };
         #[cfg(target_os = "linux")]
         let Some(mut admission) = LINUX_TUN_ADMISSION.acquire() else {
             let message = "prior Linux TUN startup or retirement owns the host; refusing overlap";
+            drop(preinstalled);
+            if let Some(worker) = worker {
+                worker.complete_no_resource();
+            }
             if let Some(notifier) = notifier.take() {
                 notifier.fail(message.into());
             }
             return Err(io::Error::other(message).into());
-        };
-        let (retirement, worker) = if cfg!(target_os = "linux") {
-            let (retirement, worker) = InstalledTunRetirement::pair();
-            (Some(retirement), Some(worker))
-        } else {
-            (None, None)
         };
         let result = self
             .run_inner(
@@ -1172,9 +1204,19 @@ impl TunListener {
         // later `stop_tun` can await real teardown (issue #514). An `Err`
         // return from this function sends `TunReady::Failed` (with the
         // real error) from `run` instead.
+        let startup_ready = retirement.as_ref().is_none_or(|owner| owner.try_ready());
+        let mut retire_before_accept = !startup_ready;
         if let Some(notifier) = notifier.take() {
-            notifier.ready(core_done.clone(), udp_flows, retirement);
-            debug!("TUN listener '{}' readiness signalled", self.name);
+            if startup_ready {
+                let cooperative = retirement.is_some();
+                let sent = notifier.ready(core_done.clone(), udp_flows, retirement);
+                retire_before_accept = !sent && cooperative;
+                if sent {
+                    debug!("TUN listener '{}' readiness signalled", self.name);
+                }
+            } else {
+                notifier.fail("TUN startup cancelled before readiness".into());
+            }
         }
 
         let conn_limit: Option<Arc<Semaphore>> = if max_conn > 0 {
@@ -1213,6 +1255,9 @@ impl TunListener {
         let mut joined_input = false;
         let mut joined_output = false;
         let result = loop {
+            if retire_before_accept {
+                break Ok(());
+            }
             tokio::select! {
                 _ = wait_for_stop(cleanup_worker.as_mut()) => break Ok(()),
                 accepted = lwip_accept_fut.as_mut() => {

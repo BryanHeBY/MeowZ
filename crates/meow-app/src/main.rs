@@ -2622,6 +2622,7 @@ async fn run(
                 listener = listener.with_outbound_binding(binding);
             }
 
+            let (listener, startup_owner) = listener.with_startup_retirement();
             let handle = tokio::spawn(async move {
                 if let Err(e) = listener.run().await {
                     error!("TUN listener error: {}", e);
@@ -2664,7 +2665,11 @@ async fn run(
                     meow_api::routes::tun_failed(format!(
                         "TUN failed to start and was turned off: {msg}"
                     ));
-                    handle.abort();
+                    meow_tunnel::tun_retirement::settle_startup_failure(
+                        handle,
+                        startup_owner.as_deref(),
+                    )
+                    .await;
                     rollback_tun_enable(&tunnel, &raw_config).await;
                 }
                 Ok(Err(_)) => {
@@ -2672,7 +2677,11 @@ async fn run(
                     meow_api::routes::tun_failed(
                         "TUN failed to start and was turned off: the listener exited".into(),
                     );
-                    handle.abort();
+                    meow_tunnel::tun_retirement::settle_startup_failure(
+                        handle,
+                        startup_owner.as_deref(),
+                    )
+                    .await;
                     rollback_tun_enable(&tunnel, &raw_config).await;
                 }
                 Err(_) => {
@@ -2681,7 +2690,11 @@ async fn run(
                     meow_api::routes::tun_failed(format!(
                         "TUN failed to start and was turned off: timed out after {timeout} s"
                     ));
-                    handle.abort();
+                    meow_tunnel::tun_retirement::settle_startup_failure(
+                        handle,
+                        startup_owner.as_deref(),
+                    )
+                    .await;
                     rollback_tun_enable(&tunnel, &raw_config).await;
                 }
             }
@@ -2938,6 +2951,7 @@ async fn spawn_named_tun(
         listener = listener.with_outbound_binding(binding);
     }
     let task_name = name.to_string();
+    let (listener, startup_owner) = listener.with_startup_retirement();
     let handle = tokio::spawn(async move {
         if let Err(e) = listener.run().await {
             error!("TUN listener '{task_name}' error: {e}");
@@ -2952,18 +2966,27 @@ async fn spawn_named_tun(
                 retirement,
             })) => (core_done, udp_flows, retirement),
             Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
-                handle.abort();
-                let _ = handle.await;
+                meow_tunnel::tun_retirement::settle_startup_failure(
+                    handle,
+                    startup_owner.as_deref(),
+                )
+                .await;
                 return Err(msg);
             }
             Ok(Err(_)) => {
-                handle.abort();
-                let _ = handle.await;
+                meow_tunnel::tun_retirement::settle_startup_failure(
+                    handle,
+                    startup_owner.as_deref(),
+                )
+                .await;
                 return Err("TUN readiness signal dropped unexpectedly".into());
             }
             Err(_) => {
-                handle.abort();
-                let _ = handle.await;
+                meow_tunnel::tun_retirement::settle_startup_failure(
+                    handle,
+                    startup_owner.as_deref(),
+                )
+                .await;
                 return Err(format!(
                     "TUN startup timed out after {} s",
                     meow_api::TUN_STARTUP_TIMEOUT.as_secs()

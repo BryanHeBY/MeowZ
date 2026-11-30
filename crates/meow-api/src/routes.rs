@@ -4436,6 +4436,7 @@ async fn spawn_tun_from_raw(
         listener = listener.with_outbound_binding(binding);
     }
 
+    let (listener, startup_owner) = listener.with_startup_retirement();
     let handle = tokio::spawn(async move {
         if let Err(e) = listener.run().await {
             tracing::error!("TUN listener error: {e}");
@@ -4458,17 +4459,21 @@ async fn spawn_tun_from_raw(
                     "TUN listener failed to start: {msg} \
                  (check permissions / admin / CAP_NET_ADMIN)"
                 );
-                handle.abort();
-                // Reap so the rollback commits while the device is truly
-                // gone — not merely scheduled to die.
-                let _ = handle.await;
+                meow_tunnel::tun_retirement::settle_startup_failure(
+                    handle,
+                    startup_owner.as_deref(),
+                )
+                .await;
                 return Err(msg);
             }
             Ok(Err(_)) => {
                 // Should not happen with ReadyNotifier, but handle defensively.
                 tracing::error!("TUN listener readiness signal dropped unexpectedly");
-                handle.abort();
-                let _ = handle.await;
+                meow_tunnel::tun_retirement::settle_startup_failure(
+                    handle,
+                    startup_owner.as_deref(),
+                )
+                .await;
                 return Err("TUN listener readiness signal dropped unexpectedly".into());
             }
             Err(_) => {
@@ -4477,8 +4482,11 @@ async fn spawn_tun_from_raw(
                     crate::TUN_STARTUP_TIMEOUT.as_secs()
                 );
                 tracing::error!("{msg}");
-                handle.abort();
-                let _ = handle.await;
+                meow_tunnel::tun_retirement::settle_startup_failure(
+                    handle,
+                    startup_owner.as_deref(),
+                )
+                .await;
                 return Err(msg);
             }
         };
