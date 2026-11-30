@@ -2163,7 +2163,7 @@ fn insert_dns_records(
 }
 
 async fn flush_dns_cache(State(state): State<Arc<AppState>>) -> StatusCode {
-    state.tunnel.resolver().clear_cache();
+    state.tunnel.clear_dns_answer_caches();
     StatusCode::NO_CONTENT
 }
 

@@ -521,6 +521,9 @@ pub(crate) async fn parse_dns_with_fallback_geoip(
     if let Some(direct) = direct_resolver {
         resolver.set_direct_resolver(direct);
     }
+    if let Some(peer) = &proxy_resolver {
+        resolver.set_proxy_server_cache_peer(Arc::clone(peer));
+    }
 
     let resolver = Arc::new(resolver);
     Ok(DnsConfig {

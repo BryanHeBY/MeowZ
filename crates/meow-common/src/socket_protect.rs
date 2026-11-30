@@ -117,6 +117,21 @@ impl HostResolverPublisher {
         true
     }
 
+    /// Clear Meow's protected system-answer cache only while this engine owns
+    /// the process resolver slot. A stale API controller cannot clear the next
+    /// engine's cache. This does not flush the OS resolver or interrupt dials.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn invalidate_owned_system_dns_cache(&self) -> bool {
+        let slot = RESOLVER.read();
+        if !slot.as_ref().is_some_and(|current| self.owns(current)) {
+            return false;
+        }
+        // Retain ownership through the epoch cutover. System lookups never
+        // hold their cache lock while taking the resolver slot lock.
+        invalidate_system_dns_cache();
+        true
+    }
+
     fn owns(&self, installation: &ResolverInstallation) -> bool {
         installation
             .owner

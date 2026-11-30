@@ -11,8 +11,10 @@ use ipnet::IpNet;
 use meow_common::conn_note;
 use meow_common::DnsMode;
 use meow_trie::DomainTrie;
+use parking_lot::RwLock;
 use smol_str::SmolStr;
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -79,7 +81,25 @@ type InflightTx = tokio::sync::broadcast::Sender<Result<Option<FamilySet>, Arc<C
 /// `Arc<str>` is only cloned once, when a new flight is inserted.
 type InflightMap = DashMap<Arc<str>, InflightTx>;
 
-/// Index of a family set inside [`Resolver::inflight`]. Callers must
+/// One resolver's address answers and the pending work allowed to populate
+/// them. Manual clear publishes a fresh pair: old queries can finish for
+/// their existing waiters without warming the new cache or sharing its flights.
+struct AnswerGeneration {
+    cache: DnsCache,
+    /// Singleflight registries, one per queried family set.
+    inflight: [InflightMap; 3],
+}
+
+impl AnswerGeneration {
+    fn new() -> Self {
+        Self {
+            cache: DnsCache::new(4096),
+            inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
+        }
+    }
+}
+
+/// Index of a family set inside [`AnswerGeneration::inflight`]. Callers must
 /// ensure the set is non-empty; `run_pipeline` early-returns on
 /// `QueryFamilies::NONE` (review N2), so the `unreachable!` below is a
 /// defensive backstop, not a reachable branch.
@@ -317,13 +337,10 @@ impl FallbackFilter {
 pub struct Resolver {
     main: Vec<Arc<DnsClient>>,
     fallback: Option<Vec<Arc<DnsClient>>>,
-    cache: DnsCache,
+    answers: RwLock<Arc<AnswerGeneration>>,
     mode: DnsMode,
     hosts: DomainTrie<HostEntry>,
     use_hosts: bool,
-    /// Singleflight registries, one per queried family set — see
-    /// [`InflightMap`].
-    inflight: [InflightMap; 3],
     policy: Option<NameserverPolicy>,
     response_rules: Vec<ResponseRule>,
     fallback_filter: Option<FallbackFilter>,
@@ -347,6 +364,9 @@ pub struct Resolver {
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
+    /// Cache peer for this configuration's proxy server hostnames. Ordinary
+    /// lookups do not use it; manual clearing follows the same DNS generation.
+    proxy_server_cache_peer: Option<Arc<Resolver>>,
 }
 
 impl Resolver {
@@ -884,11 +904,10 @@ impl Resolver {
         Self {
             main,
             fallback,
-            cache: DnsCache::new(4096),
+            answers: RwLock::new(Arc::new(AnswerGeneration::new())),
             mode,
             hosts,
             use_hosts,
-            inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy: None,
             response_rules: Vec::new(),
             fallback_filter: None,
@@ -899,6 +918,7 @@ impl Resolver {
             ipv6,
             dns_ipv6: None,
             direct: None,
+            proxy_server_cache_peer: None,
         }
     }
 
@@ -1180,11 +1200,10 @@ impl Resolver {
         Ok(Self {
             main,
             fallback,
-            cache: DnsCache::new(4096),
+            answers: RwLock::new(Arc::new(AnswerGeneration::new())),
             mode,
             hosts,
             use_hosts,
-            inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy,
             response_rules: Vec::new(),
             fallback_filter,
@@ -1195,6 +1214,7 @@ impl Resolver {
             ipv6,
             dns_ipv6: None,
             direct: None,
+            proxy_server_cache_peer: None,
         })
     }
 
@@ -1444,8 +1464,9 @@ impl Resolver {
         // `DirectAdapter` of the missing family's addresses and remove its
         // connection-fallback capability (e.g. A cached, AAAA not yet queried
         // → only IPv4 returned → IPv6 fallback lost).
+        let answers = self.answer_generation();
         let mut want = required;
-        if let Some(cached) = self.cache.get_lookup(lookup_host) {
+        if let Some(cached) = answers.cache.get_lookup(lookup_host) {
             if cached.v4.is_fresh() && required.contains(QueryFamilies::IPV4) {
                 want = want.minus(QueryFamilies::IPV4);
             }
@@ -1460,7 +1481,7 @@ impl Resolver {
         let pipeline_set = if want.is_empty() {
             None
         } else {
-            match self.run_pipeline(lookup_host, want).await {
+            match self.run_pipeline(&answers, lookup_host, want).await {
                 Ok(set) => set,
                 Err(e) => {
                     lookup_err = Some(e);
@@ -1491,7 +1512,7 @@ impl Resolver {
         }
         // Re-read the cache to merge the families that were already fresh
         // (not re-queried) with the freshly queried ones.
-        if let Some(cached) = self.cache.get_lookup(lookup_host) {
+        if let Some(cached) = answers.cache.get_lookup(lookup_host) {
             if let Some(enabled) = self.filter_enabled_ips(&cached.ips) {
                 if want.is_empty() {
                     conn_note!(Dns, "Cached: {lookup_host} → {}", IpList(&enabled));
@@ -1548,7 +1569,7 @@ impl Resolver {
         } else {
             host
         };
-        if let Some(cached) = self.cache.get_lookup(lookup_host) {
+        if let Some(cached) = self.answer_generation().cache.get_lookup(lookup_host) {
             return self.filter_enabled_ips(&cached.ips);
         }
         None
@@ -1732,7 +1753,7 @@ impl Resolver {
     /// Fresh cache hit for one family — `None` when the cache cannot answer
     /// and the caller must run the upstream pipeline.
     fn fresh_family_hit(&self, host: &str, family: QueryFamilies) -> Option<AddressLookupResult> {
-        let cached = self.cache.get_lookup(host)?;
+        let cached = self.answer_generation().cache.get_lookup(host)?;
         let hit = if family == QueryFamilies::IPV4 {
             &cached.v4
         } else {
@@ -1762,7 +1783,8 @@ impl Resolver {
         if family.is_empty() {
             return AddressLookupResult::Failed;
         }
-        if let Some(cached) = self.cache.get_lookup(host) {
+        let answers = self.answer_generation();
+        if let Some(cached) = answers.cache.get_lookup(host) {
             let hit = if family == QueryFamilies::IPV4 {
                 &cached.v4
             } else {
@@ -1778,7 +1800,7 @@ impl Resolver {
             }
         }
 
-        let result = self.run_pipeline(host, family).await;
+        let result = self.run_pipeline(&answers, host, family).await;
         // `run_pipeline` gives `Ok(None)`/`Err` when no upstream produced a
         // usable answer — including a missed single-flight broadcast (the
         // publisher sent and closed before this subscriber subscribed). In
@@ -1789,7 +1811,7 @@ impl Resolver {
         // intact), but a downstream DNS client only understands rcode —
         // it decays to `Failed` → SERVFAIL like any other upstream loss.
         let Ok(Some(set)) = result else {
-            if let Some(cached) = self.cache.get_lookup(host) {
+            if let Some(cached) = answers.cache.get_lookup(host) {
                 let hit = if family == QueryFamilies::IPV4 {
                     &cached.v4
                 } else {
@@ -1882,7 +1904,21 @@ impl Resolver {
     /// reaches the caller as an errno-bearing failure rather than a
     /// context-less "no answer" (#682). Subscribers reconstruct their own
     /// owned error from the broadcast's shared `Arc<ClientError>`.
-    async fn run_pipeline(&self, host: &str, want: QueryFamilies) -> io::Result<Option<FamilySet>> {
+    async fn run_pipeline(
+        &self,
+        answers: &AnswerGeneration,
+        host: &str,
+        want: QueryFamilies,
+    ) -> io::Result<Option<FamilySet>> {
+        Self::coalesce_pipeline(answers, host, want, self.pipeline_inner(host, want)).await
+    }
+
+    async fn coalesce_pipeline(
+        answers: &AnswerGeneration,
+        host: &str,
+        want: QueryFamilies,
+        upstream: impl Future<Output = (Option<FamilySet>, Option<ClientError>)>,
+    ) -> io::Result<Option<FamilySet>> {
         use dashmap::mapref::entry::Entry;
         // Both current callers filter `want` before calling. The
         // debug_assert keeps the invariant loud in dev; the release path
@@ -1894,7 +1930,7 @@ impl Resolver {
         if want.is_empty() {
             return Ok(None);
         }
-        let inflight = &self.inflight[inflight_slot(want)];
+        let inflight = &answers.inflight[inflight_slot(want)];
         loop {
             // Borrowed-key fast path: `Arc<str>: Borrow<str>` lets both the
             // subscriber check and the guard removal below run without ever
@@ -1942,12 +1978,12 @@ impl Resolver {
                 key: guard_key,
                 _armed: (),
             };
-            let (set, err) = self.pipeline_inner(host, want).await;
+            let (set, err) = upstream.await;
             // Only the publisher writes to the cache — including a partial
             // set observed alongside a failure, which a subscriber's cache
             // re-read can still pick up.
             if let Some(set) = &set {
-                self.merge_set_into_cache(host, set);
+                Self::merge_set_into_cache(&answers.cache, host, set);
             }
             let result = collapse_outcome(set, err, want).map_err(Arc::new);
             let _ = tx.send(result.clone());
@@ -2119,7 +2155,7 @@ impl Resolver {
     /// SERVFAIL is a server error, not an authoritative negative, and caching
     /// it would need careful handling of the multi-upstream race (a cached
     /// SERVFAIL must not short-circuit a live upstream's later success).
-    fn merge_set_into_cache(&self, host: &str, set: &FamilySet) {
+    fn merge_set_into_cache(cache: &DnsCache, host: &str, set: &FamilySet) {
         for (family, answer) in [
             (QueryFamilies::IPV4, &set.v4),
             (QueryFamilies::IPV6, &set.v6),
@@ -2127,17 +2163,10 @@ impl Resolver {
             let Some(answer) = answer else { continue };
             match answer {
                 FamilyAnswer::Answer { ips, ttl } => {
-                    self.cache.merge_family(
-                        host,
-                        family,
-                        ips,
-                        *ttl,
-                        Some(&set.source),
-                        FamilyNeg::None,
-                    );
+                    cache.merge_family(host, family, ips, *ttl, Some(&set.source), FamilyNeg::None);
                 }
                 FamilyAnswer::NoData(ttl) => {
-                    self.cache.merge_family(
+                    cache.merge_family(
                         host,
                         family,
                         &[],
@@ -2147,7 +2176,7 @@ impl Resolver {
                     );
                 }
                 FamilyAnswer::NxDomain(ttl) => {
-                    self.cache.merge_family(
+                    cache.merge_family(
                         host,
                         family,
                         &[],
@@ -2221,7 +2250,7 @@ impl Resolver {
     /// not included — the pools have their own [`crate::fakeip::Store`]
     /// persistence.
     pub fn reverse_cache_snapshot(&self) -> Vec<crate::cache::ReverseSnapshotEntry> {
-        self.cache.reverse_snapshot()
+        self.answer_generation().cache.reverse_snapshot()
     }
 
     /// Restore reverse (IP → host) entries captured by
@@ -2233,7 +2262,7 @@ impl Resolver {
         &self,
         entries: impl IntoIterator<Item = crate::cache::ReverseSnapshotEntry>,
     ) {
-        self.cache.restore_reverse(entries);
+        self.answer_generation().cache.restore_reverse(entries);
     }
 
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<SmolStr> {
@@ -2247,7 +2276,7 @@ impl Resolver {
                 return Some(host);
             }
         }
-        self.cache.reverse_lookup(ip)
+        self.answer_generation().cache.reverse_lookup(ip)
     }
 
     /// True when fake-IP synthesis applies to `host` — i.e. its A/AAAA
@@ -2428,14 +2457,40 @@ impl Resolver {
         self.direct.as_ref()
     }
 
+    /// Attach the independent, cache-only node resolver built with this
+    /// configuration. It is not another upstream for ordinary DNS answers.
+    pub fn set_proxy_server_cache_peer(&mut self, peer: Arc<Resolver>) {
+        self.proxy_server_cache_peer = Some(peer);
+    }
+
     pub fn mode(&self) -> DnsMode {
         self.mode
     }
 
+    fn answer_generation(&self) -> Arc<AnswerGeneration> {
+        Arc::clone(&self.answers.read())
+    }
+
+    fn answer_cache_peers(&self) -> impl Iterator<Item = &Arc<Resolver>> {
+        self.direct
+            .iter()
+            .chain(self.proxy_server_cache_peer.iter().filter(|peer| {
+                self.direct
+                    .as_ref()
+                    .is_none_or(|direct| !Arc::ptr_eq(direct, peer))
+            }))
+    }
+
+    /// Rotate answer caches and pending-query registries owned by this DNS
+    /// configuration. Existing queries keep their old snapshot and can finish;
+    /// new queries neither join them nor observe their answers. Fake-IP
+    /// allocations, pooled transports, and application flows are untouched.
     pub fn clear_cache(&self) {
-        self.cache.clear();
-        if let Some(direct) = &self.direct {
-            direct.clear_cache();
+        let fresh = Arc::new(AnswerGeneration::new());
+        let retired = std::mem::replace(&mut *self.answers.write(), fresh);
+        drop(retired);
+        for peer in self.answer_cache_peers() {
+            peer.clear_cache();
         }
     }
 
@@ -2478,7 +2533,8 @@ impl Resolver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        self.cache
+        self.answer_generation()
+            .cache
             .snapshot()
             .into_iter()
             .filter(|entry| {
@@ -2501,7 +2557,7 @@ impl Resolver {
     /// preloading known answers (and for tests) without a round-trip. Mirrors
     /// the bound used by ordinary cached entries via `ttl`.
     pub fn preload_cache(&self, host: &str, ips: &[IpAddr], ttl: std::time::Duration) {
-        self.cache.put(host, ips, ttl);
+        self.answer_generation().cache.put(host, ips, ttl);
     }
 
     /// Seed the positive-resolution cache with a source label for API tests
@@ -2513,19 +2569,174 @@ impl Resolver {
         ttl: std::time::Duration,
         source: Option<&str>,
     ) {
-        self.cache.put_with_source(host, ips, ttl, source);
+        self.answer_generation()
+            .cache
+            .put_with_source(host, ips, ttl, source);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_clear_follows_only_the_owned_answer_cache_peers() {
+        let new = || {
+            Resolver::new(
+                Vec::new(),
+                Vec::new(),
+                DnsMode::Normal,
+                DomainTrie::new(),
+                false,
+                false,
+            )
+        };
+        let mut root = new();
+        let direct = Arc::new(new());
+        let node = Arc::new(new());
+        let unrelated = new();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 18));
+        for resolver in [&root, direct.as_ref(), node.as_ref(), &unrelated] {
+            resolver.preload_cache("node.example", &[ip], Duration::from_secs(60));
+            assert_eq!(resolver.resolve_ips_local("node.example"), Some(vec![ip]));
+        }
+        root.set_direct_resolver(Arc::clone(&direct));
+        root.set_proxy_server_cache_peer(Arc::clone(&node));
+        root.clear_cache();
+        for resolver in [&root, direct.as_ref(), node.as_ref()] {
+            assert!(resolver.resolve_ips_local("node.example").is_none());
+        }
+        assert_eq!(unrelated.resolve_ips_local("node.example"), Some(vec![ip]));
+    }
+
     use hickory_proto::op::{MessageType, OpCode, ResponseCode};
     use hickory_proto::rr::rdata::{A, AAAA, SOA};
     use hickory_proto::rr::{RData, Record};
     use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn manual_clear_fences_same_name_singleflight_without_cancelling_old_queries() {
+        fn answer(ip: IpAddr) -> (Option<FamilySet>, Option<ClientError>) {
+            (
+                Some(FamilySet {
+                    v4: Some(FamilyAnswer::Answer {
+                        ips: vec![ip],
+                        ttl: Duration::from_secs(60),
+                    }),
+                    v6: None,
+                    source: "in-memory test".into(),
+                }),
+                None,
+            )
+        }
+
+        const NAME: &str = "epoch.example";
+        let family = QueryFamilies::IPV4;
+        let resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Mapping,
+            DomainTrie::new(),
+            false,
+            false,
+        );
+        let old_ip = "192.0.2.18".parse().unwrap();
+        let new_ip = "192.0.2.19".parse().unwrap();
+        let old = resolver.answer_generation();
+        let (release_old, old_barrier) = tokio::sync::oneshot::channel();
+        let old_query = Resolver::coalesce_pipeline(&old, NAME, family, async {
+            old_barrier.await.unwrap();
+            answer(old_ip)
+        });
+        tokio::pin!(old_query);
+        assert!(futures::poll!(&mut old_query).is_pending());
+        assert!(old.inflight[inflight_slot(family)].contains_key(NAME));
+
+        resolver.clear_cache();
+        let current = resolver.answer_generation();
+        let (release_new, new_barrier) = tokio::sync::oneshot::channel();
+        let new_query = Resolver::coalesce_pipeline(&current, NAME, family, async {
+            new_barrier.await.unwrap();
+            answer(new_ip)
+        });
+        tokio::pin!(new_query);
+        assert!(futures::poll!(&mut new_query).is_pending());
+        assert!(current.inflight[inflight_slot(family)].contains_key(NAME));
+
+        release_old.send(()).unwrap();
+        let old_result = old_query.await.unwrap().unwrap();
+        assert_eq!(old_result.positive_ips(), vec![old_ip]);
+        assert!(old.inflight[inflight_slot(family)].is_empty());
+        assert!(current.inflight[inflight_slot(family)].contains_key(NAME));
+        assert_eq!(resolver.resolve_ips_local(NAME), None);
+        assert_eq!(resolver.reverse_lookup(old_ip), None);
+
+        // The old leader's guard must not have removed the new flight: a
+        // second current-generation caller joins it without polling upstream.
+        let current_waiter = Resolver::coalesce_pipeline(&current, NAME, family, async {
+            panic!("same generation should reuse the outstanding query")
+        });
+        tokio::pin!(current_waiter);
+        assert!(futures::poll!(&mut current_waiter).is_pending());
+        release_new.send(()).unwrap();
+        let (new_result, joined_result) = tokio::join!(new_query, current_waiter);
+        for result in [new_result, joined_result] {
+            assert_eq!(result.unwrap().unwrap().positive_ips(), vec![new_ip]);
+        }
+        assert_eq!(resolver.resolve_ips_local(NAME), Some(vec![new_ip]));
+        assert_eq!(resolver.reverse_lookup(new_ip).as_deref(), Some(NAME));
+        assert!(current.inflight[inflight_slot(family)].is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_clear_deduplicates_alias_peers_and_preserves_fake_ip() {
+        use crate::fakeip::MemoryStore;
+
+        let mut root = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::FakeIp,
+            DomainTrie::new(),
+            false,
+            false,
+        );
+        root.set_fakeip_v4(Arc::new(
+            Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(MemoryStore::new(64)),
+            )
+            .unwrap(),
+        ));
+        let first = root.lookup_ipv4("first.example").await.unwrap();
+        let second = root.lookup_ipv4("second.example").await.unwrap();
+        assert_ne!(first, second);
+
+        let peer = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            false,
+        ));
+        let peer_ip = "192.0.2.18".parse().unwrap();
+        peer.preload_cache("node.example", &[peer_ip], Duration::from_secs(60));
+        root.set_direct_resolver(Arc::clone(&peer));
+        root.set_proxy_server_cache_peer(Arc::clone(&peer));
+        let listed: Vec<_> = root.answer_cache_peers().collect();
+        assert_eq!(listed.len(), 1);
+        assert!(Arc::ptr_eq(listed[0], &peer));
+        root.clear_cache();
+
+        assert_eq!(peer.resolve_ips_local("node.example"), None);
+        assert_eq!(root.reverse_lookup(first).as_deref(), Some("first.example"));
+        assert_eq!(
+            root.reverse_lookup(second).as_deref(),
+            Some("second.example")
+        );
+    }
 
     async fn one_shot_a_upstream(
         response_code: ResponseCode,
@@ -3313,9 +3524,7 @@ mod tests {
         let hosts: DomainTrie<HostEntry> = DomainTrie::new();
         let resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true);
         let real = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
-        resolver
-            .cache
-            .put("cached.test", &[real], Duration::from_secs(60));
+        resolver.preload_cache("cached.test", &[real], Duration::from_secs(60));
         assert_eq!(
             resolver.resolve_ip("cached.test").await.unwrap(),
             Some(real)
@@ -3330,9 +3539,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ];
-        resolver
-            .cache
-            .put("cached.test", &ips, Duration::from_secs(60));
+        resolver.preload_cache("cached.test", &ips, Duration::from_secs(60));
 
         assert_eq!(
             resolver.resolve_ips("cached.test").await.unwrap(),
@@ -3349,9 +3556,7 @@ mod tests {
         let resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true);
 
         let via_cache = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
-        resolver
-            .cache
-            .put("cached.test", &[via_cache], Duration::from_secs(60));
+        resolver.preload_cache("cached.test", &[via_cache], Duration::from_secs(60));
 
         assert_eq!(
             resolver.resolve_ips_local("node.test"),
@@ -3501,9 +3706,7 @@ mod tests {
             true,
         );
         let real = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
-        resolver
-            .cache
-            .put("cached.test", &[real], Duration::from_secs(300));
+        resolver.preload_cache("cached.test", &[real], Duration::from_secs(300));
         let (ip, ttl) = resolver
             .lookup_ipv4_with_ttl("cached.test")
             .await
@@ -3627,9 +3830,7 @@ mod tests {
 
         // Mixed answer: the in-range address is stripped, the real one
         // survives — both on the cache-only and the full resolve path.
-        resolver
-            .cache
-            .put("mixed.test", &[fake, real], Duration::from_secs(300));
+        resolver.preload_cache("mixed.test", &[fake, real], Duration::from_secs(300));
         assert_eq!(
             resolver.resolve_ips_local("mixed.test"),
             Some(vec![real]),
@@ -3642,9 +3843,7 @@ mod tests {
 
         // All-filtered: report unresolvable rather than hand out the
         // fake IP the dial would loop on.
-        resolver
-            .cache
-            .put("poisoned.test", &[fake], Duration::from_secs(300));
+        resolver.preload_cache("poisoned.test", &[fake], Duration::from_secs(300));
         assert_eq!(resolver.resolve_ips_local("poisoned.test"), None);
         assert_eq!(resolver.resolve_ips("poisoned.test").await.unwrap(), None);
     }
@@ -3660,9 +3859,7 @@ mod tests {
             true,
         );
         let ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
-        resolver
-            .cache
-            .put("persist.test", &[ip], Duration::from_secs(60));
+        resolver.preload_cache("persist.test", &[ip], Duration::from_secs(60));
         let snap = resolver.reverse_cache_snapshot();
         assert_eq!(snap.len(), 1);
 
@@ -3729,10 +3926,11 @@ mod tests {
         // `resolve_ips` routes the cache/host miss through the unified
         // single-flight pipeline; the inflight slot must be released on drop.
         let _ = resolver.resolve_ips("nonexistent.test").await;
+        let answers = resolver.answer_generation();
         assert!(
-            resolver.inflight.iter().all(DashMap::is_empty),
+            answers.inflight.iter().all(DashMap::is_empty),
             "inflight maps must be empty after lookup, had {} entries total",
-            resolver.inflight.iter().map(DashMap::len).sum::<usize>()
+            answers.inflight.iter().map(DashMap::len).sum::<usize>()
         );
     }
 
@@ -3761,7 +3959,11 @@ mod tests {
             b.unwrap(),
             "concurrent callers must see the same result"
         );
-        assert!(resolver.inflight.iter().all(DashMap::is_empty));
+        assert!(resolver
+            .answer_generation()
+            .inflight
+            .iter()
+            .all(DashMap::is_empty));
     }
 
     // B2: IP-literal upstreams → bootstrap never called, even with empty default_ns.

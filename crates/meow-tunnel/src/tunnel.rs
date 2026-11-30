@@ -1910,6 +1910,16 @@ impl Tunnel {
         }
     }
 
+    /// Clear the active configuration's answer caches, preserving Fake-IP
+    /// allocations, live flows, and upstream connection pools.
+    pub fn clear_dns_answer_caches(&self) {
+        self.resolver().clear_cache();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some(publisher) = self.inner.host_resolver_publisher.get() {
+            publisher.invalidate_owned_system_dns_cache();
+        }
+    }
+
     /// Record per-connection notes from now on: a timestamped account of
     /// the fake-IP reversal, the DNS lookups rules needed, the matched rule,
     /// the dial and the close, served by `GET /connections/{id}` for live
