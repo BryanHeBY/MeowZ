@@ -488,7 +488,12 @@ pub(super) fn main_route_message(net: &IpNet, if_index: u32) -> RouteMessage {
     route
 }
 
-fn classify_main_route_ack(bytes: &[u8], sender: SocketAddr, sequence: u32) -> MainRouteAck {
+fn classify_main_route_ack(
+    bytes: &[u8],
+    sender: SocketAddr,
+    sequence: u32,
+    request_type: u16,
+) -> MainRouteAck {
     let bad_data = || io::Error::new(io::ErrorKind::InvalidData, "missing matching route ACK");
     if sender.port_number() != 0 {
         return MainRouteAck::Unknown(bad_data());
@@ -502,14 +507,22 @@ fn classify_main_route_ack(bytes: &[u8], sender: SocketAddr, sequence: u32) -> M
         if len < 16 || len > remaining.len() {
             break;
         }
-        if msg.header.sequence_number == sequence {
-            if let NetlinkPayload::Error(ack) = msg.payload {
-                return if ack.code.is_none() {
-                    MainRouteAck::Accepted
-                } else {
-                    MainRouteAck::Rejected(ack.to_io())
-                };
+        if let (true, NetlinkPayload::Error(ack)) =
+            (msg.header.sequence_number == sequence, msg.payload)
+        {
+            // The embedded original request header remains present even
+            // when Linux caps the rest of the echo (NLM_F_CAPPED).
+            if ack.header.len() < 16
+                || ack.header[4..6] != request_type.to_ne_bytes()
+                || ack.header[8..12] != sequence.to_ne_bytes()
+            {
+                return MainRouteAck::Unknown(bad_data());
             }
+            return match ack.raw_code() {
+                0 => MainRouteAck::Accepted,
+                code @ -4095..=-1 => MainRouteAck::Rejected(io::Error::from_raw_os_error(-code)),
+                _ => MainRouteAck::Unknown(bad_data()),
+            };
         }
         let Some(next) = remaining.get(((len + 3) & !3)..) else {
             break;
@@ -546,7 +559,9 @@ pub(super) fn mutate_main_route(route: &RouteMessage, op: MainRouteMutation) -> 
         Err(error) => return MainRouteAck::Rejected(error),
     }
     match nl.socket.recv_from_full() {
-        Ok((reply, sender)) => classify_main_route_ack(&reply, sender, SEQUENCE),
+        Ok((reply, sender)) => {
+            classify_main_route_ack(&reply, sender, SEQUENCE, packet.header.message_type)
+        }
         Err(error) => MainRouteAck::Unknown(error),
     }
 }
@@ -736,6 +751,9 @@ mod tests {
             header.sequence_number = sequence;
             let mut error = ErrorMessage::default();
             error.code = NonZeroI32::new(-code);
+            error.header = vec![0; 16];
+            error.header[4..6].copy_from_slice(&24_u16.to_ne_bytes());
+            error.header[8..12].copy_from_slice(&sequence.to_ne_bytes());
             let mut packet =
                 NetlinkMessage::<RouteNetlinkMessage>::new(header, NetlinkPayload::Error(error));
             packet.finalize();
@@ -745,11 +763,12 @@ mod tests {
         }
         let kernel = SocketAddr::new(0, 0);
         assert!(matches!(
-            classify_main_route_ack(&ack(1, 0), kernel, 1),
+            classify_main_route_ack(&ack(1, 0), kernel, 1, 24),
             MainRouteAck::Accepted
         ));
         for errno in [libc::EEXIST, libc::ENETUNREACH, libc::EPERM] {
-            let MainRouteAck::Rejected(error) = classify_main_route_ack(&ack(1, errno), kernel, 1)
+            let MainRouteAck::Rejected(error) =
+                classify_main_route_ack(&ack(1, errno), kernel, 1, 24)
             else {
                 panic!("matched kernel rejection was not recognized");
             };
@@ -759,10 +778,19 @@ mod tests {
             (ack(2, 0), kernel),
             (ack(1, 0), SocketAddr::new(123, 0)),
             (ack(1, 0)[..10].to_vec(), kernel),
+            (ack(1, -5), kernel),
+            (
+                {
+                    let mut wrong_request = ack(1, 0);
+                    wrong_request[24..26].copy_from_slice(&25_u16.to_ne_bytes());
+                    wrong_request
+                },
+                kernel,
+            ),
             (Vec::new(), kernel),
         ] {
             assert!(matches!(
-                classify_main_route_ack(&data, origin, 1),
+                classify_main_route_ack(&data, origin, 1, 24),
                 MainRouteAck::Unknown(_)
             ));
         }
