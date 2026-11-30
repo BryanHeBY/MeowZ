@@ -135,8 +135,23 @@ struct Args {
     #[arg(long)]
     providers_require_https: bool,
 
+    /// Wait limit in milliseconds per uncached remote provider phase. Zero adds no
+    /// wait for unfinished downloads; already-ready results may be used. Omitted:
+    /// HTTPS-only keeps its legacy 250ms budget; otherwise wait for completion.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=60_000))]
+    provider_fetch_deadline_ms: Option<u64>,
+
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+impl Args {
+    fn provider_fetch_deadline(&self) -> Option<std::time::Duration> {
+        let legacy_https_budget = self.providers_require_https.then_some(250);
+        self.provider_fetch_deadline_ms
+            .or(legacy_https_budget)
+            .map(std::time::Duration::from_millis)
+    }
 }
 
 #[derive(Subcommand)]
@@ -266,11 +281,7 @@ fn run_cli() -> Result<()> {
     let args = Args::parse();
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
     meow_config::set_providers_require_https(args.providers_require_https);
-    if args.providers_require_https {
-        // A desktop must not hold its control plane on a slow feed. The
-        // engine registers empty providers and retries them in the background.
-        meow_config::set_provider_fetch_deadline(Some(std::time::Duration::from_millis(250)));
-    }
+    meow_config::set_provider_fetch_deadline(args.provider_fetch_deadline());
 
     // Hard-error on unsupported flags instead of silently ignoring them.
     if args.post_up.is_some() {
@@ -3620,6 +3631,45 @@ async fn drain_failed_named_tun(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_provider_deadline_is_independent_of_explicit_https_policy() {
+        use std::time::Duration;
+
+        let args = Args::try_parse_from(["meow"]).unwrap();
+        assert!(!args.providers_require_https);
+        assert_eq!(args.provider_fetch_deadline(), None);
+
+        let args = Args::try_parse_from(["meow", "--providers-require-https"]).unwrap();
+        assert!(args.providers_require_https);
+        assert_eq!(
+            args.provider_fetch_deadline(),
+            Some(Duration::from_millis(250))
+        );
+
+        let args = Args::try_parse_from(["meow", "--provider-fetch-deadline-ms", "0"]).unwrap();
+        assert!(!args.providers_require_https);
+        assert_eq!(args.provider_fetch_deadline(), Some(Duration::ZERO));
+
+        let args = Args::try_parse_from([
+            "meow",
+            "--providers-require-https",
+            "--provider-fetch-deadline-ms",
+            "1000",
+        ])
+        .unwrap();
+        assert!(args.providers_require_https);
+        assert_eq!(args.provider_fetch_deadline(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn remote_provider_deadline_rejects_invalid_or_unbounded_cli_values() {
+        for invalid in ["-1", "60001", "forever"] {
+            assert!(
+                Args::try_parse_from(["meow", "--provider-fetch-deadline-ms", invalid]).is_err()
+            );
+        }
+    }
 
     /// F09/F11: a multi-address AnyTLS listener is all-or-nothing — a
     /// bind failure on a LATER address must return the error AND release
