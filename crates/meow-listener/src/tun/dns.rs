@@ -80,9 +80,8 @@ impl DnsGuard {
     /// On Windows `addrs` is ignored — the system DNS is always set
     /// to `127.0.0.1` (IPv4) and `::1` (IPv6) so queries reach the
     /// local DNS server (`tun/local_dns.rs`).
-    pub(super) fn setup(addrs: GuardAddrs, if_index: u32, preexisting_link: bool) -> Option<Self> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = (if_index, preexisting_link);
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn setup(addrs: GuardAddrs) -> Option<Self> {
         #[cfg(target_os = "windows")]
         {
             let _ = (addrs.dns, addrs.own);
@@ -121,47 +120,88 @@ impl DnsGuard {
                 }
             }
         }
-        #[cfg(target_os = "linux")]
-        {
-            let dns_addr = addrs.dns;
-            if resolved_linux::manages_system_dns() {
-                // A named persistent adapter can belong to another owner.
-                // Revert resets that entire link, so never use it there.
-                if preexisting_link {
-                    warn!("tun dns-guard: leaving resolved DNS unchanged on pre-existing link {if_index}");
-                    return None;
-                }
-                return match resolved_linux::LinkDns::install(if_index, dns_addr) {
-                    Ok(link) => {
-                        debug!("tun dns-guard: resolved DNS set to {dns_addr} on link {if_index}");
-                        Some(Self {
-                            backup: Some(LinuxRestore::Resolved(link)),
-                        })
-                    }
-                    Err(e) => {
-                        warn!("tun dns-guard: failed to configure systemd-resolved link {if_index}: {e}");
-                        None
-                    }
-                };
-            }
-            match linux::backup_and_set(dns_addr) {
-                Ok(backup) => {
-                    debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
-                    Some(Self {
-                        backup: Some(LinuxRestore::ResolvConf(backup)),
-                    })
-                }
-                Err(e) => {
-                    warn!("tun dns-guard: failed to configure DNS: {e}");
-                    None
-                }
-            }
-        }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = (addrs.dns, addrs.own);
             debug!("tun dns-guard: no DNS backend for this platform; skipping");
             None
+        }
+    }
+}
+
+/// Linux DNS setup transfers either an exact owned restore token, proof
+/// that no setup mutation ran, or a conservative ambiguous outcome.
+#[cfg(target_os = "linux")]
+pub(super) enum LinuxDnsSetup {
+    Owned(DnsGuard),
+    NotAcquired,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxDnsSetup {
+    pub(super) fn active(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+
+    pub(super) fn into_release(self) -> super::linux_cleanup::OwnedRelease {
+        use super::linux_cleanup::OwnedRelease;
+        match self {
+            Self::Owned(mut guard) => OwnedRelease::Attempted(guard.release_linux()),
+            Self::NotAcquired => OwnedRelease::NotAcquired,
+            Self::Unknown => OwnedRelease::Unknown,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DnsGuard {
+    pub(super) fn setup_linux(
+        addrs: GuardAddrs,
+        if_index: u32,
+        preexisting_link: bool,
+    ) -> LinuxDnsSetup {
+        use LinuxDnsSetup::{NotAcquired, Owned, Unknown};
+        let dns_addr = addrs.dns;
+        if resolved_linux::manages_system_dns() {
+            // Reverting the link resets all its DNS, so explicitly skip
+            // persistent links not owned by this generation.
+            if preexisting_link {
+                warn!(
+                    "tun dns-guard: leaving resolved DNS unchanged on pre-existing link {if_index}"
+                );
+                return NotAcquired;
+            }
+            return match resolved_linux::LinkDns::install(if_index, dns_addr) {
+                Ok(link) => {
+                    debug!("tun dns-guard: resolved DNS set to {dns_addr} on link {if_index}");
+                    Owned(Self {
+                        backup: Some(LinuxRestore::Resolved(link)),
+                    })
+                }
+                Err(error) => {
+                    warn!("tun dns-guard: failed to configure systemd-resolved link {if_index}: {error}");
+                    // LinkDns::install can fail after a command changed
+                    // the link. Its current error does not prove rollback.
+                    Unknown
+                }
+            };
+        }
+        match linux::backup_and_set(dns_addr) {
+            Ok(backup) => {
+                debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
+                Owned(Self {
+                    backup: Some(LinuxRestore::ResolvConf(backup)),
+                })
+            }
+            Err(error) => {
+                let (error, outcome) = match error {
+                    linux::SetupError::BeforeWrite(error) => (error, NotAcquired),
+                    linux::SetupError::MutationPossible(error) => (error, Unknown),
+                };
+                warn!("tun dns-guard: failed to configure DNS: {error}");
+                outcome
+            }
         }
     }
 }
@@ -182,6 +222,20 @@ impl DnsGuard {
             LinuxRestore::Resolved(link) => link.restore(),
         }
     }
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn dns_skip_and_uncertain_setup_stay_distinct_at_cleanup() {
+    use super::linux_cleanup::OwnedRelease;
+    assert!(matches!(
+        LinuxDnsSetup::NotAcquired.into_release(),
+        OwnedRelease::NotAcquired
+    ));
+    assert!(matches!(
+        LinuxDnsSetup::Unknown.into_release(),
+        OwnedRelease::Unknown
+    ));
 }
 
 // Restore runs synchronously in Drop — deliberately. `Tunnel::stop_tun`
@@ -967,12 +1021,22 @@ mod linux {
         file.set_len(contents.len() as u64)
     }
 
-    pub(super) fn backup_and_set(dns_addr: IpAddr) -> io::Result<ResolvConfBackup> {
+    pub(super) enum SetupError {
+        BeforeWrite(io::Error),
+        MutationPossible(io::Error),
+    }
+
+    pub(super) fn backup_and_set(dns_addr: IpAddr) -> Result<ResolvConfBackup, SetupError> {
         let path = PathBuf::from("/etc/resolv.conf");
-        let mut file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
-        let identity = file_identity(&file.metadata()?);
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(SetupError::BeforeWrite)?;
+        let identity = file_identity(&file.metadata().map_err(SetupError::BeforeWrite)?);
         let mut current = Vec::new();
-        file.read_to_end(&mut current)?;
+        file.read_to_end(&mut current)
+            .map_err(SetupError::BeforeWrite)?;
 
         let content = if current.starts_with(MARKER.as_bytes()) {
             // resolv.conf is our own generated file — a previous run exited
@@ -999,12 +1063,12 @@ mod linux {
                 }
             }
         } else {
-            fs::write(SIDECAR, &current)?;
+            fs::write(SIDECAR, &current).map_err(SetupError::MutationPossible)?;
             current
         };
 
         let installed = format!("{MARKER}\nnameserver {dns_addr}\n").into_bytes();
-        replace_file_contents(&mut file, &installed)?;
+        replace_file_contents(&mut file, &installed).map_err(SetupError::MutationPossible)?;
         Ok(ResolvConfBackup {
             path,
             content,

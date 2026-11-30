@@ -932,6 +932,10 @@ impl TunListener {
         // which can take tens of seconds on Windows, so run them on a
         // blocking thread. The outer TUN_STARTUP_TIMEOUT guards the overall
         // startup.
+        #[cfg(target_os = "linux")]
+        let dns_not_acquired = dns::LinuxDnsSetup::NotAcquired;
+        #[cfg(not(target_os = "linux"))]
+        let dns_not_acquired = None;
         let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
             let t_dns = Instant::now();
             let guard = match fake_ip_gateway {
@@ -943,10 +947,11 @@ impl TunListener {
                     // a replacement link.
                     let dns_device = Arc::clone(&device);
                     let (g, _dns_device) = tokio::task::spawn_blocking(move || {
-                        (
-                            dns::DnsGuard::setup(addrs, if_index, preexisting_link),
-                            dns_device,
-                        )
+                        #[cfg(target_os = "linux")]
+                        let setup = dns::DnsGuard::setup_linux(addrs, if_index, preexisting_link);
+                        #[cfg(not(target_os = "linux"))]
+                        let setup = dns::DnsGuard::setup(addrs);
+                        (setup, dns_device)
                     })
                     .await
                     .map_err(|join_err| {
@@ -955,15 +960,18 @@ impl TunListener {
                         )))
                     })?;
                     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
+                    #[cfg(target_os = "linux")]
+                    let dns_active = g.active();
+                    #[cfg(not(target_os = "linux"))]
                     let dns_active = g.is_some();
                     info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
                     g
                 }
-                None => None,
+                None => dns_not_acquired,
             };
             guard
         } else {
-            None
+            dns_not_acquired
         };
 
         // lwIP answers ICMP echo itself. The core task is spawned inside
@@ -1425,14 +1433,9 @@ impl TunListener {
             } else {
                 Release::Unconfirmed
             };
-            let dns_attempted = cfg.dns_hijack && cfg.auto_route && fake_ip_gateway.is_some();
             let policy_attempted = cfg.auto_route && cfg.route_scope == TunRouteScope::Global;
             let released = tokio::task::spawn_blocking(move || {
-                let dns = match _dns_guard {
-                    Some(mut guard) => OwnedRelease::Attempted(guard.release_linux()),
-                    None if dns_attempted => OwnedRelease::Unknown,
-                    None => OwnedRelease::NotAcquired,
-                };
+                let dns = _dns_guard.into_release();
                 let Ok(mut owned) = Arc::try_unwrap(device) else {
                     return (Release::Unconfirmed, Release::Unconfirmed);
                 };
