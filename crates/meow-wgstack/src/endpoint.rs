@@ -3132,36 +3132,44 @@ mod tests {
         }
     }
 
-    /// A flood far past `RX_WAKE_CAP` still arrives complete — the cap
-    /// bounds one wake's drain, not the stream: each re-armed
-    /// `readable()` continues where the last left off.
+    /// The RX stream can exceed the per-wake cap and still deliver
+    /// every admitted datagram in order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bridged_rx_burst_past_wake_cap() {
-        let (mut ep, receiver) = bridged_pair();
+    async fn bridged_rx_stream_past_wake_cap() {
+        let (mut ep, peer) = bridged_pair();
         let ep_addr = ep.local_addr().expect("endpoint addr");
-        let n = 3 * RX_WAKE_CAP;
-        let payload = vec![0xABu8; 96];
-        let send_payload = payload.clone();
-        let receiver_thread = std::thread::spawn(move || {
-            for _ in 0..n {
-                receiver.send_to(&send_payload, ep_addr).expect("send");
-            }
-        });
+        let peer = tokio::net::UdpSocket::from_std(peer).expect("tokio peer");
+        let total = 3 * RX_WAKE_CAP;
+        // This is a bridge liveness test, not a verdict on the host UDP
+        // queue. Even a successful UDP send can otherwise be lost to overflow.
+        const WINDOW: usize = 32;
+        let mut sent = [0xAB; 96];
+        let mut received = [0u8; 2048];
 
-        let mut buf = vec![0u8; 2048];
-        let mut got = 0usize;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while got < n {
-            match tokio::time::timeout_at(deadline, ep.recv(&mut buf)).await {
-                Ok(Ok(m)) => {
-                    assert_eq!(&buf[..m], payload.as_slice());
-                    got += 1;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for base in (0..total).step_by(WINDOW) {
+                let end = (base + WINDOW).min(total);
+                for seq in base..end {
+                    sent[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+                    assert_eq!(
+                        peer.send_to(&sent, ep_addr).await.expect("send"),
+                        sent.len()
+                    );
                 }
-                Ok(Err(e)) => panic!("recv: {e}"),
-                Err(_) => panic!("RX bridge stalled at {got}/{n}"),
+                for seq in base..end {
+                    let size = ep.recv(&mut received).await.expect("receive from bridge");
+                    assert_eq!(size, sent.len(), "length at sequence {seq}");
+                    assert_eq!(
+                        &received[..8],
+                        &(seq as u64).to_be_bytes(),
+                        "lost, duplicate or reordered datagram at sequence {seq}"
+                    );
+                    assert_eq!(&received[8..size], &sent[8..]);
+                }
             }
-        }
-        receiver_thread.join().expect("sender thread");
+        })
+        .await
+        .expect("bridge stalled before delivering three wake caps");
     }
 
     /// Unconnected RX preserves each datagram's real source — the
