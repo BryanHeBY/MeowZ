@@ -26,7 +26,9 @@ use futures::{FutureExt, StreamExt};
 use ipnet::{Ipv4Net, Ipv6Net};
 use lwip::UdpSocket;
 use meow_common::{ConnType, Metadata, Network};
-use meow_dns::server::{hex_prefix, DnsServer, LocalAnswer, LocalResponse};
+use meow_dns::server::{
+    fit_udp_reply_for_transport, hex_prefix, DnsServer, LocalAnswer, LocalResponse,
+};
 use meow_tunnel::{MatchedRule, ResolvedTarget, Tunnel, UsingProxy};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
@@ -212,6 +214,28 @@ impl Drop for FlowTable {
     }
 }
 
+fn dns_udp_payload_ceiling(mtu: u16, client: SocketAddr) -> usize {
+    // Direct writes one IPv4/IPv6 packet without fragmentation; charge the
+    // actual client-family IP header and the UDP header on either backend.
+    usize::from(mtu).saturating_sub(if client.is_ipv4() { 28 } else { 48 })
+}
+
+fn fit_tun_dns_reply(
+    wire: &[u8],
+    response: Vec<u8>,
+    mtu: Option<u16>,
+    client: SocketAddr,
+) -> Option<Vec<u8>> {
+    match mtu {
+        Some(mtu) => {
+            fit_udp_reply_for_transport(wire, response, dns_udp_payload_ceiling(mtu, client))
+        }
+        // Preserve the named listener's explicitly UDP-only contract. It
+        // cannot promise a retry on the same intercepted endpoint yet.
+        None => Some(response),
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the listener's UDP knobs, passed once"
@@ -220,6 +244,7 @@ pub(super) async fn run_udp(
     tunnel: Tunnel,
     io: UdpIo,
     dns_hijack: bool,
+    dns_reply_mtu: Option<u16>,
     udp_timeout: Duration,
     in_name: String,
     tun_net: TunNets,
@@ -314,6 +339,11 @@ pub(super) async fn run_udp(
             // spawn, so a warm cache can't queue behind slow upstreams.
             match DnsServer::try_answer_local(&data, &resolver) {
                 LocalAnswer::Answer(LocalResponse { response, hook }) => {
+                    let Some(response) = fit_tun_dns_reply(&data, response, dns_reply_mtu, src)
+                    else {
+                        note_hijack_drop(&hijack_dropped);
+                        continue;
+                    };
                     match hook {
                         // `dns.nftset` ordering, same as the serve loop:
                         // the (blocking) element add finishes before this
@@ -355,6 +385,12 @@ pub(super) async fn run_udp(
                             .await;
                         match outcome {
                             Ok(Ok(response)) => {
+                                let Some(response) =
+                                    fit_tun_dns_reply(&data, response, dns_reply_mtu, src)
+                                else {
+                                    note_hijack_drop(&hijack_dropped);
+                                    return;
+                                };
                                 debug!(
                                     "tun dns-hijack: reply {} bytes -> {src} | {}",
                                     response.len(),
@@ -1049,6 +1085,7 @@ mod tests {
                 super::cleanup_tests::live_tunnel(),
                 super::UdpIo::Direct { incoming, replies },
                 false,
+                None,
                 Duration::from_secs(60),
                 "tun".to_string(),
                 net(),
@@ -1133,6 +1170,7 @@ mod tests {
             super::cleanup_tests::live_tunnel(),
             super::UdpIo::Direct { incoming, replies },
             false,
+            None,
             Duration::from_secs(60),
             "tun".to_string(),
             net,
@@ -1461,6 +1499,7 @@ mod cleanup_tests {
             tunnel,
             UdpIo::Direct { incoming, replies },
             false,
+            None,
             Duration::from_secs(60),
             "tun".into(),
             TunNets {
@@ -1511,6 +1550,7 @@ mod cleanup_tests {
             Tunnel::new(resolver),
             UdpIo::Direct { incoming, replies },
             true,
+            None,
             Duration::from_secs(60),
             "tun".into(),
             TunNets {
@@ -1666,6 +1706,7 @@ mod cleanup_tests {
             tunnel,
             UdpIo::Direct { incoming, replies },
             false,
+            None,
             Duration::from_secs(60),
             "tun".into(),
             TunNets {
@@ -1801,4 +1842,17 @@ mod cleanup_tests {
         assert!(result.unwrap_err().contains("fixture reader ended"));
         assert!(!probe.closed_while_reading.load(Ordering::SeqCst));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dns_udp_payload_ceiling_accounts_for_the_client_family() {
+    assert_eq!(
+        dns_udp_payload_ceiling(1500, "192.0.2.1:53".parse().unwrap()),
+        1472
+    );
+    assert_eq!(
+        dns_udp_payload_ceiling(1280, "[2001:db8::1]:53".parse().unwrap()),
+        1232
+    );
 }
