@@ -1,0 +1,36 @@
+name: Set up simple-obfs from the signed Ubuntu Noble archive
+description: Install the Shadowsocks integration peers without using unrelated runner APT sources.
+runs:
+  using: composite
+  steps:
+    - name: Install simple-obfs from a job-local APT source
+      shell: bash
+      run: |
+        set -euo pipefail
+        . /etc/os-release
+        test "$ID" = ubuntu
+        test "$VERSION_CODENAME" = noble
+        keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+        test -r "$keyring"
+        work=$(mktemp -d "${RUNNER_TEMP:?}/meow-apt.XXXXXX")
+        trap 'sudo rm -rf -- "$work"' EXIT
+        chmod 0755 "$work"
+        mkdir -m 0755 "$work/lists"
+        for suite in noble noble-updates noble-security; do
+          printf 'deb [signed-by=%s] https://azure.archive.ubuntu.com/ubuntu/ %s main restricted universe multiverse\n' \
+            "$keyring" "$suite"
+        done > "$work/noble.list"
+        apt_scope=(
+          -o "Dir::Etc::sourcelist=$work/noble.list"
+          -o "Dir::Etc::sourceparts=-"
+          -o "Dir::State::lists=$work/lists"
+          -o "Acquire::Retries=2"
+          -o "Acquire::https::Timeout=20"
+        )
+        sudo apt-get "${apt_scope[@]}" -o APT::Update::Error-Mode=any update
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get "${apt_scope[@]}" \
+          install -y --no-install-recommends simple-obfs
+        # The integration tests must not silently skip either implementation.
+        command -v obfs-local
+        command -v obfs-server
+        dpkg-query -W simple-obfs shadowsocks-libev
