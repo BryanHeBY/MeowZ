@@ -1955,6 +1955,28 @@ async fn run(
     use meow_config::ListenerSpec;
 
     let mut named_listeners = config.listeners.named.clone();
+    #[cfg(any(
+        all(feature = "listener-tun", target_os = "linux"),
+        feature = "listener-mixed",
+        feature = "listener-tproxy",
+        feature = "listener-shadowsocks",
+        feature = "listener-wireguard",
+        feature = "listener-anytls",
+        feature = "listener-vless"
+    ))]
+    let mut named_activation = NamedListenerActivation::default();
+    #[cfg(not(any(
+        all(feature = "listener-tun", target_os = "linux"),
+        feature = "listener-mixed",
+        feature = "listener-tproxy",
+        feature = "listener-shadowsocks",
+        feature = "listener-wireguard",
+        feature = "listener-anytls",
+        feature = "listener-vless"
+    )))]
+    let named_activation = NamedListenerActivation::default();
+    #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+    let mut deferred_named_tun = None;
     for nl in &mut named_listeners {
         // A named `type: tun` owns no socket — skip the bind entirely
         // (`""` is not a bindable address). It spawns here like every
@@ -1962,7 +1984,13 @@ async fn run(
         // effective TUN cannot be left half-started behind a "running"
         // banner, and no PUT-path rollback exists for it.
         if let ListenerSpec::Tun(cfg) = &nl.spec {
-            #[cfg(feature = "listener-tun")]
+            #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+            {
+                named_activation.defer = true;
+                deferred_named_tun =
+                    Some((cfg.clone(), nl.name.clone(), nl.route_override.clone()));
+            }
+            #[cfg(all(feature = "listener-tun", not(target_os = "linux")))]
             {
                 if let Err(msg) = spawn_named_tun(
                     &tunnel,
@@ -2025,10 +2053,12 @@ async fn run(
                         // association inside the listener — its mark cannot
                         // come from the listen socket's inheritance.
                         .with_routing_mark(nl.routing_mark);
-                    tokio::spawn(async move {
-                        if let Err(e) = listener.run_on(socket).await {
-                            error!("Listener error: {}", e);
-                        }
+                    named_activation.launch(move || {
+                        tokio::spawn(async move {
+                            if let Err(e) = listener.run_on(socket).await {
+                                error!("Listener error: {}", e);
+                            }
+                        });
                     });
                 }
                 #[cfg(not(feature = "listener-mixed"))]
@@ -2084,10 +2114,12 @@ async fn run(
                             continue;
                         }
                     };
-                    tokio::spawn(async move {
-                        if let Err(e) = listener.run_on(socket).await {
-                            error!("TProxy listener error: {}", e);
-                        }
+                    named_activation.launch(move || {
+                        tokio::spawn(async move {
+                            if let Err(e) = listener.run_on(socket).await {
+                                error!("TProxy listener error: {}", e);
+                            }
+                        });
                     });
                 }
                 #[cfg(not(feature = "listener-tproxy"))]
@@ -2157,10 +2189,12 @@ async fn run(
                             continue;
                         }
                     };
-                    tokio::spawn(async move {
-                        if let Err(e) = listener.run_on_udp(socket, udp_sock).await {
-                            error!("Shadowsocks listener error: {}", e);
-                        }
+                    named_activation.launch(move || {
+                        tokio::spawn(async move {
+                            if let Err(e) = listener.run_on_udp(socket, udp_sock).await {
+                                error!("Shadowsocks listener error: {}", e);
+                            }
+                        });
                     });
                 }
                 #[cfg(not(feature = "listener-shadowsocks"))]
@@ -2216,7 +2250,8 @@ async fn run(
                         .with_max_connections(nl.max_connections)
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_route_override(nl.route_override.clone());
-                    match listener.spawn(socket) {
+                    let name = nl.name.clone();
+                    named_activation.launch(move || match listener.spawn(socket) {
                         Ok(guard) => {
                             tokio::spawn(async move {
                                 if let Err(e) = guard.wait().await {
@@ -2225,9 +2260,9 @@ async fn run(
                             });
                         }
                         Err(e) => {
-                            listener_failed(&nl.name, &format!("spawn failed: {e}"));
+                            listener_failed(&name, &format!("spawn failed: {e}"));
                         }
-                    }
+                    });
                 }
                 #[cfg(not(feature = "listener-wireguard"))]
                 {
@@ -2312,10 +2347,12 @@ async fn run(
                     }
                     for socket in sockets {
                         let listener = std::sync::Arc::clone(&listener);
-                        tokio::spawn(async move {
-                            if let Err(e) = listener.run_on(socket).await {
-                                error!("AnyTLS listener error: {}", e);
-                            }
+                        named_activation.launch(move || {
+                            tokio::spawn(async move {
+                                if let Err(e) = listener.run_on(socket).await {
+                                    error!("AnyTLS listener error: {}", e);
+                                }
+                            });
                         });
                     }
                 }
@@ -2400,10 +2437,12 @@ async fn run(
                     }
                     for socket in sockets {
                         let listener = std::sync::Arc::clone(&listener);
-                        tokio::spawn(async move {
-                            if let Err(e) = listener.run_on(socket).await {
-                                error!("VLESS listener error: {}", e);
-                            }
+                        named_activation.launch(move || {
+                            tokio::spawn(async move {
+                                if let Err(e) = listener.run_on(socket).await {
+                                    error!("VLESS listener error: {}", e);
+                                }
+                            });
                         });
                     }
                 }
@@ -2422,6 +2461,44 @@ async fn run(
             ListenerSpec::Tun(_) => {}
         }
     }
+
+    // On Linux, finish the startup-fatal bind operations before a named
+    // TUN can acquire host resources. Do not serve the controller until the
+    // named listener reports ready; its API ownership contract is unchanged.
+    #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+    let named_controller_socket = if let Some((cfg, name, route_override)) = deferred_named_tun {
+        prepare_named_tun_startup(
+            async {
+                match config.api.external_controller {
+                    Some(addr) => bind_tcp_controller(addr).await.map(Some),
+                    None => Ok(None),
+                }
+            },
+            async {
+                if let Err(msg) = spawn_named_tun(
+                    &tunnel,
+                    &cfg,
+                    &name,
+                    route_override,
+                    Arc::clone(&sniffer_runtime),
+                    early_binding.take(),
+                )
+                .await
+                {
+                    listener_failed(&name, &format!("TUN failed to start: {msg}"));
+                    anyhow::bail!("listener '{name}': TUN failed to start: {msg}");
+                }
+                Ok(())
+            },
+        )
+        .await?
+    } else {
+        None
+    };
+
+    // Prefix listeners started as before; suffix tasks now take over the
+    // bound sockets only after the named TUN has actually reported Ready.
+    named_activation.release();
 
     // Start REST API if configured. Runs after the listener bind phase so the
     // `GET /listeners` snapshot reports OS-assigned ports for `port: 0`
@@ -2513,9 +2590,13 @@ async fn run(
         // so the rest still serve (issue #974).
         let mut bound_any = false;
         if let Some(api_addr) = config.api.external_controller {
-            let socket = tokio::net::TcpListener::bind(api_addr)
-                .await
-                .map_err(|e| anyhow::anyhow!("external-controller {api_addr}: {e}"))?;
+            #[cfg(all(feature = "listener-tun", target_os = "linux"))]
+            let socket = match named_controller_socket {
+                Some(socket) => socket,
+                None => bind_tcp_controller(api_addr).await?,
+            };
+            #[cfg(not(all(feature = "listener-tun", target_os = "linux")))]
+            let socket = bind_tcp_controller(api_addr).await?;
             controller_file = publish_controller(
                 &socket,
                 config.api.secret.as_deref(),
@@ -2797,6 +2878,49 @@ async fn linux_final_tun_cleanup(
         observed => observed,
     };
     (!proof.allows_replacement()).then_some(proof)
+}
+
+/// Holds the previously-after-TUN listeners' exact sockets without
+/// launching accept tasks. A startup failure drops the closures and sockets.
+#[derive(Default)]
+struct NamedListenerActivation {
+    defer: bool,
+    pending: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl NamedListenerActivation {
+    #[allow(dead_code, reason = "no-feature builds have no accept loops")]
+    fn launch(&mut self, launch: impl FnOnce() + Send + 'static) {
+        if self.defer {
+            self.pending.push(Box::new(launch));
+        } else {
+            launch();
+        }
+    }
+
+    fn release(self) {
+        for launch in self.pending {
+            launch();
+        }
+    }
+}
+
+async fn bind_tcp_controller(
+    addr: std::net::SocketAddr,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("external-controller {addr}: {e}"))
+}
+
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
+async fn prepare_named_tun_startup<T>(
+    prebind: impl std::future::Future<Output = anyhow::Result<T>>,
+    start: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<T> {
+    let bound = prebind.await?;
+    start.await?;
+    Ok(bound)
 }
 
 /// Tell `meow-cli` where this meow's API is, in a file only this user can
@@ -3840,6 +3964,98 @@ mod tests {
                 None
             );
             assert!(tunnel.has_stored_named_tun());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn named_tun_startup_does_not_poll_owner_after_fatal_prebind() {
+            let result = crate::prepare_named_tun_startup(
+                async { Err::<(), _>(anyhow::anyhow!("fatal prebind")) },
+                async { panic!("named TUN must not acquire host resources after fatal prebind") },
+            )
+            .await;
+            assert_eq!(result.unwrap_err().to_string(), "fatal prebind");
+
+            let prepared = std::cell::Cell::new(false);
+            assert_eq!(
+                crate::prepare_named_tun_startup(
+                    async {
+                        prepared.set(true);
+                        Ok(37)
+                    },
+                    async {
+                        assert!(prepared.get(), "bind must complete before owner starts");
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap(),
+                37
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn named_tun_startup_drops_prebound_endpoint_when_owner_fails() {
+            struct Endpoint<'a>(&'a std::cell::Cell<bool>);
+            impl Drop for Endpoint<'_> {
+                fn drop(&mut self) {
+                    self.0.set(true);
+                }
+            }
+
+            let dropped = std::cell::Cell::new(false);
+            let result =
+                crate::prepare_named_tun_startup(async { Ok(Endpoint(&dropped)) }, async {
+                    assert!(
+                        !dropped.get(),
+                        "endpoint remains reserved during owner startup"
+                    );
+                    anyhow::bail!("owner was not ready");
+                })
+                .await;
+            assert!(matches!(result, Err(ref err) if err.to_string() == "owner was not ready"));
+            assert!(dropped.get(), "unpublished endpoint is released on failure");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn named_tun_startup_suffix_activation_uses_exact_reservation_or_drops_it() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            struct Socket(Arc<AtomicUsize>);
+            impl Drop for Socket {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            let launched = Arc::new(AtomicUsize::new(0));
+            let drop_count = Arc::new(AtomicUsize::new(0));
+            for ready in [false, true] {
+                let mut activation = crate::NamedListenerActivation::default();
+                let prefix_count = Arc::clone(&launched);
+                activation.launch(move || {
+                    prefix_count.fetch_add(1, Ordering::Relaxed);
+                });
+                let prefix_total = launched.load(Ordering::Relaxed);
+                activation.defer = true;
+                let reservation = Box::new(Socket(Arc::clone(&drop_count)));
+                let identity = std::ptr::from_ref(reservation.as_ref()) as usize;
+                let suffix_count = Arc::clone(&launched);
+                activation.launch(move || {
+                    assert_eq!(std::ptr::from_ref(reservation.as_ref()) as usize, identity);
+                    suffix_count.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(launched.load(Ordering::Relaxed), prefix_total);
+                if ready {
+                    activation.release();
+                    assert_eq!(launched.load(Ordering::Relaxed), prefix_total + 1);
+                } else {
+                    drop(activation);
+                    assert_eq!(launched.load(Ordering::Relaxed), prefix_total);
+                }
+            }
+            assert_eq!(drop_count.load(Ordering::Relaxed), 2);
         }
 
         fn raw_with_tun(yaml: &str) -> Arc<RwLock<RawConfig>> {
