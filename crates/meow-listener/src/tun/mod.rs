@@ -79,6 +79,8 @@ mod outbound_binding;
 #[cfg(target_os = "linux")]
 mod policy_route;
 mod route;
+#[cfg(target_os = "linux")]
+mod startup_host;
 mod system;
 mod udp;
 mod vnet;
