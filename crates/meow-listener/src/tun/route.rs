@@ -118,7 +118,8 @@ impl Drop for RouteGuard {
 /// - Linux reads `/proc/net/route` and returns the interface of the first
 ///   lowest-metric UP `0.0.0.0/0` entry, falling back to an ordinary
 ///   main-table IPv6 default only if IPv4 is absent.
-/// - macOS keeps the legacy unscoped IPv4 default selection.
+/// - macOS prefers the legacy unscoped IPv4 default, then falls back to
+///   an unscoped, forwarding IPv6 default.
 /// - Windows lists both families (`route_manager`) and prefer
 ///   an eligible IPv4 default, falling back to IPv6 when none exists — see
 ///   [`pick_default_interface`]. On Windows the name is the interface
@@ -143,12 +144,14 @@ pub(super) fn default_interface() -> std::io::Result<String> {
     #[cfg(target_os = "macos")]
     {
         let routes = RouteManager::new()?.list()?;
-        pick_macos_ipv4_default(routes.iter().map(default_candidate)).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no IPv4 default route found in the routing table",
-            )
-        })
+        pick_macos_default(routes.iter().map(default_candidate), macos_link_snapshot)?.ok_or_else(
+            || {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no eligible IPv4 or IPv6 default route found in the routing table",
+                )
+            },
+        )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -204,15 +207,13 @@ struct DefaultCandidate {
     destination: std::net::IpAddr,
     prefix: u8,
     if_name: Option<String>,
-    /// Native Windows index, retained with the winning row. Missing stays
-    /// unknown rather than becoming a synthetic index.
-    #[cfg(any(target_os = "windows", test))]
+    /// Native route interface index. Missing stays unknown.
     if_index: Option<u32>,
     /// macOS `RTF_IFSCOPE`: a default that only applies to sockets already
     /// scoped to its interface — every non-primary interface has one.
     scoped: bool,
-    /// Windows IPv6 requires a matching native IP interface row.
-    #[cfg(any(target_os = "windows", test))]
+    /// Windows IPv6 needs a usable interface row; macOS IPv6 needs a
+    /// unicast route.
     eligible: bool,
     /// Effective per-family metric, lower wins. Windows: route metric plus
     /// interface metric. macOS has no metric; the table order decides.
@@ -225,11 +226,9 @@ fn default_candidate(route: &Route) -> DefaultCandidate {
         destination: route.destination(),
         prefix: route.prefix(),
         if_name: route.if_name().cloned(),
-        #[cfg(test)]
-        if_index: None,
+        if_index: route.if_index(),
         scoped: route.if_scope(),
-        #[cfg(test)]
-        eligible: true,
+        eligible: matches!(route.kind(), route_manager::RouteKind::Unicast),
         metric: 0,
     }
 }
@@ -296,7 +295,106 @@ fn pick_default_candidate(
         .min_by_key(|route| (route.destination.is_ipv6(), route.metric))
 }
 
-// Preserve the previous macOS IPv4-only selection until its native gate passes.
+#[cfg(any(target_os = "macos", test))]
+struct MacosLink {
+    index: u32,
+    name: String,
+    up: bool,
+    loopback: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn pick_macos_default(
+    routes: impl Iterator<Item = DefaultCandidate> + Clone,
+    links: impl FnOnce() -> std::io::Result<Vec<MacosLink>>,
+) -> std::io::Result<Option<String>> {
+    // Preserve legacy IPv4 exactly. Its success does not need another
+    // native snapshot, and an interface snapshot failure affects only IPv6.
+    if let Some(ipv4) = pick_macos_ipv4_default(routes.clone()) {
+        return Ok(Some(ipv4));
+    }
+    let links = links()?;
+    Ok(routes
+        .filter(|r| {
+            r.eligible
+                && !r.scoped
+                && r.prefix == 0
+                && r.destination == std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        })
+        .find_map(|route| {
+            let index = route.if_index.filter(|index| *index != 0)?;
+            let name = route
+                .if_name
+                .filter(|name| !name.is_empty() && !name.contains('\0'))?;
+            let mut matches = links.iter().filter(|link| link.index == index);
+            let eligible = |link: &MacosLink| link.name == name && link.up && !link.loopback;
+            let first = matches.next()?;
+            (eligible(first) && matches.all(eligible)).then_some(name)
+        }))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_link_snapshot() -> std::io::Result<Vec<MacosLink>> {
+    use std::ffi::CStr;
+    use std::mem::{offset_of, size_of};
+    use std::ptr;
+
+    struct IfAddrs(*mut libc::ifaddrs);
+    impl Drop for IfAddrs {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: exactly the head returned by successful getifaddrs.
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    let mut head = ptr::null_mut();
+    // SAFETY: writable pointer slot. Successful result is owned below.
+    if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let head = IfAddrs(head);
+    let mut links = Vec::new();
+    let mut node = head.0;
+    while !node.is_null() {
+        // SAFETY: list and pointed-to metadata remain valid while head is held.
+        let entry = unsafe { &*node };
+        node = entry.ifa_next;
+        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: an ifa_addr from getifaddrs has its Darwin sockaddr prefix.
+        let (len, family) = unsafe { ((*entry.ifa_addr).sa_len, (*entry.ifa_addr).sa_family) };
+        const INDEX_OFFSET: usize = offset_of!(libc::sockaddr_dl, sdl_index);
+        if i32::from(family) != libc::AF_LINK || usize::from(len) < INDEX_OFFSET + size_of::<u16>()
+        {
+            continue;
+        }
+        // SAFETY: the checked AF_LINK length covers only the index; do not
+        // form a full sockaddr_dl reference to a variable-sized sockaddr.
+        let index = unsafe {
+            entry
+                .ifa_addr
+                .cast::<u8>()
+                .add(INDEX_OFFSET)
+                .cast::<u16>()
+                .read_unaligned()
+        };
+        // SAFETY: getifaddrs provides a NUL-terminated interface name.
+        let Ok(name) = (unsafe { CStr::from_ptr(entry.ifa_name) }).to_str() else {
+            continue;
+        };
+        links.push(MacosLink {
+            index: u32::from(index),
+            name: name.to_owned(),
+            up: entry.ifa_flags & libc::IFF_UP as libc::c_uint != 0,
+            loopback: entry.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0,
+        });
+    }
+    Ok(links)
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn pick_macos_ipv4_default(routes: impl IntoIterator<Item = DefaultCandidate>) -> Option<String> {
     routes
@@ -401,6 +499,68 @@ mod tests {
         assert_eq!(
             super::pick_macos_ipv4_default(table).as_deref(),
             Some("en1")
+        );
+    }
+
+    #[test]
+    fn macos_prefers_legacy_ipv4_then_first_forwarding_ipv6_default() {
+        let route = |network, name, index| DefaultCandidate {
+            if_index: Some(index),
+            ..candidate(network, name, false, 0)
+        };
+        let v6 = route("::/0", "en2", 8);
+        let v4 = route("0.0.0.0/0", "en1", 7);
+        assert_eq!(
+            super::pick_macos_default([v6.clone(), v4].into_iter(), || panic!(
+                "IPv4 needs no link snapshot"
+            ))
+            .unwrap()
+            .as_deref(),
+            Some("en1")
+        );
+        let not_forwarding = DefaultCandidate {
+            eligible: false,
+            ..route("::/0", "discard", 2)
+        };
+        let scoped = DefaultCandidate {
+            scoped: true,
+            ..route("::/0", "scoped", 3)
+        };
+        let split = route("::/1", "utun0", 4);
+        let down = route("::/0", "down0", 5);
+        let loopback = route("::/0", "lo0", 6);
+        let stale_alias = route("::/0", "en-old", 10);
+        let link = |index, name: &str, up, loopback| super::MacosLink {
+            index,
+            name: name.into(),
+            up,
+            loopback,
+        };
+        let links = || {
+            Ok(vec![
+                link(2, "discard", true, false),
+                link(3, "scoped", true, false),
+                link(4, "utun0", true, false),
+                link(5, "down0", false, false),
+                link(6, "lo0", true, true),
+                link(8, "en2", true, false),
+                link(9, "en3", true, false),
+                link(10, "en-new", true, false),
+            ])
+        };
+        let invalid = [not_forwarding, scoped, split, down, loopback, stale_alias];
+        assert_eq!(
+            super::pick_macos_default(invalid.clone().into_iter(), links).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::pick_macos_default(
+                invalid.into_iter().chain([v6, route("::/0", "en3", 9)]),
+                links
+            )
+            .unwrap()
+            .as_deref(),
+            Some("en2")
         );
     }
 
@@ -513,9 +673,29 @@ mod tests {
         assert_eq!(pick_default_interface([nameless]), None);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_route_snapshot_preserves_native_identity_and_eligibility() {
+        use route_manager::{Route, RouteKind};
+
+        let native = Route::new("::".parse().unwrap(), 0)
+            .with_if_name("en7".into())
+            .with_if_index(9);
+        let selected = super::default_candidate(&native);
+        assert_eq!(selected.if_name.as_deref(), Some("en7"));
+        assert_eq!(selected.if_index, Some(9));
+        assert!(selected.eligible);
+        assert!(!selected.scoped);
+
+        let unusable = native.with_kind(RouteKind::Blackhole).with_if_scope(true);
+        let rejected = super::default_candidate(&unusable);
+        assert!(!rejected.eligible);
+        assert!(rejected.scoped);
+    }
+
     /// The real routing table, unprivileged: listing routes needs no root.
-    /// A host without an IPv4 default route (offline CI) legitimately has
-    /// nothing to detect; anything detected must be a real interface.
+    /// An offline CI host may have neither usable default family.
+    /// Anything detected must be a real interface.
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_detects_a_real_interface_from_the_live_table() {
