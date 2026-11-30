@@ -596,6 +596,22 @@ impl TunListener {
         info!("TUN listener '{}' starting...", self.name);
 
         let cfg = &self.cfg;
+
+        // Do not configure addresses on a reused Wintun adapter before
+        // knowing whether it is also the selected physical outbound.
+        #[cfg(target_os = "windows")]
+        let (preinstalled, expected_outbound_index) =
+            if cfg.auto_route && cfg.route_scope == TunRouteScope::Global {
+                let binding = match preinstalled {
+                    Some(binding) => binding,
+                    None => OutboundBinding::install(cfg.outbound_interface.as_deref())?,
+                };
+                let index = binding.selected_interface_index();
+                (Some(binding), Some(index))
+            } else {
+                (preinstalled, None)
+            };
+
         // Fake-IP gateway/range geometry is setup-time state: a reload
         // that changes `dns.fake-ip-range*` hands the candidate resolver
         // in via `with_setup_resolver`, which extracts the geometry so
@@ -694,6 +710,9 @@ impl TunListener {
                 #[cfg(not(target_os = "linux"))]
                 let already_present = false;
                 let make = |offload: bool| {
+                #[cfg(target_os = "windows")]
+                let mut builder = tun_rs::DeviceBuilder::new();
+                #[cfg(not(target_os = "windows"))]
                 let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
                 // The system stack takes TSO/GRO aggregates: one NAT
                 // rewrite and one write per up-to-64 KiB segment.
@@ -755,13 +774,24 @@ impl TunListener {
                 // One read of the index serves both the address setup
                 // and the caller.
                 let if_index = device.if_index()?;
-                // On failure the adapter drops here and the attempt retries.
+                // Reject the selected physical interface before updating
+                // either MTU or addresses of a reused Windows adapter.
+                // As before, ordinary MTU and address failures can retry.
                 #[cfg(target_os = "windows")]
-                windows_device::configure_addresses(
-                    if_index,
-                    Ipv4Net::new_assert(addr, prefix),
-                    inet6,
-                )?;
+                {
+                    if let Some(outbound_index) = expected_outbound_index {
+                        outbound_binding::require_distinct_indices(outbound_index, if_index)?;
+                    }
+                    // Match DeviceBuilder::mtu on Windows: IPv4 then IPv6,
+                    // and fail the attempt if either setter fails.
+                    device.set_mtu(mtu)?;
+                    device.set_mtu_v6(mtu)?;
+                    windows_device::configure_addresses(
+                        if_index,
+                        Ipv4Net::new_assert(addr, prefix),
+                        inet6,
+                    )?;
+                }
                 Ok((device, if_index, already_present))
             })
             .await
@@ -776,6 +806,10 @@ impl TunListener {
                     if_index = Some(idx);
                     preexisting_link = already_present;
                     break;
+                }
+                #[cfg(target_os = "windows")]
+                Ok(Err(e)) if outbound_binding::is_invalid_outbound_device_error(&e) => {
+                    return Err(e.into());
                 }
                 Ok(Err(e)) => {
                     warn!("failed to create or configure TUN device '{display_name}': {e}");
@@ -821,10 +855,13 @@ impl TunListener {
         // Fail closed — a global default route without working loop
         // avoidance would blackhole the host's connectivity.
         let iface_guard = if cfg.auto_route && cfg.route_scope == TunRouteScope::Global {
-            Some(match preinstalled {
+            let binding = match preinstalled {
                 Some(binding) => binding,
                 None => OutboundBinding::install(cfg.outbound_interface.as_deref())?,
-            })
+            };
+            #[cfg(target_os = "windows")]
+            binding.require_distinct_device(if_index)?;
+            Some(binding)
         } else {
             drop(preinstalled);
             None

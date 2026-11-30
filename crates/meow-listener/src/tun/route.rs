@@ -118,8 +118,9 @@ impl Drop for RouteGuard {
 /// - Linux reads `/proc/net/route` and returns the interface of the first
 ///   lowest-metric UP `0.0.0.0/0` entry, falling back to an ordinary
 ///   main-table IPv6 default only if IPv4 is absent.
-/// - macOS and Windows list the routing table (`route_manager`) and return
-///   the interface of the best `0.0.0.0/0` route — see
+/// - macOS keeps the legacy unscoped IPv4 default selection.
+/// - Windows lists both families (`route_manager`) and prefer
+///   an eligible IPv4 default, falling back to IPv6 when none exists — see
 ///   [`pick_default_interface`]. On Windows the name is the interface
 ///   alias (`Ethernet`, `Wi-Fi`, …).
 ///
@@ -138,13 +139,23 @@ pub(super) fn default_interface() -> std::io::Result<String> {
             )
         })
     }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let routes = RouteManager::new()?.list()?;
+        pick_macos_ipv4_default(routes.iter().map(default_candidate)).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no IPv4 default route found in the routing table",
+            )
+        })
+    }
+    #[cfg(target_os = "windows")]
     {
         let routes = RouteManager::new()?.list()?;
         pick_default_interface(routes.iter().map(default_candidate)).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "no IPv4 default route found in the routing table",
+                "no eligible IPv4 or IPv6 default route found in the routing table",
             )
         })
     }
@@ -190,8 +201,11 @@ struct DefaultCandidate {
     /// macOS `RTF_IFSCOPE`: a default that only applies to sockets already
     /// scoped to its interface — every non-primary interface has one.
     scoped: bool,
-    /// Effective metric, lower wins. Windows: route metric + interface
-    /// metric. macOS has no metric; the table order decides.
+    /// Windows IPv6 requires a matching native IP interface row.
+    #[cfg(any(target_os = "windows", test))]
+    eligible: bool,
+    /// Effective per-family metric, lower wins. Windows: route metric plus
+    /// interface metric. macOS has no metric; the table order decides.
     metric: u32,
 }
 
@@ -202,31 +216,63 @@ fn default_candidate(route: &Route) -> DefaultCandidate {
         prefix: route.prefix(),
         if_name: route.if_name().cloned(),
         scoped: route.if_scope(),
+        #[cfg(test)]
+        eligible: true,
         metric: 0,
     }
 }
 
 #[cfg(target_os = "windows")]
 fn default_candidate(route: &Route) -> DefaultCandidate {
-    let interface_metric = route
-        .if_index()
-        .and_then(meow_common::outbound_iface::interface_metric_v4)
-        .unwrap_or(0);
+    let destination = route.destination();
+    // Only complete defaults enter selection; avoid a native metadata
+    // lookup for every ordinary routed prefix on hosts with large tables.
+    let interface_metric = if route.prefix() == 0 && destination.is_unspecified() {
+        route.if_index().and_then(|index| {
+            if destination.is_ipv6() {
+                meow_common::outbound_iface::interface_metric_v6(index)
+            } else {
+                meow_common::outbound_iface::interface_metric_v4(index)
+            }
+        })
+    } else {
+        None
+    };
     DefaultCandidate {
-        destination: route.destination(),
+        destination,
         prefix: route.prefix(),
         if_name: route.if_name().cloned(),
         scoped: false,
-        metric: route.metric().unwrap_or(0).saturating_add(interface_metric),
+        // Keep the established IPv4 fallback on a missing metric. Do not
+        // admit an IPv6-only interface whose AF_INET6 row disappeared.
+        eligible: destination.is_ipv4() || interface_metric.is_some(),
+        metric: route
+            .metric()
+            .unwrap_or(0)
+            .saturating_add(interface_metric.unwrap_or(0)),
     }
 }
 
-/// Pure selection behind [`default_interface`] on macOS and Windows: the
-/// interface of the unscoped IPv4 `0.0.0.0/0` route with the lowest
-/// metric, the first listed winning a tie. Requiring prefix `/0` skips the
-/// TUN's own `0.0.0.0/1` split route, which shares the destination.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+/// Prefer IPv4 defaults, then IPv6 defaults. Metrics compare routes only
+/// within a family; the first listed wins a tie. A split default (/1), a
+/// scoped/non-forwarding route, or a route without an alias is not eligible.
+#[cfg(any(target_os = "windows", test))]
 fn pick_default_interface(routes: impl IntoIterator<Item = DefaultCandidate>) -> Option<String> {
+    routes
+        .into_iter()
+        .filter(|r| r.eligible && !r.scoped && r.prefix == 0 && r.destination.is_unspecified())
+        .filter_map(|r| {
+            r.if_name
+                .filter(|name| !name.is_empty() && !name.contains('\0'))
+                .map(|name| ((r.destination.is_ipv6(), r.metric), name))
+        })
+        .min_by_key(|(family_and_metric, _)| *family_and_metric)
+        .map(|(_, name)| name)
+}
+
+// Preserve the previous macOS IPv4-only selection until its native gate passes.
+#[cfg(any(target_os = "macos", test))]
+fn pick_macos_ipv4_default(routes: impl IntoIterator<Item = DefaultCandidate>) -> Option<String> {
     routes
         .into_iter()
         .filter(|r| {
@@ -290,6 +336,7 @@ mod tests {
             prefix: net.prefix_len(),
             if_name: Some(if_name.to_string()),
             scoped,
+            eligible: true,
             metric,
         }
     }
@@ -324,7 +371,10 @@ mod tests {
             candidate("192.168.0.0/24", "en1", false, 0),
             candidate("::/0", "utun0", false, 0),
         ];
-        assert_eq!(pick_default_interface(table).as_deref(), Some("en1"));
+        assert_eq!(
+            super::pick_macos_ipv4_default(table).as_deref(),
+            Some("en1")
+        );
     }
 
     /// Windows ranks defaults by route metric + interface metric; with
@@ -344,6 +394,39 @@ mod tests {
             candidate("0.0.0.0/0", "Wi-Fi", false, 25),
         ];
         assert_eq!(pick_default_interface(tie).as_deref(), Some("Ethernet"));
+    }
+
+    #[test]
+    fn fallback_uses_an_eligible_ipv6_default_and_its_stable_metric_order() {
+        let table = [
+            candidate("0.0.0.0/0", "", false, 0),
+            candidate("0.0.0.0/0", "scoped-v4", true, 0),
+            candidate("::/0", "backup-v6", false, 40),
+            candidate("::/0", "scoped-v6", true, 0),
+            DefaultCandidate {
+                eligible: false,
+                ..candidate("::/0", "not-an-egress", false, 0)
+            },
+            candidate("::/1", "meow-split", false, 0),
+            candidate("::/0", "primary-v6", false, 20),
+            candidate("::/0", "tied-v6", false, 20),
+        ];
+        assert_eq!(pick_default_interface(table).as_deref(), Some("primary-v6"));
+    }
+
+    #[test]
+    fn fallback_fails_closed_without_an_eligible_default() {
+        let table = [
+            candidate("::/1", "meow-split", false, 0),
+            candidate("8000::/1", "meow-split", false, 0),
+            candidate("::/0", "scoped", true, 0),
+            DefaultCandidate {
+                eligible: false,
+                ..candidate("::/0", "unavailable", false, 0)
+            },
+            candidate("::/0", "", false, 0),
+        ];
+        assert_eq!(pick_default_interface(table), None);
     }
 
     /// Issue #695, on the route-table platforms: a reload detects the

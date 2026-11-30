@@ -128,6 +128,8 @@ static RECORDED: Mutex<Option<Arc<str>>> = Mutex::new(None);
 pub struct OutboundIfaceGuard {
     id: u64,
     iface: Arc<str>,
+    #[cfg(target_os = "windows")]
+    index: u32,
 }
 
 impl OutboundIfaceGuard {
@@ -136,6 +138,13 @@ impl OutboundIfaceGuard {
     /// (see [`outbound_interface`]).
     pub fn interface(&self) -> &str {
         &self.iface
+    }
+
+    /// The index captured for this owner, regardless of alias spelling or a
+    /// later binding taking over. Used before installing a TUN's own routes.
+    #[cfg(target_os = "windows")]
+    pub fn interface_index(&self) -> u32 {
+        self.index
     }
 
     /// Mark this owner's configuration as running, which the logbook then
@@ -259,10 +268,47 @@ fn interface_index(name: &str) -> io::Result<Option<u32>> {
 /// needs both.
 #[cfg(target_os = "windows")]
 pub fn interface_metric_v4(index: u32) -> Option<u32> {
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    read_ip_interface_row(index, AF_INET).map(|row| row.Metric)
+}
+
+/// The metric of an IPv6 interface currently eligible for a default route.
+#[cfg(target_os = "windows")]
+pub fn interface_metric_v6(index: u32) -> Option<u32> {
+    use windows_sys::Win32::Networking::WinSock::AF_INET6;
+
+    let row = read_ip_interface_row(index, AF_INET6)?;
+    eligible_default_v6_metric(row.Connected, row.DisableDefaultRoutes, row.Metric)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn eligible_default_v6_metric(
+    connected: bool,
+    defaults_disabled: bool,
+    metric: u32,
+) -> Option<u32> {
+    (connected && !defaults_disabled).then_some(metric)
+}
+
+#[cfg(test)]
+#[test]
+fn ipv6_default_metric_requires_connected_and_default_routes_enabled() {
+    assert_eq!(eligible_default_v6_metric(true, false, 17), Some(17));
+    assert_eq!(eligible_default_v6_metric(true, false, 0), Some(0));
+    for (connected, disabled) in [(false, false), (false, true), (true, true)] {
+        assert_eq!(eligible_default_v6_metric(connected, disabled, 17), None);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_ip_interface_row(
+    index: u32,
+    family: u16,
+) -> Option<windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
     };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     // SAFETY: the row is plain data; `InitializeIpInterfaceEntry` then sets
     // every field to its documented default.
@@ -270,9 +316,9 @@ pub fn interface_metric_v4(index: u32) -> Option<u32> {
     // SAFETY: `row` is a valid, exclusively borrowed row for both calls.
     unsafe {
         InitializeIpInterfaceEntry(&raw mut row);
-        row.Family = AF_INET;
+        row.Family = family;
         row.InterfaceIndex = index;
-        (GetIpInterfaceEntry(&raw mut row) == 0).then_some(row.Metric)
+        (GetIpInterfaceEntry(&raw mut row) == 0).then_some(row)
     }
 }
 
@@ -298,7 +344,12 @@ fn push_owner(iface: Arc<str>, index: u32) -> OutboundIfaceGuard {
         None => tracing::info!("outbound sockets bound to interface '{iface}' ({MECHANISM})"),
     }
     // Uncommitted: nothing to record until its configuration runs.
-    OutboundIfaceGuard { id, iface }
+    OutboundIfaceGuard {
+        id,
+        iface,
+        #[cfg(target_os = "windows")]
+        index,
+    }
 }
 
 /// Logbook: record the binding the owners now leave in effect, if it is

@@ -75,10 +75,9 @@ pub struct OutboundBinding(meow_common::OutboundIfaceGuard);
 
 impl OutboundBinding {
     /// Install the binding for global route scope. `outbound_interface` is
-    /// `tun.outbound-interface`; `None` auto-detects the interface carrying
-    /// the IPv4 default route (`0.0.0.0/0` — the TUN's own split `/1`
-    /// routes are skipped, so detection is safe while a global-scope
-    /// listener is still running).
+    /// `tun.outbound-interface`; `None` auto-detects the default route in
+    /// IPv4, or IPv6 if no eligible IPv4 route exists. A TUN's split
+    /// default routes are not eligible.
     ///
     /// Fails closed: an error means nothing is installed, and callers must
     /// not install global routes. Targets other than Linux, macOS and
@@ -146,6 +145,18 @@ impl OutboundBinding {
         self.0.interface()
     }
 
+    /// Reject an explicit or auto-detected binding to this very device even
+    /// if its name was spelled differently or changed after preinstallation.
+    #[cfg(target_os = "windows")]
+    pub(super) fn require_distinct_device(&self, device_index: u32) -> io::Result<()> {
+        require_distinct_indices(self.0.interface_index(), device_index)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn selected_interface_index(&self) -> u32 {
+        self.0.interface_index()
+    }
+
     /// Mark the binding's listener as up: from here the logbook records
     /// it (`meow_common::OutboundIfaceGuard::commit`). A reload candidate
     /// rejected before its listener starts never gets here.
@@ -156,6 +167,68 @@ impl OutboundBinding {
 
 // Startup can race network-manager/DHCP after boot or reconnect. Keep
 // this wait scoped to startup, never an API config transaction.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug)]
+struct InvalidOutboundDeviceIndex {
+    outbound: u32,
+    device: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl std::fmt::Display for InvalidOutboundDeviceIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.outbound == 0 || self.device == 0 {
+            f.write_str("cannot verify the TUN outbound interface is a different device")
+        } else {
+            write!(
+                f,
+                "TUN device cannot use itself as its outbound interface (index {})",
+                self.device
+            )
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl std::error::Error for InvalidOutboundDeviceIndex {}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn require_distinct_indices(outbound_index: u32, device_index: u32) -> io::Result<()> {
+    if outbound_index == 0 || device_index == 0 || outbound_index == device_index {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            InvalidOutboundDeviceIndex {
+                outbound: outbound_index,
+                device: device_index,
+            },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn is_invalid_outbound_device_error(error: &io::Error) -> bool {
+    type Cause = dyn std::error::Error + Send + Sync;
+    error
+        .get_ref()
+        .is_some_and(Cause::is::<InvalidOutboundDeviceIndex>)
+}
+
+#[cfg(test)]
+#[test]
+fn same_device_is_not_a_valid_outbound_binding() {
+    for (outbound, device) in [(19, 19), (19, 0), (0, 20)] {
+        let error = require_distinct_indices(outbound, device).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(is_invalid_outbound_device_error(&error));
+    }
+    assert!(!is_invalid_outbound_device_error(&io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "unrelated address error"
+    )));
+    assert!(require_distinct_indices(19, 20).is_ok());
+}
+
 #[cfg(target_os = "linux")]
 async fn wait_for_linux_default(
     mut read: impl FnMut() -> io::Result<Option<String>>,
