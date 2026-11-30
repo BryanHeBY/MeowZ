@@ -6,6 +6,28 @@
 )]
 
 use meow_tunnel::tun_retirement::CleanupProof;
+/// Evidence that an acquisition may have taken effect without an exact guard.
+#[derive(Default)]
+pub(super) struct AcquisitionEvidence(Option<std::io::Error>);
+
+impl AcquisitionEvidence {
+    pub(super) fn record_uncertain(&mut self, error: std::io::Error) {
+        self.0.get_or_insert(error);
+    }
+
+    /// Even if all positively identified resources were released, a
+    /// lost acquisition receipt prevents a confirmation. Never delete a
+    /// guessed resource merely to make this return success.
+    pub(super) fn finish(&self, release: std::io::Result<()>) -> std::io::Result<()> {
+        if let Some(error) = self.0.as_ref() {
+            return Err(std::io::Error::other(format!(
+                "startup acquisition was unconfirmed: {error}"
+            )));
+        }
+        release
+    }
+}
+
 use std::future::Future;
 use tokio::sync::watch;
 
@@ -165,6 +187,17 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn successful_known_release_cannot_erase_uncertain_acquisition() {
+        let mut proof = super::AcquisitionEvidence::default();
+        assert!(proof.finish(Ok(())).is_ok());
+        proof.record_uncertain(std::io::ErrorKind::TimedOut.into());
+        let error = proof.finish(Ok(())).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("startup acquisition was unconfirmed"));
     }
 
     #[tokio::test]
