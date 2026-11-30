@@ -2785,7 +2785,9 @@ async fn linux_final_tun_cleanup(
     fence: impl Fn() -> bool,
 ) -> Option<meow_tunnel::tun_retirement::CleanupProof> {
     use meow_tunnel::tun_retirement::CleanupProof;
-    if matches!(tunnel.tun_owner(), Some(meow_tunnel::TunOwner::Named(_))) {
+    // A named owner is only allocated during boot. At normal
+    // post-Ready shutdown it cannot appear after this snapshot.
+    if tunnel.has_stored_named_tun() {
         return None;
     }
     let unowned_at_fence = fence();
@@ -3809,6 +3811,35 @@ mod tests {
                 Some(CleanupProof::Unconfirmed)
             );
             assert!(unpublished.acquire().is_none());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn final_shutdown_keeps_legacy_policy_for_finished_named_slot() {
+            let tunnel = test_tunnel();
+            let task = tokio::spawn(async {});
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let (owner, _worker) = meow_tunnel::tun_retirement::InstalledTunRetirement::pair();
+            let installed = tunnel.install_tun_handle(TunHandle {
+                task,
+                owner: meow_tunnel::TunOwner::Named("finished-named".into()),
+                core_done: None,
+                retirement: Some(owner),
+                udp_flows: Arc::new(AtomicUsize::new(0)),
+            });
+            assert!(installed.is_none());
+            assert!(tunnel.has_stored_named_tun());
+            assert_eq!(tunnel.tun_owner(), None);
+            assert_eq!(
+                crate::linux_final_tun_cleanup(&tunnel, || {
+                    panic!("legacy named generation must not trigger default shutdown fence")
+                })
+                .await,
+                None
+            );
+            assert!(tunnel.has_stored_named_tun());
         }
 
         fn raw_with_tun(yaml: &str) -> Arc<RwLock<RawConfig>> {

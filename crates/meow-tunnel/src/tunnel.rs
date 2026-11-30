@@ -2586,6 +2586,18 @@ impl Tunnel {
         info!("discarded a stale TUN listener");
     }
 
+    /// Named listeners are startup-only and keep their reserved slot
+    /// even after their task ends. Do not use the live owner API to
+    /// choose process shutdown policy for a stored named generation.
+    #[doc(hidden)]
+    pub fn has_stored_named_tun(&self) -> bool {
+        self.inner
+            .tun_handle
+            .read()
+            .as_ref()
+            .is_some_and(|handle| matches!(handle.owner, TunOwner::Named(_)))
+    }
+
     /// Request a cooperative top-level stop without taking the installed
     /// owner out of the slot until that same generation proves cleanup.
     #[doc(hidden)]
