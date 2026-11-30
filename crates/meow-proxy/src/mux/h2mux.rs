@@ -15,10 +15,14 @@
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Version};
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
+use tokio::time::{sleep_until, timeout, Instant};
 
 pub use meow_transport::h2_common::H2Stream as Stream;
 use meow_transport::h2_common::{RecvState, StatusPolicy};
@@ -36,6 +40,79 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `open_stream` indefinitely — `RESPONSE_TIMEOUT` only covers the
 /// response, not the open.  Mirrors `SESSION_SETUP_TIMEOUT` (5 s).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const PING_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// h2 exposes matching PING acknowledgements but not its last inbound frame.
+struct ReadProgress<S> {
+    io: S,
+    last_read: watch::Sender<Instant>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ReadProgress<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.io).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.last_read.send_replace(Instant::now());
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ReadProgress<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+}
+
+async fn watch_ping_ack(mut ping: h2::PingPong, last_read: watch::Receiver<Instant>) {
+    loop {
+        let deadline = *last_read.borrow() + READ_IDLE_TIMEOUT;
+        sleep_until(deadline).await;
+        if Instant::now() < *last_read.borrow() + READ_IDLE_TIMEOUT {
+            continue;
+        }
+        // Only a connection-level failure retires the session; a logical
+        // CONNECT may legitimately produce no response or data for much longer.
+        if !matches!(
+            timeout(PING_ACK_TIMEOUT, ping.ping(h2::Ping::opaque())).await,
+            Ok(Ok(_))
+        ) {
+            return;
+        }
+    }
+}
 
 /// Surface an io-carrying `h2::Error` as the inner `io::Error` verbatim —
 /// `io::Error::other` would erase its `raw_os_error`, which
@@ -67,16 +144,21 @@ impl Session {
         // Proxy-sized receive windows (4 MiB / stream, 16 MiB / connection)
         // instead of h2's 64 KiB default — see
         // `meow_transport::h2_common::client_builder`.
-        let (send_request, connection) = meow_transport::h2_common::client_builder()
-            .handshake::<_, Bytes>(io)
+        let (last_read, read_progress) = watch::channel(Instant::now());
+        let (send_request, mut connection) = meow_transport::h2_common::client_builder()
+            .handshake::<_, Bytes>(ReadProgress { io, last_read })
             .await
             .map_err(h2_to_io)?;
+        let ping = connection
+            .ping_pong()
+            .ok_or_else(|| io::Error::other("h2mux connection has no PING handle"))?;
         let dead = Arc::new(AtomicBool::new(false));
         let driver_dead = Arc::clone(&dead);
-        // Drive SETTINGS / WINDOW_UPDATE / PING frames; the future resolves
-        // when the physical connection dies.
         let task = tokio::spawn(async move {
-            let _ = connection.await;
+            tokio::select! {
+                _ = connection => {}
+                () = watch_ping_ack(ping, read_progress) => {}
+            }
             driver_dead.store(true, Ordering::SeqCst);
         });
         Ok(Self {
@@ -229,6 +311,60 @@ mod tests {
             let _ = done_tx.send(total);
         });
         done_rx
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_peer_acking_ping_stays_available() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = run_echo_server(server_io).await;
+        let session = Session::client(client_io).await.unwrap();
+        let mut stream = session.open_stream().await.unwrap();
+        let mut bytes = [0; 4];
+        stream.write_all(b"warm").await.unwrap();
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"warm");
+
+        tokio::time::sleep((READ_IDLE_TIMEOUT + PING_ACK_TIMEOUT) * 2).await;
+        assert!(!session.is_dead());
+
+        stream.write_all(b"back").await.unwrap();
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"back");
+        stream.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_without_ping_ack_retires_only_its_session() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (healthy_io, healthy_server_io) = tokio::io::duplex(64 * 1024);
+        let healthy_server = run_echo_server(healthy_server_io).await;
+        let healthy = Session::client(healthy_io).await.unwrap();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let connection = h2::server::handshake(server_io).await.unwrap();
+            let _ = ready.send(());
+            // Keep the transport open without polling the h2 driver.
+            std::future::pending::<()>().await;
+            drop(connection);
+        });
+
+        let mut session = Session::client(client_io).await.unwrap();
+        started.await.unwrap();
+        let start = Instant::now();
+        timeout(
+            READ_IDLE_TIMEOUT + PING_ACK_TIMEOUT + Duration::from_secs(1),
+            &mut session._task,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(start.elapsed() >= READ_IDLE_TIMEOUT + PING_ACK_TIMEOUT);
+        assert!(session.is_dead());
+        assert!(!healthy.is_dead());
+
+        server.abort();
+        healthy_server.abort();
     }
 
     /// The session must advertise receive windows well above h2's 65 535-byte
