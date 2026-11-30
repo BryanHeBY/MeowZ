@@ -1366,16 +1366,12 @@ async fn resolve_addrs_system(host: &str, port: u16) -> io::Result<Vec<SocketAdd
     // embedder's physical-network resolver stands in for it (fail-closed).
     #[cfg(target_env = "ohos")]
     let addrs: Vec<SocketAddr> = {
-        let bootstrap = BOOTSTRAP_RESOLVER
-            .read()
-            .as_ref()
-            .and_then(|slot| slot.hook.clone())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "OpenHarmony bootstrap resolver is not initialized",
-                )
-            })?;
+        let bootstrap = BOOTSTRAP_RESOLVER.read().clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "OpenHarmony bootstrap resolver is not initialized",
+            )
+        })?;
         resolve_via_hook(bootstrap.as_ref(), host, port).await?
     };
     #[cfg(not(target_env = "ohos"))]
@@ -2607,14 +2603,14 @@ mod tests {
         drop(old);
 
         let next_hook = hook();
-        let next = HostResolverLease::claim(next_hook.clone()).unwrap();
+        let next = HostResolverLease::claim(Arc::clone(&next_hook)).unwrap();
         assert!(!old_publisher.publish(Some(hook())));
         assert!(!old_publisher.publish(None));
         assert!(Arc::ptr_eq(&host_resolver().unwrap(), &next_hook));
 
         let foreign = hook();
         let next_publisher = next.publisher();
-        set_host_resolver(foreign.clone());
+        set_host_resolver(Arc::clone(&foreign));
         assert!(!next_publisher.publish(None));
         drop(next);
         assert!(Arc::ptr_eq(&host_resolver().unwrap(), &foreign));
