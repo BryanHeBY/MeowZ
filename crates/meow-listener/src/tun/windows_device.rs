@@ -729,6 +729,20 @@ mod tests {
             &[(IpAddr::V4(changed.addr()), changed.prefix_len())],
         );
         assert_preferred(index, AF_INET6, &[(IpAddr::V6(v6.addr()), v6.prefix_len())]);
+
+        // Check the exact test-owned adapter on clean close, not the runner's
+        // primary interface or the availability of an unrelated Wintun adapter.
+        drop(device);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while adapter_exists(&name).expect("read adapter table after close") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test-owned Wintun adapter {name} still exists after closing it"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_gone(index, AF_INET, &[IpAddr::V4(changed.addr())]);
+        assert_gone(index, AF_INET6, &[IpAddr::V6(v6.addr())]);
     }
 
     #[test]

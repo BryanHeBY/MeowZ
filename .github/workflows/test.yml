@@ -848,7 +848,7 @@ jobs:
       # Three steps rather than one `run:` block: the pwsh wrapper only
       # propagates the LAST command's exit code, so a failing non-last
       # leg in a shared block would stay green.
-      - name: Wintun address setup (privileged) — preferred addresses
+      - name: Wintun address setup and clean close (privileged)
         run: >-
           cargo nextest run -p meow-listener --features listener-tun --lib
           --run-ignored only --no-capture --retries 2 --no-tests=fail
@@ -930,6 +930,19 @@ jobs:
       # `tun.device` never invents a name (tun-rs rejects non-`utunN`).
       - name: meow-listener TUN tests (listener-tun)
         run: cargo nextest run -p meow-listener --features listener-tun --lib --retries 2 --no-fail-fast
+
+      # Exact filters fail the job if either the route transition or the
+      # old-DNS-result fence stops being exercised on a native Mac.
+      - name: IPv6-only default route transitions (macOS)
+        run: >-
+          cargo nextest run -p meow-listener --features listener-tun --lib
+          --no-tests=fail
+          -E "test(=tun::route::tests::macos_default_refresh_tracks_ipv6_only_handoff_and_recovery)"
+
+      - name: Old DNS result fencing after outbound change (macOS)
+        run: >-
+          cargo nextest run -p meow-tunnel --lib --no-tests=fail
+          -E "test(=tunnel::tests::outbound_interface_flush_fences_main_and_node_dns_answers)"
 
       # The `no-macos-sendmsg-x` opt-out compiles the per-datagram
       # fallback back in; only a Darwin runner exercises that cfg —

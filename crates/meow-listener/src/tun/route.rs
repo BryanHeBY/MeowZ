@@ -564,6 +564,54 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_default_refresh_tracks_ipv6_only_handoff_and_recovery() {
+        let route = |network, name, index| DefaultCandidate {
+            if_index: Some(index),
+            ..candidate(network, name, false, 0)
+        };
+        let primary = route("0.0.0.0/0", "en1", 7);
+        let fallback = route("::/0", "en2", 8);
+        let replacement = route("::/0", "en3", 9);
+        let split = route("::/1", "utun0", 10);
+
+        for (routes, old_link_up, expected) in [
+            (vec![primary.clone(), fallback.clone()], true, Some("en1")),
+            (vec![fallback.clone(), split.clone()], true, Some("en2")),
+            (
+                vec![fallback.clone(), replacement.clone(), split.clone()],
+                false,
+                Some("en3"),
+            ),
+            (vec![fallback.clone(), split], false, None),
+            (vec![primary, replacement], false, Some("en1")),
+        ] {
+            let links = || {
+                Ok(vec![
+                    super::MacosLink {
+                        index: 8,
+                        name: "en2".into(),
+                        up: old_link_up,
+                        loopback: false,
+                    },
+                    super::MacosLink {
+                        index: 9,
+                        name: "en3".into(),
+                        up: true,
+                        loopback: false,
+                    },
+                ])
+            };
+            assert_eq!(
+                super::pick_macos_default(routes.into_iter(), links)
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+        }
+    }
+
     /// Windows ranks defaults by route metric + interface metric; with
     /// automatic metrics the route metric ties at 0 and the interface
     /// decides.
