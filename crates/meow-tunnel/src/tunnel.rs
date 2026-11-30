@@ -1922,7 +1922,10 @@ impl Tunnel {
     /// Clear the active configuration's answer caches, preserving Fake-IP
     /// allocations, live flows, and upstream connection pools.
     pub fn clear_dns_answer_caches(&self) {
-        self.resolver().clear_cache();
+        // Retire the resolver installed at this cutover, not a detached
+        // snapshot racing a config publish. The scoped system-cache update
+        // below must not hold this lock while checking the resolver lease.
+        self.inner.resolver.read().resolver.clear_cache();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if let Some(publisher) = self.inner.host_resolver_publisher.get() {
             publisher.invalidate_owned_system_dns_cache();
@@ -2396,8 +2399,10 @@ impl Tunnel {
     /// proxy-provider members no group references) — first, so the
     /// reconnects the teardown below provokes cannot reuse a stale session;
     /// drops pooled upstream DNS connections (the live resolver's now, every
-    /// other resolver's on next use); cancels tracked TCP flows unless
-    /// `tcp` says the caller already did; closes every UDP session
+    /// other resolver's on next use); rotates the current DNS answer and
+    /// single-flight generations, without touching Fake-IP mappings; cancels
+    /// tracked TCP flows unless `tcp` says the caller already did; closes
+    /// every UDP session
     /// ([`Self::close_all_udp_sessions`]). Logs one info line.
     ///
     /// Non-blocking and safe under concurrent dials: pools whose locks are
@@ -2412,8 +2417,6 @@ impl Tunnel {
         I: IntoIterator<Item = Arc<dyn Proxy>>,
     {
         let _publication = meow_common::route_check::publishing();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        meow_common::socket_protect::invalidate_system_dns_cache();
         let route = self.inner.route();
         let adapters = meow_common::reset_sessions_reachable(
             route.proxies.values().cloned().chain(extra_roots),
@@ -2429,6 +2432,10 @@ impl Tunnel {
         drop(route);
         let dns = self.resolver().reset_connections();
         meow_dns::reset_pooled_connections();
+        // New answer flights must not reuse the retired transport epoch.
+        // A late old answer can finish for its caller but cannot refill this
+        // generation (including direct and proxy-server answer peers).
+        self.clear_dns_answer_caches();
         let tcp = match tcp {
             TrackedTcp::Cancel => {
                 self.inner
@@ -4163,6 +4170,57 @@ mod tests {
         resets: std::sync::atomic::AtomicUsize,
         members: Vec<Arc<dyn Proxy>>,
         health: meow_common::ProxyHealth,
+        dns_requests: Option<tokio::sync::mpsc::UnboundedSender<DnsEpochAnswer>>,
+    }
+
+    type DnsEpochAnswer = tokio::sync::oneshot::Sender<std::net::Ipv4Addr>;
+
+    /// Ordinary A queries travel through the real proxy DNS client but never
+    /// leave this in-memory packet connection. A test controls each reply.
+    struct DnsEpochPacket {
+        requests: tokio::sync::mpsc::UnboundedSender<DnsEpochAnswer>,
+        wire: Mutex<Option<(Vec<u8>, std::net::SocketAddr)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyPacketConn for DnsEpochPacket {
+        async fn write_packet(
+            &self,
+            wire: &[u8],
+            peer: &std::net::SocketAddr,
+        ) -> meow_common::Result<usize> {
+            assert!(self.wire.lock().replace((wire.to_vec(), *peer)).is_none());
+            Ok(wire.len())
+        }
+
+        async fn read_packet(
+            &self,
+            buf: &mut [u8],
+        ) -> meow_common::Result<(usize, std::net::SocketAddr)> {
+            const QUESTION: &[u8] = b"\x05epoch\x04test\x00\x00\x01\x00\x01";
+            let (mut wire, peer) = self.wire.lock().take().expect("one query per packet conn");
+            assert_eq!(&wire[12..12 + QUESTION.len()], QUESTION);
+            wire.truncate(12 + QUESTION.len()); // Strip the request's optional EDNS.
+            let (send, receive) = tokio::sync::oneshot::channel();
+            self.requests.send(send).expect("test still controls DNS");
+            let ip = receive.await.expect("test releases the DNS answer");
+
+            wire[2..4].copy_from_slice(&[0x81, 0x80]); // response, recursion available
+            wire[6..8].copy_from_slice(&[0, 1]); // one A answer
+            wire[8..12].fill(0);
+            wire.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            wire.extend_from_slice(&ip.octets());
+            buf[..wire.len()].copy_from_slice(&wire);
+            Ok((wire.len(), peer))
+        }
+
+        fn local_addr(&self) -> meow_common::Result<std::net::SocketAddr> {
+            Ok(([127, 0, 0, 1], 0).into())
+        }
+
+        fn close(&self) -> meow_common::Result<()> {
+            Ok(())
+        }
     }
 
     impl ResetCounting {
@@ -4171,7 +4229,19 @@ mod tests {
                 resets: std::sync::atomic::AtomicUsize::new(0),
                 members,
                 health: meow_common::ProxyHealth::new(),
+                dns_requests: None,
             })
+        }
+
+        fn with_dns_requests(
+            dns_requests: tokio::sync::mpsc::UnboundedSender<DnsEpochAnswer>,
+        ) -> Self {
+            Self {
+                resets: std::sync::atomic::AtomicUsize::new(0),
+                members: Vec::new(),
+                health: meow_common::ProxyHealth::new(),
+                dns_requests: Some(dns_requests),
+            }
         }
 
         fn resets(&self) -> usize {
@@ -4191,7 +4261,7 @@ mod tests {
             ""
         }
         fn support_udp(&self) -> bool {
-            false
+            self.dns_requests.is_some()
         }
         async fn dial_tcp(
             &self,
@@ -4205,9 +4275,15 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
-            Err(meow_common::MeowError::NotSupported(
-                "reset-counting".into(),
-            ))
+            let Some(requests) = self.dns_requests.clone() else {
+                return Err(meow_common::MeowError::NotSupported(
+                    "reset-counting".into(),
+                ));
+            };
+            Ok(Box::new(DnsEpochPacket {
+                requests,
+                wire: Mutex::new(None),
+            }))
         }
         fn reset_sessions(&self) {
             self.resets.fetch_add(1, Ordering::SeqCst);
@@ -4315,6 +4391,125 @@ mod tests {
         let survivor = tracked_tcp(&tunnel);
         let flush = tunnel.flush_for_outbound_interface_change(TrackedTcp::AlreadyCancelled, []);
         assert_eq!((flush.tcp, flush.udp, flush.adapters), (0, 0, 3));
+        assert_eq!(
+            survivor.run_until_closed(async { "relay" }).await,
+            Some("relay")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_interface_flush_fences_main_and_node_dns_answers() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::Duration;
+
+        const NAME: &str = "epoch.test";
+        const WARM: &str = "warm.epoch.test";
+        const FAKE: &str = "fake.epoch.test";
+
+        async fn fixture_resolver(mode: DnsMode, proxy: Arc<dyn Proxy>) -> Resolver {
+            let nameserver =
+                meow_dns::NameServerEntry::parse("udp://127.0.0.1:9#epoch-fixture").unwrap();
+            Resolver::new_with_bootstrap_with_proxies(
+                vec![nameserver],
+                vec![],
+                vec![],
+                mode,
+                DomainTrie::new(),
+                false,
+                false,
+                None,
+                None,
+                &HashMap::from([("epoch-fixture".into(), proxy)]),
+                false,
+            )
+            .await
+            .unwrap()
+        }
+
+        fn start_lookup(resolver: &Arc<Resolver>) -> tokio::task::JoinHandle<Vec<IpAddr>> {
+            let resolver = Arc::clone(resolver);
+            tokio::spawn(async move { resolver.resolve_ips(NAME).await.unwrap().unwrap() })
+        }
+
+        async fn admitted(
+            pending: &mut tokio::sync::mpsc::UnboundedReceiver<DnsEpochAnswer>,
+        ) -> DnsEpochAnswer {
+            tokio::time::timeout(Duration::from_secs(2), pending.recv())
+                .await
+                .expect("same-name lookup joined a retired DNS flight")
+                .expect("fixture closed")
+        }
+
+        let (send, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let proxy: Arc<dyn Proxy> = Arc::new(ResetCounting::with_dns_requests(send));
+        let mut main = fixture_resolver(DnsMode::FakeIp, Arc::clone(&proxy)).await;
+        let node = Arc::new(fixture_resolver(DnsMode::Normal, proxy).await);
+        let direct = test_tunnel().resolver();
+        let detached = test_tunnel().resolver();
+        main.set_direct_resolver(Arc::clone(&direct));
+        main.set_proxy_server_cache_peer(Arc::clone(&node));
+        main.set_fakeip_v4(Arc::new(
+            meow_dns::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(meow_dns::MemoryStore::new(64)),
+            )
+            .unwrap(),
+        ));
+
+        let main = Arc::new(main);
+        let tunnel = Tunnel::new(Arc::clone(&main));
+        let survivor = tracked_tcp(&tunnel);
+        let fake_ip = main.lookup_ipv4(FAKE).await.unwrap();
+        let old_ip = Ipv4Addr::new(192, 0, 2, 18);
+        let new_ip = Ipv4Addr::new(192, 0, 2, 19);
+        for resolver in [&main, &direct, &node, &detached] {
+            resolver.preload_cache(WARM, &[IpAddr::from(old_ip)], Duration::from_secs(60));
+            assert_eq!(
+                resolver.resolve_ips_local(WARM),
+                Some(vec![IpAddr::from(old_ip)])
+            );
+        }
+
+        let old_main = start_lookup(&main);
+        let release_old_main = admitted(&mut pending).await;
+        let old_node = start_lookup(&node);
+        let release_old_node = admitted(&mut pending).await;
+
+        let flush = tunnel.flush_for_outbound_interface_change(TrackedTcp::AlreadyCancelled, []);
+        assert_eq!(flush.tcp, 0);
+
+        // New lookups of the same names must now make their own upstream
+        // request, and finishing an old one cannot satisfy the new flights.
+        let new_main = start_lookup(&main);
+        let release_new_main = admitted(&mut pending).await;
+        let new_node = start_lookup(&node);
+        let release_new_node = admitted(&mut pending).await;
+        for resolver in [&main, &direct, &node] {
+            assert_eq!(resolver.resolve_ips_local(WARM), None);
+        }
+        assert_eq!(
+            detached.resolve_ips_local(WARM),
+            Some(vec![IpAddr::from(old_ip)])
+        );
+        assert_eq!(main.reverse_lookup(fake_ip).as_deref(), Some(FAKE));
+        for (release, old) in [(release_old_main, old_main), (release_old_node, old_node)] {
+            release.send(old_ip).unwrap();
+            assert_eq!(old.await.unwrap(), vec![IpAddr::from(old_ip)]);
+        }
+        for resolver in [&main, &node] {
+            assert_eq!(resolver.resolve_ips_local(NAME), None);
+        }
+        for (release, new) in [(release_new_main, new_main), (release_new_node, new_node)] {
+            release.send(new_ip).unwrap();
+            assert_eq!(new.await.unwrap(), vec![IpAddr::from(new_ip)]);
+        }
+        for resolver in [&main, &node] {
+            assert_eq!(
+                resolver.resolve_ips_local(NAME),
+                Some(vec![IpAddr::from(new_ip)])
+            );
+        }
+        assert_eq!(main.lookup_ipv4(FAKE).await, Some(fake_ip));
         assert_eq!(
             survivor.run_until_closed(async { "relay" }).await,
             Some("relay")
