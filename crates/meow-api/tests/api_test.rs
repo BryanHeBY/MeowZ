@@ -9222,8 +9222,37 @@ async fn put_configs_fetches_rule_provider_payload_once() {
 /// so post-state alone can't distinguish a no-op from a working
 /// restart under a privileged listener-tun build).
 fn fake_tun_handle() -> (meow_tunnel::TunHandle, Arc<std::sync::atomic::AtomicBool>) {
-    let (handle, flag) = fake_tun_handle_owned(meow_tunnel::TunOwner::TopLevel);
-    (handle, flag)
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    {
+        use meow_tunnel::tun_retirement::{wait_for_stop, InstalledTunRetirement, Release};
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (retirement, mut worker) = InstalledTunRetirement::pair();
+        let task = tokio::spawn({
+            let flag = Arc::clone(&flag);
+            async move {
+                wait_for_stop(Some(&mut worker)).await;
+                flag.store(true, Ordering::SeqCst);
+                worker.complete(
+                    Release::Acknowledged,
+                    Release::NotAcquired,
+                    Release::NotAcquired,
+                    Release::NotAcquired,
+                );
+            }
+        });
+        (
+            meow_tunnel::TunHandle {
+                task,
+                owner: meow_tunnel::TunOwner::TopLevel,
+                core_done: None,
+                retirement: Some(retirement),
+                udp_flows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+            flag,
+        )
+    }
+    #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+    fake_tun_handle_owned(meow_tunnel::TunOwner::TopLevel)
 }
 
 /// [`fake_tun_handle`] with an explicit [`TunOwner`] — named-owner
@@ -10484,6 +10513,31 @@ async fn put_configs_tun_enable_off_stops_listener() {
         !state.tunnel.has_tun(),
         "dropping the tun: section must stop the listener"
     );
+}
+
+/// Lost cleanup proof must not yield a success for an uncommitted PUT/PATCH.
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+#[tokio::test]
+async fn configs_tun_refuses_unproved_cleanup_without_publishing() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.tun = Some(serde_saphyr::from_str("enable: true\nmtu: 1500").unwrap());
+    let state = test_state(raw);
+    let (handle, stopped) = fake_tun_handle_owned(meow_tunnel::TunOwner::TopLevel);
+    state.tunnel.set_tun_handle(handle).await;
+    tokio::task::yield_now().await;
+
+    let yaml = "mode: rule\nrules:\n  - MATCH,DIRECT\n";
+    for query in ["", "?force=true"] {
+        let resp = put_configs_payload(&state, yaml, query).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let resp = patch_configs(&state, serde_json::json!({"tun": {"enable": false}})).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let tun = state.raw_config.read().tun.clone().unwrap();
+    assert_eq!((tun.enable, tun.mtu), (true, Some(1500)));
+    assert!(state.tunnel.has_tun());
+    assert!(!stopped.load(Ordering::SeqCst));
 }
 
 /// A missing handle does not suppress the reconcile: enabled + a real

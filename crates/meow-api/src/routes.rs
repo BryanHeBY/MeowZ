@@ -1732,6 +1732,9 @@ async fn update_configs(
                 Some(prior),
             )
             .await;
+            if let Some(message) = receipt.blocked {
+                return msg_err(StatusCode::SERVICE_UNAVAILABLE, &message);
+            }
             if let Err(e) = receipt.tun {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2520,7 +2523,7 @@ async fn commit_raw_candidate(
     // A TUN restart that fails is rolled back and recorded there; the edit
     // itself is committed.
     let change = change.into();
-    let (lane, _receipt) = run_owned_mutation(state, lane, |state| async move {
+    let (lane, receipt) = run_owned_mutation(state, lane, |state| async move {
         let receipt = swap_config_and_reconcile_tun(
             &state,
             candidate,
@@ -2531,12 +2534,17 @@ async fn commit_raw_candidate(
             None,
         )
         .await;
-        if let Some(change) = change {
-            change.record();
+        if receipt.blocked.is_none() {
+            if let Some(change) = change {
+                change.record();
+            }
         }
         receipt
     })
     .await;
+    if let Some(message) = receipt.blocked {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, message));
+    }
     Ok(lane)
 }
 
@@ -4599,6 +4607,8 @@ struct PublishReceipt {
     /// The TUN reconcile outcome — `Err` means the candidate's
     /// `tun.enable` was rolled back inside the committed document.
     tun: Result<(), String>,
+    /// A failed cleanup barrier rejected the entire candidate before publication.
+    blocked: Option<String>,
 }
 
 /// Run `work` to completion detached from the request's cancellation:
@@ -4829,7 +4839,8 @@ async fn swap_config_and_reconcile_tun(
         if !cleanup.allows_replacement() || !meow_listener::tun::linux_tun_admission_available() {
             return PublishReceipt {
                 dropped: 0,
-                tun: Err(format!(
+                tun: Ok(()),
+                blocked: Some(format!(
                     "installed TUN cleanup {cleanup:?}; retaining current config"
                 )),
             };
@@ -5202,6 +5213,7 @@ async fn swap_config_and_reconcile_tun(
     PublishReceipt {
         dropped,
         tun: tun_result,
+        blocked: None,
     }
 }
 
@@ -6089,8 +6101,8 @@ async fn put_configs(
         // No `reload_routing` ran, so tracked TCP predating the binding
         // is still live. A TUN that fails to come up is rolled back and
         // recorded there; the document is committed, so the PUT succeeds.
-        let (_lane, ()) = run_owned_mutation(&state, mutation, |state| async move {
-            let _ = swap_config_and_reconcile_tun(
+        let (_lane, receipt) = run_owned_mutation(&state, mutation, |state| async move {
+            swap_config_and_reconcile_tun(
                 &state,
                 raw_config,
                 PendingPublish {
@@ -6102,9 +6114,12 @@ async fn put_configs(
                 TrackedTcp::Cancel,
                 None,
             )
-            .await;
+            .await
         })
         .await;
+        if let Some(message) = receipt.blocked {
+            return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, &message);
+        }
         logbook::event(
             logbook::kind::CONFIG_RELOAD,
             Level::Error,
@@ -6347,6 +6362,9 @@ async fn put_configs(
         .await
     })
     .await;
+    if let Some(message) = receipt.blocked {
+        return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, &message);
+    }
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
 
@@ -8500,16 +8518,24 @@ mod global_route_binding_tests {
             binding: Some(meow_listener::OutboundBinding::install(Some("lo")).unwrap()),
             after_drop: Arc::clone(&after_drop),
         };
+        use meow_tunnel::tun_retirement::{wait_for_stop, InstalledTunRetirement, Release};
+        let (retirement, mut worker) = InstalledTunRetirement::pair();
         state
             .tunnel
             .set_tun_handle(meow_tunnel::TunHandle {
                 task: tokio::spawn(async move {
-                    let _old = old;
-                    std::future::pending::<()>().await;
+                    wait_for_stop(Some(&mut worker)).await;
+                    drop(old);
+                    worker.complete(
+                        Release::Acknowledged,
+                        Release::NotAcquired,
+                        Release::Acknowledged,
+                        Release::NotAcquired,
+                    );
                 }),
                 owner: meow_tunnel::TunOwner::TopLevel,
                 core_done: None,
-                retirement: None,
+                retirement: Some(retirement),
                 udp_flows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             })
             .await;
