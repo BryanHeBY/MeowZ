@@ -526,6 +526,7 @@ impl TunListener {
         // failure — either way no timeout wait.
         let mut notifier = self.ready.take().map(ReadyNotifier::new);
         let preinstalled = self.outbound_binding.take();
+        let eager_startup_owner = self.startup_retirement.is_some();
         let (retirement, worker) = if cfg!(target_os = "linux") {
             let (owner, worker) = self
                 .startup_retirement
@@ -561,6 +562,7 @@ impl TunListener {
                 preinstalled,
                 retirement,
                 worker,
+                eager_startup_owner,
                 #[cfg(target_os = "linux")]
                 &mut admission,
             )
@@ -579,6 +581,7 @@ impl TunListener {
         preinstalled: Option<OutboundBinding>,
         retirement: Option<std::sync::Arc<InstalledTunRetirement>>,
         mut cleanup_worker: Option<TunCleanupWorker>,
+        eager_startup_owner: bool,
         #[cfg(target_os = "linux")] admission: &mut LinuxTunPermit<'_>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let t0 = Instant::now();
@@ -1204,13 +1207,13 @@ impl TunListener {
         // later `stop_tun` can await real teardown (issue #514). An `Err`
         // return from this function sends `TunReady::Failed` (with the
         // real error) from `run` instead.
-        let startup_ready = retirement.as_ref().is_none_or(|owner| owner.try_ready());
+        let startup_ready =
+            !eager_startup_owner || retirement.as_ref().is_none_or(|owner| owner.try_ready());
         let mut retire_before_accept = !startup_ready;
         if let Some(notifier) = notifier.take() {
             if startup_ready {
-                let cooperative = retirement.is_some();
                 let sent = notifier.ready(core_done.clone(), udp_flows, retirement);
-                retire_before_accept = !sent && cooperative;
+                retire_before_accept = !sent && eager_startup_owner;
                 if sent {
                     debug!("TUN listener '{}' readiness signalled", self.name);
                 }
