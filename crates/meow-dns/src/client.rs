@@ -7,7 +7,7 @@
 
 use crate::cache::QueryFamilies;
 #[cfg(feature = "quic-dns")]
-use crate::quic::{QuicMode, QuicUpstream};
+use crate::quic::{H3Epoch, H3Probe, QuicMode, QuicUpstream};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
@@ -2160,54 +2160,91 @@ impl DnsClient {
         // leaves the replacement epoch free to make its own decision.
         let (epoch, h3_available) = upstream.h3_health();
         if h3_available {
+            let probe = H3Probe::default();
             // Half the budget. A hung QUIC handshake must leave the DoH
             // fallback enough time to answer, or `prefer-h3` would turn a
             // dead UDP path into a dead resolver.
-            let budget = self.timeout / 2;
-            let failure = match tokio::time::timeout(budget, upstream.exchange(wire)).await {
-                Ok(Ok(response)) => {
-                    upstream.park_h3(epoch, false);
-                    return decode_validated_response(&response, expected);
-                }
-                // A certificate failure is a verdict, not a transport
-                // preference: the fallback would fail identically and the
-                // silent retry would only hide it.
-                Ok(Err(err @ ClientError::Tls(_))) => return Err(err),
-                Ok(Err(err)) => err,
-                Err(_elapsed) => ClientError::Timeout(budget),
-            };
             // `?h3=true` (mihomo's per-entry form) means HTTP/3 only: there
             // is no fallback client to retry on.
-            let Some(h1) = self.doh_h1.as_ref() else {
-                return Err(failure);
-            };
-            tracing::debug!(
-                upstream = %self.upstream_label(),
-                error = %failure,
-                "DoH3 exchange failed; retrying over the DoH fallback"
-            );
-            // Park only for connectivity/handshake verdicts. A per-query
-            // protocol answer on a healthy HTTP/3 connection (non-200 status,
-            // empty body, peer reset) is not evidence that the server lacks
-            // HTTP/3, and parking would send the next ten minutes of queries
-            // over the DoH fallback for no reason.
-            if crate::quic::is_connection_failure(&failure) {
-                upstream.park_h3(epoch, true);
-            }
-            // Boxed: `exchange` recursing through this helper would otherwise
-            // make the async fn infinitely sized. The fallback client is a
-            // plain DoH client, so the recursion is one level deep.
-            return Box::pin(h1.exchange(wire, expected)).await;
+            let fallback = self.doh_h1.as_ref().map(|h1| {
+                move |failure: ClientError| {
+                    tracing::debug!(
+                        upstream = %self.upstream_label(),
+                        error = %failure,
+                        "DoH3 exchange failed; retrying over the DoH fallback"
+                    );
+                    // The fallback client is plain DoH. Box its exchange
+                    // to keep the recursive async call finitely sized.
+                    Box::pin(h1.exchange(wire, expected))
+                }
+            });
+            return try_preferred_h3(
+                upstream,
+                epoch,
+                &probe,
+                self.timeout / 2,
+                upstream.exchange_with_probe(wire, Some(&probe)),
+                |response| decode_validated_response(&response, expected),
+                fallback,
+            )
+            .await;
         }
         let Some(h1) = self.doh_h1.as_ref() else {
             // Parked HTTP/3 on a force-only entry: the cooldown is
             // meaningless without a fallback, so retry QUIC instead of
             // failing a query that a fresh connection could answer.
-            upstream.park_h3(epoch, false);
             let response = upstream.exchange(wire).await?;
             return decode_validated_response(&response, expected);
         };
         Box::pin(h1.exchange(wire, expected)).await
+    }
+}
+
+/// Keep fallback per request. Only a transport verdict or a proven silent
+/// handshake can park this upstream for later exchanges.
+#[cfg(feature = "quic-dns")]
+async fn try_preferred_h3<T, F>(
+    upstream: &QuicUpstream,
+    epoch: H3Epoch,
+    probe: &H3Probe,
+    budget: Duration,
+    h3: impl Future<Output = Result<Vec<u8>, ClientError>>,
+    decode: impl FnOnce(Vec<u8>) -> Result<T, ClientError>,
+    fallback: Option<impl FnOnce(ClientError) -> F>,
+) -> Result<T, ClientError>
+where
+    F: Future<Output = Result<T, ClientError>>,
+{
+    let failure = match tokio::time::timeout(budget, h3).await {
+        Ok(Ok(response)) => {
+            upstream.publish_h3_verdict(epoch, probe, false);
+            return decode(response);
+        }
+        // A certificate failure is a verdict, not a reason to change
+        // protocols; fallback must not hide it.
+        Ok(Err(err @ ClientError::Tls(_))) => return Err(err),
+        Ok(Err(error)) => {
+            if fallback.is_some()
+                && matches!(error, ClientError::Io(_))
+                && crate::quic::is_connection_failure(&error)
+            {
+                upstream.publish_h3_verdict(epoch, probe, true);
+            }
+            error
+        }
+        Err(_) => {
+            if fallback.is_some() {
+                // Require a meaningful part of the H3 phase on the wire.
+                // Time spent setting up a socket or waiting for an available
+                // stream contributes no proof that the peer is silent.
+                upstream.park_silent_h3(epoch, probe, budget / 2).await;
+            }
+            ClientError::Timeout(budget)
+        }
+    };
+    match fallback {
+        Some(run) => run(failure).await,
+        None => Err(failure),
     }
 }
 
@@ -3121,6 +3158,225 @@ mod tests {
     use hickory_proto::rr::DNSClass;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[cfg(feature = "quic-dns")]
+    #[tokio::test(start_paused = true)]
+    async fn preferred_h3_deadline_falls_back_without_parking_healthy_sibling() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doh3 {
+                path: "/dns-query".into(),
+            },
+            "127.0.0.1:443".parse().unwrap(),
+            "fixture.invalid".into(),
+        );
+        let (epoch, true) = upstream.h3_health() else {
+            panic!("HTTP/3 should be initially eligible");
+        };
+        let probe = H3Probe::default();
+        upstream
+            .mock_h3_probe(&probe, Some(tokio::time::Instant::now()), true)
+            .await;
+        let budget = Duration::from_millis(100);
+        let slow = try_preferred_h3(
+            &upstream,
+            epoch,
+            &probe,
+            budget,
+            std::future::pending(),
+            |_| panic!("timed out HTTP/3 query did not return a body"),
+            Some(|error| {
+                assert!(matches!(error, ClientError::Timeout(v) if v == budget));
+                std::future::ready(Ok("plain DoH for A"))
+            }),
+        );
+        let healthy = try_preferred_h3(
+            &upstream,
+            epoch,
+            &probe,
+            budget,
+            async {
+                tokio::time::sleep(budget / 2).await;
+                Ok(vec![0; 12])
+            },
+            |response| {
+                assert_eq!(response.len(), 12);
+                Ok("HTTP/3 for B")
+            },
+            Some(|_| std::future::ready(Ok("unexpected fallback"))),
+        );
+        let (a, b) = tokio::join!(slow, healthy);
+        assert_eq!(a.unwrap(), "plain DoH for A");
+        assert_eq!(b.unwrap(), "HTTP/3 for B");
+        assert_eq!(upstream.h3_health(), (epoch, true));
+    }
+
+    #[cfg(feature = "quic-dns")]
+    #[tokio::test(start_paused = true)]
+    async fn preferred_h3_explicit_connection_failure_still_parks_and_falls_back() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doh3 {
+                path: "/dns-query".into(),
+            },
+            "127.0.0.1:443".parse().unwrap(),
+            "fixture.invalid".into(),
+        );
+        let (epoch, _) = upstream.h3_health();
+        let probe = H3Probe::default();
+        upstream.mock_h3_probe(&probe, None, false).await;
+        let fallback_calls = AtomicUsize::new(0);
+        let failure = try_preferred_h3(
+            &upstream,
+            epoch,
+            &probe,
+            Duration::from_millis(100),
+            std::future::ready(Err(ClientError::Io(
+                io::ErrorKind::ConnectionAborted.into(),
+            ))),
+            Ok,
+            Some(|error| {
+                assert!(matches!(error, ClientError::Io(_)));
+                fallback_calls.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Ok(vec![0; 12]))
+            }),
+        )
+        .await;
+        assert_eq!(failure.unwrap().len(), 12);
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(upstream.h3_health(), (epoch, false));
+    }
+
+    #[cfg(feature = "quic-dns")]
+    #[tokio::test(start_paused = true)]
+    async fn preferred_h3_late_result_cannot_change_replacement_health() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doh3 {
+                path: "/dns-query".into(),
+            },
+            "127.0.0.1:443".parse().unwrap(),
+            "fixture.invalid".into(),
+        );
+        let old = H3Probe::default();
+        let replacement = H3Probe::default();
+        let (epoch, _) = upstream.h3_health();
+        upstream.mock_h3_probe(&old, None, true).await;
+        let (allow_old_failure, wait_old_failure) = tokio::sync::oneshot::channel();
+        let budget = Duration::from_millis(100);
+        let old_failure = try_preferred_h3(
+            &upstream,
+            epoch,
+            &old,
+            budget,
+            async {
+                wait_old_failure.await.unwrap();
+                Err(ClientError::Io(io::ErrorKind::ConnectionAborted.into()))
+            },
+            |_| panic!("old exchange failed"),
+            Some(|_| std::future::ready(Ok("old still falls back"))),
+        );
+        let new_success = async {
+            upstream.retire_mock_h3_driver().await;
+            upstream.mock_h3_probe(&replacement, None, true).await;
+            let verdict = try_preferred_h3(
+                &upstream,
+                epoch,
+                &replacement,
+                budget,
+                std::future::ready(Ok(vec![0; 12])),
+                |_| Ok("new HTTP/3"),
+                Some(|_| std::future::ready(Ok("unexpected fallback"))),
+            )
+            .await;
+            assert_eq!(verdict.unwrap(), "new HTTP/3");
+            allow_old_failure.send(()).unwrap();
+        };
+        let (old_result, ()) = tokio::join!(old_failure, new_success);
+        assert_eq!(old_result.unwrap(), "old still falls back");
+        assert_eq!(
+            upstream.h3_health(),
+            (epoch, true),
+            "selected generation remains healthy"
+        );
+
+        let terminal = try_preferred_h3(
+            &upstream,
+            epoch,
+            &replacement,
+            budget,
+            std::future::ready(Err(ClientError::Io(
+                io::ErrorKind::ConnectionAborted.into(),
+            ))),
+            Ok,
+            Some(|_| std::future::ready(Ok(vec![0; 12]))),
+        )
+        .await;
+        assert!(terminal.is_ok());
+        assert_eq!(
+            upstream.h3_health(),
+            (epoch, false),
+            "selected failure still parks"
+        );
+
+        let late_success = try_preferred_h3(
+            &upstream,
+            epoch,
+            &old,
+            budget,
+            std::future::ready(Ok(vec![0; 12])),
+            Ok,
+            Some(|_| std::future::ready(Ok(Vec::new()))),
+        )
+        .await;
+        assert_eq!(late_success.unwrap().len(), 12);
+        assert_eq!(
+            upstream.h3_health(),
+            (epoch, false),
+            "old success cannot unpark replacement"
+        );
+    }
+
+    #[cfg(feature = "quic-dns")]
+    #[tokio::test(start_paused = true)]
+    async fn preferred_h3_only_parks_a_proven_silent_handshake() {
+        let budget = Duration::from_millis(100);
+        for (send_at, should_park) in [
+            (None, false),                            // queue/socket setup did not send anything
+            (Some(Duration::from_millis(75)), false), // too little on-wire budget
+            (Some(Duration::from_millis(10)), true),
+        ] {
+            let upstream = QuicUpstream::new(
+                QuicMode::Doh3 {
+                    path: "/dns-query".into(),
+                },
+                "127.0.0.1:443".parse().unwrap(),
+                "fixture.invalid".into(),
+            );
+            let (epoch, _) = upstream.h3_health();
+            let probe = H3Probe::default();
+            let response = try_preferred_h3(
+                &upstream,
+                epoch,
+                &probe,
+                budget,
+                async {
+                    if let Some(delay) = send_at {
+                        tokio::time::sleep(delay).await;
+                        upstream
+                            .mock_h3_probe(&probe, Some(tokio::time::Instant::now()), false)
+                            .await;
+                    }
+                    std::future::pending().await
+                },
+                |_| panic!("no mocked handshake returned an HTTP/3 response"),
+                Some(|failure| {
+                    assert!(matches!(failure, ClientError::Timeout(_)));
+                    std::future::ready(Ok("plain DoH"))
+                }),
+            )
+            .await;
+            assert_eq!(response.unwrap(), "plain DoH");
+            assert_eq!(upstream.h3_health(), (epoch, !should_park));
+        }
+    }
 
     fn expected(name: &str, record_type: RecordType, id: u16) -> ExpectedResponse {
         ExpectedResponse {

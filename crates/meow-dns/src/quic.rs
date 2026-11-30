@@ -48,13 +48,15 @@ use quiche::h3;
 use quiche::h3::NameValue as _;
 use rand::RngCore;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 use crate::client::{connection_generation, ClientError, DnsProxy, MAX_DOH_RESPONSE_BYTES};
 use meow_common::atomic::Uint;
 
 /// Largest UDP datagram we build for one QUIC packet.
 const MAX_DATAGRAM_SIZE: usize = 1350;
+/// Let new input and timers make progress between large send/dispatch bursts.
+const DRIVER_BATCH: usize = 64;
 /// QUIC idle timeout: long enough that a bursty resolver keeps one connection
 /// across quiet windows, short enough that a dead path is re-dialed promptly.
 const IDLE_TIMEOUT_MS: u64 = 60_000;
@@ -63,6 +65,7 @@ const CONN_RECEIVE_WINDOW: u64 = STREAM_RECEIVE_WINDOW * 4;
 const MAX_CONCURRENT_STREAMS: u64 = 256;
 /// ALPN for DNS over QUIC (RFC 9250 §4.1.1).
 const ALPN_DOQ: &[u8] = b"doq";
+const DOQ_REQUEST_CANCELLED: u64 = 0x3;
 /// How long a failed HTTP/3 handshake parks h3 for this upstream. mihomo
 /// probes h3 and falls back to h1/h2 when QUIC is unavailable; parking the
 /// attempt keeps that fallback from costing one handshake timeout per query.
@@ -114,11 +117,13 @@ struct Pending {
     /// Accumulates incoming response bytes (DoQ stream body / HTTP/3 DATA
     /// frames) until the stream finishes.
     buf: Vec<u8>,
-    /// Bytes of the outgoing POST body not yet accepted by quiche (flow-control
-    /// limited).  Non-empty only between a `send_body` → `h3::Error::Done`
-    /// and the next successful flush of the connection.  Empty for DoQ entries.
+    /// Bytes of the outgoing POST body not yet accepted by quiche. Retained
+    /// across partial writes and retries while the request has no send credit.
     unsent: Vec<u8>,
     doq_write: Option<DoqWrite>,
+    /// A complete HTTP/3 response may arrive before the local POST is
+    /// finished. Keep both directions under the caller's existing deadline.
+    h3_response_finished: bool,
 }
 
 impl Pending {
@@ -128,6 +133,7 @@ impl Pending {
             buf: Vec::new(),
             unsent: Vec::new(),
             doq_write: None,
+            h3_response_finished: false,
         }
     }
 
@@ -279,11 +285,96 @@ pub(crate) struct H3Epoch {
 struct H3Health {
     local_epoch: Uint,
     cooldown: Option<H3Cooldown>,
+    /// Keep the selected physical identity through its terminal verdict;
+    /// installing a replacement fences all earlier observations.
+    selected: Option<Arc<H3Handshake>>,
+}
+
+impl H3Health {
+    fn selects(&self, attempt: &Arc<H3Handshake>) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| Arc::ptr_eq(selected, attempt))
+    }
 }
 
 struct H3Cooldown {
     epoch: H3Epoch,
     until: Instant,
+}
+
+/// Records which physical connection this request actually joined. Waiting
+/// for checkout, socket setup, or a stream on an established connection
+/// is not evidence that an HTTP/3 handshake failed.
+#[derive(Default)]
+pub(crate) struct H3Probe {
+    attempt: SyncMutex<Option<Arc<H3Handshake>>>,
+}
+
+#[derive(Default)]
+struct H3Handshake {
+    phase: SyncMutex<HandshakePhase>,
+}
+
+#[derive(Default)]
+enum HandshakePhase {
+    #[default]
+    NoProbe,
+    SilentSince(tokio::time::Instant),
+    PeerResponded,
+    Established,
+    Expired,
+    Retired,
+}
+
+impl H3Handshake {
+    fn initial_sent(&self, now: tokio::time::Instant) {
+        let mut phase = self.phase.lock();
+        if matches!(*phase, HandshakePhase::NoProbe) {
+            *phase = HandshakePhase::SilentSince(now);
+        }
+    }
+
+    /// Synchronous packet processing and its phase observation have a
+    /// single linearization point against caller timeout. No socket await
+    /// or upstream health acquisition may happen inside `receive`.
+    fn observe_receive<T>(&self, receive: impl FnOnce() -> (T, Option<bool>)) -> Option<T> {
+        let mut phase = self.phase.lock();
+        if matches!(*phase, HandshakePhase::Expired | HandshakePhase::Retired) {
+            return None;
+        }
+        let (result, progress) = receive();
+        match progress {
+            Some(true) => *phase = HandshakePhase::Established,
+            Some(false) if !matches!(*phase, HandshakePhase::Established) => {
+                *phase = HandshakePhase::PeerResponded;
+            }
+            _ => {}
+        }
+        Some(result)
+    }
+
+    fn established(&self) -> bool {
+        matches!(*self.phase.lock(), HandshakePhase::Established)
+    }
+
+    fn expire_if_silent(&self, now: tokio::time::Instant, spent: Duration) -> bool {
+        let mut phase = self.phase.lock();
+        if matches!(*phase, HandshakePhase::SilentSince(started) if now.saturating_duration_since(started) >= spent)
+        {
+            *phase = HandshakePhase::Expired;
+            return true;
+        }
+        false
+    }
+
+    fn expired(&self) -> bool {
+        matches!(*self.phase.lock(), HandshakePhase::Expired)
+    }
+
+    fn retire(&self) {
+        *self.phase.lock() = HandshakePhase::Retired;
+    }
 }
 
 struct Driver {
@@ -292,6 +383,49 @@ struct Driver {
     /// Set by the driver task when it exits; a caller that sees it drops the
     /// stale handle and redials.
     closed: Arc<AtomicBool>,
+    accepting: Arc<AtomicBool>,
+    abandoned: Arc<Notify>,
+    handshake: Option<Arc<H3Handshake>>,
+}
+
+struct DriverHandle {
+    tx: mpsc::UnboundedSender<Cmd>,
+    abandoned: Arc<Notify>,
+    handshake: Option<Arc<H3Handshake>>,
+}
+
+impl Driver {
+    fn handle(&self) -> DriverHandle {
+        DriverHandle {
+            tx: self.tx.clone(),
+            abandoned: Arc::clone(&self.abandoned),
+            handshake: self.handshake.clone(),
+        }
+    }
+}
+
+struct ExchangeReply {
+    rx: oneshot::Receiver<Result<Vec<u8>, ClientError>>,
+    abandoned: Option<Arc<Notify>>,
+}
+
+impl ExchangeReply {
+    async fn receive(mut self) -> Result<Result<Vec<u8>, ClientError>, oneshot::error::RecvError> {
+        let result = (&mut self.rx).await;
+        self.abandoned = None;
+        result
+    }
+}
+
+impl Drop for ExchangeReply {
+    fn drop(&mut self) {
+        if let Some(abandoned) = self.abandoned.take() {
+            // Publish closure before waking the driver, which may be on a
+            // different worker and immediately inspect Sender::is_closed.
+            self.rx.close();
+            abandoned.notify_one();
+        }
+    }
 }
 
 impl std::fmt::Debug for QuicUpstream {
@@ -352,6 +486,7 @@ impl QuicUpstream {
             self.stale.store(true, Ordering::Release);
             health.local_epoch = health.local_epoch.wrapping_add(1);
             health.cooldown = None;
+            health.selected = None;
         });
     }
 
@@ -379,6 +514,14 @@ impl QuicUpstream {
     /// transaction ID on the wire (RFC 9250 §4.2.1) and restores the caller's
     /// before returning, so the response passes the shared validation.
     pub(crate) async fn exchange(&self, wire: &[u8]) -> Result<Vec<u8>, ClientError> {
+        self.exchange_with_probe(wire, None).await
+    }
+
+    pub(crate) async fn exchange_with_probe(
+        &self,
+        wire: &[u8],
+        probe: Option<&H3Probe>,
+    ) -> Result<Vec<u8>, ClientError> {
         if wire.len() < 2 {
             return Err(ClientError::Protocol("query shorter than its ID"));
         }
@@ -389,7 +532,7 @@ impl QuicUpstream {
             request[1] = 0;
         }
 
-        let mut response = self.exchange_once(&request).await?;
+        let mut response = self.exchange_once(&request, probe).await?;
 
         if self.mode == QuicMode::Doq {
             if response.len() < 2 {
@@ -404,10 +547,35 @@ impl QuicUpstream {
     /// task re-dials on the next command, so the second attempt reaches a
     /// fresh connection. Certificate failures are never retried (they would
     /// only fail again) and never trigger the h1 fallback in `client.rs`.
-    async fn exchange_once(&self, wire: &[u8]) -> Result<Vec<u8>, ClientError> {
-        let mut last: Option<ClientError> = None;
+    async fn exchange_once(
+        &self,
+        wire: &[u8],
+        probe: Option<&H3Probe>,
+    ) -> Result<Vec<u8>, ClientError> {
+        self.exchange_with_checkout(wire, probe, || {
+            self.driver_in_generation(connection_generation)
+        })
+        .await
+    }
+
+    async fn exchange_with_checkout<F>(
+        &self,
+        wire: &[u8],
+        probe: Option<&H3Probe>,
+        mut checkout: impl FnMut() -> F,
+    ) -> Result<Vec<u8>, ClientError>
+    where
+        F: std::future::Future<Output = Result<DriverHandle, ClientError>>,
+    {
         for attempt in 0..2 {
-            let tx = self.driver().await?;
+            if let Some(probe) = probe {
+                *probe.attempt.lock() = None;
+            }
+            let DriverHandle {
+                tx,
+                abandoned,
+                handshake,
+            } = checkout().await?;
             let (reply, rx) = oneshot::channel();
             if tx
                 .send(Cmd::Query {
@@ -418,23 +586,39 @@ impl QuicUpstream {
             {
                 self.drop_driver(&tx).await;
                 if attempt == 1 {
-                    return Err(last.unwrap_or_else(driver_gone));
+                    // A later admission did not happen. Do not reassign
+                    // an earlier generation's transport verdict to it.
+                    return Err(driver_gone());
                 }
                 continue;
             }
-            match rx.await {
+            if let Some(probe) = probe {
+                *probe.attempt.lock() = handshake;
+            }
+            let answer = ExchangeReply {
+                rx,
+                abandoned: Some(abandoned),
+            };
+            match answer.receive().await {
                 Ok(Ok(response)) => return Ok(response),
-                Ok(Err(err)) => {
-                    if !self.retire_on_connection_failure(&tx, &err).await {
+                Ok(Err(err)) if retry_admission(&err).is_some() => {
+                    // GOAWAY rejected this request or won the dispatch race.
+                    // An already-admitted sibling on that socket is not
+                    // evidence against the next HTTP/3 connection.
+                    if attempt == 1 {
                         return Err(err);
                     }
-                    last = Some(err);
+                }
+                Ok(Err(err)) => {
+                    if !self.retire_on_connection_failure(&tx, &err).await || attempt == 1 {
+                        return Err(err);
+                    }
                 }
                 // The driver answered nothing (it shut down mid-flight).
                 Err(_) => self.drop_driver(&tx).await,
             }
         }
-        Err(last.unwrap_or_else(driver_gone))
+        Err(driver_gone())
     }
 
     /// Snapshot admission and the epoch allowed to advertise its verdict.
@@ -460,25 +644,105 @@ impl QuicUpstream {
         (epoch, available)
     }
 
-    /// Ignore a late handshake verdict from before a connection reset.
-    pub(crate) fn park_h3(&self, epoch: H3Epoch, park: bool) {
-        self.park_h3_at(epoch, park, connection_generation, Instant::now);
+    /// A delayed result can change shared cooldown only while its
+    /// attempted physical driver is still the selected driver identity.
+    pub(crate) fn publish_h3_verdict(&self, epoch: H3Epoch, probe: &H3Probe, park: bool) -> bool {
+        self.publish_h3_at(epoch, probe, park, connection_generation, Instant::now)
     }
 
-    fn park_h3_at(
+    /// A caller deadline may park only the current physical connection
+    /// that has demonstrably attempted a still-silent handshake. Fence
+    /// ownership and route epoch before retiring its retransmit loop.
+    pub(crate) async fn park_silent_h3(
         &self,
         epoch: H3Epoch,
+        probe: &H3Probe,
+        spent: Duration,
+    ) -> bool {
+        let Some(attempt) = probe.attempt.lock().clone() else {
+            return false;
+        };
+        let slot = self.driver.lock().await;
+        let Some(driver) = slot.as_ref() else {
+            return false;
+        };
+        let mut health = self.h3_health.lock();
+        if health.local_epoch != epoch.local
+            || connection_generation() != epoch.global
+            || driver.generation != epoch.global
+            || driver.closed.load(Ordering::Acquire)
+            || !health.selects(&attempt)
+            || !driver
+                .handshake
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &attempt))
+            || !attempt.expire_if_silent(tokio::time::Instant::now(), spent)
+        {
+            return false;
+        }
+        health.cooldown = Some(H3Cooldown {
+            epoch,
+            until: Instant::now() + H3_RETRY_COOLDOWN,
+        });
+        driver.closed.store(true, Ordering::Release);
+        // Also wakes a driver sleeping on quiche's handshake timer, so
+        // the now-parked socket stops sending background retries.
+        driver.abandoned.notify_one();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn mock_h3_probe(
+        &self,
+        probe: &H3Probe,
+        started: Option<tokio::time::Instant>,
+        peer: bool,
+    ) {
+        let handshake = self
+            .driver_in_generation(connection_generation)
+            .await
+            .unwrap()
+            .handshake
+            .unwrap();
+        if let Some(started) = started {
+            handshake.initial_sent(started);
+        }
+        if peer {
+            assert!(handshake.observe_receive(|| ((), Some(true))).is_some());
+        }
+        *probe.attempt.lock() = Some(handshake);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn retire_mock_h3_driver(&self) {
+        let tx = self.driver.lock().await.as_ref().unwrap().tx.clone();
+        self.drop_driver(&tx).await;
+    }
+
+    fn publish_h3_at(
+        &self,
+        epoch: H3Epoch,
+        probe: &H3Probe,
         park: bool,
         current_epoch: impl FnOnce() -> Uint,
         now: impl FnOnce() -> Instant,
-    ) {
+    ) -> bool {
+        let Some(attempt) = probe.attempt.lock().clone() else {
+            return false;
+        };
         let mut health = self.h3_health.lock();
-        if epoch.local == health.local_epoch && epoch.global == current_epoch() {
-            health.cooldown = park.then(|| H3Cooldown {
-                epoch,
-                until: now() + H3_RETRY_COOLDOWN,
-            });
+        if epoch.local != health.local_epoch
+            || epoch.global != current_epoch()
+            || !health.selects(&attempt)
+            || (!park && !attempt.established())
+        {
+            return false;
         }
+        health.cooldown = park.then(|| H3Cooldown {
+            epoch,
+            until: now() + H3_RETRY_COOLDOWN,
+        });
+        true
     }
 
     async fn retire_on_connection_failure(
@@ -517,37 +781,48 @@ impl QuicUpstream {
         }
     }
 
-    /// The live sender, spawning the driver task on first use (or after a
-    /// [`Self::mark_stale`] retirement).
-    async fn driver(&self) -> Result<mpsc::UnboundedSender<Cmd>, ClientError> {
-        self.driver_in_generation(connection_generation).await
-    }
-
+    /// The live sender and its cancellation wake, spawning the driver task
+    /// on first use or after retirement.
     async fn driver_in_generation(
         &self,
         current_generation: impl FnOnce() -> Uint,
-    ) -> Result<mpsc::UnboundedSender<Cmd>, ClientError> {
+    ) -> Result<DriverHandle, ClientError> {
         let mut slot = self.driver.lock().await;
         let generation = current_generation();
         let stale = self.stale.swap(false, Ordering::AcqRel);
         if let Some(driver) = slot.as_ref() {
-            if !stale && driver.generation == generation && !driver.closed.load(Ordering::Acquire) {
-                return Ok(driver.tx.clone());
+            if !stale
+                && driver.generation == generation
+                && !driver.closed.load(Ordering::Acquire)
+                && driver.accepting.load(Ordering::Acquire)
+            {
+                return Ok(driver.handle());
             }
         }
         if let Some(old) = slot.take() {
-            old.closed.store(true, Ordering::Release);
-            old.tx
-                .send(Cmd::Reset {
-                    ack: oneshot::channel().0,
-                })
-                .ok();
+            if stale || old.generation != generation {
+                old.closed.store(true, Ordering::Release);
+                old.tx
+                    .send(Cmd::Reset {
+                        ack: oneshot::channel().0,
+                    })
+                    .ok();
+            }
+            // GOAWAY retires admission, not the socket. Existing request
+            // handles keep that receiver alive until it has drained.
         }
         let proxy = self.proxy.lock().clone();
         let proxy_target = self.proxy_target.lock().clone();
         let extra_roots = self.extra_roots.lock().clone();
         let (tx, rx) = mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
+        let accepting = Arc::new(AtomicBool::new(true));
+        let abandoned = Arc::new(Notify::new());
+        let handshake =
+            matches!(self.mode, QuicMode::Doh3 { .. }).then(|| Arc::new(H3Handshake::default()));
+        if let Some(handshake) = &handshake {
+            self.h3_health.lock().selected = Some(Arc::clone(handshake));
+        }
         let task = DriverTask {
             mode: self.mode.clone(),
             server: self.server,
@@ -556,14 +831,24 @@ impl QuicUpstream {
             proxy,
             proxy_target,
             closed: Arc::clone(&closed),
+            accepting: Arc::clone(&accepting),
+            abandoned: Arc::clone(&abandoned),
+            handshake: handshake.clone(),
         };
         tokio::spawn(task.run(rx));
         *slot = Some(Driver {
             generation,
             tx: tx.clone(),
             closed,
+            accepting,
+            abandoned: Arc::clone(&abandoned),
+            handshake: handshake.clone(),
         });
-        Ok(tx)
+        Ok(DriverHandle {
+            tx,
+            abandoned,
+            handshake,
+        })
     }
 }
 
@@ -577,72 +862,70 @@ struct DriverTask {
     proxy: Option<DnsProxy>,
     proxy_target: Option<(Arc<str>, u16)>,
     closed: Arc<AtomicBool>,
+    accepting: Arc<AtomicBool>,
+    abandoned: Arc<Notify>,
+    handshake: Option<Arc<H3Handshake>>,
+}
+
+enum ConnectionEnd {
+    Closed,
+    Graceful,
+    ProbeExpired,
 }
 
 impl DriverTask {
     async fn run(self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-        // One connection generation per loop iteration; the next queued
-        // command starts a new one. Commands that arrived while the previous
-        // generation was dying wait here, so a redial serves them instead of
-        // dropping them on the floor.
+        // One physical connection per channel, so an older caller's late
+        // connection failure can never remove a newer socket on that channel.
         let mut backlog: VecDeque<Cmd> = VecDeque::new();
-        loop {
-            let first = match backlog.pop_front() {
-                Some(cmd) => cmd,
-                None => match rx.recv().await {
-                    Some(cmd) => cmd,
-                    None => break,
-                },
-            };
-            if let Cmd::Reset { ack } = first {
+        let mut pending: HashMap<u64, Pending> = HashMap::new();
+        let result = match rx.recv().await {
+            Some(Cmd::Reset { ack }) => {
                 let _ = ack.send(());
-                continue;
+                Ok(ConnectionEnd::Closed)
             }
-            if let Err(err) = self.serve(first, &mut rx, &mut backlog).await {
-                // Every query this generation could not answer — including
-                // the ones still queued behind a failed handshake — gets the
-                // real reason, so the caller's retry sees `Tls`/`Io` (which
-                // decides the DoH3 fallback) instead of a dropped channel.
+            Some(first) => {
+                // Own the first reply before any fallible socket or TLS
+                // initialization so it sees the same verdict as siblings.
+                backlog.push_back(first);
+                self.serve_conn(&mut rx, &mut backlog, &mut pending).await
+            }
+            None => Ok(ConnectionEnd::Closed),
+        };
+        if let Some(handshake) = &self.handshake {
+            handshake.retire();
+        }
+        close_driver_channel(&self.closed, &mut rx);
+        let verdict = match result {
+            Ok(ConnectionEnd::Closed) => driver_gone(),
+            Ok(ConnectionEnd::Graceful) => graceful_retry(),
+            Ok(ConnectionEnd::ProbeExpired) => {
+                request_pressure("HTTP/3", "silent handshake deadline elapsed")
+            }
+            Err(err) => {
                 tracing::debug!(
                     server = %self.server,
                     %err,
                     "DNS-over-QUIC connection ended; the next query re-dials"
                 );
-                fail_commands(&mut backlog, &err);
+                err
             }
-            if rx.is_closed() && backlog.is_empty() {
-                break;
-            }
+        };
+        fail_all(pending, &verdict);
+        fail_commands(&mut backlog, &verdict);
+        while let Ok(cmd) = rx.try_recv() {
+            fail_command(cmd, &verdict);
         }
-        self.closed.store(true, Ordering::Release);
     }
 
-    /// Run one connection generation, starting with `first` as the first
-    /// command. Returns after the connection dies. Unanswered in-flight
-    /// queries are failed with the generation's error before returning.
-    async fn serve(
-        &self,
-        first: Cmd,
-        rx: &mut mpsc::UnboundedReceiver<Cmd>,
-        backlog: &mut VecDeque<Cmd>,
-    ) -> Result<(), ClientError> {
-        let mut pending: HashMap<u64, Pending> = HashMap::new();
-        let result = self.serve_conn(first, rx, backlog, &mut pending).await;
-        if let Err(err) = &result {
-            fail_all(std::mem::take(&mut pending), err);
-        }
-        result
-    }
-
-    /// The connection loop proper: `pending` is owned by [`Self::serve`] so
+    /// The connection loop proper: `pending` is owned by [`Self::run`] so
     /// an error path cannot strand an in-flight query.
     async fn serve_conn(
         &self,
-        first: Cmd,
         rx: &mut mpsc::UnboundedReceiver<Cmd>,
         backlog: &mut VecDeque<Cmd>,
         pending: &mut HashMap<u64, Pending>,
-    ) -> Result<(), ClientError> {
+    ) -> Result<ConnectionEnd, ClientError> {
         let io = self.open_socket().await?;
         let local = io.local_addr();
         let mut config = build_config(&self.mode, &self.extra_roots)?;
@@ -659,11 +942,23 @@ impl DriverTask {
         // Shared read scratch for stream bodies: the driver's hot loop must
         // not allocate per datagram batch.
         let mut tmp = vec![0u8; 4096];
-        backlog.push_back(first);
+        let mut observed_established = false;
 
         loop {
+            if !observed_established && self.handshake.as_ref().is_some_and(|phase| phase.expired())
+            {
+                // No need for a CONNECTION_CLOSE datagram on a silent
+                // startup. Stop background retries on the parked socket.
+                return Ok(ConnectionEnd::ProbeExpired);
+            }
+            if let Some(h3) = h3_conn.as_mut() {
+                // Poll H3 control before admitting more requests; GOAWAY
+                // may have just arrived even with no existing queries.
+                drain_h3(&mut conn, h3, pending, &mut tmp, &self.accepting)?;
+            }
             // Dispatch queued commands once the handshake is complete.
-            while conn.is_established() {
+            let mut dispatched = 0;
+            while conn.is_established() && dispatched < DRIVER_BATCH {
                 let cmd = match backlog.pop_front() {
                     Some(cmd) => cmd,
                     None => match rx.try_recv() {
@@ -671,21 +966,25 @@ impl DriverTask {
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => {
                             conn.close(false, 0, b"shutdown").ok();
-                            let _ = flush(&mut conn, &io, &mut out).await;
-                            return Ok(());
+                            let _ = flush(&mut conn, &io, &mut out, None).await;
+                            return Ok(ConnectionEnd::Closed);
                         }
                     },
                 };
+                dispatched += 1;
                 match cmd {
                     Cmd::Reset { ack } => {
                         let _ = ack.send(());
                         conn.close(false, 0, b"reset").ok();
-                        let _ = flush(&mut conn, &io, &mut out).await;
-                        fail_all(std::mem::take(pending), &closed_error());
-                        return Ok(());
+                        let _ = flush(&mut conn, &io, &mut out, None).await;
+                        return Ok(ConnectionEnd::Closed);
                     }
                     Cmd::Query { wire, reply } => {
                         if reply.is_closed() {
+                            continue;
+                        }
+                        if !self.accepting.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(graceful_retry()));
                             continue;
                         }
                         if h3_conn.is_none() && matches!(self.mode, QuicMode::Doh3 { .. }) {
@@ -695,17 +994,22 @@ impl DriverTask {
                                     .map_err(h3_error)?,
                             );
                         }
-                        // A dispatch failure means "no stream capacity right
-                        // now" (`Error::Done` / `StreamLimit`), not a broken
-                        // connection: fail only this query. Propagating it
-                        // with `?` would tear the generation down and fail up
-                        // to 255 unrelated in-flight exchanges.
+                        // Stream pressure/rejection fails one exchange;
+                        // confirmed socket or connection failure fences
+                        // this generation before publishing its verdict.
                         match h3_conn.as_mut() {
                             Some(h3_conn) => match send_h3_request(
                                 &self.mode, &self.sni, h3_conn, &mut conn, wire, reply,
                             ) {
                                 Ok((id, entry)) => pending.insert(id, entry),
                                 Err((err, reply)) => {
+                                    if is_connection_failure(&err)
+                                        || matches!(err, ClientError::Tls(_))
+                                    {
+                                        close_driver_channel(&self.closed, rx);
+                                        let _ = reply.send(Err(same_error(&err)));
+                                        return Err(err);
+                                    }
                                     let _ = reply.send(Err(err));
                                     None
                                 }
@@ -714,6 +1018,13 @@ impl DriverTask {
                                 match send_doq_query(&mut conn, &mut next_stream_id, &wire, reply) {
                                     Ok((id, entry)) => pending.insert(id, entry),
                                     Err((err, reply)) => {
+                                        if is_connection_failure(&err)
+                                            || matches!(err, ClientError::Tls(_))
+                                        {
+                                            close_driver_channel(&self.closed, rx);
+                                            let _ = reply.send(Err(same_error(&err)));
+                                            return Err(err);
+                                        }
                                         let _ = reply.send(Err(err));
                                         None
                                     }
@@ -724,71 +1035,45 @@ impl DriverTask {
                 }
             }
 
-            if matches!(self.mode, QuicMode::Doq) {
+            if let Some(h3) = h3_conn.as_mut() {
+                prune_abandoned(&self.mode, &mut conn, pending);
+                resume_h3_writes(&mut conn, h3, pending)?;
+            } else if matches!(self.mode, QuicMode::Doq) {
                 drain_doq(&mut conn, pending, &mut tmp);
                 prune_abandoned(&self.mode, &mut conn, pending);
                 resume_doq_writes(&mut conn, pending)?;
             }
-            // Flush bytes appended by a resumed DoQ stream before waiting.
-            flush(&mut conn, &io, &mut out).await?;
-            // Retry any DoH3 body bytes that were flow-control limited in
-            // send_h3_request or a previous iteration.  After flush, quiche
-            // has drained the send buffer and may accept more data.
-            if let Some(h3) = h3_conn.as_mut() {
-                for (id, entry) in pending.iter_mut() {
-                    if entry.unsent.is_empty() {
-                        continue;
-                    }
-                    loop {
-                        match h3.send_body(&mut conn, *id, &entry.unsent, true) {
-                            Ok(written) => {
-                                entry.unsent.drain(..written);
-                                if entry.unsent.is_empty() {
-                                    break;
-                                }
-                            }
-                            Err(h3::Error::Done) => break,
-                            Err(_) => {
-                                // Stream-level error: poison the entry so
-                                // drain_h3 will pick up the Reset event and
-                                // fail the query.
-                                entry.unsent.clear();
-                                break;
-                            }
-                        }
-                    }
-                }
+            if !self.accepting.load(Ordering::Acquire) && pending.is_empty() {
+                let _ = conn.close(true, h3::WireErrorCode::NoError as u64, b"drained");
+                let _ = flush(&mut conn, &io, &mut out, None).await;
+                return Ok(ConnectionEnd::Graceful);
             }
-            if !matches!(self.mode, QuicMode::Doq) {
-                drain(&self.mode, &mut conn, h3_conn.as_mut(), pending, &mut tmp);
-                prune_abandoned(&self.mode, &mut conn, pending);
-            }
+            // Reads, shutdowns, and resumed writes can all enqueue packets.
+            // Never sleep on a locally accepted request tail or cancellation.
+            let probe = self.handshake.as_deref().filter(|_| !observed_established);
+            let send_again = flush(&mut conn, &io, &mut out, probe).await?;
 
-            if conn.is_closed() || conn.is_timed_out() {
+            if conn_terminal(&conn) {
                 // A verdict, not a redial: report it so queued queries get
                 // the reason (a TLS failure in particular must not be retried
                 // into an endless reconnect loop).
-                fail_all(std::mem::take(pending), &closed_error());
                 return Err(closed_error());
             }
 
             let timeout = conn.timeout();
             tokio::select! {
-                biased;
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Reset { ack }) => {
                         let _ = ack.send(());
                         conn.close(false, 0, b"reset").ok();
-                        let _ = flush(&mut conn, &io, &mut out).await;
-                        fail_all(std::mem::take(pending), &closed_error());
-                        return Ok(());
+                        let _ = flush(&mut conn, &io, &mut out, None).await;
+                        return Ok(ConnectionEnd::Closed);
                     }
                     Some(cmd) => backlog.push_back(cmd),
                     None => {
                         conn.close(false, 0, b"shutdown").ok();
-                        let _ = flush(&mut conn, &io, &mut out).await;
-                        fail_all(std::mem::take(pending), &closed_error());
-                        return Ok(());
+                        let _ = flush(&mut conn, &io, &mut out, None).await;
+                        return Ok(ConnectionEnd::Closed);
                     }
                 },
                 r = io.recv(&mut buf) => {
@@ -797,7 +1082,33 @@ impl DriverTask {
                     // association may answer from the address it resolved.
                     let (n, from) = r?;
                     let info = quiche::RecvInfo { to: local, from };
-                    match conn.recv(&mut buf[..n], info) {
+                    let result = if let Some(handshake) = probe {
+                        let Some(result) = handshake.observe_receive(|| {
+                            let old_peer_id = conn.destination_id().into_owned();
+                            let result = conn.recv(&mut buf[..n], info);
+                            let progressed = match result {
+                                Ok(_) | Err(quiche::Error::Done) => {
+                                observed_established = conn.is_established();
+                                // recv() may consume ignored datagrams
+                                // without error. Count processed packets or
+                                // an accepted Retry that changes the peer CID.
+                                    (observed_established || conn.stats().recv != 0
+                                        || old_peer_id.as_ref() != conn.destination_id().as_ref())
+                                        .then_some(observed_established)
+                                }
+                                // This is now an explicit transport/TLS
+                                // verdict, not a silent-handshake deadline.
+                                Err(_) => Some(false),
+                            };
+                            (result, progressed)
+                        }) else {
+                            return Ok(ConnectionEnd::ProbeExpired);
+                        };
+                        result
+                    } else {
+                        conn.recv(&mut buf[..n], info)
+                    };
+                    match result {
                         Ok(_) | Err(quiche::Error::Done) => {}
                         Err(e) => {
                             // Includes `TlsFail`: the certificate/handshake
@@ -808,6 +1119,8 @@ impl DriverTask {
                     }
                 }
                 _ = sleep_opt(timeout) => conn.on_timeout(),
+                _ = self.abandoned.notified() => {},
+                _ = tokio::task::yield_now(), if send_again || dispatched == DRIVER_BATCH => {}
             }
         }
     }
@@ -877,20 +1190,36 @@ async fn sleep_opt(timeout: Option<Duration>) {
     }
 }
 
-async fn flush(conn: &mut quiche::Connection, io: &Io, out: &mut [u8]) -> Result<(), ClientError> {
-    loop {
-        match conn.send(out) {
-            Ok((write, _info)) => {
-                if write > 0 {
-                    io.send(&out[..write]).await?;
-                }
-                if write < MAX_DATAGRAM_SIZE {
-                    return Ok(());
-                }
-            }
-            Err(quiche::Error::Done) => return Ok(()),
-            Err(e) => return Err(quic_error(e)),
+/// Return true if we used the entire budget without seeing `Done`. An
+/// undersized datagram does not imply that quiche has nothing left to send.
+async fn flush(
+    conn: &mut quiche::Connection,
+    io: &Io,
+    out: &mut [u8],
+    probe: Option<&H3Handshake>,
+) -> Result<bool, ClientError> {
+    for _ in 0..DRIVER_BATCH {
+        if probe.is_some_and(H3Handshake::expired) {
+            return Ok(false);
         }
+        let Some(written) = queued_datagram(conn.send(out).map(|(written, _)| written))? else {
+            return Ok(false);
+        };
+        io.send(&out[..written.get()]).await?;
+        if let Some(handshake) = probe {
+            handshake.initial_sent(tokio::time::Instant::now());
+        }
+    }
+    Ok(true)
+}
+
+fn queued_datagram(
+    result: Result<usize, quiche::Error>,
+) -> Result<Option<std::num::NonZeroUsize>, ClientError> {
+    match result {
+        Ok(n) => Ok(std::num::NonZeroUsize::new(n)),
+        Err(quiche::Error::Done) => Ok(None),
+        Err(e) => Err(quic_error(e)),
     }
 }
 
@@ -910,22 +1239,26 @@ fn send_doq_query(
             reply,
         ));
     }
+    if conn_terminal(conn) {
+        return Err((closed_error(), reply));
+    }
     let mut framed = Vec::with_capacity(wire.len() + 2);
     framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
     framed.extend_from_slice(wire);
+    let offered_id = *next_stream_id;
     match submit_doq_stream(next_stream_id, |id| conn.stream_send(id, &framed, true)) {
         Ok((id, written)) => {
             let mut entry = Pending::new(reply);
             entry.doq_write = DoqWrite::after_send(framed, written);
             Ok((id, entry))
         }
-        Err(e) => Err((
-            doq_dispatch_error(
-                e,
-                conn.is_closed() || conn.is_draining() || conn.is_timed_out(),
-            ),
-            reply,
-        )),
+        Err(e) => {
+            let error = doq_dispatch_error(e, offered_id, conn_terminal(conn));
+            if matches!(error, ClientError::Protocol(_)) {
+                stop_doq_stream(conn, offered_id, true);
+            }
+            Err((error, reply))
+        }
     }
 }
 
@@ -940,7 +1273,13 @@ fn submit_doq_stream(
         Err(quiche::Error::StreamLimit) => Err(quiche::Error::StreamLimit),
         result => {
             *next_stream_id += 4;
-            result.map(|written| (id, written))
+            // This is a fresh, never collected ID. quiche creates the
+            // stream before checking connection-level flow control, so a
+            // blocked nonempty query owns this stream with offset zero.
+            match result {
+                Err(quiche::Error::Done) => Ok((id, 0)),
+                result => result.map(|written| (id, written)),
+            }
         }
     }
 }
@@ -968,59 +1307,98 @@ fn send_h3_request(
     ];
     let id = match h3_conn.send_request(conn, &headers, false) {
         Ok(id) => id,
-        Err(e) => {
-            return Err((
-                h3_request_admission_error(
-                    e,
-                    conn.is_closed() || conn.is_draining() || conn.is_timed_out(),
-                ),
-                reply,
-            ))
-        }
+        Err(e) => return Err((h3_request_admission_error(e, conn_terminal(conn)), reply)),
     };
-    let mut body = wire;
-    loop {
-        match h3_conn.send_body(conn, id, &body, true) {
-            Ok(written) => {
-                body.drain(..written);
-                if body.is_empty() {
-                    break;
-                }
-            }
-            // Flow-control: quiche cannot accept more data right now.  Store
-            // the remaining bytes so the driver loop can retry after the next
-            // flush drains the congestion window.  This is not EOF — the
-            // stream is still open and the peer has not seen the FIN yet.
-            Err(h3::Error::Done) => {
-                let mut entry = Pending::new(reply);
-                entry.unsent = body;
-                return Ok((id, entry));
-            }
-            // HEADERS were accepted and this stream is live. Preserve the
-            // old driver failure handling for unclassified body errors.
-            Err(e) => return Err((h3_error(e), reply)),
+    let mut entry = Pending::new(reply);
+    entry.unsent = wire;
+    match send_h3_body(conn, h3_conn, id, &mut entry.unsent) {
+        Ok(()) => Ok((id, entry)),
+        Err(error) => {
+            stop_h3_stream(conn, id, true);
+            Err((error, entry.reply))
         }
     }
-    Ok((id, Pending::new(reply)))
 }
 
-/// Collect whatever the peer has already delivered for the in-flight
-/// exchanges: DoQ stream bytes, or HTTP/3 events and body.
-fn drain(
-    mode: &QuicMode,
+fn send_h3_body(
     conn: &mut quiche::Connection,
-    mut h3_conn: Option<&mut h3::Connection>,
+    h3: &mut h3::Connection,
+    id: u64,
+    unsent: &mut Vec<u8>,
+) -> Result<(), ClientError> {
+    if unsent.is_empty() {
+        return Ok(());
+    }
+    let result = h3.send_body(conn, id, unsent, true);
+    advance_h3_body(
+        unsent,
+        id,
+        result,
+        conn_terminal(conn),
+        conn.stream_closed(id),
+    )
+}
+
+fn advance_h3_body(
+    unsent: &mut Vec<u8>,
+    id: u64,
+    result: Result<usize, h3::Error>,
+    terminal: bool,
+    closed: bool,
+) -> Result<(), ClientError> {
+    match result {
+        Ok(written) => {
+            unsent.drain(..written);
+        }
+        Err(h3::Error::Done | h3::Error::StreamBlocked) if !terminal && !closed => {}
+        Err(h3::Error::TransportError(quiche::Error::StreamStopped(code)))
+            if !terminal && code == h3::WireErrorCode::NoError as u64 =>
+        {
+            // HTTP/3 permits the server to stop reading an upload but
+            // still finish its response. Keep reading with the original
+            // caller deadline; there is no remaining upload to retry.
+            unsent.clear();
+        }
+        Err(h3::Error::Done | h3::Error::StreamBlocked | h3::Error::FrameUnexpected)
+            if !terminal && closed =>
+        {
+            return Err(ClientError::Protocol("DoH3 request stream closed"));
+        }
+        Err(h3::Error::TransportError(error)) if !terminal && stream_write_ended(error, id) => {
+            return Err(ClientError::Protocol("DoH3 request stream stopped"));
+        }
+        Err(error) => return Err(h3_error(error)),
+    }
+    Ok(())
+}
+
+fn resume_h3_writes(
+    conn: &mut quiche::Connection,
+    h3: &mut h3::Connection,
     pending: &mut HashMap<u64, Pending>,
-    tmp: &mut [u8],
-) {
-    if pending.is_empty() {
-        return;
+) -> Result<(), ClientError> {
+    let mut completed = Vec::new();
+    for (&id, entry) in pending.iter_mut() {
+        match send_h3_body(conn, h3, id, &mut entry.unsent) {
+            Ok(()) if entry.h3_response_finished && entry.unsent.is_empty() => {
+                completed.push((id, None));
+            }
+            Ok(()) => {}
+            Err(err @ ClientError::Protocol(_)) => {
+                stop_h3_stream(conn, id, true);
+                // A complete response survives the peer refusing the
+                // rest of its request upload (RFC 9114 section 4.1).
+                completed.push((id, (!entry.h3_response_finished).then_some(err)));
+            }
+            Err(error) => return Err(error),
+        }
     }
-    match (mode, h3_conn.as_mut()) {
-        (QuicMode::Doq, _) => drain_doq(conn, pending, tmp),
-        (QuicMode::Doh3 { .. }, Some(h3_conn)) => drain_h3(conn, h3_conn, pending, tmp),
-        (QuicMode::Doh3 { .. }, None) => {}
+    for (id, error) in completed {
+        if let Some(entry) = pending.remove(&id) {
+            let _ = entry.reply.send(error.map_or_else(|| Ok(entry.buf), Err));
+        }
     }
+    Ok(())
 }
 
 /// Drop exchanges the caller abandoned (outer timeout, dropped future) and
@@ -1038,17 +1416,31 @@ fn prune_abandoned(
         if !entry.reply.is_closed() {
             return true;
         }
-        if matches!(mode, QuicMode::Doq) {
-            stop_doq_stream(conn, *id, entry.doq_write.is_some());
+        match mode {
+            QuicMode::Doq => stop_doq_stream(conn, *id, entry.doq_write.is_some()),
+            QuicMode::Doh3 { .. } => stop_h3_stream(conn, *id, !entry.unsent.is_empty()),
         }
         false
     });
 }
 
 fn stop_doq_stream(conn: &mut quiche::Connection, id: u64, unfinished_write: bool) {
-    let _ = conn.stream_shutdown(id, quiche::Shutdown::Read, 0);
+    stop_stream(conn, id, DOQ_REQUEST_CANCELLED, unfinished_write);
+}
+
+fn stop_h3_stream(conn: &mut quiche::Connection, id: u64, unfinished_write: bool) {
+    stop_stream(
+        conn,
+        id,
+        h3::WireErrorCode::RequestCancelled as u64,
+        unfinished_write,
+    );
+}
+
+fn stop_stream(conn: &mut quiche::Connection, id: u64, code: u64, unfinished_write: bool) {
+    let _ = conn.stream_shutdown(id, quiche::Shutdown::Read, code);
     if unfinished_write {
-        let _ = conn.stream_shutdown(id, quiche::Shutdown::Write, 0);
+        let _ = conn.stream_shutdown(id, quiche::Shutdown::Write, code);
     }
 }
 
@@ -1058,9 +1450,17 @@ fn resume_doq_writes(
 ) -> Result<(), ClientError> {
     let mut stopped = Vec::new();
     for (&id, entry) in pending.iter_mut() {
-        match entry.resume_doq(id, |stream, tail, fin| conn.stream_send(stream, tail, fin)) {
+        match entry.resume_doq(id, |stream, tail, fin| {
+            let result = conn.stream_send(stream, tail, fin);
+            doq_resume_result(
+                result,
+                stream,
+                conn_terminal(conn),
+                conn.stream_closed(stream),
+            )
+        }) {
             Ok(()) => {}
-            Err(quiche::Error::StreamStopped(_)) => stopped.push(id),
+            Err(error) if !conn_terminal(conn) && stream_write_ended(error, id) => stopped.push(id),
             Err(error) => return Err(quic_error(error)),
         }
     }
@@ -1075,10 +1475,24 @@ fn resume_doq_writes(
     Ok(())
 }
 
+fn doq_resume_result(
+    result: Result<usize, quiche::Error>,
+    stream: u64,
+    terminal: bool,
+    closed: bool,
+) -> Result<usize, quiche::Error> {
+    match result {
+        Err(quiche::Error::Done) if terminal => Err(quiche::Error::InvalidState),
+        // quiche also returns Done after collecting the stream. Do not
+        // keep the unaccepted suffix alive in that case.
+        Err(quiche::Error::Done) if closed => Err(quiche::Error::InvalidStreamState(stream)),
+        result => result,
+    }
+}
+
 fn drain_doq(conn: &mut quiche::Connection, pending: &mut HashMap<u64, Pending>, tmp: &mut [u8]) {
-    let mut finished: Vec<u64> = Vec::new();
+    let mut finished = Vec::new();
     for (id, entry) in pending.iter_mut() {
-        let mut broken = false;
         loop {
             match conn.stream_recv(*id, tmp) {
                 Ok((n, fin)) => {
@@ -1090,13 +1504,10 @@ fn drain_doq(conn: &mut quiche::Connection, pending: &mut HashMap<u64, Pending>,
                 }
                 Err(quiche::Error::Done) => break,
                 Err(_) => {
-                    broken = true;
+                    finished.push(*id);
                     break;
                 }
             }
-        }
-        if broken {
-            finished.push(*id);
         }
     }
     for id in finished {
@@ -1143,16 +1554,22 @@ fn drain_h3(
     h3_conn: &mut h3::Connection,
     pending: &mut HashMap<u64, Pending>,
     tmp: &mut [u8],
-) {
+    accepting: &AtomicBool,
+) -> Result<(), ClientError> {
     loop {
         let (stream_id, event) = match h3_conn.poll(conn) {
             Ok(event) => event,
-            Err(h3::Error::Done) => return,
-            Err(e) => {
-                fail_all(std::mem::take(pending), &h3_error(e));
-                return;
-            }
+            Err(h3::Error::Done) => return Ok(()),
+            Err(e) => return Err(h3_error(e)),
         };
+        if matches!(event, h3::Event::GoAway) {
+            accepting.store(false, Ordering::Release);
+            for (id, entry) in declined_h3_requests(pending, stream_id) {
+                stop_h3_stream(conn, id, !entry.unsent.is_empty());
+                let _ = entry.reply.send(Err(graceful_retry()));
+            }
+            continue;
+        }
         if !pending.contains_key(&stream_id) {
             continue;
         }
@@ -1164,6 +1581,7 @@ fn drain_h3(
                     .map(|h| h.value().to_vec());
                 if status.as_deref() != Some(b"200") {
                     if let Some(entry) = pending.remove(&stream_id) {
+                        stop_h3_stream(conn, stream_id, !entry.unsent.is_empty());
                         let _ = entry.reply.send(Err(ClientError::Protocol(
                             "DoH3 upstream returned a non-200 status",
                         )));
@@ -1188,6 +1606,7 @@ fn drain_h3(
                 }
                 if overflowed {
                     if let Some(entry) = pending.remove(&stream_id) {
+                        stop_h3_stream(conn, stream_id, !entry.unsent.is_empty());
                         let _ = entry.reply.send(Err(ClientError::Protocol(
                             "DoH3 response exceeds the maximum DNS message size",
                         )));
@@ -1195,23 +1614,25 @@ fn drain_h3(
                 }
             }
             h3::Event::Finished => {
-                let Some(entry) = pending.remove(&stream_id) else {
-                    continue;
-                };
-                if entry.buf.len() > MAX_DOH_RESPONSE_BYTES {
-                    let _ = entry.reply.send(Err(ClientError::Protocol(
-                        "DoH3 response exceeds the maximum DNS message size",
-                    )));
-                } else if entry.buf.is_empty() {
-                    let _ = entry
-                        .reply
-                        .send(Err(ClientError::Protocol("empty DoH3 response body")));
-                } else {
-                    let _ = entry.reply.send(Ok(entry.buf));
+                if let Some(entry) = pending.get_mut(&stream_id) {
+                    match finish_h3_response(entry) {
+                        Some(verdict) => {
+                            let entry = pending.remove(&stream_id).expect("finished stream exists");
+                            if verdict.is_err() {
+                                stop_h3_stream(conn, stream_id, !entry.unsent.is_empty());
+                            }
+                            let _ = entry.reply.send(verdict.map(|()| entry.buf));
+                        }
+                        None => {
+                            // Peer finished its send side, not ours. The
+                            // next write pass may still have POST data/FIN.
+                        }
+                    }
                 }
             }
             h3::Event::Reset(_) => {
                 if let Some(entry) = pending.remove(&stream_id) {
+                    stop_h3_stream(conn, stream_id, !entry.unsent.is_empty());
                     let _ = entry
                         .reply
                         .send(Err(ClientError::Protocol("DoH3 stream reset by peer")));
@@ -1222,11 +1643,52 @@ fn drain_h3(
     }
 }
 
+/// The GOAWAY ID is the lowest client request stream not processed by the
+/// server. Older sibling requests remain on their current connection.
+fn declined_h3_requests(pending: &mut HashMap<u64, Pending>, cutoff: u64) -> Vec<(u64, Pending)> {
+    let declined: Vec<_> = pending.keys().copied().filter(|id| *id >= cutoff).collect();
+    declined
+        .into_iter()
+        .filter_map(|id| pending.remove(&id).map(|entry| (id, entry)))
+        .collect()
+}
+
+/// Record peer FIN without abandoning an upload the peer still accepts.
+/// `None` keeps the complete response pending under the original deadline.
+fn finish_h3_response(entry: &mut Pending) -> Option<Result<(), ClientError>> {
+    if entry.buf.len() > MAX_DOH_RESPONSE_BYTES {
+        return Some(Err(ClientError::Protocol(
+            "DoH3 response exceeds the maximum DNS message size",
+        )));
+    }
+    if entry.buf.is_empty() {
+        return Some(Err(ClientError::Protocol("empty DoH3 response body")));
+    }
+    entry.h3_response_finished = true;
+    entry.unsent.is_empty().then_some(Ok(()))
+}
+
 /// Fail every command still waiting for a connection.
 fn fail_commands(backlog: &mut VecDeque<Cmd>, err: &ClientError) {
     for cmd in backlog.drain(..) {
-        if let Cmd::Query { reply, .. } = cmd {
+        fail_command(cmd, err);
+    }
+}
+
+/// Stop this exact channel before publishing connection-wide failures.
+/// A retry can never be admitted to the physical generation that failed.
+fn close_driver_channel(closed: &AtomicBool, rx: &mut mpsc::UnboundedReceiver<Cmd>) {
+    closed.store(true, Ordering::Release);
+    rx.close();
+}
+
+fn fail_command(cmd: Cmd, err: &ClientError) {
+    match cmd {
+        Cmd::Query { reply, .. } => {
             let _ = reply.send(Err(same_error(err)));
+        }
+        Cmd::Reset { ack } => {
+            let _ = ack.send(());
         }
     }
 }
@@ -1240,7 +1702,18 @@ fn fail_all(pending: HashMap<u64, Pending>, err: &ClientError) {
 /// Rebuild a `ClientError` so one verdict can be handed to several callers.
 fn same_error(err: &ClientError) -> ClientError {
     match err {
-        ClientError::Io(e) => ClientError::Io(io::Error::new(e.kind(), e.to_string())),
+        ClientError::Io(e) => {
+            if let Some(retry) = retry_admission(err) {
+                return ClientError::Io(io::Error::other(AdmissionRetry(retry.0)));
+            }
+            if let Some(pressure) = e
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<RequestPressure>())
+            {
+                return ClientError::Io(io::Error::other(RequestPressure(pressure.0.clone())));
+            }
+            ClientError::Io(io::Error::new(e.kind(), e.to_string()))
+        }
         ClientError::Timeout(d) => ClientError::Timeout(*d),
         ClientError::Protocol(m) => ClientError::Protocol(m),
         ClientError::Tls(m) => ClientError::Tls(m.clone()),
@@ -1254,10 +1727,11 @@ fn same_error(err: &ClientError) -> ClientError {
 }
 
 fn driver_gone() -> ClientError {
-    ClientError::Io(io::Error::new(
-        io::ErrorKind::BrokenPipe,
-        "DNS-over-QUIC driver task exited",
-    ))
+    // Closing before a command was admitted proves nothing about QUIC.
+    // In particular a graceful/administrative shutdown can race checkout.
+    ClientError::Io(io::Error::other(AdmissionRetry(
+        "DNS-over-QUIC admission ended",
+    )))
 }
 
 fn closed_error() -> ClientError {
@@ -1326,6 +1800,23 @@ fn tls_error(e: impl std::fmt::Display) -> ClientError {
 #[error("{0}")]
 struct RequestPressure(String);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct AdmissionRetry(&'static str);
+
+fn graceful_retry() -> ClientError {
+    ClientError::Io(io::Error::other(AdmissionRetry(
+        "HTTP/3 connection stopped accepting new requests",
+    )))
+}
+
+fn retry_admission(error: &ClientError) -> Option<&AdmissionRetry> {
+    match error {
+        ClientError::Io(io) => io.get_ref().and_then(|cause| cause.downcast_ref()),
+        _ => None,
+    }
+}
+
 fn request_pressure(protocol: &str, error: impl std::fmt::Display) -> ClientError {
     ClientError::Io(io::Error::other(RequestPressure(format!(
         "{protocol}: {error}"
@@ -1333,6 +1824,9 @@ fn request_pressure(protocol: &str, error: impl std::fmt::Display) -> ClientErro
 }
 
 pub(crate) fn is_connection_failure(error: &ClientError) -> bool {
+    if retry_admission(error).is_some() {
+        return false;
+    }
     match error {
         ClientError::Io(error) => error
             .get_ref()
@@ -1343,12 +1837,28 @@ pub(crate) fn is_connection_failure(error: &ClientError) -> bool {
     }
 }
 
-fn doq_dispatch_error(error: quiche::Error, terminal: bool) -> ClientError {
-    if !terminal && matches!(error, quiche::Error::StreamLimit) {
-        request_pressure("quiche", error)
-    } else {
-        quic_error(error)
+fn conn_terminal(conn: &quiche::Connection) -> bool {
+    conn.is_closed() || conn.is_draining() || conn.is_timed_out()
+}
+
+fn stream_write_ended(error: quiche::Error, stream: u64) -> bool {
+    match error {
+        quiche::Error::StreamStopped(_) | quiche::Error::StreamReset(_) => true,
+        quiche::Error::InvalidStreamState(id) => id == stream,
+        _ => false,
     }
+}
+
+fn doq_dispatch_error(error: quiche::Error, id: u64, terminal: bool) -> ClientError {
+    if !terminal {
+        if error == quiche::Error::StreamLimit {
+            return request_pressure("quiche", error);
+        }
+        if stream_write_ended(error, id) {
+            return ClientError::Protocol("DoQ request stream stopped");
+        }
+    }
+    quic_error(error)
 }
 
 fn h3_request_admission_error(error: h3::Error, terminal: bool) -> ClientError {
@@ -1372,7 +1882,10 @@ fn quic_error(e: quiche::Error) -> ClientError {
 }
 
 fn h3_error(e: h3::Error) -> ClientError {
-    ClientError::Io(io::Error::other(format!("DoH3: {e}")))
+    match e {
+        h3::Error::TransportError(quiche::Error::TlsFail) => quic_error(quiche::Error::TlsFail),
+        error => ClientError::Io(io::Error::other(format!("DoH3: {error}"))),
+    }
 }
 
 #[cfg(test)]
@@ -1383,8 +1896,8 @@ mod tests {
     fn dispatch_pressure_is_not_a_connection_failure_or_h3_cooldown() {
         for (pressure, terminal) in [
             (
-                doq_dispatch_error(quiche::Error::StreamLimit, false),
-                doq_dispatch_error(quiche::Error::StreamLimit, true),
+                doq_dispatch_error(quiche::Error::StreamLimit, 0, false),
+                doq_dispatch_error(quiche::Error::StreamLimit, 0, true),
             ),
             (
                 h3_request_admission_error(h3::Error::StreamBlocked, false),
@@ -1406,6 +1919,7 @@ mod tests {
         }
         assert!(is_connection_failure(&doq_dispatch_error(
             quiche::Error::Done,
+            0,
             false
         )));
         assert!(is_connection_failure(&h3_request_admission_error(
@@ -1414,6 +1928,7 @@ mod tests {
         )));
         assert!(is_connection_failure(&doq_dispatch_error(
             quiche::Error::InvalidState,
+            0,
             false
         )));
         assert!(is_connection_failure(&h3_request_admission_error(
@@ -1421,7 +1936,7 @@ mod tests {
             false,
         )));
         assert!(is_connection_failure(&closed_error()));
-        assert!(is_connection_failure(&driver_gone()));
+        assert!(!is_connection_failure(&driver_gone()));
         assert!(is_connection_failure(&ClientError::Timeout(
             Duration::from_secs(1)
         )));
@@ -1445,7 +1960,7 @@ mod tests {
         assert_eq!(next_id, 12);
         assert_eq!(
             submit_doq_stream(&mut next_id, |_| Err(quiche::Error::Done)),
-            Err(quiche::Error::Done),
+            Ok((12, 0)),
         );
         // Done may follow an allocated stream, unlike StreamLimit.
         assert_eq!(next_id, 16);
@@ -1479,6 +1994,221 @@ mod tests {
     }
 
     #[test]
+    fn doq_initial_pressure_and_resume_are_local_to_the_request() {
+        let a = vec![0, 4, 0, 0, 9, 8];
+        let b = [0, 4, 0, 0, 7, 6];
+        let mut next_id = 0;
+        let (a_id, offset) = submit_doq_stream(&mut next_id, |id| {
+            assert_eq!(id, 0);
+            Err(quiche::Error::Done)
+        })
+        .unwrap();
+        let mut a = DoqWrite::after_send(a, offset).unwrap();
+        assert!(!a.resume(a_id, |_, _, _| Err(quiche::Error::Done)).unwrap());
+        assert_eq!(
+            submit_doq_stream(&mut next_id, |id| {
+                assert_eq!(id, 4);
+                Ok(b.len())
+            }),
+            Ok((4, b.len()))
+        );
+        assert!(!a
+            .resume(a_id, |id, bytes, fin| {
+                assert_eq!((id, bytes, fin), (0, &[0, 4, 0, 0, 9, 8][..], true));
+                Ok(2)
+            })
+            .unwrap());
+        assert!(a
+            .resume(a_id, |id, bytes, fin| {
+                assert_eq!((id, bytes, fin), (0, &[0, 0, 9, 8][..], true));
+                Ok(bytes.len())
+            })
+            .unwrap());
+        assert_eq!(next_id, 8);
+        let local = doq_resume_result(Err(quiche::Error::Done), a_id, false, true).unwrap_err();
+        assert!(!is_connection_failure(&doq_dispatch_error(
+            local, a_id, false
+        )));
+        assert!(is_connection_failure(&doq_dispatch_error(
+            local, a_id, true
+        )));
+        assert!(is_connection_failure(&doq_dispatch_error(
+            local,
+            a_id + 4,
+            false
+        )));
+    }
+
+    #[test]
+    fn h3_body_pressure_preserves_remaining_bytes_and_cooldown_state() {
+        let mut first = vec![0, 0, 0, 2];
+        let mut second = vec![0, 0, 0, 3];
+        advance_h3_body(&mut first, 0, Err(h3::Error::Done), false, false).unwrap();
+        advance_h3_body(&mut second, 4, Ok(4), false, false).unwrap();
+        assert!(second.is_empty());
+        advance_h3_body(&mut first, 0, Ok(2), false, false).unwrap();
+        assert_eq!(first, [0, 2]);
+        advance_h3_body(&mut first, 0, Ok(2), false, false).unwrap();
+        assert!(first.is_empty());
+
+        let mut body = vec![0, 0, 0, 2];
+        let stop = Err(h3::Error::TransportError(quiche::Error::StreamStopped(
+            h3::WireErrorCode::RequestCancelled as u64,
+        )));
+        let error = advance_h3_body(&mut body, 0, stop, false, false).unwrap_err();
+        assert!(!is_connection_failure(&error));
+        let error = advance_h3_body(
+            &mut body,
+            0,
+            Err(h3::Error::TransportError(quiche::Error::InvalidState)),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(is_connection_failure(&error));
+        let error = advance_h3_body(&mut body, 0, Err(h3::Error::Done), true, false).unwrap_err();
+        assert!(is_connection_failure(&error));
+        let error = advance_h3_body(&mut body, 0, Err(h3::Error::Done), false, true).unwrap_err();
+        assert!(!is_connection_failure(&error));
+        advance_h3_body(
+            &mut body,
+            0,
+            Err(h3::Error::TransportError(quiche::Error::StreamStopped(
+                h3::WireErrorCode::NoError as u64,
+            ))),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            body.is_empty(),
+            "a no-error stop leaves only the response pending"
+        );
+    }
+
+    #[test]
+    fn complete_h3_response_does_not_abandon_an_unfinished_upload() {
+        let (reply, _rx) = oneshot::channel();
+        let mut entry = Pending::new(reply);
+        entry.buf = vec![0, 0, 0, 2];
+        entry.unsent = vec![0, 0, 0, 1];
+        assert!(finish_h3_response(&mut entry).is_none());
+        assert!(entry.h3_response_finished);
+        advance_h3_body(&mut entry.unsent, 0, Err(h3::Error::Done), false, false).unwrap();
+        assert_eq!(entry.unsent.len(), 4);
+        advance_h3_body(&mut entry.unsent, 0, Ok(2), false, false).unwrap();
+        assert!(finish_h3_response(&mut entry).is_none());
+        advance_h3_body(&mut entry.unsent, 0, Ok(2), false, false).unwrap();
+        assert!(matches!(finish_h3_response(&mut entry), Some(Ok(()))));
+        assert_eq!(entry.buf, [0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn short_quic_datagram_is_not_an_exhaustion_sentinel() {
+        let queued = [Ok(MAX_DATAGRAM_SIZE - 1), Ok(42), Err(quiche::Error::Done)];
+        let lengths: Vec<_> = queued
+            .into_iter()
+            .map(|item| queued_datagram(item).unwrap())
+            .map(|item| item.map(std::num::NonZeroUsize::get))
+            .collect();
+        assert_eq!(lengths, [Some(MAX_DATAGRAM_SIZE - 1), Some(42), None]);
+    }
+
+    #[tokio::test]
+    async fn benign_admission_races_never_turn_into_a_transport_failure() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doh3 {
+                path: "/dns-query".into(),
+            },
+            "127.0.0.1:443".parse().unwrap(),
+            "fixture.invalid".into(),
+        );
+        let handle = |verdict: Option<ClientError>| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            if let Some(verdict) = verdict {
+                tokio::spawn(async move {
+                    let Some(Cmd::Query { reply, .. }) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = reply.send(Err(verdict));
+                });
+            }
+            DriverHandle {
+                tx,
+                abandoned: Arc::new(Notify::new()),
+                handshake: None,
+            }
+        };
+        for (first, second, transport_failure) in [
+            (None, None, false),
+            (Some(graceful_retry()), None, false),
+            (Some(graceful_retry()), Some(graceful_retry()), false),
+            (Some(closed_error()), None, false),
+            (Some(closed_error()), Some(graceful_retry()), false),
+            (None, Some(closed_error()), true),
+            (Some(closed_error()), Some(closed_error()), true),
+        ] {
+            let mut handles = [handle(first), handle(second)].into_iter();
+            let failure = upstream
+                .exchange_with_checkout(&[0, 0], None, || {
+                    std::future::ready(Ok(handles.next().expect("two attempts only")))
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(is_connection_failure(&failure), transport_failure);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_h3_probe_cannot_park_after_its_physical_driver_was_replaced() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doh3 {
+                path: "/dns-query".into(),
+            },
+            "127.0.0.1:443".parse().unwrap(),
+            "fixture.invalid".into(),
+        );
+        let (epoch, _) = upstream.h3_health();
+        let probe = H3Probe::default();
+        upstream
+            .mock_h3_probe(&probe, Some(tokio::time::Instant::now()), false)
+            .await;
+        let old = upstream
+            .driver_in_generation(connection_generation)
+            .await
+            .unwrap()
+            .tx;
+        upstream.drop_driver(&old).await;
+        let new = upstream
+            .driver_in_generation(connection_generation)
+            .await
+            .unwrap()
+            .tx;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(
+            !upstream
+                .park_silent_h3(epoch, &probe, Duration::from_millis(100))
+                .await
+        );
+        assert_eq!(upstream.h3_health(), (epoch, true));
+        assert!(!new.is_closed());
+    }
+
+    #[tokio::test]
+    async fn dropped_reply_publishes_cancellation_before_wake() {
+        let abandoned = Arc::new(Notify::new());
+        let (reply, rx) = oneshot::channel();
+        drop(ExchangeReply {
+            rx,
+            abandoned: Some(Arc::clone(&abandoned)),
+        });
+        assert!(reply.is_closed());
+        tokio::time::timeout(Duration::from_secs(1), abandoned.notified())
+            .await
+            .expect("cancellation wakes the owning driver");
+    }
+
+    #[test]
     fn cancelled_doq_write_never_calls_the_sender() {
         let (reply, rx) = oneshot::channel();
         let mut pending = Pending::new(reply);
@@ -1503,8 +2233,11 @@ mod tests {
             generation: connection_generation(),
             tx: tx.clone(),
             closed: Arc::clone(&closed),
+            accepting: Arc::new(AtomicBool::new(true)),
+            abandoned: Arc::new(Notify::new()),
+            handshake: None,
         });
-        let pressure = doq_dispatch_error(quiche::Error::StreamLimit, false);
+        let pressure = doq_dispatch_error(quiche::Error::StreamLimit, 0, false);
         assert!(!upstream.retire_on_connection_failure(&tx, &pressure).await);
         assert!(upstream
             .driver
@@ -1538,6 +2271,53 @@ mod tests {
     }
 
     #[test]
+    fn observed_handshake_advance_and_expiry_share_one_linearization_point() {
+        let handshake = H3Handshake::default();
+        let start = tokio::time::Instant::now();
+        let budget = Duration::from_millis(100);
+        handshake.initial_sent(start);
+        std::thread::scope(|scope| {
+            let (entered, entered_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let receiving_handshake = &handshake;
+            let receive = scope.spawn(move || {
+                receiving_handshake.observe_receive(|| {
+                    entered.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    ((), Some(true))
+                })
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let phase_is_held = handshake.phase.try_lock().is_none();
+            let expire = scope.spawn(|| handshake.expire_if_silent(start + budget, budget));
+            release.send(()).unwrap();
+            assert!(
+                phase_is_held,
+                "classification must own the guard while decoding"
+            );
+            assert!(receive.join().unwrap().is_some());
+            assert!(!expire.join().unwrap());
+        });
+        let expired = H3Handshake::default();
+        expired.initial_sent(start);
+        assert!(expired.expire_if_silent(start + budget, budget));
+        assert!(expired
+            .observe_receive(|| -> ((), Option<bool>) {
+                panic!("receive processed after expiration")
+            })
+            .is_none());
+    }
+
+    fn mock_healthy_probe(upstream: &QuicUpstream) -> H3Probe {
+        let handshake = Arc::new(H3Handshake::default());
+        assert!(handshake.observe_receive(|| ((), Some(true))).is_some());
+        upstream.h3_health.lock().selected = Some(Arc::clone(&handshake));
+        H3Probe {
+            attempt: SyncMutex::new(Some(handshake)),
+        }
+    }
+
+    #[test]
     fn h3_cooldown_does_not_cross_connection_epochs() {
         let upstream = QuicUpstream::new(
             QuicMode::Doh3 {
@@ -1546,10 +2326,11 @@ mod tests {
             "127.0.0.1:443".parse().expect("fixture address"),
             "localhost".into(),
         );
+        let probe = mock_healthy_probe(&upstream);
         let start = Instant::now();
         let health = |epoch, elapsed| upstream.h3_health_at(|| epoch, || start + elapsed);
         let verdict = |admitted, park, epoch| {
-            upstream.park_h3_at(admitted, park, || epoch, || start);
+            upstream.publish_h3_at(admitted, &probe, park, || epoch, || start);
         };
         let now = Duration::ZERO;
 
@@ -1601,28 +2382,102 @@ mod tests {
         let peer = new_upstream();
         let now = Instant::now();
         let health = |entry: &QuicUpstream| entry.h3_health_at(|| 5, || now);
-        let verdict = |entry: &QuicUpstream, epoch, park| {
-            entry.park_h3_at(epoch, park, || 5, || now);
+        let verdict = |entry: &QuicUpstream, probe: &H3Probe, epoch, park| {
+            entry.publish_h3_at(epoch, probe, park, || 5, || now);
         };
 
+        let old_probe = mock_healthy_probe(&upstream);
+        let peer_probe = mock_healthy_probe(&peer);
         let (old, true) = health(&upstream) else {
             panic!("new upstream must allow H3");
         };
         let (peer_epoch, _) = health(&peer);
-        verdict(&upstream, old, true);
-        verdict(&peer, peer_epoch, true);
+        verdict(&upstream, &old_probe, old, true);
+        verdict(&peer, &peer_probe, peer_epoch, true);
         upstream.mark_stale();
+        let new_probe = mock_healthy_probe(&upstream);
         let (new, available) = health(&upstream);
         assert_ne!(new, old);
         assert_eq!(new.global, old.global);
         assert!(available);
         assert_eq!(health(&peer), (peer_epoch, false));
 
-        verdict(&upstream, old, true);
+        verdict(&upstream, &old_probe, old, true);
         assert_eq!(health(&upstream), (new, true));
-        verdict(&upstream, new, true);
-        verdict(&upstream, old, false);
+        verdict(&upstream, &new_probe, new, true);
+        verdict(&upstream, &old_probe, old, false);
         assert_eq!(health(&upstream), (new, false));
+    }
+
+    #[tokio::test]
+    async fn h3_goaway_forks_admission_without_resetting_accepted_siblings() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doh3 {
+                path: "/dns-query".into(),
+            },
+            "127.0.0.1:443".parse().unwrap(),
+            "fixture.invalid".into(),
+        );
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        *upstream.driver.lock().await = Some(Driver {
+            generation: 41,
+            tx: old_tx.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+            accepting: Arc::new(AtomicBool::new(false)),
+            abandoned: Arc::new(Notify::new()),
+            handshake: None,
+        });
+        let (older, older_rx) = oneshot::channel();
+        let (later, mut later_rx) = oneshot::channel();
+        let mut pending = HashMap::from([(0, Pending::new(older)), (4, Pending::new(later))]);
+        for (_, entry) in declined_h3_requests(&mut pending, 4) {
+            let _ = entry.reply.send(Err(graceful_retry()));
+        }
+        let err = later_rx.try_recv().unwrap().unwrap_err();
+        assert!(retry_admission(&same_error(&err)).is_some());
+        assert!(!is_connection_failure(&err));
+
+        let new = upstream.driver_in_generation(|| 41).await.unwrap();
+        assert!(!old_tx.same_channel(&new.tx));
+        assert!(matches!(
+            old_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let _ = pending.remove(&0).unwrap().reply.send(Ok(vec![0, 0, 0, 2]));
+        assert_eq!(older_rx.await.unwrap().unwrap(), [0, 0, 0, 2]);
+    }
+
+    #[tokio::test]
+    async fn old_terminal_physical_generation_cannot_retire_its_replacement() {
+        let upstream = QuicUpstream::new(
+            QuicMode::Doq,
+            "127.0.0.1:853".parse().unwrap(),
+            "fixture.invalid".into(),
+        );
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        let old_closed = Arc::new(AtomicBool::new(false));
+        *upstream.driver.lock().await = Some(Driver {
+            generation: 41,
+            tx: old_tx.clone(),
+            closed: Arc::clone(&old_closed),
+            accepting: Arc::new(AtomicBool::new(true)),
+            abandoned: Arc::new(Notify::new()),
+            handshake: None,
+        });
+        // There are no outstanding requests when the physical socket
+        // closes. The failure still fences the old admission channel.
+        close_driver_channel(&old_closed, &mut old_rx);
+        assert!(old_tx.is_closed());
+        let fresh = upstream.driver_in_generation(|| 41).await.unwrap();
+        assert!(!old_tx.same_channel(&fresh.tx));
+        assert!(
+            upstream
+                .retire_on_connection_failure(&old_tx, &closed_error())
+                .await
+        );
+        assert!(fresh
+            .tx
+            .same_channel(&upstream.driver_in_generation(|| 41).await.unwrap().tx));
     }
 
     #[tokio::test]
@@ -1641,8 +2496,11 @@ mod tests {
             assert!(upstream.driver.try_lock().is_err());
         });
         let replacement = upstream.driver_in_generation(|| 42).await.unwrap();
-        assert!(!old.same_channel(&replacement));
-        assert!(replacement.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap()));
+        assert!(!old.tx.same_channel(&replacement.tx));
+        assert!(!Arc::ptr_eq(&old.abandoned, &replacement.abandoned));
+        assert!(replacement
+            .tx
+            .same_channel(&upstream.driver_in_generation(|| 42).await.unwrap().tx));
 
         // If checkout already owns the slot, do not wait or send Reset to
         // whichever connection happens to become visible after it releases.
@@ -1651,7 +2509,9 @@ mod tests {
         assert!(!slot.as_ref().unwrap().closed.load(Ordering::Acquire));
         assert!(upstream.stale.load(Ordering::Acquire));
         drop(slot);
-        assert!(!replacement.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap()));
+        assert!(!replacement
+            .tx
+            .same_channel(&upstream.driver_in_generation(|| 42).await.unwrap().tx));
     }
 
     #[tokio::test]
@@ -1663,13 +2523,13 @@ mod tests {
             "127.0.0.1:853".parse().unwrap(),
             Arc::from("fixture.invalid"),
         );
-        let old = upstream.driver_in_generation(|| 41).await.unwrap();
-        assert!(old.same_channel(&upstream.driver_in_generation(|| 41).await.unwrap()));
-        let current = upstream.driver_in_generation(|| 42).await.unwrap();
+        let old = upstream.driver_in_generation(|| 41).await.unwrap().tx;
+        assert!(old.same_channel(&upstream.driver_in_generation(|| 41).await.unwrap().tx));
+        let current = upstream.driver_in_generation(|| 42).await.unwrap().tx;
         assert!(!old.same_channel(&current));
         upstream.drop_driver(&old).await;
-        assert!(current.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap()));
+        assert!(current.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap().tx));
         upstream.drop_driver(&current).await;
-        assert!(!current.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap()));
+        assert!(!current.same_channel(&upstream.driver_in_generation(|| 42).await.unwrap().tx));
     }
 }
