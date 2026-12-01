@@ -69,11 +69,17 @@ struct Args {
     #[arg(short = 't', long = "test")]
     test: bool,
 
-    /// Wait for the automatic physical IPv4 default before launching Linux global TUN.
+    /// Wait for the automatic physical IPv4 or IPv6 default before launching Linux global TUN.
     /// While pending no controller, listeners or capture routes are started.
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     #[arg(long)]
     wait_for_physical_route: bool,
+
+    /// Report offline wait and bootstrap transitions to a supervising process.
+    /// This Linux-only option requires an inherited, writable pipe descriptor.
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    #[arg(long, requires = "wait_for_physical_route")]
+    startup_progress_fd: Option<std::os::fd::RawFd>,
 
     /// Set geodata mode
     #[arg(short = 'm', long = "geodata-mode")]
@@ -191,6 +197,9 @@ enum Command {
     #[command(hide = true)]
     RunService,
 }
+
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+mod startup_progress;
 
 enum LogTarget {
     Console,
@@ -311,7 +320,21 @@ fn run_cli() -> Result<()> {
         return handle_subcommand(cmd, &args);
     }
 
-    run_application(args, &LogTarget::Console, ShutdownSignal::Console, None)
+    // SAFETY: no runtime or application-owned descriptors have been opened
+    // yet. This option transfers the write end inherited across exec.
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    let startup_progress = args
+        .startup_progress_fd
+        .map(|fd| unsafe { startup_progress::open(fd) })
+        .transpose()?;
+    run_application(
+        args,
+        &LogTarget::Console,
+        ShutdownSignal::Console,
+        None,
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        startup_progress,
+    )
 }
 
 #[allow(clippy::unnecessary_wraps)] // WindowsService arm uses `?`
@@ -440,10 +463,20 @@ fn run_application(
     log_target: &LogTarget,
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))] startup_progress: Option<
+        startup_progress::StartupProgress,
+    >,
 ) -> Result<()> {
     let logging = init_logging(log_target)?;
     let log_tx = logging.tx.clone();
-    let result = run_application_inner(args, log_tx, shutdown, on_ready);
+    let result = run_application_inner(
+        args,
+        log_tx,
+        shutdown,
+        on_ready,
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        startup_progress,
+    );
 
     // Keep the non-blocking file writer guard alive while recording the
     // terminal error. Dropping it afterwards flushes the queued record before
@@ -553,6 +586,9 @@ fn run_application_inner(
     log_tx: tokio::sync::broadcast::Sender<meow_api::log_stream::LogMessage>,
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))] mut startup_progress: Option<
+        startup_progress::StartupProgress,
+    >,
 ) -> Result<()> {
     info!("meow-rs starting...");
 
@@ -714,19 +750,53 @@ fn run_application_inner(
         let wait_for_physical_route = args.wait_for_physical_route;
         #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
         let wait_for_physical_route = false;
-        let early_binding = preinstall_global_route_binding(&raw, wait_for_physical_route).await?;
-        let mut config = if args.config_string.is_some() {
-            let config = meow_config::build_config(raw, None)
-                .await
-                .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?;
-            info!("Config loaded from --config-string");
-            config
-        } else {
-            let cache_dir = meow_config::resource_cache_dir_for_config_path(&config_path);
-            let config = meow_config::build_config(raw, Some(cache_dir.as_path())).await?;
-            info!("Config loaded from {}", config_path);
-            config
+        // Keep the same receiver through TUN activation: replacing it would
+        // discard a SIGTERM queued just as the physical route returned.
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        let mut startup_sigterm = wait_for_physical_route
+            .then(|| tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()))
+            .transpose()?;
+        let load = async {
+            #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+            if let Some(progress) = &mut startup_progress {
+                progress.waiting()?;
+            }
+            let early_binding =
+                preinstall_global_route_binding(&raw, wait_for_physical_route).await?;
+            #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+            if let Some(progress) = startup_progress {
+                progress.bootstrapping()?;
+            }
+            let config = if args.config_string.is_some() {
+                let config = meow_config::build_config(raw, None)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?;
+                info!("Config loaded from --config-string");
+                config
+            } else {
+                let cache_dir = meow_config::resource_cache_dir_for_config_path(&config_path);
+                let config = meow_config::build_config(raw, Some(cache_dir.as_path())).await?;
+                info!("Config loaded from {}", config_path);
+                config
+            };
+            Ok::<_, anyhow::Error>((early_binding, config))
         };
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        let loaded = match startup_sigterm.as_mut() {
+            Some(signal) => {
+                match startup_readiness_or_shutdown(load, receive_startup_sigterm(signal)).await {
+                    Some(result) => result,
+                    None => {
+                        info!("Shutting down (SIGTERM before TUN startup)...");
+                        return Ok(());
+                    }
+                }
+            }
+            None => load.await,
+        };
+        #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
+        let loaded = load.await;
+        let (early_binding, mut config) = loaded?;
 
         // Global like mihomo's: every delay probe (API, groups, providers).
         // Set once the config built; PUT /configs re-applies it on commit.
@@ -775,6 +845,8 @@ fn run_application_inner(
             shutdown,
             on_ready,
             early_binding,
+            #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+            startup_sigterm,
         )
         .await
     })
@@ -1676,6 +1748,9 @@ async fn run(
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
     early_binding: EarlyOutboundBinding,
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))] mut startup_sigterm: Option<
+        tokio::signal::unix::Signal,
+    >,
 ) -> Result<()> {
     // Keep raw config in shared state for runtime mutations
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
@@ -2489,7 +2564,7 @@ async fn run(
     // TUN can acquire host resources. Do not serve the controller until the
     // named listener reports ready; its API ownership contract is unchanged.
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
-    let mut startup_sigterm = None;
+    let named_was_prepared = deferred_named_tun.is_some();
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
     let mut named_startup_stopped = false;
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
@@ -2511,9 +2586,7 @@ async fn run(
                 // Named startup is the only path armed here. Providers and
                 // fatal socket reservations already finished; no controller
                 // can race a replacement while this generation starts.
-                let sigterm = startup_sigterm.insert(tokio::signal::unix::signal(
-                    tokio::signal::unix::SignalKind::terminate(),
-                )?);
+                let sigterm = startup_sigterm_receiver(&mut startup_sigterm)?;
                 match spawn_named_tun(
                     &tunnel,
                     &cfg,
@@ -2549,8 +2622,6 @@ async fn run(
     }
 
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
-    let named_was_prepared = startup_sigterm.is_some();
-    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     let default_tun_startup_armed = config.tun.enable && !named_was_prepared;
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     if default_tun_startup_armed {
@@ -2559,9 +2630,7 @@ async fn run(
         if api_endpoint_servable(&config.api) {
             prepare_external_ui(&config.api).await;
         }
-        startup_sigterm = Some(tokio::signal::unix::signal(
-            tokio::signal::unix::SignalKind::terminate(),
-        )?);
+        startup_sigterm_receiver(&mut startup_sigterm)?;
     }
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     let mut deferred_tcp_controller = None;
@@ -3043,9 +3112,7 @@ async fn run(
     }
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     if hold_api_tun_until_ready {
-        let sigterm = startup_sigterm.insert(tokio::signal::unix::signal(
-            tokio::signal::unix::SignalKind::terminate(),
-        )?);
+        let sigterm = startup_sigterm_receiver(&mut startup_sigterm)?;
         // A queued stop wins over opening admission, even if the remainder
         // of app startup can complete immediately. After this point any
         // acquired API generation is covered by this same consumer.
@@ -3207,6 +3274,18 @@ fn launch_tcp_controller(
         }
     });
     published
+}
+
+#[cfg(all(target_os = "linux", feature = "listener-tun"))]
+fn startup_sigterm_receiver(
+    slot: &mut Option<tokio::signal::unix::Signal>,
+) -> std::io::Result<&mut tokio::signal::unix::Signal> {
+    match slot {
+        Some(signal) => Ok(signal),
+        slot @ None => Ok(slot.insert(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        )?)),
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "listener-tun"))]

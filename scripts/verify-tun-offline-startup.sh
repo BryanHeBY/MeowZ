@@ -32,8 +32,10 @@ if ! "$meow" --version; then
     exit 1
 fi
 child=
+progress_reader=
 cleanup() {
     if [[ -n "$child" ]]; then kill "$child" 2>/dev/null || true; wait "$child" || true; fi
+    if [[ -n "$progress_reader" ]]; then kill "$progress_reader" 2>/dev/null || true; wait "$progress_reader" || true; fi
 }
 trap cleanup EXIT
 test -c /dev/net/tun
@@ -115,19 +117,39 @@ kill -TERM "$child"
 rc=0
 wait "$child" || rc=$?
 child=
-[[ "$rc" == 143 ]]
+[[ "$rc" == 0 ]] || { cat "$work/core.log" >&2; exit 1; }
+grep -q "SIGTERM before TUN startup" "$work/core.log"
 assert_no_capture
-start --wait-for-physical-route
+# Inherit a private write end across exec, as the packaged supervisor does.
+mkfifo -m 600 "$work/progress"
+cat "$work/progress" > "$work/frames" &
+progress_reader=$!
+"$meow" -d "$work" -f "$work/config.yaml" --ext-ctl-unix "$work/control.sock"     --wait-for-physical-route --startup-progress-fd 3 3>"$work/progress" >"$work/core.log" 2>&1 &
+child=$!
 sleep 12
 kill -0 "$child"
 assert_no_capture
+test "$(cat "$work/frames")" = waiting
 ip route add default via 192.0.2.1 dev uplink
 for ((n=0; n<80; n++)); do
     kill -0 "$child" || { cat "$work/core.log" >&2; exit 1; }
     if ip link show dev meow-wait >/dev/null 2>&1 &&
         curl -fsS --noproxy '*' --max-time 1 --unix-socket "$work/control.sock" http://localhost/version >"$work/version.json" 2>/dev/null; then
         grep -q '"version"' "$work/version.json"
-        echo 'Legacy 75; pending unchanged across 12s; cancellation signal; same PID activated TUN and controller after route'
+        # EOF is part of the progress contract. Poll the reader's exit rather
+        # than block forever if a future core accidentally retains the writer.
+        for ((frame_wait=0; frame_wait<20; frame_wait++)); do
+            kill -0 "$progress_reader" 2>/dev/null || break
+            sleep 0.05
+        done
+        if kill -0 "$progress_reader" 2>/dev/null; then
+            echo 'Progress descriptor retained after bootstrap' >&2
+            exit 1
+        fi
+        wait "$progress_reader"
+        progress_reader=
+        printf 'waiting\nbootstrapping\n' | diff -u - "$work/frames"
+        echo 'Legacy 75; capture absent across 12s; graceful SIGTERM; same PID activates TUN and controller; progress frames ordered and closed'
         exit 0
     fi
     sleep 0.25

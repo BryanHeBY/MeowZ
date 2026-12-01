@@ -267,6 +267,7 @@ async fn wait_for_linux_default(
     const MAX_TICK: Duration = Duration::from_secs(2);
     let deadline = matches!(wait, StartupRouteWait::Limited).then(|| Instant::now() + LIMIT);
     let mut tick = TICK;
+    let mut candidate = None;
 
     loop {
         let now = Instant::now();
@@ -276,10 +277,16 @@ async fn wait_for_linux_default(
                 StartupRoutePending { _private: () },
             ));
         }
-        if let Some(iface) = read()? {
-            return Ok(iface);
+        let observed = read()?;
+        if let Some(iface) = observed.as_ref() {
+            if deadline.is_some() || candidate.as_ref() == Some(iface) {
+                return Ok(iface.clone());
+            }
         }
-        let next = now + tick;
+        // The service wait must not commit to an interface observed only
+        // once during a route flap. Confirm promptly, even after backoff.
+        candidate = observed;
+        let next = now + if candidate.is_some() { TICK } else { tick };
         sleep_until(deadline.map_or(next, |deadline| next.min(deadline))).await;
         if deadline.is_none() {
             tick = (tick * 2).min(MAX_TICK);
@@ -434,11 +441,36 @@ mod startup_tests {
         .unwrap();
         assert_eq!(iface, "eth-test");
         assert!(start.elapsed() >= Duration::from_secs(24));
-        assert!(start.elapsed() < Duration::from_secs(26));
+        assert!(start.elapsed() <= Duration::from_secs(26));
         assert_eq!(samples[..4], [0, 250, 750, 1750].map(Duration::from_millis));
+        let (confirmation, samples) = samples.split_last().unwrap();
         assert!(samples[3..]
             .windows(2)
             .all(|pair| pair[1] - pair[0] == Duration::from_secs(2)));
+        assert_eq!(
+            *confirmation - *samples.last().unwrap(),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opted_in_start_rejects_a_single_transient_route() {
+        let reads = Cell::new(0);
+        let result = wait_for_linux_default(
+            || {
+                let n = reads.replace(reads.get() + 1);
+                Ok(match n {
+                    0 => Some("brief-link".into()),
+                    1 => None,
+                    _ => Some("settled-link".into()),
+                })
+            },
+            StartupRouteWait::UntilAvailable,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "settled-link");
+        assert_eq!(reads.get(), 4);
     }
 
     #[tokio::test(start_paused = true)]
