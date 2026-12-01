@@ -147,6 +147,26 @@ impl OutboundBinding {
         Self::install_interface(&iface)
     }
 
+    /// Wait for an automatically selected Linux uplink. The caller must
+    /// already have selected the top-level global TUN with no explicit egress.
+    /// `None` means an explicit cancellation was accepted before installation.
+    #[cfg(target_os = "linux")]
+    pub async fn install_for_cancellable_startup(
+        offer: impl FnOnce() -> io::Result<()>,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> io::Result<Option<Self>> {
+        wait_for_linux_default_controlled(
+            super::route::linux_default_interface,
+            StartupRouteWait::UntilAvailable,
+            offer,
+            cancel,
+        )
+        .await?
+        .as_deref()
+        .map(Self::install_interface)
+        .transpose()
+    }
+
     fn install_interface(iface: &str) -> io::Result<Self> {
         Self::finish_install(iface, meow_common::install_outbound_interface(iface))
     }
@@ -256,9 +276,21 @@ fn same_device_is_not_a_valid_outbound_binding() {
 
 #[cfg(target_os = "linux")]
 async fn wait_for_linux_default(
-    mut read: impl FnMut() -> io::Result<Option<String>>,
+    read: impl FnMut() -> io::Result<Option<String>>,
     wait: StartupRouteWait,
 ) -> io::Result<String> {
+    wait_for_linux_default_controlled(read, wait, || Ok(()), std::future::pending())
+        .await
+        .map(|route| route.expect("traditional wait has no cancellation source"))
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_linux_default_controlled(
+    mut read: impl FnMut() -> io::Result<Option<String>>,
+    wait: StartupRouteWait,
+    offer: impl FnOnce() -> io::Result<()>,
+    cancel: impl std::future::Future<Output = ()>,
+) -> io::Result<Option<String>> {
     use std::time::Duration;
     use tokio::time::{sleep_until, Instant};
 
@@ -268,6 +300,9 @@ async fn wait_for_linux_default(
     let deadline = matches!(wait, StartupRouteWait::Limited).then(|| Instant::now() + LIMIT);
     let mut tick = TICK;
     let mut candidate = None;
+    let mut offer = Some(offer);
+    let mut command_consumed = false;
+    tokio::pin!(cancel);
 
     loop {
         let now = Instant::now();
@@ -280,14 +315,36 @@ async fn wait_for_linux_default(
         let observed = read()?;
         if let Some(iface) = observed.as_ref() {
             if deadline.is_some() || candidate.as_ref() == Some(iface) {
-                return Ok(iface.clone());
+                return Ok(Some(iface.clone()));
             }
         }
         // The service wait must not commit to an interface observed only
         // once during a route flap. Confirm promptly, even after backoff.
         candidate = observed;
         let next = now + if candidate.is_some() { TICK } else { tick };
-        sleep_until(deadline.map_or(next, |deadline| next.min(deadline))).await;
+        let wait = sleep_until(deadline.map_or(next, |deadline| next.min(deadline)));
+        if candidate.is_none() && !command_consumed {
+            if let Some(offer) = offer.take() {
+                offer()?;
+            }
+            // At a sample boundary, observe the current route before honoring
+            // a queued cancellation. Do not poll commands during confirmation.
+            tokio::select! {
+                biased;
+                () = wait => {}
+                () = &mut cancel => {
+                    // Routes can change between polling intervals. If one has
+                    // already returned, do not let a buffered command stop it.
+                    let Some(iface) = read()? else { return Ok(None) };
+                    command_consumed = true;
+                    candidate = Some(iface);
+                    sleep_until(Instant::now() + TICK).await;
+                    continue;
+                }
+            }
+        } else {
+            wait.await;
+        }
         if deadline.is_none() {
             tick = (tick * 2).min(MAX_TICK);
         }
@@ -471,6 +528,35 @@ mod startup_tests {
         .unwrap();
         assert_eq!(result, "settled-link");
         assert_eq!(reads.get(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scoped_cancel_only_wins_while_still_missing_a_route() {
+        use super::wait_for_linux_default_controlled;
+        for (route_on_read, expected, was_offered) in [
+            (usize::MAX, None, true),
+            (0, Some("uplink"), false),
+            (1, Some("uplink"), true),
+        ] {
+            let reads = Cell::new(0);
+            let offered = Cell::new(false);
+            let result = wait_for_linux_default_controlled(
+                || {
+                    let sample = reads.replace(reads.get() + 1);
+                    Ok((sample >= route_on_read).then(|| "uplink".into()))
+                },
+                StartupRouteWait::UntilAvailable,
+                || {
+                    offered.set(true);
+                    Ok(())
+                },
+                std::future::ready(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.as_deref(), expected);
+            assert_eq!(offered.get(), was_offered);
+        }
     }
 
     #[tokio::test(start_paused = true)]

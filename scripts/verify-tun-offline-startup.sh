@@ -120,6 +120,43 @@ child=
 [[ "$rc" == 0 ]] || { cat "$work/core.log" >&2; exit 1; }
 grep -q "SIGTERM before TUN startup" "$work/core.log"
 assert_no_capture
+# Own the exact child and both private endpoints. Neither FIFO remains
+# open in any unrelated process.
+mkfifo -m 600 "$work/scoped-progress" "$work/scoped-cancel"
+cat "$work/scoped-progress" > "$work/scoped-frames" &
+progress_reader=$!
+# Linux O_RDWR avoids a blocking parent open if a failing child never
+# reaches descriptor adoption. Do not let the child inherit the writer.
+exec 7<>"$work/scoped-cancel"
+"$meow" -d "$work" -f "$work/config.yaml" --ext-ctl-unix "$work/control.sock" \
+    --wait-for-physical-route --startup-progress-fd 3 --startup-cancel-fd 4 \
+    7>&- 3>"$work/scoped-progress" 4<"$work/scoped-cancel" >"$work/core.log" 2>&1 &
+child=$!
+for ((n=0; n<80; n++)); do
+    kill -0 "$child" || { cat "$work/core.log" >&2; exit 1; }
+    if grep -Fxq waiting-tun "$work/scoped-frames"; then break; fi
+    sleep 0.05
+done
+grep -Fxq waiting-tun "$work/scoped-frames"
+assert_no_capture
+printf 'cancel-tun\n' >&7
+exec 7>&-
+for ((n=0; n<80; n++)); do
+    kill -0 "$child" 2>/dev/null || break
+    sleep 0.05
+done
+if kill -0 "$child" 2>/dev/null; then
+    cat "$work/core.log" >&2
+    exit 1
+fi
+wait "$child"
+child=
+wait "$progress_reader"
+progress_reader=
+printf 'waiting\nwaiting-tun\ncancelled-tun\n' | diff -u - "$work/scoped-frames"
+assert_no_capture
+echo 'Verified exact owned child accepted scoped cancellation before capture with complete EOF receipt'
+
 # Inherit a private write end across exec, as the packaged supervisor does.
 mkfifo -m 600 "$work/progress"
 cat "$work/progress" > "$work/frames" &

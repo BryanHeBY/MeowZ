@@ -1,4 +1,4 @@
-//! Private one-way startup progress for a Linux supervisor. The controller,
+//! Private startup pipes for a Linux supervisor. The controller,
 //! not this pipe, still owns readiness. No sender survives the bootstrap frame.
 
 use std::{
@@ -14,7 +14,19 @@ pub(super) struct StartupProgress(File);
 /// SAFETY: a successful call takes exclusive ownership of the supplied FD.
 /// Only call it on inherited descriptors reserved by the argument contract.
 pub(super) unsafe fn open(fd: RawFd) -> io::Result<StartupProgress> {
-    use libc::{FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_NONBLOCK, O_WRONLY};
+    Ok(StartupProgress(File::from(unsafe {
+        open_pipe(fd, libc::O_WRONLY)
+    }?)))
+}
+
+/// Adopt the supervisor's distinct inherited read end before starting the runtime.
+/// The same ownership requirements as `open` apply.
+pub(super) unsafe fn open_cancel(fd: RawFd) -> io::Result<OwnedFd> {
+    unsafe { open_pipe(fd, libc::O_RDONLY) }
+}
+
+unsafe fn open_pipe(fd: RawFd, direction: libc::c_int) -> io::Result<OwnedFd> {
+    use libc::{FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_NONBLOCK};
 
     if fd < 3 {
         return Err(io::Error::new(
@@ -31,10 +43,10 @@ pub(super) unsafe fn open(fd: RawFd) -> io::Result<StartupProgress> {
     check(unsafe { libc::fstat(fd, stat.as_mut_ptr()) })?;
     let mode = unsafe { stat.assume_init() }.st_mode;
     let status = check(unsafe { libc::fcntl(fd, F_GETFL) })?;
-    if mode & libc::S_IFMT != libc::S_IFIFO || status & O_ACCMODE != O_WRONLY {
+    if mode & libc::S_IFMT != libc::S_IFIFO || status & O_ACCMODE != direction {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "startup progress requires the writable end of a pipe",
+            "startup supervisor requires the correct end of a pipe",
         ));
     }
 
@@ -43,7 +55,7 @@ pub(super) unsafe fn open(fd: RawFd) -> io::Result<StartupProgress> {
     let pipe = unsafe { OwnedFd::from_raw_fd(fd) };
     check(unsafe { libc::fcntl(fd, F_SETFD, original_flags | FD_CLOEXEC) })?;
     check(unsafe { libc::fcntl(fd, F_SETFL, status | O_NONBLOCK) })?;
-    Ok(StartupProgress(File::from(pipe)))
+    Ok(pipe)
 }
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
@@ -59,9 +71,35 @@ impl StartupProgress {
         self.0.write_all(b"waiting\n")
     }
 
+    pub(super) fn waiting_tun(&mut self) -> io::Result<()> {
+        self.0.write_all(b"waiting-tun\n")
+    }
+
+    pub(super) fn cancelled_tun(mut self) -> io::Result<()> {
+        self.0.write_all(b"cancelled-tun\n")
+    }
+
     pub(super) fn bootstrapping(mut self) -> io::Result<()> {
         self.0.write_all(b"bootstrapping\n")
     }
+}
+
+/// A private, one-shot command: malformed/partial text or EOF is not
+/// cancellation. The supervisor closes its write end after its sole command.
+pub(super) async fn wait_for_tun_cancellation(mut receiver: tokio::net::unix::pipe::Receiver) {
+    use tokio::io::AsyncReadExt as _;
+
+    const COMMAND: &[u8] = b"cancel-tun\n";
+    let mut bytes = [0; COMMAND.len()];
+    if receiver.read_exact(&mut bytes).await.is_ok()
+        && bytes == COMMAND
+        && matches!(receiver.read_u8().await, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof)
+    {
+        return;
+    }
+    // Closing this lane cannot stop the independent route wait.
+    drop(receiver);
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]
@@ -113,5 +151,41 @@ mod tests {
         let mut received = String::new();
         reader.read_to_string(&mut received).unwrap();
         assert_eq!(received, "waiting\n");
+    }
+    #[tokio::test]
+    async fn scoped_cancel_requires_exact_command_and_writer_eof() {
+        use tokio::{
+            io::AsyncWriteExt as _,
+            net::unix::pipe,
+            time::{timeout, Duration},
+        };
+        for (frame, expected) in [
+            (b"cancel-tun\n".as_slice(), true),
+            (b"cancel-tun", false),
+            (b"cancel-tun\nextra", false),
+            (b"", false),
+        ] {
+            let (mut writer, reader) = pipe::pipe().unwrap();
+            writer.write_all(frame).await.unwrap();
+            drop(writer);
+            assert_eq!(
+                timeout(Duration::from_millis(25), wait_for_tun_cancellation(reader))
+                    .await
+                    .is_ok(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_scoped_progress_frames_close_on_positive_receipt() {
+        let (mut reader, writer) = pipe();
+        let mut progress = unsafe { open(writer.into_raw_fd()) }.unwrap();
+        progress.waiting().unwrap();
+        progress.waiting_tun().unwrap();
+        progress.cancelled_tun().unwrap();
+        let mut received = String::new();
+        reader.read_to_string(&mut received).unwrap();
+        assert_eq!(received, "waiting\nwaiting-tun\ncancelled-tun\n");
     }
 }

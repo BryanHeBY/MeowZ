@@ -81,6 +81,11 @@ struct Args {
     #[arg(long, requires = "wait_for_physical_route")]
     startup_progress_fd: Option<std::os::fd::RawFd>,
 
+    /// Allow a supervisor to cancel only an automatic top-level TUN route wait.
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    #[arg(long, requires = "startup_progress_fd")]
+    startup_cancel_fd: Option<std::os::fd::RawFd>,
+
     /// Set geodata mode
     #[arg(short = 'm', long = "geodata-mode")]
     geodata_mode: bool,
@@ -327,6 +332,12 @@ fn run_cli() -> Result<()> {
         .startup_progress_fd
         .map(|fd| unsafe { startup_progress::open(fd) })
         .transpose()?;
+    // SAFETY: as above; the command descriptor must be the other private pipe's read end.
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    let startup_cancel = args
+        .startup_cancel_fd
+        .map(|fd| unsafe { startup_progress::open_cancel(fd) })
+        .transpose()?;
     run_application(
         args,
         &LogTarget::Console,
@@ -334,6 +345,8 @@ fn run_cli() -> Result<()> {
         None,
         #[cfg(all(target_os = "linux", feature = "listener-tun"))]
         startup_progress,
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        startup_cancel,
     )
 }
 
@@ -466,6 +479,9 @@ fn run_application(
     #[cfg(all(target_os = "linux", feature = "listener-tun"))] startup_progress: Option<
         startup_progress::StartupProgress,
     >,
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))] startup_cancel: Option<
+        std::os::fd::OwnedFd,
+    >,
 ) -> Result<()> {
     let logging = init_logging(log_target)?;
     let log_tx = logging.tx.clone();
@@ -476,6 +492,8 @@ fn run_application(
         on_ready,
         #[cfg(all(target_os = "linux", feature = "listener-tun"))]
         startup_progress,
+        #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+        startup_cancel,
     );
 
     // Keep the non-blocking file writer guard alive while recording the
@@ -588,6 +606,9 @@ fn run_application_inner(
     on_ready: Option<ReadyCallback>,
     #[cfg(all(target_os = "linux", feature = "listener-tun"))] mut startup_progress: Option<
         startup_progress::StartupProgress,
+    >,
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))] startup_cancel: Option<
+        std::os::fd::OwnedFd,
     >,
 ) -> Result<()> {
     info!("meow-rs starting...");
@@ -761,6 +782,37 @@ fn run_application_inner(
             if let Some(progress) = &mut startup_progress {
                 progress.waiting()?;
             }
+            #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+            let early_binding = match startup_cancel {
+                Some(cancel)
+                    if meow_config::global_route_outbound_interface(raw.tun.as_ref())
+                        == Some(None) =>
+                {
+                    let progress = startup_progress
+                        .as_mut()
+                        .context("missing startup progress pipe")?;
+                    let receiver = tokio::net::unix::pipe::Receiver::from_owned_fd(cancel)?;
+                    let binding = meow_listener::OutboundBinding::install_for_cancellable_startup(
+                        || progress.waiting_tun(),
+                        startup_progress::wait_for_tun_cancellation(receiver),
+                    )
+                    .await?;
+                    let Some(binding) = binding else {
+                        startup_progress
+                            .take()
+                            .context("lost startup progress pipe")?
+                            .cancelled_tun()?;
+                        return Ok(None);
+                    };
+                    Some(binding)
+                }
+                other => {
+                    // No cancellable TUN wait: close the descriptor before any bootstrap.
+                    drop(other);
+                    preinstall_global_route_binding(&raw, wait_for_physical_route).await?
+                }
+            };
+            #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
             let early_binding =
                 preinstall_global_route_binding(&raw, wait_for_physical_route).await?;
             #[cfg(all(target_os = "linux", feature = "listener-tun"))]
@@ -779,7 +831,7 @@ fn run_application_inner(
                 info!("Config loaded from {}", config_path);
                 config
             };
-            Ok::<_, anyhow::Error>((early_binding, config))
+            Ok::<_, anyhow::Error>(Some((early_binding, config)))
         };
         #[cfg(all(target_os = "linux", feature = "listener-tun"))]
         let loaded = match startup_sigterm.as_mut() {
@@ -796,7 +848,10 @@ fn run_application_inner(
         };
         #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
         let loaded = load.await;
-        let (early_binding, mut config) = loaded?;
+        let Some((early_binding, mut config)) = loaded? else {
+            info!("Supervisor cancelled the pending top-level TUN before startup");
+            return Ok(());
+        };
 
         // Global like mihomo's: every delay probe (API, groups, providers).
         // Set once the config built; PUT /configs re-applies it on commit.
