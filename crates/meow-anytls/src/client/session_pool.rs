@@ -4,7 +4,7 @@ use crate::session::Session;
 use meow_common::atomic::{AtomicU, Uint};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, interval};
@@ -60,6 +60,7 @@ pub struct SessionPool {
     // Bound eviction to one finite detached batch per pool, including if a
     // cleanup caller or the automatic scheduler is cancelled mid-close.
     cleanup_flight: Arc<Mutex<()>>,
+    reset_running: Arc<AtomicBool>,
 
     // Bumped by `reset`; sessions from an older generation are never handed
     // out again. Compared for equality only, so the MIPS32 wrap is harmless.
@@ -86,6 +87,7 @@ impl SessionPool {
             config,
             cleanup_task: Arc::new(Mutex::new(None)),
             cleanup_flight: Arc::new(Mutex::new(())),
+            reset_running: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU::new(0)),
         };
 
@@ -128,23 +130,40 @@ impl SessionPool {
             tracing::warn!("[SessionPool] reset without a tokio runtime; sessions stay pooled");
             return;
         };
+        if self.reset_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let idle_sessions = Arc::clone(&self.idle_sessions);
         let generation = Arc::clone(&self.generation);
+        let running = Arc::clone(&self.reset_running);
+        let cleanup_flight = Arc::clone(&self.cleanup_flight);
         runtime.spawn(async move {
-            let stale: Vec<PooledSession> = {
-                let mut sessions = idle_sessions.write().await;
-                let current = generation.load(Ordering::SeqCst);
-                let seqs: Vec<u64> = sessions
-                    .iter()
-                    .filter(|(_, pooled)| pooled.generation != current)
-                    .map(|(seq, _)| *seq)
-                    .collect();
-                seqs.iter().filter_map(|seq| sessions.remove(seq)).collect()
-            };
-            tracing::debug!("[SessionPool] Reset: closing {} sessions", stale.len());
-            for pooled in stale {
-                if let Err(e) = pooled.session.close().await {
-                    tracing::debug!("[SessionPool] Failed to close reset session: {}", e);
+            loop {
+                let flight = Arc::clone(&cleanup_flight).lock_owned().await;
+                let (retired, handled) = {
+                    let mut sessions = idle_sessions.write().await;
+                    let current = generation.load(Ordering::SeqCst);
+                    let stale: Vec<u64> = sessions
+                        .iter()
+                        .filter(|(_, pooled)| pooled.generation != current)
+                        .map(|(seq, _)| *seq)
+                        .collect();
+                    let retired = stale
+                        .into_iter()
+                        .filter_map(|seq| sessions.remove(&seq))
+                        .collect();
+                    (retired, current)
+                };
+                close_retired_sessions(retired, flight).await;
+
+                // Recheck the generation after releasing the worker slot.
+                // A reset before release is picked up here; a reset after
+                // release can independently take the slot and start a worker.
+                running.store(false, Ordering::SeqCst);
+                if generation.load(Ordering::SeqCst) == handled
+                    || running.swap(true, Ordering::SeqCst)
+                {
+                    break;
                 }
             }
         });
@@ -437,7 +456,7 @@ async fn close_retired_sessions(
         }
     });
     if let Err(error) = task.await {
-        tracing::warn!("[SessionPool] Expired-session cleanup task failed: {error}");
+        tracing::warn!("[SessionPool] Session retirement task failed: {error}");
     }
 }
 
@@ -555,6 +574,57 @@ mod tests {
                 Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_coalesces_while_retirement_is_in_flight() {
+        let pool = SessionPool::new();
+        pool.stop_cleanup_task().await;
+        let (entered, writer_entered) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let first = Arc::new(Session::new_client(
+            tokio::io::empty(),
+            ParkedShutdown {
+                entered: Some(entered),
+                release: released,
+                finished: None,
+            },
+            crate::padding::PaddingFactory::default().into_shared(),
+            None,
+        ));
+        first.set_seq(1);
+        pool.add_idle_session(Arc::clone(&first)).await;
+        pool.reset();
+        writer_entered.await.unwrap();
+
+        let second = test_session(2);
+        pool.add_idle_session(Arc::clone(&second)).await;
+        pool.reset();
+        pool.reset();
+        let newest = test_session(3);
+        pool.add_idle_session(Arc::clone(&newest)).await;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!second.is_closed(), "a second retirement ran in parallel");
+        assert!(Arc::ptr_eq(
+            &pool.get_idle_session().await.unwrap(),
+            &newest
+        ));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool.reset_running.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(first.is_closed());
+        assert!(
+            second.is_closed(),
+            "a generation bump during close was lost"
+        );
+        assert!(!newest.is_closed());
     }
 
     #[tokio::test(start_paused = true)]
