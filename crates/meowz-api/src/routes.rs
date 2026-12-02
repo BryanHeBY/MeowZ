@@ -4914,9 +4914,9 @@ async fn swap_config_and_reconcile_tun(
                 .expect("handoff requires a DNS bind plan");
             let plan = bind_dns_after_tun_stop(&state.tunnel, &state.dns_server, dns).await;
             if let DnsListenPlan::BindFailed(addr, error) = plan {
-                // No candidate fields have been published. Recreate the old
+                // Release the candidate binding before recreating the old
                 // listener using its own configuration and resolver geometry.
-                drop(preinstalled.take_binding());
+                let _ = preinstalled.take_binding();
                 let previous = state.raw_config.read().clone();
                 let bind_error = format!("could not bind dns.listen {addr}: {error}");
                 let restore =
