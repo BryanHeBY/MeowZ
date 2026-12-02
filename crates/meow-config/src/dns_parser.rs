@@ -873,6 +873,36 @@ fn parse_nameserver_urls(servers: &[String]) -> Result<Vec<NameServerUrl>, anyho
     parse_nameserver_entries(servers).map(|v| v.into_iter().map(|e| e.url).collect())
 }
 
+/// `true` when the `dns:` section names a proxy adapter (`#name` tags) —
+/// the subset of runtime refs that capture `Arc<dyn Proxy>` at build time.
+/// Unlike `rule-set:` policy matchers (whose providers live in
+/// `state.rule_providers` and refresh independently), a retained resolver
+/// must be rebuilt whenever the route table's registry generation is
+/// replaced, so this subset forces a rebuild on every commit (issue #533).
+pub fn dns_uses_proxy_refs(raw: &RawConfig) -> bool {
+    let Some(dns) = raw.dns.as_ref() else {
+        return false;
+    };
+    // Decide from the parsed entry, not a raw `#`: on `tls://` / `https://`
+    // the fragment is SNI (`tls://1.1.1.1#dns.google`), not a proxy tag. An
+    // unparseable entry fails the DNS build itself, so it is no ref here.
+    let tagged = |s: &str| NameServerEntry::parse(s).is_ok_and(|entry| entry.proxy.is_some());
+    let urls_tagged = |urls: &Option<Vec<String>>| {
+        urls.as_deref()
+            .is_some_and(|us| us.iter().any(|u| tagged(u)))
+    };
+    urls_tagged(&dns.nameserver)
+        || urls_tagged(&dns.fallback)
+        || urls_tagged(&dns.default_nameserver)
+        || urls_tagged(&dns.proxy_server_nameserver)
+        || urls_tagged(&dns.direct_nameserver)
+        || dns
+            .nameserver_policy
+            .iter()
+            .chain(dns.proxy_server_nameserver_policy.iter())
+            .any(|m| m.iter().any(|(_k, v)| v.as_urls().into_iter().any(tagged)))
+}
+
 /// `true` when the raw `dns.nameserver-policy` section contains at least
 /// one `rule-set:` key (matching the case-insensitive + trimmed expansion
 /// the policy builder applies). Used by reload paths to decide

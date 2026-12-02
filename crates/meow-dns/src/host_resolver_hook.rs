@@ -36,14 +36,14 @@ use crate::Resolver;
 pub struct ResolverHostHook {
     resolver: Arc<Resolver>,
     proxy_resolver: Option<Arc<Resolver>>,
+    // A dial can clone the old hook immediately before its successor is
+    // published. Keep its registry alive for as long as that clone lives.
+    _upstream_generation: Option<Arc<dyn Send + Sync>>,
 }
 
 impl ResolverHostHook {
     pub fn new(resolver: Arc<Resolver>) -> Self {
-        Self {
-            resolver,
-            proxy_resolver: None,
-        }
+        Self::new_with_proxy_resolver(resolver, None)
     }
 
     pub fn new_with_proxy_resolver(
@@ -51,6 +51,7 @@ impl ResolverHostHook {
         proxy_resolver: Option<Arc<Resolver>>,
     ) -> Self {
         Self {
+            _upstream_generation: resolver.pin_upstream_generation(),
             resolver,
             proxy_resolver,
         }
@@ -140,6 +141,21 @@ mod tests {
             true,
             true,
         ))
+    }
+
+    #[test]
+    fn a_dial_holding_the_previous_hook_keeps_its_routes_alive() {
+        let registry: Arc<dyn Send + Sync> = Arc::new(());
+        let generation = Arc::downgrade(&registry);
+        let resolver = hosts_only_resolver(&[]);
+        resolver.attach_upstream_generation(std::sync::Weak::clone(&generation));
+        let hook = Arc::new(ResolverHostHook::new(resolver));
+        let dial = Arc::clone(&hook);
+        drop(hook);
+        drop(registry);
+        assert!(generation.upgrade().is_some());
+        drop(dial);
+        assert!(generation.upgrade().is_none());
     }
 
     #[tokio::test]

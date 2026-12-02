@@ -113,8 +113,8 @@ impl DirectAdapter {
         //    destination resolves through it even when rule matching already
         //    pre-resolved `dst_ip` via the main nameservers — mihomo's direct
         //    dial prefers `Host` over `DstIP` for the same reason.
-        if let Some(direct) = self.direct_resolver() {
-            if Self::is_named(metadata) {
+        if Self::is_named(metadata) {
+            if let Some(direct) = self.direct_resolver() {
                 return Self::resolve_host_with(&direct, metadata).await;
             }
         }
@@ -137,7 +137,7 @@ impl DirectAdapter {
         //    standalone usage).
         if !metadata.host.is_empty() {
             if let Some(resolver) = &self.resolver {
-                let resolver = Arc::clone(&resolver.read().resolver);
+                let resolver = resolver.read().snapshot_query();
                 return Self::resolve_host_with(&resolver, metadata).await;
             }
 
@@ -168,11 +168,11 @@ impl DirectAdapter {
     }
 
     /// The current generation's `dns.direct-nameserver` resolver, if any.
-    fn direct_resolver(&self) -> Option<Arc<Resolver>> {
+    fn direct_resolver(&self) -> Option<meow_dns::QueryResolver> {
         self.resolver
             .as_ref()
             .or(self.direct_slot.as_ref())
-            .and_then(|slot| slot.read().resolver.direct_resolver().map(Arc::clone))
+            .and_then(|slot| slot.read().snapshot_direct_query())
     }
 
     /// `true` when `metadata` names a host (not an IP literal) that the

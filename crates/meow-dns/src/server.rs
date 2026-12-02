@@ -66,15 +66,27 @@ pub type ResolverSlot = Arc<parking_lot::RwLock<ResolverGen>>;
 
 /// Keep named upstreams available for the DNS request that selected this
 /// resolver. Pin while the slot read still excludes publishing its successor.
-struct QueryResolver {
+pub struct QueryResolver {
     resolver: Arc<Resolver>,
     _upstream_generation: Option<Arc<dyn Send + Sync>>,
 }
 
 impl ResolverGen {
-    fn snapshot_query(&self) -> QueryResolver {
+    /// Take under the slot's read lock, then release the lock before awaiting.
+    pub fn snapshot_query(&self) -> QueryResolver {
+        self.pin_for_query(&self.resolver)
+    }
+
+    /// Snapshot the dedicated DIRECT resolver with the same upstream routes.
+    pub fn snapshot_direct_query(&self) -> Option<QueryResolver> {
+        self.resolver
+            .direct_resolver()
+            .map(|direct| self.pin_for_query(direct))
+    }
+
+    fn pin_for_query(&self, resolver: &Arc<Resolver>) -> QueryResolver {
         QueryResolver {
-            resolver: Arc::clone(&self.resolver),
+            resolver: Arc::clone(resolver),
             _upstream_generation: self.resolver.pin_upstream_generation(),
         }
     }
@@ -2016,10 +2028,13 @@ mod tests {
     fn query_snapshot_pins_only_its_own_upstream_generation() {
         let old_owner: Arc<dyn Send + Sync> = Arc::new(());
         let old_weak = Arc::downgrade(&old_owner);
-        let old_resolver = Arc::new(empty_resolver());
+        let mut old_resolver = empty_resolver();
+        old_resolver.set_direct_resolver(Arc::new(empty_resolver()));
+        let old_resolver = Arc::new(old_resolver);
         old_resolver.attach_upstream_generation(std::sync::Weak::clone(&old_weak));
         let slot = new_resolver_slot(Arc::clone(&old_resolver));
         let in_flight = slot.read().snapshot_query();
+        let direct_query = slot.read().snapshot_direct_query().unwrap();
 
         let new_owner: Arc<dyn Send + Sync> = Arc::new(());
         let new_weak = Arc::downgrade(&new_owner);
@@ -2041,6 +2056,8 @@ mod tests {
             &new_owner,
         ));
         drop(in_flight);
+        assert!(old_weak.upgrade().is_some());
+        drop(direct_query);
         assert!(
             old_weak.upgrade().is_none(),
             "an idle resolver must not pin a route"

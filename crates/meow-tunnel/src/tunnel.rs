@@ -367,6 +367,11 @@ impl TunnelInner {
         Arc::clone(&self.resolver.read().resolver)
     }
 
+    /// Hold the current resolver and its upstream route generation for a lookup.
+    pub fn resolver_for_query(&self) -> meow_dns::QueryResolver {
+        self.resolver.read().snapshot_query()
+    }
+
     /// Subscribe a UDP flow to [`Tunnel::close_all_udp_sessions`] (issue
     /// #695). Take it before dialling the flow's outbound; see
     /// [`udp::UdpFlushWatch`].
@@ -641,7 +646,11 @@ impl TunnelInner {
         if !needed {
             return;
         }
-        if let Some(real_ip) = self.resolver().resolve_ip_real(&metadata.host).await {
+        if let Some(real_ip) = self
+            .resolver_for_query()
+            .resolve_ip_real(&metadata.host)
+            .await
+        {
             debug!("pre_resolve: {} -> {}", metadata.host, real_ip);
             metadata.dst_ip = Some(real_ip);
         }
@@ -670,7 +679,7 @@ impl TunnelInner {
         if metadata.dst_ip.is_some() || metadata.host.is_empty() {
             return None;
         }
-        let resolver = self.resolver();
+        let resolver = self.resolver_for_query();
         metadata.dst_ip = resolver.resolve_ip_real(&metadata.host).await;
         if metadata.dst_ip.is_some() {
             return None;
@@ -1184,7 +1193,10 @@ impl TunnelInner {
                         // next rematch pass either.
                         *ip_attempted = true;
                         let started = std::time::Instant::now();
-                        if let Some(real_ip) = self.resolver().resolve_ip_real(&metadata.host).await
+                        if let Some(real_ip) = self
+                            .resolver_for_query()
+                            .resolve_ip_real(&metadata.host)
+                            .await
                         {
                             debug!("lazy resolve: {} -> {}", metadata.host, real_ip);
                             conn_note!(
@@ -2491,6 +2503,11 @@ impl Tunnel {
     /// up any swap.
     pub fn resolver(&self) -> Arc<Resolver> {
         self.inner.resolver()
+    }
+
+    /// Snapshot the resolver and keep named upstreams alive until the query ends.
+    pub fn resolver_for_query(&self) -> meow_dns::QueryResolver {
+        self.inner.resolver_for_query()
     }
 
     /// The shared resolver slot. Pass clones to `rebuild_from_raw_*` and

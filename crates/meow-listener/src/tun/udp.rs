@@ -328,7 +328,7 @@ pub(super) async fn run_udp(
             continue;
         }
         if dns_hijack && dst.port() == 53 {
-            let resolver = tunnel.resolver();
+            let resolver = tunnel.resolver_for_query();
             debug!(
                 "tun dns-hijack: recv {} bytes from {src} to {dst} | {}",
                 data.len(),
@@ -1544,10 +1544,14 @@ mod cleanup_tests {
             false,
             true,
         ));
+        let registry = meow_proxy::dialer::ProxyRegistry::default();
+        let generation = registry.downgrade();
+        resolver.attach_upstream_generation(registry.downgrade());
+        let tunnel = Tunnel::new(resolver);
         let (tx, incoming) = mpsc::channel(1);
         let (replies, mut rx) = mpsc::channel(1);
         let task = tokio::spawn(run_udp(
-            Tunnel::new(resolver),
+            tunnel.clone(),
             UdpIo::Direct { incoming, replies },
             true,
             None,
@@ -1577,7 +1581,21 @@ mod cleanup_tests {
                 .await
                 .unwrap()
                 .unwrap();
-        // The real query is now in flight, not merely queued for the loop.
+        // The resolver swap must preserve the old registry until the real
+        // in-flight query is cancelled by stopping the UDP loop.
+        tunnel.set_resolver(
+            Arc::new(meow_dns::Resolver::new(
+                vec![],
+                vec![],
+                meow_common::DnsMode::Normal,
+                meow_trie::DomainTrie::new(),
+                false,
+                true,
+            )),
+            true,
+        );
+        drop(registry);
+        assert!(generation.upgrade().is_some());
         if abort {
             task.abort();
         }
@@ -1600,6 +1618,7 @@ mod cleanup_tests {
             matches!(closed, Ok(None)),
             "stopped UDP loop retained a DNS reply sender"
         );
+        assert!(generation.upgrade().is_none());
     }
 
     #[tokio::test]

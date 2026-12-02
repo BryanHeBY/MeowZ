@@ -11,6 +11,7 @@ use axum::{
 use dashmap::DashMap;
 use meow_common::logbook::{self, Level};
 use meow_common::{TunnelMode, EPOCH_RFC3339};
+use meow_config::dns_parser::dns_uses_proxy_refs;
 use meow_config::{
     proxy_provider::ProxyProvider,
     raw::{RawAutoRoute, RawConfig, RawProxyGroup, RawSubscription, RawTun},
@@ -2036,7 +2037,7 @@ async fn dns_query(
     State(state): State<Arc<AppState>>,
     Json(body): Json<DnsQueryRequest>,
 ) -> Json<serde_json::Value> {
-    let resolver = state.tunnel.resolver();
+    let resolver = state.tunnel.resolver_for_query();
     let result = resolver.resolve_ip(&body.name).await.ok().flatten();
     let _ = body.qtype;
     Json(serde_json::json!({ "name": body.name, "answer": result.map(|ip| ip.to_string()) }))
@@ -2048,19 +2049,20 @@ async fn dns_query_get(
     State(state): State<Arc<AppState>>,
     Query(params): Query<DnsQueryRequest>,
 ) -> Response {
-    let enabled = state
-        .raw_config
-        .read()
-        .dns
-        .as_ref()
-        .is_some_and(|dns| dns.enable.unwrap_or(false));
-    if !enabled {
+    let resolver = {
+        let raw = state.raw_config.read();
+        raw.dns
+            .as_ref()
+            .is_some_and(|dns| dns.enable.unwrap_or(false))
+            .then(|| state.tunnel.resolver_for_query())
+    };
+    let Some(resolver) = resolver else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"message": "DNS section is disabled"})),
         )
             .into_response();
-    }
+    };
 
     use hickory_proto::rr::RecordType;
     let qtype_text = params.qtype.as_deref().unwrap_or("A").to_ascii_uppercase();
@@ -2072,7 +2074,6 @@ async fn dns_query_get(
             .into_response();
     };
 
-    let resolver = state.tunnel.resolver();
     let fqdn = if params.name.ends_with('.') {
         params.name.clone()
     } else {
@@ -2950,37 +2951,6 @@ pub fn commit_proxy_providers(
 /// table no longer owns (issue #514 review).
 fn dns_uses_runtime_refs(raw: &RawConfig) -> bool {
     dns_uses_proxy_refs(raw) || meow_config::dns_parser::dns_needs_rule_providers(raw)
-}
-
-/// `true` when the `dns:` section names a proxy adapter (`#name` tags) —
-/// the subset of runtime refs that capture `Arc<dyn Proxy>` at build time.
-/// Unlike `rule-set:` policy matchers (whose providers live in
-/// `state.rule_providers` and refresh independently), a retained resolver
-/// must be rebuilt whenever the route table's registry generation is
-/// replaced, so this subset forces a rebuild on every commit (issue #533).
-fn dns_uses_proxy_refs(raw: &RawConfig) -> bool {
-    let Some(dns) = raw.dns.as_ref() else {
-        return false;
-    };
-    // Decide from the parsed entry, not a raw `#`: on `tls://` / `https://`
-    // the fragment is SNI (`tls://1.1.1.1#dns.google`), not a proxy tag. An
-    // unparseable entry fails the DNS build itself, so it is no ref here.
-    let tagged =
-        |s: &str| meow_dns::NameServerEntry::parse(s).is_ok_and(|entry| entry.proxy.is_some());
-    let urls_tagged = |urls: &Option<Vec<String>>| {
-        urls.as_deref()
-            .is_some_and(|us| us.iter().any(|u| tagged(u)))
-    };
-    urls_tagged(&dns.nameserver)
-        || urls_tagged(&dns.fallback)
-        || urls_tagged(&dns.default_nameserver)
-        || urls_tagged(&dns.proxy_server_nameserver)
-        || urls_tagged(&dns.direct_nameserver)
-        || dns
-            .nameserver_policy
-            .iter()
-            .chain(dns.proxy_server_nameserver_policy.iter())
-            .any(|m| m.iter().any(|(_k, v)| v.as_urls().into_iter().any(tagged)))
 }
 
 /// `true` when two raw configs carry identical DNS-relevant inputs —

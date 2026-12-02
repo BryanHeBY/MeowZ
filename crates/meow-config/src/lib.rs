@@ -2639,7 +2639,9 @@ pub async fn parse_dns_from_raw_with_fallback_geoip(
         prepared,
     )
     .await?;
-    if let Some(registry) = dialer_registry {
+    if let Some(registry) =
+        dialer_registry.filter(|_| dns.enabled && dns_parser::dns_uses_proxy_refs(raw))
+    {
         dns.resolver
             .attach_upstream_generation(registry.downgrade());
     }
@@ -9944,9 +9946,11 @@ async fn build_config_inner(
         prepared,
     )
     .await?;
-    dns_config
-        .resolver
-        .attach_upstream_generation(dialer_registry.downgrade());
+    if dns_config.enabled && dns_parser::dns_uses_proxy_refs(&raw) {
+        dns_config
+            .resolver
+            .attach_upstream_generation(dialer_registry.downgrade());
+    }
     // Bind the dns-outbound cell to the slot the embedder hands the
     // tunnel (`Tunnel::new_with_slot(config.dns.resolver_slot)`): `type:
     // dns` leaves parsed in pass 1 — and provider nodes parsed before

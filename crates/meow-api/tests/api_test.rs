@@ -7322,6 +7322,81 @@ async fn get_dns_query_returns_known_host() {
     assert_eq!(json["Answer"][0]["data"], "192.0.2.1");
 }
 
+#[tokio::test]
+async fn dns_query_holds_old_upstream_generation_until_reply() {
+    use hickory_proto::op::{Message, MessageType};
+    use hickory_proto::rr::{RData, Record};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+    use std::time::Duration;
+
+    for request in [
+        Request::get("/dns/query?name=held-generation.example")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+        Request::post("/dns/query")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"name":"held-generation.example"}"#,
+            ))
+            .unwrap(),
+    ] {
+        let get = request.method() == "GET";
+        let state = test_state_with_hosts_entry();
+        let replacement = state.tunnel.resolver();
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = Arc::new(Resolver::new(
+            vec![upstream.local_addr().unwrap()],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            false,
+        ));
+        let registry = meow_proxy::dialer::ProxyRegistry::default();
+        let generation = registry.downgrade();
+        resolver.attach_upstream_generation(registry.downgrade());
+        state.tunnel.set_resolver(resolver, true);
+        let query = tokio::spawn(create_router(Arc::clone(&state)).oneshot(request));
+
+        let mut packet = [0; 4096];
+        let (len, peer) =
+            tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut packet))
+                .await
+                .unwrap()
+                .unwrap();
+        state.tunnel.set_resolver(replacement, true);
+        drop(registry);
+        assert!(generation.upgrade().is_some());
+
+        let mut response = Message::from_bytes(&packet[..len]).unwrap();
+        let name = response.queries[0].name.clone();
+        response.metadata.message_type = MessageType::Response;
+        response.add_answer(Record::from_rdata(
+            name,
+            60,
+            RData::A("192.0.2.25".parse().unwrap()),
+        ));
+        upstream
+            .send_to(&response.to_bytes().unwrap(), peer)
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), query)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        let answer = if get {
+            &json["Answer"][0]["data"]
+        } else {
+            &json["answer"]
+        };
+        assert_eq!(answer, "192.0.2.25");
+        assert!(generation.upgrade().is_none());
+    }
+}
+
 /// GET /dns/query with a non-address `type` relays the upstream `Message`
 /// — response code, flags, and all three record sections — instead of
 /// answering from the address-only A/AAAA pipeline (#632).
