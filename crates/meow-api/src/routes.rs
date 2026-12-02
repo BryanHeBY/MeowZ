@@ -229,40 +229,52 @@ async fn drain_retired_dns() {
     }
 }
 
-/// Whether `listen` shares the socket set a Windows TUN's loopback-DNS
-/// bind claims — `local_dns::bind` takes `127.0.0.1:53` and `[::1]:53`,
-/// so only a `:53` loopback or wildcard standalone listener collides (a
-/// `192.0.2.x:53` bind does not).
 fn standalone_listen_collides_with_tun_local_dns(listen: std::net::SocketAddr) -> bool {
-    listen.port() == 53 && (listen.ip().is_unspecified() || listen.ip().is_loopback())
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let ip = listen.ip().to_canonical();
+    listen.port() == 53
+        && (ip.is_unspecified()
+            || matches!(
+                ip,
+                IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ))
 }
 
-/// Whether the commit must retire the standalone `dns.listen` socket
-/// BEFORE its TUN (re)spawn — the Windows DNS→TUN `:53` handoff. A
-/// `Remove` plan only retires the socket inside the commit section,
-/// after the spawn, but a spawning TUN whose hijack shape calls
-/// `local_dns::bind` then hits `EADDRINUSE`: the rollback turns
-/// `tun.enable` off while the committed document still drops
-/// `dns.listen`, stranding both listeners on a single PUT (Codex
-/// review). A `Bound` plan retires the same socket at the same point —
-/// the replacement was bound elsewhere pre-commit — so a move off `:53`
-/// needs the identical handoff. `Keep`/`BindFailed` keep the old
-/// listener serving and never hand off. `windows_local_dns` carries
-/// `cfg!(target_os = "windows") && tun_wants_local_dns_bind` from the
-/// call site — kept a parameter so the decision matrix is testable on
-/// every target.
-fn dns_retire_conflicts_with_tun_bind(
-    dns_plan: &Option<DnsListenPlan>,
+#[derive(Debug, PartialEq, Eq)]
+enum DnsPortHandoff {
+    None,
+    StandaloneToTun,
+    TunToStandalone,
+}
+
+/// Windows TUN owns UDP and TCP :53 on both loopback addresses. Transfer
+/// ownership only when the candidate relinquishes the incumbent's claim.
+fn dns_port_handoff(
+    plan: Option<&DnsListenPlan>,
+    running_tun_dns: bool,
+    candidate_tun_dns: bool,
     tun_will_spawn: bool,
-    windows_local_dns: bool,
     held_listen: Option<std::net::SocketAddr>,
-) -> bool {
-    matches!(
-        dns_plan,
+) -> DnsPortHandoff {
+    match plan {
         Some(DnsListenPlan::Remove | DnsListenPlan::Bound(..))
-    ) && tun_will_spawn
-        && windows_local_dns
-        && held_listen.is_some_and(standalone_listen_collides_with_tun_local_dns)
+            if tun_will_spawn
+                && candidate_tun_dns
+                && held_listen.is_some_and(standalone_listen_collides_with_tun_local_dns) =>
+        {
+            DnsPortHandoff::StandaloneToTun
+        }
+        Some(DnsListenPlan::BindFailed(addr, error))
+            if running_tun_dns
+                && !candidate_tun_dns
+                && standalone_listen_collides_with_tun_local_dns(*addr)
+                && error.kind() == std::io::ErrorKind::AddrInUse =>
+        {
+            DnsPortHandoff::TunToStandalone
+        }
+        _ => DnsPortHandoff::None,
+    }
 }
 
 /// Retire the held standalone `dns.listen` handle and await its socket's
@@ -3227,7 +3239,7 @@ enum DnsListenPlan {
     Bound(meow_dns::BoundDnsServer, meow_dns::ResolverSlot),
     /// The candidate socket failed to bind. Reject document mutations;
     /// resolver-only republishes can retain the previously configured socket.
-    BindFailed(String),
+    BindFailed(std::net::SocketAddr, std::io::Error),
     /// Server off or no `listen` — drop the handle; teardown detached.
     Remove,
 }
@@ -3269,12 +3281,30 @@ async fn plan_dns_listen(
             let slot = server.resolver_slot();
             match server.bind().await {
                 Ok(bound) => DnsListenPlan::Bound(bound, slot),
-                Err(e) => {
-                    DnsListenPlan::BindFailed(format!("could not bind dns.listen {addr}: {e}"))
-                }
+                Err(error) => DnsListenPlan::BindFailed(addr, error),
             }
         }
         None => DnsListenPlan::Remove,
+    }
+}
+
+/// A stopped TUN can still have DNS child tasks unwinding. Retry only the
+/// port conflict and keep the wait bounded before the caller restores TUN.
+async fn bind_dns_after_tun_stop(
+    tunnel: &Tunnel,
+    dns_server: &RwLock<Option<DnsServerHandle>>,
+    dns: &meow_config::DnsConfig,
+) -> DnsListenPlan {
+    tunnel.stop_tun().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let plan = plan_dns_listen(dns_server, dns).await;
+        if !matches!(&plan, DnsListenPlan::BindFailed(_, error) if error.kind() == std::io::ErrorKind::AddrInUse)
+            || tokio::time::Instant::now() >= deadline
+        {
+            return plan;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -3296,8 +3326,8 @@ fn install_dns_publish(
         DnsListenPlan::Keep => {
             info!("DNS resolver hot-swapped on unchanged listen socket");
         }
-        DnsListenPlan::BindFailed(error) => {
-            warn!("{error}");
+        DnsListenPlan::BindFailed(addr, error) => {
+            warn!("could not bind dns.listen {addr}: {error}");
             let mut guard = dns_server.write();
             match guard.as_ref() {
                 Some(h) if !h.task.is_finished() => {
@@ -4612,6 +4642,16 @@ struct PublishReceipt {
     blocked: Option<String>,
 }
 
+impl PublishReceipt {
+    fn rejected(message: String) -> Self {
+        Self {
+            dropped: 0,
+            tun: Ok(()),
+            blocked: Some(message),
+        }
+    }
+}
+
 /// Run `work` to completion detached from the request's cancellation:
 /// the `CONFIG_MUTATION` guard moves into the spawned task, keeps the
 /// lane continuously held for the whole operation, and comes back
@@ -4788,22 +4828,6 @@ async fn swap_config_and_reconcile_tun(
         )
     };
 
-    // The standalone `dns.listen` bind — fallible socket I/O — belongs
-    // to the candidate-side await phase like every other settle; the
-    // handle itself installs inside the commit section.
-    let dns_plan = match &publish.dns {
-        Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
-        None => None,
-    };
-    // A failed bind cannot realize the candidate document. Keep the old
-    // document, resolver and listener, and do not begin TUN retirement.
-    if let Some(DnsListenPlan::BindFailed(error)) = &dns_plan {
-        return PublishReceipt {
-            dropped: 0,
-            tun: Ok(()),
-            blocked: Some(error.clone()),
-        };
-    }
     // The TUN listener snapshots both fake-IP pool prefixes, the v4 gateway
     // and DnsGuard when the stack is built; after a resolver swap those are
     // stale — restart it so either fake-ip range or enhanced-mode changes
@@ -4826,20 +4850,33 @@ async fn swap_config_and_reconcile_tun(
         .as_ref()
         .map_or_else(|| state.tunnel.resolver(), |dns| Arc::clone(&dns.resolver));
 
-    // Windows DNS→TUN `:53` handoff (Codex review): a `Remove` plan
-    // retires the standalone `dns.listen` socket only inside the commit
-    // section — after the spawn — while a spawning TUN whose hijack
-    // shape calls `local_dns::bind` claims `127.0.0.1:53`/`[::1]:53`
-    // first and fails `EADDRINUSE`; the rollback then turns `tun.enable`
-    // off while the document still drops `dns.listen` — neither
-    // listener. A `Bound` plan (a `dns.listen` move — the replacement is
-    // already bound to its new addr) retires the old socket at the same
-    // point, so it needs the identical release. Retire + drain the held
-    // socket BEFORE the spawn when the sets collide, so the one PUT
-    // hands the port over. On every other target `local_dns::bind` is
-    // compiled out — the netstack answers `:53` internally — so nothing
-    // collides.
     let tun_will_spawn = new_enable && (!old_enable || fake_ip_changed || tun_changed);
+    let mut dns_plan = match &publish.dns {
+        Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
+        None => None,
+    };
+    let handoff = if cfg!(target_os = "windows") {
+        let running_tun_dns = old_enable
+            && matches!(
+                state.tunnel.tun_owner(),
+                Some(meow_tunnel::TunOwner::TopLevel)
+            )
+            && tun_wants_local_dns_bind(&state.raw_config.read(), &prior_resolver);
+        dns_port_handoff(
+            dns_plan.as_ref(),
+            running_tun_dns,
+            new_enable && tun_wants_local_dns_bind(&candidate, &setup_resolver),
+            tun_will_spawn,
+            state.dns_server.read().as_ref().map(|handle| handle.listen),
+        )
+    } else {
+        DnsPortHandoff::None
+    };
+    if let Some(DnsListenPlan::BindFailed(addr, error)) = &dns_plan {
+        if handoff != DnsPortHandoff::TunToStandalone {
+            return PublishReceipt::rejected(format!("could not bind dns.listen {addr}: {error}"));
+        }
+    }
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     if tun_will_spawn && !state.tunnel.linux_tun_startup_available() {
         return PublishReceipt {
@@ -4864,120 +4901,81 @@ async fn swap_config_and_reconcile_tun(
             };
         }
     }
-    let windows_local_dns =
-        cfg!(target_os = "windows") && tun_wants_local_dns_bind(&candidate, &setup_resolver);
-    let held_listen = state.dns_server.read().as_ref().map(|h| h.listen);
     let _publication = meow_common::route_check::publishing();
-    if dns_retire_conflicts_with_tun_bind(&dns_plan, tun_will_spawn, windows_local_dns, held_listen)
-    {
-        release_standalone_dns_for_tun(&state.dns_server).await;
+    match handoff {
+        DnsPortHandoff::None => {}
+        DnsPortHandoff::StandaloneToTun => {
+            release_standalone_dns_for_tun(&state.dns_server).await;
+        }
+        DnsPortHandoff::TunToStandalone => {
+            let dns = publish
+                .dns
+                .as_ref()
+                .expect("handoff requires a DNS bind plan");
+            let plan = bind_dns_after_tun_stop(&state.tunnel, &state.dns_server, dns).await;
+            if let DnsListenPlan::BindFailed(addr, error) = plan {
+                // No candidate fields have been published. Recreate the old
+                // listener using its own configuration and resolver geometry.
+                drop(preinstalled.take_binding());
+                let previous = state.raw_config.read().clone();
+                let bind_error = format!("could not bind dns.listen {addr}: {error}");
+                let restore =
+                    spawn_tun_from_raw(&state.tunnel, &previous, None, &prior_resolver).await;
+                let restore_error = match restore {
+                    Ok(Some(handle)) => {
+                        state.tunnel.set_tun_handle(handle).await;
+                        return PublishReceipt::rejected(bind_error);
+                    }
+                    Ok(None) => "TUN returned no listener".into(),
+                    Err(error) => error,
+                };
+                let message =
+                    format!("{bind_error}. Previous TUN could not be restored: {restore_error}");
+                tun_failed(message.clone());
+                return PublishReceipt::rejected(message);
+            }
+            dns_plan = Some(plan);
+        }
     }
 
-    // The TUN transition is the last candidate-stage settle: `stop_tun`
-    // tears the previous listener down and a (re)spawn brings its device
-    // up, so both must resolve — and may fail — before the commit. A
-    // failed (re)spawn rolls `tun.enable` back inside the candidate, so
-    // the committed document lands exactly like the old in-place rollback.
-    // The spawned listener's handle is only stored inside the commit
-    // section (`install_tun_handle` is synchronous; `stop_tun`/`spawn`
-    // are not); `tun_result` picks `final_doc` and the receipt below.
-    let mut tun_handle: Option<meow_tunnel::TunHandle> = None;
-    // Whether the (re)spawned listener adopted the pre-installed global
-    // binding — the commit section then flushes sessions opened before
-    // its interface went live.
-    let mut adopted_binding: Option<bool> = None;
-    let tun_result = if old_enable == new_enable {
-        // on → on with changed fake-IP inputs or any real `tun:` parameter
-        // change: restart the listener so the running stack matches the
-        // committed raw (issue #543). No `has_tun()` gate — a dead
-        // but-enabled listener must attempt a respawn too, and a failed
-        // one rolls `enable` back so it self-limits to one attempt.
-        if old_enable && (fake_ip_changed || tun_changed) {
-            // The candidate's binding (if global) is already in effect, so
-            // the stop → spawn gap below is covered (issue #695).
-            state.tunnel.stop_tun().await;
-            let binding = preinstalled.take_binding();
-            let adopted = binding.is_some();
-            match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref())
-                .await
-            {
-                Ok(Some(handle)) => {
-                    tun_handle = Some(handle);
-                    adopted_binding = adopted.then(|| preinstalled.interface_changed());
-                    info!(
-                        fake_ip_changed,
-                        tun_changed, "TUN listener restarted via config reload"
-                    );
-                    Ok(())
-                }
-                // Unreachable like the off→on arm — `enable` is still true
-                // in the candidate. Roll back the same way rather than
-                // persist `enable: true` with nothing running.
-                Ok(None) => {
-                    warn!("TUN listener restart returned no handle (config rolled back)");
-                    if let Some(ref mut tun) = candidate.tun {
-                        tun.enable = false;
-                    }
-                    Err("TUN did not restart and was turned off".into())
-                }
-                Err(e) => {
-                    warn!("TUN listener failed to restart: {e} (config rolled back)");
-                    let message = format!("TUN failed to restart and was turned off: {e}");
-                    tun_failed(message.clone());
-                    if let Some(ref mut tun) = candidate.tun {
-                        tun.enable = false;
-                    }
-                    Err(message)
-                }
-            }
-        } else {
-            Ok(())
-        }
-    } else if new_enable {
-        // off → on. Defensive: if a handle somehow outlives a raw config
-        // that already says `enable: false`, stop it first — the new
-        // listener must never build a second lwIP core over a live one
-        // (its PREVIOUS_CORE gate hard-fails the spawn after a 10 s
-        // teardown timeout rather than stack two generations).
+    // The off → on path also stops a stale handle before rebuilding.
+    if (tun_will_spawn || old_enable && !new_enable) && handoff != DnsPortHandoff::TunToStandalone {
         state.tunnel.stop_tun().await;
+    }
+    let mut tun_handle = None;
+    let mut adopted_binding = None;
+    let tun_result = if tun_will_spawn {
+        let action = if old_enable { "restart" } else { "start" };
         let binding = preinstalled.take_binding();
         let adopted = binding.is_some();
-        match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref()).await
-        {
+        let result = spawn_tun_from_raw(&state.tunnel, &candidate, binding, &setup_resolver).await;
+        match result {
             Ok(Some(handle)) => {
                 tun_handle = Some(handle);
                 adopted_binding = adopted.then(|| preinstalled.interface_changed());
-                info!("TUN listener started via config reload");
+                info!(
+                    action,
+                    fake_ip_changed, tun_changed, "TUN listener activated via config reload"
+                );
                 Ok(())
             }
-            Ok(None) => {
-                // Unreachable today — `spawn_tun_from_raw` only yields
-                // `Ok(None)` when `tun.enable` is false and this arm only
-                // runs for off→on. Roll back like the `Err` arm rather
-                // than persist `enable: true` with nothing running.
-                warn!("TUN listener spawn returned no handle on off→on (config rolled back)");
-                if let Some(ref mut tun) = candidate.tun {
-                    tun.enable = false;
-                }
-                Err("TUN did not start and was turned off".into())
-            }
-            Err(e) => {
-                // TUN failed to start — roll back tun.enable to false so
-                // nyanpasu / the dashboard don't show TUN as active when
-                // nothing is actually running.
-                warn!("TUN listener failed to start: {e} (config rolled back)");
-                let message = format!("TUN failed to start and was turned off: {e}");
+            other => {
+                let message = match other {
+                    Ok(_) => format!("TUN did not {action} and was turned off"),
+                    Err(error) => format!("TUN failed to {action} and was turned off: {error}"),
+                };
+                warn!("{message} (config rolled back)");
                 tun_failed(message.clone());
-                if let Some(ref mut tun) = candidate.tun {
+                if let Some(tun) = &mut candidate.tun {
                     tun.enable = false;
                 }
                 Err(message)
             }
         }
     } else {
-        // on → off
-        state.tunnel.stop_tun().await;
-        info!("TUN listener stopped via config reload");
+        if old_enable && !new_enable {
+            info!("TUN listener stopped via config reload");
+        }
         Ok(())
     };
 
@@ -8100,7 +8098,7 @@ mod dns_tun_handoff_tests {
             ("[::1]:53", true),
             ("[::]:53", true),
             ("127.0.0.1:1053", false),
-            ("127.0.0.2:53", true), // any loopback :53 still pins the pair
+            ("127.0.0.2:53", false),
             ("192.0.2.4:53", false),
             ("203.0.113.9:53", false),
         ] {
@@ -8113,87 +8111,109 @@ mod dns_tun_handoff_tests {
         }
     }
 
-    /// The early drain fires only when every arm of the handoff holds:
-    /// the plan retires the standalone listener (`Remove` or `Bound`),
-    /// a TUN spawn is queued, the spawn's shape binds loopback DNS
-    /// (Windows + hijack + auto-route + fake-IP gateway), and the held
-    /// socket collides.
     #[test]
-    fn dns_retire_conflict_requires_the_full_handoff_shape() {
-        let remove = Some(DnsListenPlan::Remove);
-        let loopback53: SocketAddr = "127.0.0.1:53".parse().unwrap();
-        let other: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+    fn dns_port_handoff_requires_the_incumbent_to_relinquish_the_port() {
+        use std::io::ErrorKind;
 
-        assert!(dns_retire_conflicts_with_tun_bind(
-            &remove,
-            true,
-            true,
-            Some(loopback53)
-        ));
-        // Keep/BindFailed/absent plans do not retire the socket at all.
+        let loopback: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let remove = DnsListenPlan::Remove;
+        let occupied = DnsListenPlan::BindFailed(loopback, ErrorKind::AddrInUse.into());
+        let denied = DnsListenPlan::BindFailed(loopback, ErrorKind::PermissionDenied.into());
+        let unrelated = DnsListenPlan::BindFailed(other, ErrorKind::AddrInUse.into());
+        assert_eq!(
+            dns_port_handoff(Some(&remove), false, true, true, Some(loopback)),
+            DnsPortHandoff::StandaloneToTun
+        );
+        assert_eq!(
+            dns_port_handoff(Some(&occupied), true, false, false, None),
+            DnsPortHandoff::TunToStandalone
+        );
         for plan in [
-            &Some(DnsListenPlan::Keep),
-            &Some(DnsListenPlan::BindFailed("test bind error".into())),
-            &None,
+            None,
+            Some(&denied),
+            Some(&unrelated),
+            Some(&DnsListenPlan::Keep),
         ] {
-            assert!(
-                !dns_retire_conflicts_with_tun_bind(plan, true, true, Some(loopback53)),
-                "non-retiring plan must never hand off"
+            assert_eq!(
+                dns_port_handoff(plan, true, false, false, None),
+                DnsPortHandoff::None
             );
         }
-        // No queued spawn, no Windows hijack shape, or no colliding
-        // socket each leave the standalone listener to the commit arm.
-        assert!(!dns_retire_conflicts_with_tun_bind(
-            &remove,
-            false,
-            true,
-            Some(loopback53)
-        ));
-        assert!(!dns_retire_conflicts_with_tun_bind(
-            &remove,
-            true,
-            false,
-            Some(loopback53)
-        ));
-        assert!(!dns_retire_conflicts_with_tun_bind(
-            &remove, true, true, None
-        ));
-        assert!(!dns_retire_conflicts_with_tun_bind(
-            &remove,
-            true,
-            true,
-            Some(other)
-        ));
+        for (running, candidate) in [(false, false), (true, true), (false, true)] {
+            assert_eq!(
+                dns_port_handoff(Some(&occupied), running, candidate, false, None),
+                DnsPortHandoff::None
+            );
+        }
+        for (spawn, held) in [(false, Some(loopback)), (true, Some(other)), (true, None)] {
+            assert_eq!(
+                dns_port_handoff(Some(&remove), false, true, spawn, held),
+                DnsPortHandoff::None
+            );
+        }
     }
 
-    /// A `dns.listen` move produces a `Bound` plan whose replacement
-    /// socket is already bound elsewhere — the retiring old socket still
-    /// collides with the TUN spawn's `:53` claim until the commit arm
-    /// runs, so the handoff must drain it exactly like `Remove`.
     #[tokio::test]
     async fn dns_bound_plan_hands_off_like_remove() {
-        let _gate = HANDOFF_GATE.lock().await;
-        let loopback53: SocketAddr = "127.0.0.1:53".parse().unwrap();
-        let resolver = test_resolver();
-        let bound = meow_dns::DnsServer::new(resolver, "127.0.0.1:0".parse().unwrap())
+        let loopback: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let bound = meow_dns::DnsServer::new(test_resolver(), "127.0.0.1:0".parse().unwrap())
             .bind()
             .await
             .expect("replacement bind");
         let slot = bound.resolver_slot();
-        let bound_plan = Some(DnsListenPlan::Bound(bound, slot));
+        let plan = DnsListenPlan::Bound(bound, slot);
+        assert_eq!(
+            dns_port_handoff(Some(&plan), false, true, true, Some(loopback)),
+            DnsPortHandoff::StandaloneToTun
+        );
+    }
 
-        assert!(dns_retire_conflicts_with_tun_bind(
-            &bound_plan,
-            true,
-            true,
-            Some(loopback53)
-        ));
-        assert!(!dns_retire_conflicts_with_tun_bind(
-            &bound_plan,
-            true,
-            true,
-            Some("127.0.0.1:5353".parse().unwrap())
-        ));
+    #[tokio::test]
+    async fn stopping_tun_releases_both_dns_protocols_before_binding() {
+        let _lane = CONFIG_MUTATION.lock().await;
+        let dns_server = RwLock::new(None);
+        let resolver = test_resolver();
+        let tunnel = Tunnel::new(Arc::clone(&resolver));
+        let bound = meow_dns::DnsServer::new(Arc::clone(&resolver), "127.0.0.1:0".parse().unwrap())
+            .bind()
+            .await
+            .unwrap();
+        let listen = bound.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        // A separate child may outlive the listener task briefly.
+        tokio::spawn(async move {
+            done_tx.closed().await;
+            drop(bound);
+        });
+        tunnel
+            .set_tun_handle(meow_tunnel::TunHandle {
+                task: tokio::spawn(std::future::pending()),
+                owner: meow_tunnel::TunOwner::TopLevel,
+                core_done: None,
+                retirement: None,
+                udp_flows: Default::default(),
+            })
+            .await;
+        let dns = meow_config::DnsConfig {
+            resolver_slot: meow_dns::new_resolver_slot(Arc::clone(&resolver)),
+            resolver,
+            listen_addr: Some(listen),
+            enabled: true,
+            proxy_resolver: None,
+        };
+        assert!(matches!(plan_dns_listen(&dns_server, &dns).await,
+            DnsListenPlan::BindFailed(_, error) if error.kind() == std::io::ErrorKind::AddrInUse));
+        let plan = bind_dns_after_tun_stop(&tunnel, &dns_server, &dns);
+        let release = async {
+            while tunnel.has_tun() {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(done_rx);
+        };
+        let (bound, ()) = tokio::join!(plan, release);
+        assert!(matches!(bound, DnsListenPlan::Bound(..)));
     }
 
     /// The handoff is an awaited release, not a detached retire: after
