@@ -31,21 +31,21 @@ command line, or on a random port (`external-controller: 127.0.0.1:0`).
 
 meowz-cli looks for the controller in this order:
 
-1. `--controller host:port` (`-c`), or `MEOW_CONTROLLER`
-2. `external-controller` in the config named by `--config` (`-f`), or `MEOW_CONFIG`
+1. `--controller host:port` (`-c`), or `MEOWZ_CONTROLLER`
+2. `external-controller` in the config named by `--config` (`-f`), or `MEOWZ_CONFIG`
 3. the MeowZ running as this user, from its file
 4. `127.0.0.1:9090`
 
 When several MeowZ processes run as this user, meowz-cli lists them and asks for
 `--controller`. The API secret comes from `--secret-stdin` (the first line
-of standard input), else `MEOW_SECRET`, else the file of the MeowZ that
+of standard input), else `MEOWZ_SECRET`, else the file of the MeowZ that
 bound exactly that address (`localhost:PORT` names one on the loopback),
 else `secret` in the `--config` file. There is no `--secret` flag,
 so the secret never lands in shell history or the process list.
 
 ```bash
-meowz-cli -f /etc/meow/config.yaml status
-meowz-cli -c 192.168.1.1:9090 status    # another host: MEOW_SECRET or --secret-stdin
+meowz-cli -f /etc/meowz/config.yaml status
+meowz-cli -c 192.168.1.1:9090 status    # another host: MEOWZ_SECRET or --secret-stdin
 ```
 
 `external-controller: :9090` and `0.0.0.0:9090` reach the controller on the
@@ -56,21 +56,21 @@ loopback. The controller serves plain HTTP only, so meowz-cli refuses an
 
 | MeowZ runs as | Directory |
 | --- | --- |
-| root (Linux, macOS) | `/var/run/meow/controllers` |
-| a user, Linux | `~/.cache/meow/controllers` |
-| a user, macOS | `~/Library/Caches/meow/controllers` |
-| a user, Windows | `%LOCALAPPDATA%\meow\controllers` |
+| root (Linux, macOS) | `/var/run/meowz/controllers` |
+| a user, Linux | `~/.cache/meowz/controllers` |
+| a user, macOS | `~/Library/Caches/meowz/controllers` |
+| a user, Windows | `%LOCALAPPDATA%\meowz\controllers` |
 
 Each running MeowZ instance has a `<pid>.json` there, mode 0600 in a 0700 directory.
 MeowZ holds a lock on it while it runs; a file left by a MeowZ instance that was
 killed is not locked, and the next MeowZ or meowz-cli to look removes it.
-`MEOW_RUNTIME_DIR` replaces the directory, for MeowZ and meowz-cli alike;
+`MEOWZ_RUNTIME_DIR` replaces the directory, for MeowZ and meowz-cli alike;
 point it only at a directory no other user can write to. On unix meowz-cli
 skips files another user owns, but on Windows it cannot tell who wrote one.
 
 A MeowZ running as root, or as a Windows service, publishes for that account
-only: run `sudo meowz-cli`, or pass `--controller` and `MEOW_SECRET`. The
-systemd unit `meowz install` writes has `RuntimeDirectory=meow`, as its
+only: run `sudo meowz-cli`, or pass `--controller` and `MEOWZ_SECRET`. The
+systemd unit `meowz install` writes has `RuntimeDirectory=meowz`, as its
 `ProtectSystem=strict` leaves the rest of `/run` read-only; reinstall an
 older unit for MeowZ to publish there.
 

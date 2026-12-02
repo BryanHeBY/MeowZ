@@ -95,7 +95,7 @@ fn compile_lwip() {
         build.include(sdk_include_path);
     }
     if env::var_os("CARGO_FEATURE_LIBC_MALLOC").is_some() {
-        build.define("MEOW_LWIP_LIBC_MALLOC", "1");
+        build.define("MEOWZ_LWIP_LIBC_MALLOC", "1");
     }
     build.debug(true);
     build.compile("liblwip.a");

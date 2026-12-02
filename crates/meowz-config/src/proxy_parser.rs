@@ -3849,7 +3849,7 @@ fn parse_mux_options_impl(
         );
     }
     // `statistic` opts into mihomo's per-carrier traffic attribution, which
-    // meow does not model — the logical-flow APIs (`GET /connections`,
+    // meowz does not model — the logical-flow APIs (`GET /connections`,
     // `GET /traffic`, `GET /statistics`) already report the same totals.
     // Validate the flag so a malformed value is a node defect like every
     // other mux bool, but warn rather than fail when set: the node still
@@ -4266,7 +4266,7 @@ fn parse_vless_xhttp_config(
     if hosts.is_empty() {
         return Err("vless: xhttp-opts.host must not be empty".into());
     }
-    // An absent `mode` keeps meow's historical stream-one default — most
+    // An absent `mode` keeps meowz's historical stream-one default — most
     // existing xhttp nodes (non-REALITY included) carry no mode key.
     let mut mode: &str = xhttp_opts
         .and_then(|o| o.get("mode"))
@@ -4280,7 +4280,7 @@ fn parse_vless_xhttp_config(
         let requested = mode;
         // Xray's client resolution (splithttp/dialer.go): REALITY without
         // `download-settings` is stream-one; with them stream-up, and
-        // without REALITY packet-up — neither of which meow implements.
+        // without REALITY packet-up — neither of which meowz implements.
         //
         // Caller contract: parse_vless already ran parse_vless_reality_opts
         // upstream, so a present `reality-opts` key here is usable REALITY.
@@ -5153,7 +5153,7 @@ fn parse_proxy_group_inner(
 /// never runs probes (`select`, `relay`).
 ///
 /// Since mihomo `90bf158` (v1.18.4) upstream health-checks the static
-/// members of *every* group type; meow sweeps only `fallback`,
+/// members of *every* group type; meowz sweeps only `fallback`,
 /// `url-test`, and `load-balance` — so `url`/`interval`/`lazy`/
 /// `tolerance`/`expected-status` are inert here.  Warn rather than
 /// silently ignore (Class B, ADR-0002); full parity is tracked in #555.
@@ -5174,7 +5174,7 @@ fn warn_inert_health_fields(group_type: &str, name: &str, config: &crate::raw::R
                 " (upstream: `tolerance` is a `url-test`-only field)"
             } else {
                 " (upstream: sweeps static members of all group types since \
-                 mihomo 90bf158; meow does not — Class B ADR-0002)"
+                 mihomo 90bf158; meowz does not — Class B ADR-0002)"
             };
             tracing::warn!(
                 group = name,
@@ -5284,7 +5284,7 @@ fn parse_relay_group(
 
     // Hard-error: a statically declared `type: rematch` hop can never
     // carry the chain — the leaf's only action is a routing re-entry,
-    // not a dial (issue #974: "Rematch is not a meow relay transport
+    // not a dial (issue #974: "Rematch is not a meowz relay transport
     // hop; reject statically known uses"). A *group* member's dynamic
     // rematch pick is the probe's business: `RelayGroup::unwrap_proxy`
     // surfaces it so the scan transitions, and the cycle guard then
@@ -8947,14 +8947,14 @@ tls: true
         }
         async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn meowz_common::ProxyConn>> {
             *self.seen.lock() = Some(meowz_common::dialer_opts());
-            Err(meowz_common::MeowError::Proxy("captured".into()))
+            Err(meowz_common::MeowZError::Proxy("captured".into()))
         }
         async fn dial_udp(
             &self,
             _metadata: &Metadata,
         ) -> Result<Box<dyn meowz_common::ProxyPacketConn>> {
             *self.seen.lock() = Some(meowz_common::dialer_opts());
-            Err(meowz_common::MeowError::Proxy("captured".into()))
+            Err(meowz_common::MeowZError::Proxy("captured".into()))
         }
         async fn connect_over(
             &self,
@@ -8962,7 +8962,7 @@ tls: true
             _metadata: &Metadata,
         ) -> Result<Box<dyn meowz_common::ProxyConn>> {
             *self.seen.lock() = Some(meowz_common::dialer_opts());
-            Err(meowz_common::MeowError::Proxy("captured".into()))
+            Err(meowz_common::MeowZError::Proxy("captured".into()))
         }
         fn health(&self) -> &ProxyHealth {
             &self.health

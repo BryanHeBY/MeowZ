@@ -1224,7 +1224,7 @@ fn verify_cert_pin(
 /// fingerprint verifier, so a leaf-pin hit still runs `VerifyHostname`
 /// when `name-cert-verify` is set. Here a leaf pin is an identity check —
 /// the cert bytes themselves are the pinned identity — so no name check
-/// applies on that arm (meow accepts where upstream rejects).
+/// applies on that arm (meowz accepts where upstream rejects).
 fn pinned_chain_decision(
     chain: &boring::stack::StackRef<boring::x509::X509>,
     pin: &[u8; 32],

@@ -588,7 +588,7 @@ impl meowz_common::ProxyAdapter for RecordingFront {
             .push((m.host.to_string(), m.dst_port));
         let stream = tokio::net::TcpStream::connect((m.host.as_str(), m.dst_port))
             .await
-            .map_err(meowz_common::MeowError::Io)?;
+            .map_err(meowz_common::MeowZError::Io)?;
         Ok(Box::new(stream))
     }
     async fn dial_udp(

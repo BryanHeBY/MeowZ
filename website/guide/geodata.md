@@ -7,7 +7,7 @@ optional `geodata` block points at them and controls auto-updates.
 
 ```yaml
 geodata:
-  mmdb-path: /etc/meow/Country.mmdb
+  mmdb-path: /etc/meowz/Country.mmdb
   auto-update: true
   auto-update-interval: 24
   proxy: hk-01
@@ -88,9 +88,9 @@ no consumer for — put a GeoIP MMDB override under `geox-url.mmdb` or
 When a path isn't given explicitly, MeowZ searches a standard chain:
 
 ```
-$XDG_CONFIG_HOME/meow/<file>
-$HOME/.config/meow/<file>
-./meow/<file>
+$XDG_CONFIG_HOME/meowz/<file>
+$HOME/.config/meowz/<file>
+./meowz/<file>
 ```
 
 The `-d` / home directory flag also influences where resources are looked up.

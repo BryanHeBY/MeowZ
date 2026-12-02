@@ -121,7 +121,7 @@ Field reference:
 | # | Case | Class | Rationale |
 |---|------|:-----:|-----------|
 | 1 | Unknown `strategy` value — upstream falls back to round-robin | A | Unknown strategy means the user may get different distribution behaviour than intended. Hard-error at parse time. |
-| 2 | `strategy: consistent-hashing` with no alive proxies — upstream panics (index out of bounds) | A | We return `MeowError::NoProxyAvailable` and surface it as a clean dial error. NOT a panic. |
+| 2 | `strategy: consistent-hashing` with no alive proxies — upstream panics (index out of bounds) | A | We return `MeowZError::NoProxyAvailable` and surface it as a clean dial error. NOT a panic. |
 | 3 | All proxies dead — upstream returns the round-robin slot (dead proxy) | B | We return `NoProxyAvailable` error immediately instead of dialing a known-dead proxy. Same reachability outcome (connection fails), but our failure is fast and named. |
 | 4 | ~~`strategy: consistent-hashing` diverges on key/hash/dead-member handling~~ — **resolved** (issue #621) | B | Was: we hashed the *client* `src_ip` with FNV-1a mod the alive subset (Clash-Premium-style src affinity). Now: the upstream scheme — `getKey` derives the destination key (IP-literal host → host, domain → eTLD+1 via `psl`, else `dst_ip`), hashed with FNV-1a-64 and `jumpHash`-ed over the **full** member list, retrying `key+1` up to 5× on dead members before a linear alive scan. One residual difference: upstream's `utils.MapHash` is seeded per process (assignments are not reproducible across restarts even upstream); our FNV-1a-64 is deterministic, which is strictly better for stability. |
 | 5 | `lazy` defaults to `false` — upstream defaults to `true` (`GroupCommonOption{Lazy: true}`, `adapter/outboundgroup/parser.go`) | B | Pre-existing default shared with `url-test`/`fallback`; an unset `lazy` probes eagerly instead of only while the group carries traffic. Subscription-compatible either way; only background probe volume differs. Tracked in #555. |
@@ -254,7 +254,7 @@ the public-suffix list is not something to hand-maintain.)
 impl ProxyAdapter for LoadBalanceGroup {
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let proxy = self.select(metadata)
-            .ok_or(MeowError::NoProxyAvailable)?;
+            .ok_or(MeowZError::NoProxyAvailable)?;
         proxy.dial_tcp(metadata).await
     }
 

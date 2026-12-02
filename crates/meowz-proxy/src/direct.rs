@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, PollPacketConn, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, MeowZError, Metadata, PollPacketConn, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use meowz_dns::Resolver;
@@ -88,7 +88,7 @@ impl DirectAdapter {
         self
     }
 
-    /// Bound `TcpStream::connect` on `dial_tcp`. Returns `MeowError::Io`
+    /// Bound `TcpStream::connect` on `dial_tcp`. Returns `MeowZError::Io`
     /// with `ErrorKind::TimedOut` if the connect exceeds `timeout`. See
     /// the `connect_timeout` field doc for the motivating failure mode
     /// (iOS routing-cache transients) and meow-ios'
@@ -149,10 +149,10 @@ impl DirectAdapter {
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((&*metadata.host, metadata.dst_port))
                     .await
-                    .map_err(MeowError::Io)?
+                    .map_err(MeowZError::Io)?
                     .collect();
             if addrs.is_empty() {
-                return Err(MeowError::Dns(format!(
+                return Err(MeowZError::Dns(format!(
                     "direct: no address for {}:{}",
                     metadata.host, metadata.dst_port
                 )));
@@ -162,7 +162,7 @@ impl DirectAdapter {
             return apply_ip_version(addrs, metadata);
         }
 
-        Err(MeowError::Proxy(
+        Err(MeowZError::Proxy(
             "direct: metadata has no destination".into(),
         ))
     }
@@ -211,12 +211,12 @@ impl DirectAdapter {
             // raw_os_error, so a local EMFILE while opening the
             // resolver socket stays `is_local_resource_error`
             // instead of dead-marking this member (#682).
-            Err(e) => Err(MeowError::Io(e)),
-            Ok(None) => Err(MeowError::Dns(format!(
+            Err(e) => Err(MeowZError::Io(e)),
+            Ok(None) => Err(MeowZError::Dns(format!(
                 "direct: failed to resolve {}",
                 metadata.host
             ))),
-            Ok(Some(_)) => Err(MeowError::Dns(format!(
+            Ok(Some(_)) => Err(MeowZError::Dns(format!(
                 "direct: no address for {}",
                 metadata.host
             ))),
@@ -235,7 +235,7 @@ impl DirectAdapter {
 fn apply_ip_version(addrs: Vec<SocketAddr>, metadata: &Metadata) -> Result<Vec<SocketAddr>> {
     meowz_common::apply_ip_version_filter(addrs, meowz_common::dialer_opts().ip_version).map_err(
         |e| {
-            MeowError::Io(std::io::Error::new(
+            MeowZError::Io(std::io::Error::new(
                 e.kind(),
                 format!("direct: {}:{}: {e}", metadata.host, metadata.dst_port),
             ))
@@ -317,26 +317,26 @@ struct DirectPacketConn {
 #[async_trait]
 impl ProxyPacketConn for DirectPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        self.socket.recv_from(buf).await.map_err(MeowError::Io)
+        self.socket.recv_from(buf).await.map_err(MeowZError::Io)
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         match self.bound {
             // send_to() with the caller's placeholder arg would fail with
             // EISCONN on a connected socket.
-            Some(_) => self.socket.send(buf).await.map_err(MeowError::Io),
+            Some(_) => self.socket.send(buf).await.map_err(MeowZError::Io),
             // The socket's family follows the canonical peer
             // (`bind_udp_for_peer`), so a mapped destination is sent as IPv4.
             None => self
                 .socket
                 .send_to(buf, meowz_common::canonical_socket_addr(*addr))
                 .await
-                .map_err(MeowError::Io),
+                .map_err(MeowZError::Io),
         }
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        self.socket.local_addr().map_err(MeowError::Io)
+        self.socket.local_addr().map_err(MeowZError::Io)
     }
 
     fn close(&self) -> Result<()> {
@@ -370,7 +370,7 @@ impl PollPacketConn for DirectPacketConn {
         let mut rb = tokio::io::ReadBuf::new(buf);
         match self.socket.poll_recv_from(cx, &mut rb) {
             std::task::Poll::Ready(Ok(src)) => std::task::Poll::Ready(Ok((rb.filled().len(), src))),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(MeowError::Io(e))),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(MeowZError::Io(e))),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
@@ -390,12 +390,12 @@ impl PollPacketConn for DirectPacketConn {
                 .socket
                 .poll_send_to(cx, buf, meowz_common::canonical_socket_addr(*addr)),
         }
-        .map(|r| r.map_err(MeowError::Io))
+        .map(|r| r.map_err(MeowZError::Io))
     }
 }
 
 /// Wrap a connect future in the adapter-configured timeout. Returns the
-/// stream on success, or a `MeowError::Io(TimedOut)` whose message identifies
+/// stream on success, or a `MeowZError::Io(TimedOut)` whose message identifies
 /// the destination and the budget that elapsed when the budget is hit.
 ///
 /// Lives next to `dial_tcp` rather than inline so the timeout behaviour can
@@ -412,13 +412,13 @@ where
 {
     match timeout {
         Some(t) => match tokio::time::timeout(t, connect).await {
-            Ok(res) => res.map_err(MeowError::Io),
-            Err(_) => Err(MeowError::Io(std::io::Error::new(
+            Ok(res) => res.map_err(MeowZError::Io),
+            Err(_) => Err(MeowZError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("direct: connect to {dest} timed out after {t:?}"),
             ))),
         },
-        None => connect.await.map_err(MeowError::Io),
+        None => connect.await.map_err(MeowZError::Io),
     }
 }
 
@@ -451,7 +451,7 @@ impl ProxyAdapter for DirectAdapter {
                 .map_err(|error| error.into_io_error("direct candidate"))
         })
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
         Ok(Box::new(DirectConn(stream)))
     }
 
@@ -484,7 +484,7 @@ impl ProxyAdapter for DirectAdapter {
                 let socket = match meowz_common::bind_udp_for_peer(addr.ip()).await {
                     Ok(s) => s,
                     Err(e) => {
-                        last_err = MeowError::prefer_errno_io(last_err, e);
+                        last_err = MeowZError::prefer_errno_io(last_err, e);
                         continue;
                     }
                 };
@@ -499,10 +499,10 @@ impl ProxyAdapter for DirectAdapter {
                             bound: Some(addr),
                         }));
                     }
-                    Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+                    Err(e) => last_err = MeowZError::prefer_errno_io(last_err, e),
                 }
             }
-            return Err(MeowError::Io(last_err.unwrap_or_else(|| {
+            return Err(MeowZError::Io(last_err.unwrap_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     format!(
@@ -523,7 +523,7 @@ impl ProxyAdapter for DirectAdapter {
             .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
         let socket = meowz_common::bind_udp_for_peer(peer)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         meowz_common::enlarge_udp_recv_buffer(&socket);
         Ok(Box::new(DirectPacketConn {
             socket,
@@ -818,7 +818,7 @@ mod tests {
         let res = task.await.expect("join");
         let err = res.expect_err("must surface TimedOut");
         match err {
-            MeowError::Io(io) => {
+            MeowZError::Io(io) => {
                 assert_eq!(io.kind(), std::io::ErrorKind::TimedOut);
                 let msg = io.to_string();
                 assert!(
@@ -826,7 +826,7 @@ mod tests {
                     "error message should name the destination and budget: {msg}"
                 );
             }
-            other => panic!("expected MeowError::Io(TimedOut), got {other:?}"),
+            other => panic!("expected MeowZError::Io(TimedOut), got {other:?}"),
         }
     }
 
@@ -881,8 +881,8 @@ mod tests {
         let dest: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let connect = TcpStream::connect(dest);
         let res = apply_connect_timeout(connect, Some(Duration::from_secs(5)), dest).await;
-        let Err(MeowError::Io(io)) = res else {
-            panic!("expected MeowError::Io(_), got {res:?}");
+        let Err(MeowZError::Io(io)) = res else {
+            panic!("expected MeowZError::Io(_), got {res:?}");
         };
         // The exact kind is OS-dependent (ConnectionRefused on most systems)
         // — just assert it isn't TimedOut, which would be a wrong-bucket bug.
@@ -1142,7 +1142,7 @@ mod tests {
             false
         }
         async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
-            Err(MeowError::Io(std::io::Error::from_raw_os_error(EMFILE)))
+            Err(MeowZError::Io(std::io::Error::from_raw_os_error(EMFILE)))
         }
         async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
             unimplemented!("errno mock has no UDP")
@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     /// #682 end-to-end: a resolver whose upstream fails with EMFILE must
-    /// reach `resolve_targets` as `MeowError::Io` carrying the errno — the
+    /// reach `resolve_targets` as `MeowZError::Io` carrying the errno — the
     /// classifier then treats it as local resource pressure instead of a
     /// member-health failure.
     #[tokio::test]
@@ -1227,8 +1227,8 @@ mod tests {
             .await
             .expect_err("errno-bearing lookup failure must surface");
         assert!(
-            matches!(&err, MeowError::Io(io) if io.raw_os_error() == Some(EMFILE)),
-            "errno must survive into MeowError::Io, got {err:?}"
+            matches!(&err, MeowZError::Io(io) if io.raw_os_error() == Some(EMFILE)),
+            "errno must survive into MeowZError::Io, got {err:?}"
         );
         assert!(
             err.is_local_resource_error(),

@@ -40,7 +40,7 @@ struct Windows {
 /// scales with RAM (MemTotal / 16, 4..=24 MiB — the crossover is 384 MB of
 /// total RAM): a client reading slower than the server sends parks a whole
 /// window in this process, and the stock 20-24 MiB per connection is a third
-/// of a 64 MB router (meow-openwrt; tunbench, 20 Mbit/s client: 29-33 MB
+/// of a 64 MB router (meowz-openwrt; tunbench, 20 Mbit/s client: 29-33 MB
 /// anon). Initials never exceed their ceilings.
 ///
 /// `max_stream` defaults to `min(16 MiB, max_conn)` — mihomo advertises the
@@ -139,7 +139,7 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
     // UDP relay rides QUIC datagrams.
     quic.enable_dgram(true, DGRAM_QUEUE_LEN, DGRAM_QUEUE_LEN);
     // Hysteria 2 clients run BBR or, with a bandwidth set, Brutal —
-    // which quiche lacks, so meow always runs BBRv2, never a
+    // which quiche lacks, so meowz always runs BBRv2, never a
     // loss-driven CC: quiche's default CUBIC collapses its window on
     // the datagram loss a saturated UDP relay sees, and the upload rate
     // with it (OpenWrt TUN benchmark: 0.4 Mbit/s at 300 Mbit/s offered).

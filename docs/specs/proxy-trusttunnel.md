@@ -233,7 +233,7 @@ accordingly.
 
 - `platform` defaults to this host's platform token, not the build target's
   marketing name, and carries no version.
-- `app-name` defaults to `meow`, deliberately *unversioned*: `meow/0.22.0`
+- `app-name` defaults to `meowz`, deliberately *unversioned*: `meowz/0.22.0`
   narrowed every session to one build of one client, which is the opposite
   of what a protocol designed to look like ordinary HTTPS wants. Operators
   who need to match a specific client set both fields.
@@ -397,10 +397,10 @@ With `trusttunnel-h3` it also enables the endpoint's own
 connection-reuse, authentication-failure and certificate-verification legs
 over HTTP/3 — the only coverage that proves our field section and UDP frames
 are what the reference implementation expects on the wire.
-Run `bash scripts/fetch-trusttunnel-endpoint.sh /tmp/meow-tt-peer` and set
-`TRUSTTUNNEL_SERVER_BIN=/tmp/meow-tt-peer/trusttunnel_endpoint`. The missing
+Run `bash scripts/fetch-trusttunnel-endpoint.sh /tmp/meowz-tt-peer` and set
+`TRUSTTUNNEL_SERVER_BIN=/tmp/meowz-tt-peer/trusttunnel_endpoint`. The missing
 binary is a failure, not an ignored test. Only local runs may opt into
-`MEOW_TRUSTTUNNEL_E2E_ALLOW_SKIP=1`; it is rejected when `CI` is set. CI
+`MEOWZ_TRUSTTUNNEL_E2E_ALLOW_SKIP=1`; it is rejected when `CI` is set. CI
 fetches the pinned official archive and verifies SHA-256 before every run.
 
 The official v1.1.0 peer decodes UDP `::1` as zero-padded `0.0.0.1`, unlike

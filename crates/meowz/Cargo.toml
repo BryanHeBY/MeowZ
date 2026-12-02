@@ -123,7 +123,7 @@ api-tls = ["meowz-api/api-tls"]
 # Not in `minimal`: it would take half the room left under that bundle's
 # 8 MiB aarch64 cap (ADR-0007).
 listener-shadowsocks = ["meowz-listener/listener-shadowsocks"]
-# WireGuard *inbound* (`listeners: - type: wireguard`): meow is the WG
+# WireGuard *inbound* (`listeners: - type: wireguard`): meowz is the WG
 # responder over one UDP socket with a static peer table — semantically
 # a TUN inbound carried over WireGuard. Pulls the whole WG feature set
 # (the `wireguard` feature below carries the config-side self-key check

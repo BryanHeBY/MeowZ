@@ -1,4 +1,4 @@
-//! REALITY v2 T6 acceptance through the real `meow` binary entrypoint.
+//! REALITY v2 T6 acceptance through the real `meowz` binary entrypoint.
 #![cfg(feature = "listener-vless")]
 
 use std::net::SocketAddr;
@@ -40,7 +40,7 @@ fn free_port() -> u16 {
     port
 }
 
-fn spawn_meow(config: &std::path::Path, cwd: &std::path::Path) -> tokio::process::Child {
+fn spawn_meowz(config: &std::path::Path, cwd: &std::path::Path) -> tokio::process::Child {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_meowz"));
     child
         .arg("-f")
@@ -61,7 +61,7 @@ fn spawn_meow(config: &std::path::Path, cwd: &std::path::Path) -> tokio::process
     ] {
         child.env_remove(variable);
     }
-    child.spawn().expect("spawn meow")
+    child.spawn().expect("spawn meowz")
 }
 
 async fn wait_api(port: u16, child: &mut tokio::process::Child) {
@@ -80,7 +80,7 @@ async fn wait_api(port: u16, child: &mut tokio::process::Child) {
         if let Some(mut pipe) = child.stderr.take() {
             let _ = pipe.read_to_string(&mut stderr).await;
         }
-        panic!("meow did not start within 15s; stderr: {stderr}");
+        panic!("meowz did not start within 15s; stderr: {stderr}");
     }
 }
 
@@ -593,7 +593,7 @@ async fn run_dial_first_case(mimic_block: &str) {
         runtime_yaml(listener_port, api_port, target, mimic_block),
     )
     .unwrap();
-    let mut child = spawn_meow(&config, dir.path());
+    let mut child = spawn_meowz(&config, dir.path());
     wait_api(api_port, &mut child).await;
 
     let server = SocketAddr::from(([127, 0, 0, 1], listener_port));
@@ -748,7 +748,7 @@ async fn t6b_mode_off_keeps_v1_auth_independent_and_cover_dialing_ordinary() {
         ),
     )
     .unwrap();
-    let mut child = spawn_meow(&config, dir.path());
+    let mut child = spawn_meowz(&config, dir.path());
     wait_api(api_port, &mut child).await;
     let adapter = vision_reality_adapter(listener_port);
     adapter_echo(&adapter, echo, b"t6 off-mode v1 authenticated echo").await;
@@ -773,7 +773,7 @@ async fn t6b_mode_off_keeps_v1_auth_independent_and_cover_dialing_ordinary() {
         ),
     )
     .unwrap();
-    let mut child2 = spawn_meow(&config2, dir2.path());
+    let mut child2 = spawn_meowz(&config2, dir2.path());
     wait_api(api_port2, &mut child2).await;
     let adapter = vision_reality_adapter(listener_port2);
     adapter_echo(&adapter, echo, b"t6 off-mode counted-target echo").await;
@@ -851,7 +851,7 @@ async fn reality_mimic_config_test_produces_no_cover_target_tcp_accept() {
     let output = timeout(T, command.output())
         .await
         .expect("-t must not hang")
-        .expect("run meow -t");
+        .expect("run meowz -t");
     assert!(
         output.status.success(),
         "valid mimic config must pass -t: stdout={} stderr={}",
@@ -887,7 +887,7 @@ async fn reality_mimic_config_test_produces_no_cover_target_tcp_accept() {
         .arg(dir.path())
         .arg("-t")
         .current_dir(dir.path());
-    let output = bad_command.output().await.expect("run bad meow -t");
+    let output = bad_command.output().await.expect("run bad meowz -t");
     assert!(!output.status.success(), "invalid mimic must fail -t");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("mimic")

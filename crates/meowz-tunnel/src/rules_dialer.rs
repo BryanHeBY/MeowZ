@@ -4,7 +4,7 @@
 //! mihomo's `respect-rules` reuses `resolveMetadata` on a synthetic
 //! `metadata` whose destination is the upstream DNS server
 //! (`tunnel/dns_dialer.go`): the rules pick a proxy for the DNS server, not
-//! for the domain being looked up. This module is the meow-rs counterpart —
+//! for the domain being looked up. This module is the meowz counterpart —
 //! it holds a weak handle to the tunnel instead of capturing a route
 //! generation, so a `rules:`/`proxies:` swap is picked up by the next dial
 //! with no republish (and no chance of pinning a dead generation).
@@ -19,7 +19,7 @@
 
 use crate::tunnel::{ResolvedTarget, TunnelInner};
 use meowz_common::{
-    AdapterType, DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, DelayHistory, MeowZError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use std::net::SocketAddr;
@@ -37,7 +37,7 @@ pub struct RulesDialer {
     /// Resolver that fills `dst_ip` for a hostname upstream before the rule
     /// scan — the `default-nameserver` bootstrap resolver, matching mihomo
     /// where every list's clients share the one `defaultResolver` view.
-    /// mihomo keeps `Host` so both domain and IP rules can match; meow-rs
+    /// mihomo keeps `Host` so both domain and IP rules can match; meowz
     /// does the same for the scan, then clears the host before the dial only
     /// where the terminal would locally re-resolve it through a different
     /// view (see `dial_tcp`/`dial_udp`) — remote-resolution UDP terminals
@@ -63,7 +63,7 @@ impl RulesDialer {
     /// it pins the generation's dialer registry (see [`ResolvedTarget`]).
     async fn resolve(&self, metadata: &Metadata) -> Result<(ResolvedTarget, Metadata)> {
         let inner = self.inner.upgrade().ok_or_else(|| {
-            MeowError::Proxy("dns.respect-rules: the owning tunnel no longer exists".into())
+            MeowZError::Proxy("dns.respect-rules: the owning tunnel no longer exists".into())
         })?;
         // mihomo's `DNSDialer` resolves the nameserver address before the rule
         // scan and keeps `Host` — `DOMAIN` rules see the name, `IP-CIDR`/
@@ -75,7 +75,7 @@ impl RulesDialer {
         let mut resolved = metadata.clone();
         if resolved.dst_ip.is_none() && !resolved.host.is_empty() {
             let Some(resolver) = &self.resolver else {
-                return Err(MeowError::Proxy(
+                return Err(MeowZError::Proxy(
                     "dns.respect-rules: no resolver is installed for the upstream hostname".into(),
                 ));
             };
@@ -87,13 +87,13 @@ impl RulesDialer {
             match resolver.resolve_ip_for_proxy_server(&resolved.host).await {
                 Ok(Some(ip)) => resolved.dst_ip = Some(ip),
                 Ok(None) => {
-                    return Err(MeowError::Proxy(format!(
+                    return Err(MeowZError::Proxy(format!(
                         "dns.respect-rules: no address for upstream '{}'",
                         resolved.host
                     )))
                 }
                 Err(error) => {
-                    return Err(MeowError::Proxy(format!(
+                    return Err(MeowZError::Proxy(format!(
                         "dns.respect-rules: upstream '{}' lookup failed: {error}",
                         resolved.host
                     )))
@@ -105,7 +105,7 @@ impl RulesDialer {
         // IP/process enrichment. `metadata.type` is `inner`, so a process rule
         // never triggers an OS lookup on the DNS path.
         let target = inner.resolve_proxy(&resolved).await.ok_or_else(|| {
-            MeowError::Proxy("dns.respect-rules: the rule engine returned no decision".into())
+            MeowZError::Proxy("dns.respect-rules: the rule engine returned no decision".into())
         })?;
         debug!(
             upstream = %resolved.host,
@@ -268,7 +268,7 @@ fn terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bo
 
 /// Fill `cell` with a dialer bound to `tunnel`.
 ///
-/// Called by the two install sites — `meow` startup and
+/// Called by the two install sites — `meowz` startup and
 /// `meowz_api::routes::publish_respect_rules` — so the construction
 /// contract lives in one place. Publish deliberately runs *after* the route
 /// swap (which itself follows the resolver swap): a dial landing before it
@@ -437,10 +437,10 @@ mod tests {
             true
         }
         async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-            Err(MeowError::Proxy(format!("{} dialed", self.name)))
+            Err(MeowZError::Proxy(format!("{} dialed", self.name)))
         }
         async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-            Err(MeowError::Proxy(format!("{} dialed", self.name)))
+            Err(MeowZError::Proxy(format!("{} dialed", self.name)))
         }
     }
 
@@ -574,7 +574,7 @@ mod tests {
         #[async_trait::async_trait]
         impl ProxyPacketConn for RecordingPacket {
             async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-                Err(MeowError::Proxy("no reply".into()))
+                Err(MeowZError::Proxy("no reply".into()))
             }
             async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
                 *self.wrote.lock().unwrap() = Some(*addr);
@@ -605,7 +605,7 @@ mod tests {
                 true
             }
             async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
-                Err(MeowError::Proxy("tcp not expected".into()))
+                Err(MeowZError::Proxy("tcp not expected".into()))
             }
             async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
                 Ok(Box::new(RecordingPacket {
@@ -771,10 +771,10 @@ mod tests {
             }
             async fn dial_tcp(&self, m: &Metadata) -> Result<Box<dyn ProxyConn>> {
                 *self.seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
-                Err(MeowError::Proxy("recorded".into()))
+                Err(MeowZError::Proxy("recorded".into()))
             }
             async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-                Err(MeowError::Proxy("udp not expected".into()))
+                Err(MeowZError::Proxy("udp not expected".into()))
             }
         }
         impl Proxy for MetaRecording {
@@ -870,11 +870,11 @@ mod tests {
                 true
             }
             async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
-                Err(MeowError::Proxy("tcp not expected".into()))
+                Err(MeowZError::Proxy("tcp not expected".into()))
             }
             async fn dial_udp(&self, m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
                 *self.seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
-                Err(MeowError::Proxy("recorded".into()))
+                Err(MeowZError::Proxy("recorded".into()))
             }
         }
         impl Proxy for UdpMetaRecording {
@@ -966,11 +966,11 @@ mod tests {
             true
         }
         async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
-            Err(MeowError::Proxy("tcp not expected".into()))
+            Err(MeowZError::Proxy("tcp not expected".into()))
         }
         async fn dial_udp(&self, m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
             *self.seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
-            Err(MeowError::Proxy("recorded".into()))
+            Err(MeowZError::Proxy("recorded".into()))
         }
     }
     impl Proxy for TypedUdpRecording {
@@ -1183,7 +1183,7 @@ mod tests {
             false
         }
         async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-            Err(MeowError::Proxy("udp not expected".into()))
+            Err(MeowZError::Proxy("udp not expected".into()))
         }
         async fn dial_tcp(&self, m: &Metadata) -> Result<Box<dyn ProxyConn>> {
             *self.dial_seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
@@ -1197,7 +1197,7 @@ mod tests {
             m: &Metadata,
         ) -> Result<Box<dyn ProxyConn>> {
             *self.over_seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
-            Err(MeowError::Proxy("recorded".into()))
+            Err(MeowZError::Proxy("recorded".into()))
         }
     }
     impl Proxy for TypedTcpRecording {

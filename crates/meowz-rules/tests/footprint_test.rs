@@ -8,9 +8,9 @@
 //! cargo test -p meowz-rules --test footprint_test --release -- --ignored --nocapture
 //! ```
 //!
-//! Set `MEOW_RULES_FIXTURE=/path/to/config.yaml` to additionally parse the
+//! Set `MEOWZ_RULES_FIXTURE=/path/to/config.yaml` to additionally parse the
 //! `rules:` section of a real config (GEOIP / RULE-SET lines are skipped
-//! because they need external databases), and `MEOW_GEOIP_MMDB=/path/to/
+//! because they need external databases), and `MEOWZ_GEOIP_MMDB=/path/to/
 //! Country.mmdb` to additionally build the GEOIP country index for CN + US.
 
 use meowz_common::Rule;
@@ -319,8 +319,8 @@ fn rule_module_retained_heap() {
     });
     assert!(!trie.is_empty());
 
-    if let Ok(path) = std::env::var("MEOW_RULES_FIXTURE") {
-        let text = std::fs::read_to_string(&path).expect("read MEOW_RULES_FIXTURE");
+    if let Ok(path) = std::env::var("MEOWZ_RULES_FIXTURE") {
+        let text = std::fs::read_to_string(&path).expect("read MEOWZ_RULES_FIXTURE");
         let real_lines: Vec<String> = text
             .lines()
             .skip_while(|l| l.trim_end() != "rules:")
@@ -335,10 +335,10 @@ fn rule_module_retained_heap() {
         std::hint::black_box(real_rules);
     }
 
-    if let Ok(path) = std::env::var("MEOW_GEOIP_MMDB") {
+    if let Ok(path) = std::env::var("MEOWZ_GEOIP_MMDB") {
         use meowz_rules::country_index::CountryIndex;
         use std::collections::HashSet;
-        let bytes = std::fs::read(&path).expect("read MEOW_GEOIP_MMDB");
+        let bytes = std::fs::read(&path).expect("read MEOWZ_GEOIP_MMDB");
         let reader = maxminddb::Reader::from_source(bytes).expect("open MMDB");
         let allowed: HashSet<String> = ["CN", "US"].into_iter().map(String::from).collect();
         let index = measure("CountryIndex CN + US", 2, || {

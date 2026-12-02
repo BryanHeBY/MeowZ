@@ -30,7 +30,7 @@
 //! own ClientHello (a fixed Chrome-like shape), so neither has an effect
 //! here — `client-id` falls through to the unknown-opt warn.
 
-use meowz_common::error::{MeowError, Result};
+use meowz_common::error::{MeowZError, Result};
 use meowz_transport::{restls::RestlsConfig, Stream};
 use tracing::{debug, warn};
 
@@ -112,7 +112,7 @@ pub fn parse_opts(s: &str) -> Result<RestlsPluginConfig> {
         ("version-hint", &cfg.version_hint),
     ] {
         if val.is_empty() {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "{PLUGIN}: missing required '{key}' opt"
             )));
         }
@@ -120,7 +120,7 @@ pub fn parse_opts(s: &str) -> Result<RestlsPluginConfig> {
     match cfg.version_hint.as_str() {
         "tls12" | "tls13" => {}
         other => {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "{PLUGIN}: 'version-hint' must be tls12 or tls13, got '{other}'"
             )));
         }
@@ -150,7 +150,7 @@ pub async fn dial(
     let tcp = dialer
         .dial(server_host, server_port, internal)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
     let config = RestlsConfig {
         server_name: cfg.host.clone(),
         password: cfg.password.clone(),

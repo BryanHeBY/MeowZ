@@ -399,7 +399,7 @@ mod tests {
     /// flat `RawProxyGroup` shape but never run probes — even when the
     /// fields are set explicitly, no spec may be emitted.  Upstream
     /// sweeps static members of every group type (mihomo `90bf158`);
-    /// meow warns at parse instead (Class B, ADR-0002).
+    /// meowz warns at parse instead (Class B, ADR-0002).
     #[test]
     fn extract_specs_skips_select_and_relay_with_health_fields() {
         for group_type in ["select", "relay"] {
@@ -637,7 +637,7 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "probe mock has no udp".into(),
             ))
         }

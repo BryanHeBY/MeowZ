@@ -164,7 +164,7 @@ fn resolve_contained_impl(
 
 /// Resolve a controller-supplied filesystem path — the `tls.certificate`
 /// and `tls.private-key` inputs of `external-controller-tls` (issue #974)
-/// — under the meow home directory, requiring it to stay inside home or a
+/// — under the meowz home directory, requiring it to stay inside home or a
 /// `SAFE_PATHS` root, mirroring mihomo's `C.Path.IsSafePath` check on
 /// absolute paths. Returns the normalized path to open so the checked
 /// path and the read path cannot diverge lexically.

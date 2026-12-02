@@ -24,8 +24,8 @@ use meowz_common::atomic::Int;
 use meowz_common::conn_note;
 use meowz_common::traffic::{ProxyTraffic, ProxyTrafficSource};
 use meowz_common::{
-    AdapterType, Blame, ChainTarget, ConnType, MeowError, Metadata, Network, PollPacketConn, Proxy,
-    ProxyConn, ProxyPacketConn,
+    AdapterType, Blame, ChainTarget, ConnType, MeowZError, Metadata, Network, PollPacketConn,
+    Proxy, ProxyConn, ProxyPacketConn,
 };
 use meowz_transport::Stream;
 use smol_str::SmolStr;
@@ -302,7 +302,7 @@ impl TcpDialer for DirectDialer {
                     // An errno-backed failure (e.g. EMFILE on socket())
                     // outranks a later errno-less error — it carries the
                     // local-vs-member classification (issue #668).
-                    last_err = MeowError::prefer_errno_io(last_err, e);
+                    last_err = MeowZError::prefer_errno_io(last_err, e);
                     continue;
                 }
             };
@@ -318,7 +318,7 @@ impl TcpDialer for DirectDialer {
                         remote,
                     }));
                 }
-                Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+                Err(e) => last_err = MeowZError::prefer_errno_io(last_err, e),
             }
         }
         Err(last_err
@@ -356,16 +356,16 @@ struct ConnectedUdpConn {
 #[async_trait]
 impl ProxyPacketConn for ConnectedUdpConn {
     async fn read_packet(&self, buf: &mut [u8]) -> meowz_common::Result<(usize, SocketAddr)> {
-        let n = self.socket.recv(buf).await.map_err(MeowError::Io)?;
+        let n = self.socket.recv(buf).await.map_err(MeowZError::Io)?;
         Ok((n, self.remote))
     }
 
     async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> meowz_common::Result<usize> {
-        self.socket.send(buf).await.map_err(MeowError::Io)
+        self.socket.send(buf).await.map_err(MeowZError::Io)
     }
 
     fn local_addr(&self) -> meowz_common::Result<SocketAddr> {
-        self.socket.local_addr().map_err(MeowError::Io)
+        self.socket.local_addr().map_err(MeowZError::Io)
     }
 
     /// Contract no-op like `Socks5UdpConn::close`: a connected socket has no
@@ -392,7 +392,7 @@ impl PollPacketConn for ConnectedUdpConn {
         let mut rb = tokio::io::ReadBuf::new(buf);
         match self.socket.poll_recv(cx, &mut rb) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok((rb.filled().len(), self.remote))),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(MeowError::Io(e))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(MeowZError::Io(e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -405,7 +405,7 @@ impl PollPacketConn for ConnectedUdpConn {
     ) -> Poll<meowz_common::Result<usize>> {
         self.socket
             .poll_send(cx, buf)
-            .map(|r| r.map_err(MeowError::Io))
+            .map(|r| r.map_err(MeowZError::Io))
     }
 }
 
@@ -1151,7 +1151,7 @@ impl TcpDialer for ProxyDialer {
         };
         // Capability errors keep their class across the `io::Error`
         // boundary so the adapter can reconstitute `NotSupported`, and
-        // `MeowError::Io` chains pass their errno through — a UDP-less
+        // `MeowZError::Io` chains pass their errno through — a UDP-less
         // front or local fd exhaustion must not cost the member its
         // health (issues #663/#668).
         note_front_hop(&self.proxy, meta.remote_address(), &meta);
@@ -1920,7 +1920,8 @@ impl PollPacketConn for CountedHopPacketConn {
 mod tests {
     use super::*;
     use meowz_common::{
-        AdapterType, DelayHistory, ProxyAdapter, ProxyHealth, ProxyPacketConn, Result as MeowResult,
+        AdapterType, DelayHistory, ProxyAdapter, ProxyHealth, ProxyPacketConn,
+        Result as MeowZResult,
     };
     use std::sync::Mutex;
 
@@ -1945,13 +1946,13 @@ mod tests {
         fn support_udp(&self) -> bool {
             false
         }
-        async fn dial_tcp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+        async fn dial_tcp(&self, metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
             self.seen.lock().unwrap().push(metadata.clone());
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "test mock refuses connections".to_string(),
             ))
         }
-        async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+        async fn dial_udp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyPacketConn>> {
             unimplemented!("test mock has no UDP")
         }
         fn health(&self) -> &ProxyHealth {
@@ -1991,16 +1992,16 @@ mod tests {
 
     #[async_trait]
     impl ProxyPacketConn for SinkPacketConn {
-        async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+        async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
             std::future::pending().await
         }
-        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
             Ok(buf.len())
         }
-        fn local_addr(&self) -> MeowResult<SocketAddr> {
+        fn local_addr(&self) -> MeowZResult<SocketAddr> {
             Ok("0.0.0.0:0".parse().unwrap())
         }
-        fn close(&self) -> MeowResult<()> {
+        fn close(&self) -> MeowZResult<()> {
             Ok(())
         }
     }
@@ -2027,15 +2028,15 @@ mod tests {
         fn support_udp(&self) -> bool {
             self.udp
         }
-        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported(
+        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
+            Err(meowz_common::MeowZError::NotSupported(
                 "test mock refuses connections".to_string(),
             ))
         }
-        async fn dial_udp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+        async fn dial_udp(&self, metadata: &Metadata) -> MeowZResult<Box<dyn ProxyPacketConn>> {
             self.seen.lock().unwrap().push(metadata.clone());
             if !self.udp {
-                return Err(meowz_common::MeowError::UdpNotSupported);
+                return Err(meowz_common::MeowZError::UdpNotSupported);
             }
             Ok(Box::new(SinkPacketConn))
         }
@@ -2386,11 +2387,11 @@ mod tests {
         fn support_udp(&self) -> bool {
             self.dialer.supports_udp()
         }
-        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("loopy".into()))
+        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
+            Err(meowz_common::MeowZError::NotSupported("loopy".into()))
         }
-        async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
-            Err(meowz_common::MeowError::UdpNotSupported)
+        async fn dial_udp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyPacketConn>> {
+            Err(meowz_common::MeowZError::UdpNotSupported)
         }
         fn health(&self) -> &ProxyHealth {
             static H: std::sync::OnceLock<ProxyHealth> = std::sync::OnceLock::new();
@@ -2689,18 +2690,21 @@ mod tests {
             fn support_udp(&self) -> bool {
                 false
             }
-            async fn dial_tcp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+            async fn dial_tcp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
                 // Re-enter the by-name chain — the loop only terminates via
                 // the depth guard.
                 self.dialer
                     .dial("127.0.0.1", 1, false)
                     .await
-                    .map_err(|e| meowz_common::MeowError::Proxy(e.to_string()))?;
-                Err(meowz_common::MeowError::NotSupported(
+                    .map_err(|e| meowz_common::MeowZError::Proxy(e.to_string()))?;
+                Err(meowz_common::MeowZError::NotSupported(
                     "unreachable past the depth bound".to_string(),
                 ))
             }
-            async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            async fn dial_udp(
+                &self,
+                _metadata: &Metadata,
+            ) -> MeowZResult<Box<dyn ProxyPacketConn>> {
                 unimplemented!("test mock has no UDP")
             }
             fn health(&self) -> &ProxyHealth {
@@ -2773,18 +2777,21 @@ mod tests {
             fn support_udp(&self) -> bool {
                 false
             }
-            async fn dial_tcp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+            async fn dial_tcp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
                 self.dials
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.dialer
                     .dial("127.0.0.1", 1, false)
                     .await
-                    .map_err(|e| meowz_common::MeowError::Proxy(e.to_string()))?;
-                Err(meowz_common::MeowError::NotSupported(
+                    .map_err(|e| meowz_common::MeowZError::Proxy(e.to_string()))?;
+                Err(meowz_common::MeowZError::NotSupported(
                     "unreachable past the depth bound".to_string(),
                 ))
             }
-            async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            async fn dial_udp(
+                &self,
+                _metadata: &Metadata,
+            ) -> MeowZResult<Box<dyn ProxyPacketConn>> {
                 unimplemented!("test mock has no UDP")
             }
             fn health(&self) -> &ProxyHealth {
@@ -2859,7 +2866,7 @@ mod tests {
             fn support_udp(&self) -> bool {
                 false
             }
-            async fn dial_tcp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+            async fn dial_tcp(&self, metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
                 if let Some(dialer) = &self.next {
                     // `dial` yields a transport `Stream`, not a `ProxyConn` —
                     // the terminal always refuses, so this only ever
@@ -2867,17 +2874,20 @@ mod tests {
                     dialer
                         .dial("127.0.0.1", 1, false)
                         .await
-                        .map_err(|e| meowz_common::MeowError::Proxy(e.to_string()))?;
-                    return Err(meowz_common::MeowError::NotSupported(
+                        .map_err(|e| meowz_common::MeowZError::Proxy(e.to_string()))?;
+                    return Err(meowz_common::MeowZError::NotSupported(
                         "unreachable: the terminal always refuses".to_string(),
                     ));
                 }
                 self.seen.lock().unwrap().push(metadata.clone());
-                Err(meowz_common::MeowError::NotSupported(
+                Err(meowz_common::MeowZError::NotSupported(
                     "terminal hop refuses".to_string(),
                 ))
             }
-            async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            async fn dial_udp(
+                &self,
+                _metadata: &Metadata,
+            ) -> MeowZResult<Box<dyn ProxyPacketConn>> {
                 unimplemented!("test mock has no UDP")
             }
             fn health(&self) -> &ProxyHealth {
@@ -3030,25 +3040,25 @@ mod tests {
 
         #[async_trait]
         impl ProxyPacketConn for MockConn {
-            async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            async fn read_packet(&self, buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
                 match self.read_rx.lock().await.recv().await {
                     Some(pkt) => {
                         let n = pkt.len().min(buf.len());
                         buf[..n].copy_from_slice(&pkt[..n]);
                         Ok((n, self.remote))
                     }
-                    None => Err(MeowError::Proxy("mock conn closed".into())),
+                    None => Err(MeowZError::Proxy("mock conn closed".into())),
                 }
             }
-            async fn write_packet(&self, data: &[u8], addr: &SocketAddr) -> MeowResult<usize> {
+            async fn write_packet(&self, data: &[u8], addr: &SocketAddr) -> MeowZResult<usize> {
                 assert_eq!(*addr, self.remote);
                 self.written.lock().unwrap().push(data.to_vec());
                 Ok(data.len())
             }
-            fn local_addr(&self) -> MeowResult<SocketAddr> {
+            fn local_addr(&self) -> MeowZResult<SocketAddr> {
                 Ok(self.remote)
             }
-            fn close(&self) -> MeowResult<()> {
+            fn close(&self) -> MeowZResult<()> {
                 self.closed
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
@@ -3122,16 +3132,16 @@ mod tests {
         struct StalledConn;
         #[async_trait]
         impl ProxyPacketConn for StalledConn {
-            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
                 std::future::pending().await
             }
-            async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
                 std::future::pending().await
             }
-            fn local_addr(&self) -> MeowResult<SocketAddr> {
+            fn local_addr(&self) -> MeowZResult<SocketAddr> {
                 Ok("10.0.0.2:7777".parse().unwrap())
             }
-            fn close(&self) -> MeowResult<()> {
+            fn close(&self) -> MeowZResult<()> {
                 Ok(())
             }
         }
@@ -3170,16 +3180,16 @@ mod tests {
         struct FailingConn;
         #[async_trait]
         impl ProxyPacketConn for FailingConn {
-            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
                 std::future::pending().await
             }
-            async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
-                Err(MeowError::Proxy("write failed".into()))
+            async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
+                Err(MeowZError::Proxy("write failed".into()))
             }
-            fn local_addr(&self) -> MeowResult<SocketAddr> {
+            fn local_addr(&self) -> MeowZResult<SocketAddr> {
                 Ok("10.0.0.2:7777".parse().unwrap())
             }
-            fn close(&self) -> MeowResult<()> {
+            fn close(&self) -> MeowZResult<()> {
                 Ok(())
             }
         }
@@ -3221,18 +3231,18 @@ mod tests {
         struct FloodingConn;
         #[async_trait]
         impl ProxyPacketConn for FloodingConn {
-            async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            async fn read_packet(&self, buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
                 tokio::task::yield_now().await;
                 buf[0] = 0x55;
                 Ok((1, "10.0.0.1:7777".parse().unwrap()))
             }
-            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
                 Ok(buf.len())
             }
-            fn local_addr(&self) -> MeowResult<SocketAddr> {
+            fn local_addr(&self) -> MeowZResult<SocketAddr> {
                 Ok("10.0.0.2:7777".parse().unwrap())
             }
-            fn close(&self) -> MeowResult<()> {
+            fn close(&self) -> MeowZResult<()> {
                 Ok(())
             }
         }
@@ -3266,16 +3276,16 @@ mod tests {
         struct IdleConn;
         #[async_trait]
         impl ProxyPacketConn for IdleConn {
-            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
                 std::future::pending().await
             }
-            async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
                 std::future::pending().await
             }
-            fn local_addr(&self) -> MeowResult<SocketAddr> {
+            fn local_addr(&self) -> MeowZResult<SocketAddr> {
                 Ok("10.0.0.2:7777".parse().unwrap())
             }
-            fn close(&self) -> MeowResult<()> {
+            fn close(&self) -> MeowZResult<()> {
                 Ok(())
             }
         }
@@ -3304,16 +3314,16 @@ mod tests {
         struct ParkedConn;
         #[async_trait]
         impl ProxyPacketConn for ParkedConn {
-            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
                 std::future::pending().await
             }
-            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
                 Ok(buf.len())
             }
-            fn local_addr(&self) -> MeowResult<SocketAddr> {
+            fn local_addr(&self) -> MeowZResult<SocketAddr> {
                 Ok("10.0.0.2:7777".parse().unwrap())
             }
-            fn close(&self) -> MeowResult<()> {
+            fn close(&self) -> MeowZResult<()> {
                 Ok(())
             }
         }
@@ -3338,16 +3348,16 @@ mod tests {
         struct WildcardConn;
         #[async_trait]
         impl ProxyPacketConn for WildcardConn {
-            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
                 std::future::pending().await
             }
-            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
                 Ok(buf.len())
             }
-            fn local_addr(&self) -> MeowResult<SocketAddr> {
+            fn local_addr(&self) -> MeowZResult<SocketAddr> {
                 Ok("0.0.0.0:1234".parse().unwrap())
             }
-            fn close(&self) -> MeowResult<()> {
+            fn close(&self) -> MeowZResult<()> {
                 Ok(())
             }
         }
@@ -3420,14 +3430,14 @@ mod tests {
 
     #[async_trait]
     impl ProxyPacketConn for PollableConn {
-        async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+        async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
             // The async lane must never serve a poll-capable socket —
             // if the bridge is honest this parks forever unread.
             self.async_read_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             std::future::pending().await
         }
-        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
             self.async_write_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // One permit per datagram: the pump stays parked until the
@@ -3440,10 +3450,10 @@ mod tests {
             self.pumped_written.lock().unwrap().push(buf.to_vec());
             Ok(buf.len())
         }
-        fn local_addr(&self) -> MeowResult<SocketAddr> {
+        fn local_addr(&self) -> MeowZResult<SocketAddr> {
             Ok(self.remote)
         }
-        fn close(&self) -> MeowResult<()> {
+        fn close(&self) -> MeowZResult<()> {
             Ok(())
         }
         fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn meowz_common::PollPacketConn>> {
@@ -3456,14 +3466,14 @@ mod tests {
             &self,
             _cx: &mut std::task::Context<'_>,
             buf: &mut [u8],
-        ) -> std::task::Poll<MeowResult<(usize, SocketAddr)>> {
+        ) -> std::task::Poll<MeowZResult<(usize, SocketAddr)>> {
             self.poll_read_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self
                 .fail_read
                 .swap(false, std::sync::atomic::Ordering::Relaxed)
             {
-                return std::task::Poll::Ready(Err(MeowError::Proxy("poll read failed".into())));
+                return std::task::Poll::Ready(Err(MeowZError::Proxy("poll read failed".into())));
             }
             match self.staged_reads.lock().unwrap().pop_front() {
                 Some(pkt) => {
@@ -3479,7 +3489,7 @@ mod tests {
             _cx: &mut std::task::Context<'_>,
             buf: &[u8],
             addr: &SocketAddr,
-        ) -> std::task::Poll<MeowResult<usize>> {
+        ) -> std::task::Poll<MeowZResult<usize>> {
             self.poll_write_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(*addr, self.remote);
@@ -3487,7 +3497,7 @@ mod tests {
                 .fail_write
                 .swap(false, std::sync::atomic::Ordering::Relaxed)
             {
-                return std::task::Poll::Ready(Err(MeowError::Proxy("poll write failed".into())));
+                return std::task::Poll::Ready(Err(MeowZError::Proxy("poll write failed".into())));
             }
             if self.write_pend.load(std::sync::atomic::Ordering::Relaxed) {
                 return std::task::Poll::Pending;
@@ -3807,16 +3817,16 @@ mod tests {
         struct AsyncConn;
         #[async_trait]
         impl ProxyPacketConn for AsyncConn {
-            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
                 std::future::pending().await
             }
-            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
                 Ok(buf.len())
             }
-            fn local_addr(&self) -> MeowResult<SocketAddr> {
+            fn local_addr(&self) -> MeowZResult<SocketAddr> {
                 Ok("0.0.0.0:0".parse().unwrap())
             }
-            fn close(&self) -> MeowResult<()> {
+            fn close(&self) -> MeowZResult<()> {
                 Ok(())
             }
         }
@@ -3899,17 +3909,17 @@ mod tests {
 
     #[async_trait]
     impl ProxyPacketConn for GreetingPacketConn {
-        async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+        async fn read_packet(&self, buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
             buf[..GREETING.len()].copy_from_slice(GREETING);
             Ok((GREETING.len(), "203.0.113.7:29900".parse().unwrap()))
         }
-        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
             Ok(buf.len())
         }
-        fn local_addr(&self) -> MeowResult<SocketAddr> {
+        fn local_addr(&self) -> MeowZResult<SocketAddr> {
             Ok("0.0.0.0:0".parse().unwrap())
         }
-        fn close(&self) -> MeowResult<()> {
+        fn close(&self) -> MeowZResult<()> {
             Ok(())
         }
     }
@@ -3949,21 +3959,21 @@ mod tests {
         fn support_udp(&self) -> bool {
             true
         }
-        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
             use tokio::io::AsyncWriteExt;
             let (client, mut server) = tokio::io::duplex(1024);
             server.write_all(GREETING).await?;
             self.servers.lock().unwrap().push(server);
             Ok(Box::new(PipeConn(client)))
         }
-        async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+        async fn dial_udp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyPacketConn>> {
             Ok(Box::new(GreetingPacketConn))
         }
         async fn connect_over(
             &self,
             stream: Box<dyn ProxyConn>,
             _metadata: &Metadata,
-        ) -> MeowResult<Box<dyn ProxyConn>> {
+        ) -> MeowZResult<Box<dyn ProxyConn>> {
             Ok(stream)
         }
         fn health(&self) -> &ProxyHealth {

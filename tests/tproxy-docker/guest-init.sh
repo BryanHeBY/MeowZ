@@ -1,6 +1,6 @@
 #!/bin/bash
 # run-tests.sh — Runs inside a privileged Docker container.
-# Starts meow with tproxy config, verifies nftables rules,
+# Starts meowz with tproxy config, verifies nftables rules,
 # tests transparent proxy interception, and prints results.
 
 set -uo pipefail
@@ -20,14 +20,14 @@ wait_log() {
     return 1
 }
 
-# meow-managed nft tables are named `meow_tproxy_<pid>_<seq>` — one per
-# listener instance (issue #621), with the legacy shared `meow_tproxy`
+# meowz-managed nft tables are named `meowz_tproxy_<pid>_<seq>` — one per
+# listener instance (issue #621), with the legacy shared `meowz_tproxy`
 # swept on startup. Match the whole family by glob.
-meow_tables() { nft list tables 2>/dev/null | awk '$2=="inet" && ($3=="meow_tproxy" || $3 ~ /^meow_tproxy_[0-9]+_[0-9]+$/) {print $3}'; }
-meow_table_present() { [ -n "$(meow_tables)" ]; }
-meow_chains() { # dump the `output` chain of every meow-managed table
+meowz_tables() { nft list tables 2>/dev/null | awk '$2=="inet" && ($3=="meowz_tproxy" || $3 ~ /^meowz_tproxy_[0-9]+_[0-9]+$/) {print $3}'; }
+meowz_table_present() { [ -n "$(meowz_tables)" ]; }
+meowz_chains() { # dump the `output` chain of every meowz-managed table
     local t
-    for t in $(meow_tables); do nft list chain inet "$t" output 2>/dev/null; done
+    for t in $(meowz_tables); do nft list chain inet "$t" output 2>/dev/null; done
 }
 
 # --- Setup networking ---
@@ -43,23 +43,23 @@ done) &
 ECHO_PID=$!
 echo "Echo server started on 10.88.0.1:9999 (PID $ECHO_PID)"
 
-# --- Start meow ---
-meowz -f /etc/meow-tproxy.yaml > /tmp/meow.log 2>&1 &
-MEOW_PID=$!
-echo "meow started (PID $MEOW_PID)"
+# --- Start meowz ---
+meowz -f /etc/meowz-tproxy.yaml > /tmp/meowz.log 2>&1 &
+MEOWZ_PID=$!
+echo "meowz started (PID $MEOWZ_PID)"
 
 # --- Wait for TProxy listener to be ready (up to 10s) ---
 READY=0
 for i in $(seq 1 20); do
     # Match both legacy "TProxy listener started" and current
     # "TProxy listener '<name>' started on <addr>" formats.
-    if grep -qE "TProxy listener( '[^']*')? started" /tmp/meow.log 2>/dev/null; then
+    if grep -qE "TProxy listener( '[^']*')? started" /tmp/meowz.log 2>/dev/null; then
         READY=1
         echo "TProxy listener ready after $((i * 500))ms"
         break
     fi
-    if ! kill -0 "$MEOW_PID" 2>/dev/null; then
-        echo "meow exited prematurely"
+    if ! kill -0 "$MEOWZ_PID" 2>/dev/null; then
+        echo "meowz exited prematurely"
         break
     fi
     sleep 0.5
@@ -75,15 +75,15 @@ else
     fail "tproxy_ready"
 fi
 
-# Test 2: meow_alive — meow process is still running
-if kill -0 "$MEOW_PID" 2>/dev/null; then
-    pass "meow_alive"
+# Test 2: meowz_alive — meowz process is still running
+if kill -0 "$MEOWZ_PID" 2>/dev/null; then
+    pass "meowz_alive"
 else
-    fail "meow_alive"
+    fail "meowz_alive"
 fi
 
-# Test 3: nftables_table — a meow-managed table was created
-if meow_table_present; then
+# Test 3: nftables_table — a meowz-managed table was created
+if meowz_table_present; then
     pass "nftables_table"
 else
     fail "nftables_table"
@@ -91,7 +91,7 @@ fi
 
 # Capture once: `producer | grep -q` lets grep exit early and SIGPIPEs the
 # producer's later writes, which pipefail turns into a spurious failure.
-CHAINS="$(meow_chains)"
+CHAINS="$(meowz_chains)"
 
 # Test 4: nftables_redirect — redirect rule exists in the output chain
 if grep -q "redirect to :7893" <<<"$CHAINS"; then
@@ -126,8 +126,8 @@ fi
 RESPONSE=""
 RESPONSE=$(echo "HELLO" | timeout 5 nc -w 3 10.88.0.1 9999 2>/dev/null) || true
 
-# Verify meow logged the intercepted connection to 10.88.0.1:9999
-if wait_log "10\.88\.0\.1:9999" /tmp/meow.log; then
+# Verify meowz logged the intercepted connection to 10.88.0.1:9999
+if wait_log "10\.88\.0\.1:9999" /tmp/meowz.log; then
     pass "tproxy_intercept"
 else
     fail "tproxy_intercept"
@@ -164,24 +164,24 @@ fi
     printf 'sni.example.com'                # Hostname (15 bytes)
 } | timeout 3 nc -w 2 10.88.0.1 443 2>/dev/null || true
 
-if wait_log "sni\.example\.com" /tmp/meow.log; then
+if wait_log "sni\.example\.com" /tmp/meowz.log; then
     pass "tproxy_sni_extract"
 else
     fail "tproxy_sni_extract"
 fi
 
-# Test 10: firewall_teardown — stop meow, verify nftables rules cleaned up
-kill -TERM "$MEOW_PID" 2>/dev/null
+# Test 10: firewall_teardown — stop meowz, verify nftables rules cleaned up
+kill -TERM "$MEOWZ_PID" 2>/dev/null
 # Wait for process to exit (up to 5s)
 for i in $(seq 1 10); do
-    kill -0 "$MEOW_PID" 2>/dev/null || break
+    kill -0 "$MEOWZ_PID" 2>/dev/null || break
     sleep 0.5
 done
 # Force kill if still alive
-kill -9 "$MEOW_PID" 2>/dev/null || true
+kill -9 "$MEOWZ_PID" 2>/dev/null || true
 sleep 1
 
-if meow_table_present; then
+if meowz_table_present; then
     fail "firewall_teardown"
 else
     pass "firewall_teardown"
@@ -190,17 +190,17 @@ fi
 # ═══ Phase 2: `firewall: false` — external rule management (issue #563) ═══
 #
 # The deployer installs the redirect table by hand (mirroring the managed
-# shape: mark/loopback/proxy-IP bypasses + catch-all redirect); meow must
-# serve the intercepted traffic without creating a `meow_tproxy*` table,
+# shape: mark/loopback/proxy-IP bypasses + catch-all redirect); meowz must
+# serve the intercepted traffic without creating a `meowz_tproxy*` table,
 # and must leave this table alone on exit.
 echo ""
 echo "=== External-firewall phase (firewall: false) ==="
 
 # The ruleset below mirrors the managed table's shape — keep the magic
-# numbers in sync with meow-tproxy-ext.yaml (mark 0x2537 = routing-mark
+# numbers in sync with meowz-tproxy-ext.yaml (mark 0x2537 = routing-mark
 # 9527, redirect port :7894, proxy-IP bypass 10.99.0.1 = the upstream).
 nft -f - <<'NFT'
-table inet meow_ext_fw {
+table inet meowz_ext_fw {
   chain output {
     type nat hook output priority -100; policy accept;
     meta mark 0x2537 accept
@@ -214,25 +214,25 @@ NFT
 
 # A failed ruleset install must fail loudly here — otherwise the relay
 # checks below fail indirectly and hide the deployer-side cause.
-if nft list table inet meow_ext_fw >/dev/null 2>&1; then
+if nft list table inet meowz_ext_fw >/dev/null 2>&1; then
     pass "ext_fw_installed"
 else
     fail "ext_fw_installed"
 fi
 
-meowz -f /etc/meow-tproxy-ext.yaml > /tmp/meow-ext.log 2>&1 &
-EXT_MEOW_PID=$!
-echo "meow (external fw) started (PID $EXT_MEOW_PID)"
+meowz -f /etc/meowz-tproxy-ext.yaml > /tmp/meowz-ext.log 2>&1 &
+EXT_MEOWZ_PID=$!
+echo "meowz (external fw) started (PID $EXT_MEOWZ_PID)"
 
 EXT_READY=0
 for i in $(seq 1 20); do
-    if grep -q "TProxy listener 'ext-tproxy' started" /tmp/meow-ext.log 2>/dev/null; then
+    if grep -q "TProxy listener 'ext-tproxy' started" /tmp/meowz-ext.log 2>/dev/null; then
         EXT_READY=1
         echo "External-fw TProxy listener ready after $((i * 500))ms"
         break
     fi
-    if ! kill -0 "$EXT_MEOW_PID" 2>/dev/null; then
-        echo "meow (external fw) exited prematurely"
+    if ! kill -0 "$EXT_MEOWZ_PID" 2>/dev/null; then
+        echo "meowz (external fw) exited prematurely"
         break
     fi
     sleep 0.5
@@ -245,16 +245,16 @@ else
     fail "ext_tproxy_ready"
 fi
 
-# Test 12: ext_no_managed_table — meow created NO nftables state for this
-# listener (no meow-managed table may exist)
-if meow_table_present; then
+# Test 12: ext_no_managed_table — meowz created NO nftables state for this
+# listener (no meowz-managed table may exist)
+if meowz_table_present; then
     fail "ext_no_managed_table"
 else
     pass "ext_no_managed_table"
 fi
 
 # Test 13: ext_fw_log — startup log discloses external management
-if wait_log "external firewall management" /tmp/meow-ext.log; then
+if wait_log "external firewall management" /tmp/meowz-ext.log; then
     pass "ext_fw_log"
 else
     fail "ext_fw_log"
@@ -266,23 +266,23 @@ EXT_RESPONSE=""
 EXT_RESPONSE=$(echo "HELLO" | timeout 5 nc -w 3 10.88.0.1 9999 2>/dev/null) || true
 
 if [ "$EXT_RESPONSE" = "ECHO_RESPONSE" ] \
-    && wait_log "10\.88\.0\.1:9999" /tmp/meow-ext.log; then
+    && wait_log "10\.88\.0\.1:9999" /tmp/meowz-ext.log; then
     pass "ext_tproxy_relay"
 else
     fail "ext_tproxy_relay"
 fi
 
-# Test 15: ext_fw_persists — stopping meow must NOT remove the deployer's
-# table (meow cleans up only what it owns)
-kill -TERM "$EXT_MEOW_PID" 2>/dev/null
+# Test 15: ext_fw_persists — stopping meowz must NOT remove the deployer's
+# table (meowz cleans up only what it owns)
+kill -TERM "$EXT_MEOWZ_PID" 2>/dev/null
 for i in $(seq 1 10); do
-    kill -0 "$EXT_MEOW_PID" 2>/dev/null || break
+    kill -0 "$EXT_MEOWZ_PID" 2>/dev/null || break
     sleep 0.5
 done
-kill -9 "$EXT_MEOW_PID" 2>/dev/null || true
+kill -9 "$EXT_MEOWZ_PID" 2>/dev/null || true
 sleep 1
 
-if nft list table inet meow_ext_fw >/dev/null 2>&1; then
+if nft list table inet meowz_ext_fw >/dev/null 2>&1; then
     pass "ext_fw_persists"
 else
     fail "ext_fw_persists"
@@ -291,9 +291,9 @@ fi
 # The harness owns the external table — remove it explicitly before the
 # UDP phase: the inet catch-all redirect would race phase 3's ip-family
 # nat output chain on host TCP traffic.
-nft delete table inet meow_ext_fw 2>/dev/null || true
-if nft list table inet meow_ext_fw >/dev/null 2>&1; then
-    echo "SETUP FAILURE: meow_ext_fw delete failed — phase 3 same-port test would race"
+nft delete table inet meowz_ext_fw 2>/dev/null || true
+if nft list table inet meowz_ext_fw >/dev/null 2>&1; then
+    echo "SETUP FAILURE: meowz_ext_fw delete failed — phase 3 same-port test would race"
     fail "ext_fw_cleanup"
 fi
 
@@ -422,7 +422,7 @@ fi
 # on NAT/conntrack state. The fake pool rule precedes any broader ULA
 # treatment, mirroring the deployment contract.
 nft -f - <<'NFT'
-table ip meow_udp_tproxy {
+table ip meowz_udp_tproxy {
   chain pre {
     type filter hook prerouting priority mangle; policy accept;
     ip daddr 10.89.0.1 udp dport 9998 tproxy ip to 127.0.0.1:7895 meta mark set 0x1 accept
@@ -435,7 +435,7 @@ table ip meow_udp_tproxy {
     tcp dport 9999 redirect to :7895
   }
 }
-table ip6 meow_udp6_tproxy {
+table ip6 meowz_udp6_tproxy {
   chain pre {
     type filter hook prerouting priority mangle; policy accept;
     ip6 daddr fdfe:dcba:9876::/64 udp dport 9998 tproxy ip6 to [::1]:7895 meta mark set 0x1 accept
@@ -447,14 +447,14 @@ NFT
 
 # Preflight: if the ruleset failed to install every UDP assertion below
 # fails for the wrong reason — surface it explicitly.
-if ! nft list table ip meow_udp_tproxy >/dev/null 2>&1; then
-    echo "SETUP FAILURE: meow_udp_tproxy nft table not installed"
+if ! nft list table ip meowz_udp_tproxy >/dev/null 2>&1; then
+    echo "SETUP FAILURE: meowz_udp_tproxy nft table not installed"
     fail "udp_nft_installed"
 fi
-if nft list table ip6 meow_udp6_tproxy >/dev/null 2>&1; then
+if nft list table ip6 meowz_udp6_tproxy >/dev/null 2>&1; then
     pass "udp6_nft_installed"
 else
-    echo "SETUP FAILURE: meow_udp6_tproxy nft table not installed"
+    echo "SETUP FAILURE: meowz_udp6_tproxy nft table not installed"
     fail "udp6_nft_installed"
 fi
 
@@ -462,9 +462,9 @@ udp_listening() {
     ss -uln 2>/dev/null | grep -qF -- "$1"
 }
 
-meowz -f /etc/meow-tproxy-udp.yaml > /tmp/meow-udp.log 2>&1 &
-UDP_MEOW_PID=$!
-echo "meow (udp tproxy) started (PID $UDP_MEOW_PID)"
+meowz -f /etc/meowz-tproxy-udp.yaml > /tmp/meowz-udp.log 2>&1 &
+UDP_MEOWZ_PID=$!
+echo "meowz (udp tproxy) started (PID $UDP_MEOWZ_PID)"
 
 # Socket state, not the startup log, is the readiness signal: redirected
 # stdout is block-buffered while the process is alive.
@@ -475,8 +475,8 @@ for i in $(seq 1 20); do
         echo "UDP TPROXY listener ready after $((i * 500))ms"
         break
     fi
-    if ! kill -0 "$UDP_MEOW_PID" 2>/dev/null; then
-        echo "meow (udp tproxy) exited prematurely"
+    if ! kill -0 "$UDP_MEOWZ_PID" 2>/dev/null; then
+        echo "meowz (udp tproxy) exited prematurely"
         break
     fi
     sleep 0.5
@@ -498,9 +498,9 @@ else
     fail "udp_dual_listener_sockets"
 fi
 
-meowz -f /etc/meow-tproxy-udp6-only.yaml > /tmp/meow-udp6only.log 2>&1 &
-UDP6_ONLY_MEOW_PID=$!
-echo "meow (udp6-only tproxy) started (PID $UDP6_ONLY_MEOW_PID)"
+meowz -f /etc/meowz-tproxy-udp6-only.yaml > /tmp/meowz-udp6only.log 2>&1 &
+UDP6_ONLY_MEOWZ_PID=$!
+echo "meowz (udp6-only tproxy) started (PID $UDP6_ONLY_MEOWZ_PID)"
 
 UDP6_ONLY_READY=0
 for i in $(seq 1 20); do
@@ -509,8 +509,8 @@ for i in $(seq 1 20); do
         echo "UDP6-only TPROXY listener ready after $((i * 500))ms"
         break
     fi
-    if ! kill -0 "$UDP6_ONLY_MEOW_PID" 2>/dev/null; then
-        echo "meow (udp6-only tproxy) exited prematurely"
+    if ! kill -0 "$UDP6_ONLY_MEOWZ_PID" 2>/dev/null; then
+        echo "meowz (udp6-only tproxy) exited prematurely"
         break
     fi
     sleep 0.5
@@ -527,8 +527,8 @@ else
 fi
 
 # Test 17: udp_no_managed_table — `firewall: false` still means zero
-# nftables state owned by meow
-if meow_table_present; then
+# nftables state owned by meowz
+if meowz_table_present; then
     fail "udp_no_managed_table"
 else
     pass "udp_no_managed_table"
@@ -538,7 +538,7 @@ fi
 # server through the tunnel AND the reply returns. `nc -u` connect()s the
 # socket, so a reply only registers when its source is 10.89.0.1:9998.
 # Caveat: an un-intercepted forward path would echo too — the source-
-# identity proof holds only given meow-transit, which udp_flow_logged
+# identity proof holds only given meowz-transit, which udp_flow_logged
 # below establishes.
 UDP_RESPONSE=""
 UDP_RESPONSE=$(ip netns exec lan sh -c \
@@ -550,7 +550,7 @@ else
     fail "udp_flow_relay"
 fi
 
-# Log-dependent assertions are evaluated after the meow processes exit:
+# Log-dependent assertions are evaluated after the meowz processes exit:
 # Rust stdout is block-buffered when redirected to a file, so a grep while
 # they are running can miss both positive evidence and (for the negative
 # controls) evidence that must not exist. SIGTERM flushes it on normal exit.
@@ -588,7 +588,7 @@ UDP6ONLY_RC=$?
 printf '%s\n' "$UDP6ONLY_OUT"
 
 # Fake AAAA: the client query itself allocates a deterministic pool address
-# through meow's DNS listener. The domain rule hit proves reverse
+# through meowz's DNS listener. The domain rule hit proves reverse
 # mapping, while the helper requires replies to arrive from the fake address
 # and original destination port exactly.
 FAKE_AAAA=""
@@ -621,11 +621,11 @@ printf '%s\n' "$UNMAPPED_OUT"
 # from a fresh tuple. A reply or a new flow log would mean old state or a
 # direct forward path satisfied the assertion. Restore the rule afterwards
 # so the ownership check below still sees the deployer's complete table.
-V6_REAL_HANDLE="$(nft -a list chain ip6 meow_udp6_tproxy pre 2>/dev/null \
+V6_REAL_HANDLE="$(nft -a list chain ip6 meowz_udp6_tproxy pre 2>/dev/null \
     | awk '/ip6 daddr fd89::1/ && /udp dport 9998/ {print $NF; exit}')"
 V6_REAL_REMOVED=0
 if [[ "$V6_REAL_HANDLE" =~ ^[0-9]+$ ]] \
-    && nft delete rule ip6 meow_udp6_tproxy pre handle "$V6_REAL_HANDLE" 2>/dev/null; then
+    && nft delete rule ip6 meowz_udp6_tproxy pre handle "$V6_REAL_HANDLE" 2>/dev/null; then
     V6_REAL_REMOVED=1
 fi
 
@@ -634,57 +634,57 @@ NEGATIVE_OUT=$(ip netns exec lan /usr/local/bin/tproxy-e2e-helper \
 NEGATIVE_RC=$?
 printf '%s\n' "$NEGATIVE_OUT"
 if [ "$V6_REAL_REMOVED" -eq 1 ] \
-    && nft add rule ip6 meow_udp6_tproxy pre \
+    && nft add rule ip6 meowz_udp6_tproxy pre \
         ip6 daddr fd89::1 udp dport 9998 tproxy ip6 to '[::1]:7895' meta mark set 0x1 accept 2>/dev/null; then
     V6_REAL_RESTORED=1
 else
     V6_REAL_RESTORED=0
 fi
 
-# Test 21: udp_rules_persist — stopping meow must NOT remove the
+# Test 21: udp_rules_persist — stopping meowz must NOT remove the
 # deployer's TPROXY rules or policy routing. Process termination is also
 # what flushes the redirected stdout logs asserted below.
-UDP_MEOW_FORCED=0
-kill -TERM "$UDP_MEOW_PID" 2>/dev/null
+UDP_MEOWZ_FORCED=0
+kill -TERM "$UDP_MEOWZ_PID" 2>/dev/null
 for i in $(seq 1 10); do
-    kill -0 "$UDP_MEOW_PID" 2>/dev/null || break
+    kill -0 "$UDP_MEOWZ_PID" 2>/dev/null || break
     sleep 0.5
 done
-if kill -0 "$UDP_MEOW_PID" 2>/dev/null; then
-    kill -9 "$UDP_MEOW_PID" 2>/dev/null || true
-    UDP_MEOW_FORCED=1
+if kill -0 "$UDP_MEOWZ_PID" 2>/dev/null; then
+    kill -9 "$UDP_MEOWZ_PID" 2>/dev/null || true
+    UDP_MEOWZ_FORCED=1
 fi
-wait "$UDP_MEOW_PID" 2>/dev/null || true
+wait "$UDP_MEOWZ_PID" 2>/dev/null || true
 
-UDP6_ONLY_MEOW_FORCED=0
-kill -TERM "$UDP6_ONLY_MEOW_PID" 2>/dev/null
+UDP6_ONLY_MEOWZ_FORCED=0
+kill -TERM "$UDP6_ONLY_MEOWZ_PID" 2>/dev/null
 for i in $(seq 1 10); do
-    kill -0 "$UDP6_ONLY_MEOW_PID" 2>/dev/null || break
+    kill -0 "$UDP6_ONLY_MEOWZ_PID" 2>/dev/null || break
     sleep 0.5
 done
-if kill -0 "$UDP6_ONLY_MEOW_PID" 2>/dev/null; then
-    kill -9 "$UDP6_ONLY_MEOW_PID" 2>/dev/null || true
-    UDP6_ONLY_MEOW_FORCED=1
+if kill -0 "$UDP6_ONLY_MEOWZ_PID" 2>/dev/null; then
+    kill -9 "$UDP6_ONLY_MEOWZ_PID" 2>/dev/null || true
+    UDP6_ONLY_MEOWZ_FORCED=1
 fi
-wait "$UDP6_ONLY_MEOW_PID" 2>/dev/null || true
+wait "$UDP6_ONLY_MEOWZ_PID" 2>/dev/null || true
 
 UDP_LOG_COMPLETE=1
-if [ "$UDP_MEOW_FORCED" -ne 0 ] \
-    || ! grep -qF "Shutting down" /tmp/meow-udp.log 2>/dev/null; then
-    echo "SETUP FAILURE: udp meow log is incomplete (forced=$UDP_MEOW_FORCED)"
+if [ "$UDP_MEOWZ_FORCED" -ne 0 ] \
+    || ! grep -qF "Shutting down" /tmp/meowz-udp.log 2>/dev/null; then
+    echo "SETUP FAILURE: udp meowz log is incomplete (forced=$UDP_MEOWZ_FORCED)"
     UDP_LOG_COMPLETE=0
 fi
 UDP6_ONLY_LOG_COMPLETE=1
-if [ "$UDP6_ONLY_MEOW_FORCED" -ne 0 ] \
-    || ! grep -qF "Shutting down" /tmp/meow-udp6only.log 2>/dev/null; then
-    echo "SETUP FAILURE: udp6-only meow log is incomplete (forced=$UDP6_ONLY_MEOW_FORCED)"
+if [ "$UDP6_ONLY_MEOWZ_FORCED" -ne 0 ] \
+    || ! grep -qF "Shutting down" /tmp/meowz-udp6only.log 2>/dev/null; then
+    echo "SETUP FAILURE: udp6-only meowz log is incomplete (forced=$UDP6_ONLY_MEOWZ_FORCED)"
     UDP6_ONLY_LOG_COMPLETE=0
 fi
 
 # Test 19: udp_flow_logged — the flow was routed through the rule engine
 # (proves dispatch → resolve_proxy, not a raw socket shortcut)
 if [ "$UDP_LOG_COMPLETE" -eq 1 ] \
-    && grep -qE -- "UDP 10\.77\.0\.2:[0-9]+ --> 10\.89\.0\.1:9998 match" /tmp/meow-udp.log; then
+    && grep -qE -- "UDP 10\.77\.0\.2:[0-9]+ --> 10\.89\.0\.1:9998 match" /tmp/meowz-udp.log; then
     pass "udp_flow_logged"
 else
     fail "udp_flow_logged"
@@ -694,7 +694,7 @@ fi
 # TCP REDIRECT'd traffic (TCP behaviour unchanged)
 if [ "$TCP_SAME_PORT" = "ECHO_RESPONSE" ] \
     && [ "$UDP_LOG_COMPLETE" -eq 1 ] \
-    && grep -qE -- "10\.89\.0\.1:9999" /tmp/meow-udp.log; then
+    && grep -qE -- "10\.89\.0\.1:9999" /tmp/meowz-udp.log; then
     pass "udp_tcp_same_port"
 else
     fail "udp_tcp_same_port"
@@ -704,15 +704,15 @@ fi
 # sibling v6 socket. TCP lines are outside this assertion: a dual-stack TCP
 # listener may legitimately present v4 peers in mapped form.
 if [ "$UDP_LOG_COMPLETE" -eq 1 ] \
-    && grep -qE -- "UDP 10\.77\.0\.2:41001 --> 10\.89\.0\.1:9998 match" /tmp/meow-udp.log \
-    && ! grep -qE -- "UDP .*::ffff:" /tmp/meow-udp.log; then
+    && grep -qE -- "UDP 10\.77\.0\.2:41001 --> 10\.89\.0\.1:9998 match" /tmp/meowz-udp.log \
+    && ! grep -qE -- "UDP .*::ffff:" /tmp/meowz-udp.log; then
     pass "udp4_log_not_mapped"
 else
     fail "udp4_log_not_mapped"
 fi
 
 if [ "$UDP_LOG_COMPLETE" -eq 1 ] \
-    && grep -qE -- "UDP \[fd77::2\]:41002 --> \[fd89::1\]:9998 match" /tmp/meow-udp.log; then
+    && grep -qE -- "UDP \[fd77::2\]:41002 --> \[fd89::1\]:9998 match" /tmp/meowz-udp.log; then
     pass "udp6_flow_logged"
 else
     fail "udp6_flow_logged"
@@ -720,7 +720,7 @@ fi
 
 if [ "$UDP6ONLY_RC" -eq 0 ] \
     && [ "$UDP6_ONLY_LOG_COMPLETE" -eq 1 ] \
-    && grep -qE -- "UDP \[fd77::2\]:41003 --> \[fd89::1\]:9997 match" /tmp/meow-udp6only.log; then
+    && grep -qE -- "UDP \[fd77::2\]:41003 --> \[fd89::1\]:9997 match" /tmp/meowz-udp6only.log; then
     pass "udp6_only_relay"
 else
     fail "udp6_only_relay"
@@ -728,7 +728,7 @@ fi
 
 if [ "$UDP6_FAKE_RC" -eq 0 ] && [ -n "$FAKE_AAAA" ] \
     && [ "$UDP_LOG_COMPLETE" -eq 1 ] \
-    && grep -qF -- "--> [$FAKE_AAAA]:9998 match Domain(echo6.test)" /tmp/meow-udp.log; then
+    && grep -qF -- "--> [$FAKE_AAAA]:9998 match Domain(echo6.test)" /tmp/meowz-udp.log; then
     pass "udp6_fake_aaaa"
 else
     fail "udp6_fake_aaaa"
@@ -737,7 +737,7 @@ fi
 # Both absence checks are meaningful only after normal-process log flush.
 if [ "$UNMAPPED_RC" -eq 0 ] \
     && [ "$UDP_LOG_COMPLETE" -eq 1 ] \
-    && ! grep -qF -- "--> [fdfe:dcba:9876::ffff]:9998 match" /tmp/meow-udp.log; then
+    && ! grep -qF -- "--> [fdfe:dcba:9876::ffff]:9998 match" /tmp/meowz-udp.log; then
     pass "udp6_fake_unmapped_drop"
 else
     fail "udp6_fake_unmapped_drop"
@@ -745,20 +745,20 @@ fi
 
 if [ "$V6_REAL_REMOVED" -eq 1 ] && [ "$NEGATIVE_RC" -eq 0 ] \
     && [ "$UDP_LOG_COMPLETE" -eq 1 ] \
-    && ! grep -qF -- "UDP [fd77::2]:41006 " /tmp/meow-udp.log; then
+    && ! grep -qF -- "UDP [fd77::2]:41006 " /tmp/meowz-udp.log; then
     pass "udp6_no_rule_no_reply"
 else
     fail "udp6_no_rule_no_reply"
 fi
 
-if nft list table ip meow_udp_tproxy >/dev/null 2>&1 \
+if nft list table ip meowz_udp_tproxy >/dev/null 2>&1 \
     && ip rule show | grep -q "fwmark 0x1 lookup 100"; then
     pass "udp_rules_persist"
 else
     fail "udp_rules_persist"
 fi
 
-V6_TABLE_DUMP="$(nft list table ip6 meow_udp6_tproxy 2>/dev/null)"
+V6_TABLE_DUMP="$(nft list table ip6 meowz_udp6_tproxy 2>/dev/null)"
 if [ -n "$V6_TABLE_DUMP" ] \
     && grep -q 'fd89::1' <<<"$V6_TABLE_DUMP" \
     && [ "$V6_REAL_RESTORED" -eq 1 ] \
@@ -780,8 +780,8 @@ echo "=== end nftables ==="
 # the fixture processes first so they cannot hold the namespaces open.
 kill "$UDP4_ECHO_PID" "$UDP6_ECHO_PID" "$UDP6_ONLY_ECHO_PID" \
     "$DNS_FIXTURE_PID" "$TCP_SRV_ECHO_PID" 2>/dev/null || true
-nft delete table ip meow_udp_tproxy 2>/dev/null || true
-nft delete table ip6 meow_udp6_tproxy 2>/dev/null || true
+nft delete table ip meowz_udp_tproxy 2>/dev/null || true
+nft delete table ip6 meowz_udp6_tproxy 2>/dev/null || true
 ip rule del fwmark 0x1 lookup 100 2>/dev/null || true
 ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
 ip -6 rule del fwmark 0x1 lookup 100 2>/dev/null || true
@@ -794,44 +794,44 @@ ip link del veth-srv 2>/dev/null || true
 # ═══ Phase 4: per-instance ownership, stale sweep, multi-listener (issue #621) ═══
 #
 # Two managed listeners in one process must own DISTINCT
-# `inet meow_tproxy_<pid>_<seq>` tables; a crash leaves them behind and
+# `inet meowz_tproxy_<pid>_<seq>` tables; a crash leaves them behind and
 # the next instance sweeps exactly what a dead owner left. Objects whose
-# embedded pid is a LIVE meow process are kept (a sibling owns them); a
-# live pid that isn't meow is a reused-pid residue and is swept too.
+# embedded pid is a LIVE meowz process are kept (a sibling owns them); a
+# live pid that isn't meowz is a reused-pid residue and is swept too.
 echo ""
 echo "=== Per-instance ownership phase (issue #621) ==="
 
-# A live sibling meow (phase-1 config) owns `meow_tproxy_<sib>_0` — the
+# A live sibling meowz (phase-1 config) owns `meowz_tproxy_<sib>_0` — the
 # keep-side of every sweep below. Its setup (and therefore its sweep)
 # is done once its listener-start line lands.
-meowz -f /etc/meow-tproxy.yaml > /tmp/meow-sib.log 2>&1 &
+meowz -f /etc/meowz-tproxy.yaml > /tmp/meowz-sib.log 2>&1 &
 SIB_PID=$!
 for i in $(seq 1 20); do
-    grep -qE "TProxy listener( '[^']*')? started" /tmp/meow-sib.log 2>/dev/null && break
+    grep -qE "TProxy listener( '[^']*')? started" /tmp/meowz-sib.log 2>/dev/null && break
     kill -0 "$SIB_PID" 2>/dev/null || break
     sleep 0.5
 done
-SIB_TABLE="meow_tproxy_${SIB_PID}_0"
+SIB_TABLE="meowz_tproxy_${SIB_PID}_0"
 
 # A slow/crashed sibling must be caught here — otherwise its *delayed*
 # sweep could eat the plants below and sweep_on_start would attribute
 # the sibling's work to the multi instance.
 if ! nft list table inet "$SIB_TABLE" >/dev/null 2>&1; then
-    echo "SETUP FAILURE: sibling meow table '$SIB_TABLE' absent (pid $SIB_PID)"
+    echo "SETUP FAILURE: sibling meowz table '$SIB_TABLE' absent (pid $SIB_PID)"
     fail "sibling_ready"
 fi
 
 # Plant sweep-classification objects before the multi instance starts:
-#   meow_tproxy_999999_0 — dead pid           → swept
-#   meow_tproxy_1_9      — live pid, not meow → swept (reused-pid residue)
-#   meow_tproxy          — legacy shared name → swept
-nft add table inet meow_tproxy_999999_0
-nft add table inet meow_tproxy_1_9
-nft add table inet meow_tproxy
+#   meowz_tproxy_999999_0 — dead pid           → swept
+#   meowz_tproxy_1_9      — live pid, not meowz → swept (reused-pid residue)
+#   meowz_tproxy          — legacy shared name → swept
+nft add table inet meowz_tproxy_999999_0
+nft add table inet meowz_tproxy_1_9
+nft add table inet meowz_tproxy
 
 # Preflight: the sweep assertions below are vacuous if any plant failed.
 PLANTS_OK=1
-for t in meow_tproxy_999999_0 meow_tproxy_1_9 meow_tproxy; do
+for t in meowz_tproxy_999999_0 meowz_tproxy_1_9 meowz_tproxy; do
     nft list table inet "$t" >/dev/null 2>&1 || PLANTS_OK=0
 done
 if [ "$PLANTS_OK" -eq 1 ]; then
@@ -841,9 +841,9 @@ else
     fail "sweep_plants_installed"
 fi
 
-meowz -f /etc/meow-tproxy-multi.yaml > /tmp/meow-multi.log 2>&1 &
+meowz -f /etc/meowz-tproxy-multi.yaml > /tmp/meowz-multi.log 2>&1 &
 MULTI_PID=$!
-echo "meow (multi-listener) started (PID $MULTI_PID), sibling=$SIB_PID"
+echo "meowz (multi-listener) started (PID $MULTI_PID), sibling=$SIB_PID"
 
 # Both listeners are independent tasks — 'tproxy-b started' alone says
 # nothing about tproxy-a's setup. Poll for the outcome that matters:
@@ -851,12 +851,12 @@ echo "meow (multi-listener) started (PID $MULTI_PID), sibling=$SIB_PID"
 # the multi-firewall warn fired).
 MULTI_READY=0
 for i in $(seq 1 20); do
-    if [ "$(meow_tables | grep -c "_${MULTI_PID}_")" -eq 2 ]; then
+    if [ "$(meowz_tables | grep -c "_${MULTI_PID}_")" -eq 2 ]; then
         MULTI_READY=1
         break
     fi
     if ! kill -0 "$MULTI_PID" 2>/dev/null; then
-        echo "meow (multi-listener) exited prematurely"
+        echo "meowz (multi-listener) exited prematurely"
         break
     fi
     sleep 0.5
@@ -866,14 +866,14 @@ done
 if [ "$MULTI_READY" -eq 1 ]; then
     pass "multi_tables_two"
 else
-    fail "multi_tables_two (tables: $(meow_tables | tr '\n' ' '))"
+    fail "multi_tables_two (tables: $(meowz_tables | tr '\n' ' '))"
 fi
 
 # Test 23: multi_table_contents — each table redirects to a DIFFERENT
 # listener port (don't bind port↔seq — assignment is lock-order dependent)
-# NOTE: capture first — `meow_chains | grep -q` would SIGPIPE the loop's
+# NOTE: capture first — `meowz_chains | grep -q` would SIGPIPE the loop's
 # later `nft list chain` calls and pipefail turns the match into a fail.
-MULTI_CHAINS=$(meow_chains)
+MULTI_CHAINS=$(meowz_chains)
 if grep -q "redirect to :7896" <<<"$MULTI_CHAINS" \
     && grep -q "redirect to :7897" <<<"$MULTI_CHAINS"; then
     pass "multi_table_contents"
@@ -884,20 +884,20 @@ fi
 # Test 24: sweep_on_start — dead-pid, reused-pid, and legacy objects gone;
 # the sibling's live table untouched; the log proves the sweep ran. The
 # live-pid arm logs the louder `owned by a live pid` warn, not `stale`.
-if ! nft list table inet meow_tproxy_999999_0 >/dev/null 2>&1 \
-    && ! nft list table inet meow_tproxy_1_9 >/dev/null 2>&1 \
-    && ! nft list table inet meow_tproxy >/dev/null 2>&1 \
+if ! nft list table inet meowz_tproxy_999999_0 >/dev/null 2>&1 \
+    && ! nft list table inet meowz_tproxy_1_9 >/dev/null 2>&1 \
+    && ! nft list table inet meowz_tproxy >/dev/null 2>&1 \
     && nft list table inet "$SIB_TABLE" >/dev/null 2>&1 \
-    && grep -q "swept stale nftables table 'meow_tproxy_999999_0'" /tmp/meow-multi.log \
-    && grep -q "swept nftables table 'meow_tproxy_1_9' owned by a live pid" /tmp/meow-multi.log \
-    && grep -q "swept legacy shared nftables table 'meow_tproxy'" /tmp/meow-multi.log; then
+    && grep -q "swept stale nftables table 'meowz_tproxy_999999_0'" /tmp/meowz-multi.log \
+    && grep -q "swept nftables table 'meowz_tproxy_1_9' owned by a live pid" /tmp/meowz-multi.log \
+    && grep -q "swept legacy shared nftables table 'meowz_tproxy'" /tmp/meowz-multi.log; then
     pass "sweep_on_start"
 else
     fail "sweep_on_start"
 fi
 
 # Test 25: multi_warn_logged — the ambiguity warning fired on second setup
-if wait_log "multiple managed tproxy firewalls" /tmp/meow-multi.log; then
+if wait_log "multiple managed tproxy firewalls" /tmp/meowz-multi.log; then
     pass "multi_warn_logged"
 else
     fail "multi_warn_logged"
@@ -907,22 +907,22 @@ fi
 # INPUT to the sweep test below, so this asserts the residue exists)
 kill -9 "$MULTI_PID" 2>/dev/null || true
 sleep 1
-if [ "$(meow_tables | grep -c "_${MULTI_PID}_")" -eq 2 ]; then
+if [ "$(meowz_tables | grep -c "_${MULTI_PID}_")" -eq 2 ]; then
     pass "crash_residue"
 else
     fail "crash_residue"
 fi
 
-meowz -f /etc/meow-tproxy-multi.yaml > /tmp/meow-multi2.log 2>&1 &
+meowz -f /etc/meowz-tproxy-multi.yaml > /tmp/meowz-multi2.log 2>&1 &
 MULTI2_PID=$!
 MULTI2_READY=0
 for i in $(seq 1 20); do
-    if [ "$(meow_tables | grep -c "_${MULTI2_PID}_")" -eq 2 ]; then
+    if [ "$(meowz_tables | grep -c "_${MULTI2_PID}_")" -eq 2 ]; then
         MULTI2_READY=1
         break
     fi
     if ! kill -0 "$MULTI2_PID" 2>/dev/null; then
-        echo "meow (multi2) exited prematurely"
+        echo "meowz (multi2) exited prematurely"
         break
     fi
     sleep 0.5
@@ -931,9 +931,9 @@ done
 # Test 27: sweep_classification — the crashed instance's tables swept
 # (log-proven), the new instance created its own two, and the only
 # survivor outside the new pid is the live sibling's
-SURVIVORS=$(meow_tables | grep -v "_${MULTI2_PID}_" || true)
+SURVIVORS=$(meowz_tables | grep -v "_${MULTI2_PID}_" || true)
 if [ "$MULTI2_READY" -eq 1 ] && [ "$SURVIVORS" = "$SIB_TABLE" ] \
-    && grep -q "swept stale nftables table 'meow_tproxy_${MULTI_PID}_" /tmp/meow-multi2.log; then
+    && grep -q "swept stale nftables table 'meowz_tproxy_${MULTI_PID}_" /tmp/meowz-multi2.log; then
     pass "sweep_classification"
 else
     fail "sweep_classification (ready=$MULTI2_READY survivors: $(echo "$SURVIVORS" | tr '\n' ' '))"
@@ -949,7 +949,7 @@ done
 kill -9 "$MULTI2_PID" 2>/dev/null || true
 sleep 1
 
-OWN_LEFT=$(meow_tables | grep -c "_${MULTI2_PID}_")
+OWN_LEFT=$(meowz_tables | grep -c "_${MULTI2_PID}_")
 if [ "$OWN_LEFT" -eq 0 ] && nft list table inet "$SIB_TABLE" >/dev/null 2>&1; then
     pass "graceful_teardown_multi"
 else
@@ -957,7 +957,7 @@ else
 fi
 
 # Test 29: sibling_teardown — killing the sibling removes the last table;
-# nothing meow-owned remains
+# nothing meowz-owned remains
 kill -TERM "$SIB_PID" 2>/dev/null
 for i in $(seq 1 10); do
     kill -0 "$SIB_PID" 2>/dev/null || break
@@ -966,36 +966,36 @@ done
 kill -9 "$SIB_PID" 2>/dev/null || true
 sleep 1
 
-if meow_table_present; then
-    fail "sibling_teardown ($(meow_tables | tr '\n' ' '))"
+if meowz_table_present; then
+    fail "sibling_teardown ($(meowz_tables | tr '\n' ' '))"
 else
     pass "sibling_teardown"
 fi
 
 # --- Debug output ---
 echo ""
-echo "=== meow log ==="
-cat /tmp/meow.log 2>/dev/null || echo "(no log)"
+echo "=== meowz log ==="
+cat /tmp/meowz.log 2>/dev/null || echo "(no log)"
 echo "=== end log ==="
 echo ""
-echo "=== meow log (external fw) ==="
-cat /tmp/meow-ext.log 2>/dev/null || echo "(no log)"
+echo "=== meowz log (external fw) ==="
+cat /tmp/meowz-ext.log 2>/dev/null || echo "(no log)"
 echo "=== end log ==="
 echo ""
-echo "=== meow log (udp tproxy) ==="
-cat /tmp/meow-udp.log 2>/dev/null || echo "(no log)"
+echo "=== meowz log (udp tproxy) ==="
+cat /tmp/meowz-udp.log 2>/dev/null || echo "(no log)"
 echo "=== end log ==="
 echo ""
-echo "=== meow log (udp6-only tproxy) ==="
-cat /tmp/meow-udp6only.log 2>/dev/null || echo "(no log)"
+echo "=== meowz log (udp6-only tproxy) ==="
+cat /tmp/meowz-udp6only.log 2>/dev/null || echo "(no log)"
 echo "=== end log ==="
 echo ""
-echo "=== meow log (multi-listener, first run) ==="
-cat /tmp/meow-multi.log 2>/dev/null || echo "(no log)"
+echo "=== meowz log (multi-listener, first run) ==="
+cat /tmp/meowz-multi.log 2>/dev/null || echo "(no log)"
 echo "=== end log ==="
 echo ""
-echo "=== meow log (multi-listener, after kill -9) ==="
-cat /tmp/meow-multi2.log 2>/dev/null || echo "(no log)"
+echo "=== meowz log (multi-listener, after kill -9) ==="
+cat /tmp/meowz-multi2.log 2>/dev/null || echo "(no log)"
 echo "=== end log ==="
 
 # Cleanup

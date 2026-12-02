@@ -22,7 +22,7 @@
 // this test FAILS when sing-box is missing, because a green CI run must
 // mean real-server smux was exercised. CI installs a pinned sing-box (see
 // .github/workflows/test.yml). To skip locally — never in CI — set
-// MEOW_SMUX_E2E_ALLOW_SKIP=1; the skip line is loud and explicit.
+// MEOWZ_SMUX_E2E_ALLOW_SKIP=1; the skip line is loud and explicit.
 //
 // Binary discovery: `$SINGBOX_BIN` overrides, otherwise `sing-box` must be
 // on PATH.
@@ -40,10 +40,10 @@ use tokio::net::{TcpListener, TcpStream};
 const SINGBOX_VERSION: &str = "1.14.0";
 /// VLESS user UUID shared by the client config and the sing-box inbound.
 const TEST_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
-/// Per-stream receive share in meow's smux (`MAX_RECEIVE_BUFFER / 32`).
+/// Per-stream receive share in meowz's smux (`MAX_RECEIVE_BUFFER / 32`).
 /// Duplicated here because the constant is private to meowz-proxy.
 const MAX_STREAM_BUFFER: usize = 4 * 1024 * 1024 / 32;
-/// Wall-clock margin over meow's `STREAM_STALL_GRACE` (500 ms) for the
+/// Wall-clock margin over meowz's `STREAM_STALL_GRACE` (500 ms) for the
 /// slow-reader isolation to take effect against real sockets.
 const ISOLATION_WAIT: Duration = Duration::from_secs(2);
 
@@ -80,10 +80,10 @@ fn require_singbox() -> Option<PathBuf> {
     match singbox_binary() {
         Some(bin) => Some(bin),
         None => {
-            if std::env::var_os("MEOW_SMUX_E2E_ALLOW_SKIP").is_some() {
+            if std::env::var_os("MEOWZ_SMUX_E2E_ALLOW_SKIP").is_some() {
                 eprintln!(
                     "SKIP: sing-box (v{SINGBOX_VERSION}) not found and \
-                     MEOW_SMUX_E2E_ALLOW_SKIP is set — real-server smux E2E \
+                     MEOWZ_SMUX_E2E_ALLOW_SKIP is set — real-server smux E2E \
                      NOT exercised"
                 );
                 None
@@ -93,7 +93,7 @@ fn require_singbox() -> Option<PathBuf> {
                      smux E2E and was not found (SINGBOX_BIN unset, not on PATH). \
                      Install it from https://github.com/SagerNet/sing-box/releases — \
                      a green CI run must exercise real-server smux, so this test \
-                     refuses to silently skip. Set MEOW_SMUX_E2E_ALLOW_SKIP=1 \
+                     refuses to silently skip. Set MEOWZ_SMUX_E2E_ALLOW_SKIP=1 \
                      only for a loud local skip."
                 )
             }
@@ -167,13 +167,13 @@ async fn wait_listening(server: &SingBoxServer, port: u16) {
     );
 }
 
-// ─── meow under test ─────────────────────────────────────────────────────
+// ─── meowz under test ─────────────────────────────────────────────────────
 
-/// Build the meow side exactly like `main.rs` does: parse the config, wire
+/// Build the meowz side exactly like `main.rs` does: parse the config, wire
 /// the tunnel, and serve a mixed listener on an ephemeral port. The config
 /// pins `max-connections: 1` so every logical connection shares one
 /// physical mux session.
-async fn start_meow(singbox_port: u16, protocol: &str, padding: bool) -> SocketAddr {
+async fn start_meowz(singbox_port: u16, protocol: &str, padding: bool) -> SocketAddr {
     let yaml = format!(
         r#"
 mixed-port: 7890          # inert: the test binds its own ephemeral listener
@@ -303,7 +303,7 @@ async fn large_transfer_survives_a_real_smux_server() {
     wait_listening(&server, singbox_port).await;
 
     let echo_addr = start_echo_server().await;
-    let mixed = start_meow(singbox_port, "smux", false).await;
+    let mixed = start_meowz(singbox_port, "smux", false).await;
 
     let total = 32 * MAX_STREAM_BUFFER;
     let payload = pattern(total);
@@ -346,7 +346,7 @@ async fn slow_reader_is_isolated_and_fast_readers_survive() {
     wait_listening(&server, singbox_port).await;
 
     let echo_addr = start_echo_server().await;
-    let mixed = start_meow(singbox_port, "smux", false).await;
+    let mixed = start_meowz(singbox_port, "smux", false).await;
 
     // The slow reader: 2 MiB requested (the writer blocks partway once
     // every buffer in the chain fills — that is the point), and the client
@@ -390,7 +390,7 @@ async fn padded_session_round_trips(protocol: &str) {
     wait_listening(&server, singbox_port).await;
 
     let echo_addr = start_echo_server().await;
-    let mixed = start_meow(singbox_port, protocol, true).await;
+    let mixed = start_meowz(singbox_port, protocol, true).await;
 
     // sing-box's log names the rejection ("non-padded connection
     // rejected", or a mux parse error) — surface it on failure.

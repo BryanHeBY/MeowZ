@@ -238,14 +238,14 @@ mod tests {
                 _m: &meowz_common::Metadata,
             ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
                 self.dials.fetch_add(1, Ordering::SeqCst);
-                Err(meowz_common::MeowError::Proxy("no upstream".into()))
+                Err(meowz_common::MeowZError::Proxy("no upstream".into()))
             }
             async fn dial_udp(
                 &self,
                 _m: &meowz_common::Metadata,
             ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
                 self.dials.fetch_add(1, Ordering::SeqCst);
-                Err(meowz_common::MeowError::Proxy("no upstream".into()))
+                Err(meowz_common::MeowZError::Proxy("no upstream".into()))
             }
         }
         impl meowz_common::Proxy for Counting {

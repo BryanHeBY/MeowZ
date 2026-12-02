@@ -2,7 +2,7 @@ use super::selector_store::SelectorWriter;
 use super::{DialFailureTracker, UsageTracker};
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowError, Metadata,
+    AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowZError, Metadata,
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection,
     Result,
 };
@@ -271,7 +271,7 @@ impl ProxyAdapter for FallbackGroup {
         self.usage.touch_user_traffic(metadata);
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
-            .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
+            .ok_or_else(|| MeowZError::Proxy("no proxy available".into()))?;
         if let Some(target) = &front_hop {
             super::note_front_hop_member(&self.chain_health, target, &proxy);
         }
@@ -289,7 +289,7 @@ impl ProxyAdapter for FallbackGroup {
         self.usage.touch_user_traffic(metadata);
         let proxy = self
             .first_alive()
-            .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
+            .ok_or_else(|| MeowZError::Proxy("no proxy available".into()))?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
         attempt.run(proxy.dial_udp(metadata)).await
     }
@@ -383,7 +383,7 @@ impl ProxySelection for FallbackGroup {
     async fn set(&self, name: &str) -> Result<()> {
         let proxy = self
             .find_member(name)
-            .ok_or_else(|| MeowError::Proxy("proxy not exist".into()))?;
+            .ok_or_else(|| MeowZError::Proxy("proxy not exist".into()))?;
         self.force_set(Some(name));
         if !proxy.alive_for_url(&self.test_url) {
             let _ = crate::health::probe_and_record(
@@ -761,8 +761,8 @@ mod tests {
 
     #[tokio::test]
     async fn udp_unsupported_member_failures_are_exempt_from_escalation() {
-        // mihomo ignores ErrNotSupport failures; meow surfaces them as
-        // MeowError::UdpNotSupported (relay chains, dialer proxies). They
+        // mihomo ignores ErrNotSupport failures; meowz surfaces them as
+        // MeowZError::UdpNotSupported (relay chains, dialer proxies). They
         // describe a capability, not health, so UDP traffic must never mark
         // an otherwise healthy member dead.
         let a = MockProxy::new_udp_unsupported("r", AdapterType::Relay);

@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use meowz_common::{MeowError, Metadata, Proxy, ProxyAdapter};
+use meowz_common::{MeowZError, Metadata, Proxy, ProxyAdapter};
 use meowz_proxy::{
     dialer::{DirectDialer, ProxyDialer, TcpDialer},
     group::load_balance::{LbStrategy, LoadBalanceGroup},
@@ -221,7 +221,7 @@ async fn untrusted_root_and_wrong_certificate_name_fail() {
     ] {
         let proxy = endpoint.adapter(tls, "secret", Arc::new(DirectDialer));
         let error = proxy.dial_tcp(&destination()).await.err().unwrap();
-        let MeowError::Io(error) = error else {
+        let MeowZError::Io(error) = error else {
             panic!("expected typed TLS IO failure")
         };
         let certificate = error
@@ -281,7 +281,7 @@ async fn authentication_failure_maps_to_proxy_auth_error() {
     );
     assert!(matches!(
         proxy.dial_tcp(&destination()).await,
-        Err(MeowError::ProxyAuthFailed)
+        Err(MeowZError::ProxyAuthFailed)
     ));
 }
 
@@ -375,7 +375,7 @@ async fn socket_or_protocol_failure_is_not_a_certificate_failure() {
         Arc::new(DirectDialer),
     )
     .unwrap();
-    let MeowError::Io(error) = proxy.dial_tcp(&destination()).await.err().unwrap() else {
+    let MeowZError::Io(error) = proxy.dial_tcp(&destination()).await.err().unwrap() else {
         panic!("expected TLS IO failure")
     };
     assert!(!error

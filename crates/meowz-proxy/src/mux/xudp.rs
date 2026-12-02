@@ -39,7 +39,7 @@
 //! vision+Mux path — `AllowedNetwork=UDP`, server.go:189-193).
 //!
 //! Strictness beyond xray, all deliberate and interop-safe because no
-//! real client (xray v26.3.27, mihomo/sing-vmess, meow) ever emits the
+//! real client (xray v26.3.27, mihomo/sing-vmess, meowz) ever emits the
 //! rejected shapes:
 //!
 //! * unknown status / unknown option bits / Error bit outside End —
@@ -49,7 +49,7 @@
 //!   New frame, or exactly the per-packet target on a Keep frame —
 //!   xray silently discards them; the spec requires recognizing the known
 //!   optional trailing fields instead of treating unknown tails as valid;
-//! * empty domain addresses (structurally malformed in meow's metadata
+//! * empty domain addresses (structurally malformed in meowz's metadata
 //!   model, where an empty host means "use the IP literal") and non-UTF-8
 //!   domains (unrepresentable in `Metadata::host`).
 //!
@@ -853,7 +853,7 @@ pub enum XudpAction {
     /// A New frame opened a session. `target` is its default target —
     /// always UDP, since TCP New is fatal before an action exists.
     /// `first_datagram` is the New frame's own payload when it carried
-    /// one (xray clients send New+Data; meow's client sends a bare New
+    /// one (xray clients send New+Data; meowz's client sends a bare New
     /// and follows with Keep+Data). The datagram belongs to the default
     /// target.
     NewSession {
@@ -1632,7 +1632,7 @@ mod tests {
         assert_eq!(first_datagram.as_deref(), Some(b"first".as_slice()));
         assert!(server.has_session(0));
 
-        // meow style: bare New then Keep+Data.
+        // meowz style: bare New then Keep+Data.
         let action = server
             .handle_frame(new_ipv4_frame(9, [1, 1, 1, 1], 443, None))
             .unwrap()
@@ -2213,8 +2213,8 @@ mod tests {
     // ─── encode → decode round trips ────────────────────────────────────
 
     #[test]
-    fn meow_client_encoder_output_decodes_and_routes() {
-        // The spec requires accepting meow's own client shape — bare New
+    fn meowz_client_encoder_output_decodes_and_routes() {
+        // The spec requires accepting meowz's own client shape — bare New
         // then Keep+Data. Verify against the real client encoders, not
         // hand-rolled bytes.
         let mut stream = Vec::new();

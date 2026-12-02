@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch isolated Meow processes and run profile_interleaved on Linux loopback."""
+"""Launch isolated MeowZ processes and run profile_interleaved on Linux loopback."""
 
 import argparse
 import hashlib
@@ -66,7 +66,7 @@ def owned_listener(pid, port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", action="append", required=True, help="Meow binary in variant order; supply 2 or 3 times")
+    parser.add_argument("--binary", action="append", required=True, help="MeowZ binary in variant order; supply 2 or 3 times")
     parser.add_argument("--harness", required=True, help="profile_interleaved example executable")
     parser.add_argument("--output", required=True, help="new output directory")
     parser.add_argument("--trials", type=int, default=3)
@@ -113,7 +113,7 @@ def main():
                 home = output / f"trial-{trial}-variant-{i}"
                 home.mkdir()
                 (home / "config.yaml").write_text(CONFIG.format(port=port))
-                log = (home / "meow.log").open("wb")
+                log = (home / "meowz.log").open("wb")
                 logs.append(log)
                 reservation.close()
                 proc = subprocess.Popen([str(binary), "-d", str(home), "-f", str(home / "config.yaml")], cwd=home, stdout=log, stderr=subprocess.STDOUT)

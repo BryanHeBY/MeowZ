@@ -507,7 +507,7 @@ async fn dial_in_time(w: &Wind) -> meowz_common::Result<Box<dyn ProxyConn>> {
 }
 
 fn timed_out(result: &meowz_common::Result<Box<dyn ProxyConn>>) -> bool {
-    matches!(result, Err(MeowError::Io(e)) if e.kind() == io::ErrorKind::TimedOut)
+    matches!(result, Err(MeowZError::Io(e)) if e.kind() == io::ErrorKind::TimedOut)
 }
 
 /// A burst of dials that expire at a front member whose dials hang: the

@@ -23,7 +23,7 @@ pub struct BenchmarkResults {
 #[derive(Debug, serde::Serialize)]
 pub struct BenchMeta {
     /// `CARGO_PKG_VERSION` of the meowz-bench build (tracks the workspace).
-    pub meow_version: String,
+    pub meowz_version: String,
     /// What the *tested* binary reports via `-v` (e.g. "MeowZ
     /// 0.21.2") — unlike `git_sha` this follows `--rust-binary`, so a
     /// foreign or stale binary can't be mislabeled by the checkout's HEAD.
@@ -125,9 +125,9 @@ fn fmt_meta_line(meta: &BenchMeta) -> String {
     let tested = meta
         .tested_version
         .as_deref()
-        .map_or(meta.meow_version.as_str(), |s| {
+        .map_or(meta.meowz_version.as_str(), |s| {
             s.strip_prefix("MeowZ ")
-                .or_else(|| s.strip_prefix("Meow Meta "))
+                .or_else(|| s.strip_prefix("MeowZ Meta "))
                 .unwrap_or(s)
         });
     format!("MeowZ {tested}{sha}{rustc}{mihomo}")

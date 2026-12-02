@@ -566,33 +566,33 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "crates/meowz-anytls/src/util/socket_protect.rs",
         "Socket::new(",
         2,
-        "anytls protect helper (Android); session dials go through meow's \
+        "anytls protect helper (Android); session dials go through meowz's \
          DialBridge (meowz-proxy anytls_adapter.rs install_anytls_bridges)",
     ),
     (
         "crates/meowz-anytls/src/util/socket_protect.rs",
         "TcpStream::connect(",
         1,
-        "fallback only when no TcpDialer is installed; meow installs \
+        "fallback only when no TcpDialer is installed; meowz installs \
          DialBridge -> meowz_common::connect_tcp_host before any dial",
     ),
     (
         "crates/meowz-anytls/src/util/socket_protect.rs",
         "UdpSocket::bind(",
         1,
-        "only reached via UdpClient::create_udp_proxy, which meow never calls",
+        "only reached via UdpClient::create_udp_proxy, which meowz never calls",
     ),
     (
         "crates/meowz-anytls/src/server/handler.rs",
         "TcpStream::connect(",
         1,
-        "anytls server side; meow only runs it in tests",
+        "anytls server side; meowz only runs it in tests",
     ),
     (
         "crates/meowz-anytls/src/server/udp_proxy.rs",
         "UdpSocket::bind(",
         1,
-        "anytls server side; meow only runs it in tests",
+        "anytls server side; meowz only runs it in tests",
     ),
     // Not outbound: inbound listeners and client-facing reply sockets.
     (
@@ -686,7 +686,7 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "crates/meowz-cli/src/client.rs",
         "TcpStream::connect(",
         1,
-        "meowz-cli dialing meow's external-controller, as any API client does",
+        "meowz-cli dialing meowz's external-controller, as any API client does",
     ),
 ];
 
@@ -696,7 +696,7 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
 /// scaffolding and exempt; `meowz-bench` is a standalone benchmark tool, not
 /// part of the shipped binary.
 #[test]
-fn outbound_sockets_use_meow_common_chokepoints() {
+fn outbound_sockets_use_meowz_common_chokepoints() {
     let Some(root) = workspace_root() else {
         eprintln!("workspace sources not available — skipping the F5 socket scan");
         return;

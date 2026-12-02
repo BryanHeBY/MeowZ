@@ -33,9 +33,9 @@ In M1 MeowZ discovers each DB file at runtime in order:
 
 | DB | Discovery chain (tried in order, first found wins) |
 |----|-----------------------------------------------------|
-| GeoIP MMDB | `$XDG_CONFIG_HOME/meow/Country.mmdb` → `$HOME/.config/meow/Country.mmdb` → `./meow/Country.mmdb` |
-| ASN MMDB | `$XDG_CONFIG_HOME/meow/GeoLite2-ASN.mmdb` → `$HOME/.config/meow/GeoLite2-ASN.mmdb` → `./meow/GeoLite2-ASN.mmdb` |
-| Geosite | `$XDG_CONFIG_HOME/meow/geosite.mrs` → `$HOME/.config/meow/geosite.mrs` → `./meow/geosite.mrs` |
+| GeoIP MMDB | `$XDG_CONFIG_HOME/meowz/Country.mmdb` → `$HOME/.config/meowz/Country.mmdb` → `./meowz/Country.mmdb` |
+| ASN MMDB | `$XDG_CONFIG_HOME/meowz/GeoLite2-ASN.mmdb` → `$HOME/.config/meowz/GeoLite2-ASN.mmdb` → `./meowz/GeoLite2-ASN.mmdb` |
+| Geosite | `$XDG_CONFIG_HOME/meowz/geosite.mrs` → `$HOME/.config/meowz/geosite.mrs` → `./meowz/geosite.mrs` |
 
 If a DB is absent, any rule requiring it returns an error at rule-match time
 (not at parse time), matching the error-at-use behaviour described in
@@ -48,9 +48,9 @@ No auto-update, no `geodata:` YAML key, no explicit-path override in M1.
 ```yaml
 geodata:
   # Path overrides — skip file-discovery for that DB
-  mmdb-path: /etc/meow/Country.mmdb        # optional
-  asn-path: /etc/meow/GeoLite2-ASN.mmdb   # optional
-  geosite-path: /etc/meow/geosite.mrs      # optional
+  mmdb-path: /etc/meowz/Country.mmdb        # optional
+  asn-path: /etc/meowz/GeoLite2-ASN.mmdb   # optional
+  geosite-path: /etc/meowz/geosite.mrs      # optional
 
   # Auto-update
   auto-update: false            # default: false
@@ -236,7 +236,7 @@ when `geodata.proxy`/the default egress resolved a proxy).
 |---|------|:-----:|-----------|
 | 1 | `geodata-mode` / `geodata-loader` / `geoip-matcher` — present in upstream | B | Fields are silently ignored if present (forward-compat). Warn-once at parse time with names of ignored fields. |
 | 2 | Auto-update download failure — upstream logs and continues | — | We match: warn! and retry next interval. Not an error. |
-| 3 | `geox-url` top-level — upstream feeds `geoip.dat`/`geosite.dat`/mmdb update URLs | B | `mmdb`/`asn`/`geosite` merge per key under `geodata.url.*`; `geoip` (upstream's `geoip.dat` URL) warns-once and is ignored — meow has no geoip.dat consumer. |
+| 3 | `geox-url` top-level — upstream feeds `geoip.dat`/`geosite.dat`/mmdb update URLs | B | `mmdb`/`asn`/`geosite` merge per key under `geodata.url.*`; `geoip` (upstream's `geoip.dat` URL) warns-once and is ignored — meowz has no geoip.dat consumer. |
 | 4 | `geodata.proxy` — upstream downloads always direct | — | Extension, not a conflict: explicit egress selection plus a first-hop-dial-failure direct retry; providers/subscriptions keep their own `proxy:` semantics. |
 
 **Design note — explicit path to absent file:** upstream Go mihomo rejects at parse time

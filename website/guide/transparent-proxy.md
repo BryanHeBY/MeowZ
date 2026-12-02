@@ -33,11 +33,11 @@ tun:
 
 1. Use a build with the `listener-tun` feature (included in `full`, so release
    binaries have it). Official zips ship `wintun.dll` next to `meowz.exe`. If
-   the sidecar is missing, meow extracts the official signed DLL embedded in
-   the binary (next to the exe, or under `%LOCALAPPDATA%\meow\`). From-source
+   the sidecar is missing, meowz extracts the official signed DLL embedded in
+   the binary (next to the exe, or under `%LOCALAPPDATA%\meowz\`). From-source
    Windows builds fetch that DLL at compile time.
 2. Run the process **elevated** ("Run as administrator", or the Windows service).
-3. Start meow. `auto-route` + `dns-hijack` point the OS resolver at a loopback
+3. Start meowz. `auto-route` + `dns-hijack` point the OS resolver at a loopback
    DNS server that returns fake IPs; connections to those IPs enter the Wintun
    adapter and go through the normal rule engine.
 
@@ -73,7 +73,7 @@ routing-mark: 9527     # Linux: SO_MARK for loop avoidance
 
 ### Linux (nftables)
 
-MeowZ creates a per-listener-instance `inet meow_tproxy_<pid>_<seq>`
+MeowZ creates a per-listener-instance `inet meowz_tproxy_<pid>_<seq>`
 table hooking the **output** chain:
 
 - bypass the `routing-mark` mark,
@@ -82,17 +82,17 @@ table hooking the **output** chain:
 - redirect remaining TCP to the TProxy port.
 
 Tables are unique per listener instance, so teardown removes only what
-that instance created; on startup meow sweeps `meow_tproxy*` tables whose
-owning pid is dead or now belongs to a non-meow process (pid reuse), plus
-the legacy shared `meow_tproxy` name — an uncleaned redirect would
+that instance created; on startup meowz sweeps `meowz_tproxy*` tables whose
+owning pid is dead or now belongs to a non-meowz process (pid reuse), plus
+the legacy shared `meowz_tproxy` name — an uncleaned redirect would
 otherwise keep black-holing traffic after a crash.
 
 ### macOS (pf)
 
-A per-instance `com.apple/com.meow.tproxy.<pid>.<seq>` anchor with `rdr`
-redirect on `lo0`, a UID bypass for meow's own traffic, loopback and
+A per-instance `com.apple/com.meowz.tproxy.<pid>.<seq>` anchor with `rdr`
+redirect on `lo0`, a UID bypass for meowz's own traffic, loopback and
 proxy-IP bypasses. Stale anchors owned by dead pids (and the legacy shared
-`com.apple/com.meow.tproxy` anchor) are flushed at startup. (macOS pf
+`com.apple/com.meowz.tproxy` anchor) are flushed at startup. (macOS pf
 support is experimental.)
 
 ## External firewall management
@@ -109,7 +109,7 @@ listeners:
     firewall: false
 ```
 
-meow then **never** invokes nftables or pfctl for this listener: no rules are
+meowz then **never** invokes nftables or pfctl for this listener: no rules are
 installed, probed, or removed, and the upstream proxy-IP bypass list is not
 collected. The data plane is unchanged — the listener still accepts TCP
 `REDIRECT` connections and recovers the original destination.
@@ -118,10 +118,10 @@ The deployer's responsibilities, all of them:
 
 - install the `REDIRECT` rules that steer traffic into the listener, on whatever
   backend you prefer (iptables, nftables, pf, an external firewall manager);
-- provide the loop-prevention bypass (a `routing-mark`/UID exemption for meow's
-  own outbound and upstream server IPs), or meow's outbound will be re-captured;
-- own startup/shutdown ordering — rules installed before meow binds refuse or
-  fail-open depending on your design; meow cleans up nothing;
+- provide the loop-prevention bypass (a `routing-mark`/UID exemption for meowz's
+  own outbound and upstream server IPs), or meowz's outbound will be re-captured;
+- own startup/shutdown ordering — rules installed before meowz binds refuse or
+  fail-open depending on your design; meowz cleans up nothing;
 - pick a **fixed** port. `port: 0` resolves after external rules would already
   need to exist, so it only works if you discover the bound port via
   `GET /listeners` and install rules afterwards.
@@ -152,7 +152,7 @@ only; `::` binds one socket per family on the same port. IPv4-mapped IPv6,
 scoped, and link-local listen spellings are config errors.
 
 Constraints: Linux only; the deployer owns the `prerouting` TPROXY rules and
-per-family fwmark→local-table policy routing (meow installs nothing for UDP);
+per-family fwmark→local-table policy routing (meowz installs nothing for UDP);
 the recipe covers `prerouting` only — capturing host-originated UDP requires a
 deployer-specific setup that re-enters the `prerouting` path; `udp-timeout`
 (default 60s) evicts idle flows and `max-connections` bounds flow count.
@@ -181,7 +181,7 @@ To proxy *other devices'* traffic you must:
    ```
 
 2. Add **prerouting** firewall rules to redirect forwarded LAN traffic (not auto-managed).
-3. Hijack DNS (DNAT port 53 to meow's resolver), and pick a DNS mode — FakeIP vs
+3. Hijack DNS (DNAT port 53 to meowz's resolver), and pick a DNS mode — FakeIP vs
    redir-host — depending on your topology.
 
 ::: tip Helper scripts & full recipe

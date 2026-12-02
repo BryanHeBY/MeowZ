@@ -18,7 +18,7 @@ The [roadmap](docs/roadmap.md) includes future ZeroTier support for private netw
 
 Use `meowz` (`meowz.exe` on Windows) for the engine and `meowz-cli` for the controller. Update scripts that refer to the executable or download archives by filename. Cargo builds the engine with `cargo build --release -p meowz`. Rust dependencies use `meowz` or `meowz-*` in Cargo and `meowz` or `meowz_*` in Rust imports.
 
-Existing mihomo-style configurations, default data directories, service IDs, `MEOW_*` environment variables and REST API fields carry over. Run `meowz -t -f config.yaml` to check your configuration before upgrading. If a service records the old executable path, run `meowz install` with the same configuration and home directory to refresh it.
+Mihomo-style configurations continue to work. Starting in 1.0.1, fresh installations use the `meowz` data directory and service name. If the new default data directory is absent, the engine and controller can still use the old one. Remove an existing service with the version that installed it, then run `meowz install` with the same configuration and home directory. Use the `MEOWZ_*` environment variable prefix and update any Prometheus queries using the old metric prefix. See the [OpenWrt upgrade instructions](docs/openwrt.md#upgrade-from-100-or-earlier) for the renamed router packages.
 
 ## Features
 
@@ -71,7 +71,7 @@ proxy-groups:
 
 MeowZ keeps such chains up and shows what they do:
 
-- **Skips members that cannot reach the chained server** -- a member of a `url-test`, `fallback` or `load-balance` dialer group can pass the group's URL test and still be unable to reach `home`'s server, for example when an airport's audit rules drop the port. meow notices when two chains in a row through that member close before any reply, and probes the chain itself after each health check, then routes the chain around the member until it works again; the group's other traffic keeps its normal pick. On by default, no config, no mihomo equivalent
+- **Skips members that cannot reach the chained server** -- a member of a `url-test`, `fallback` or `load-balance` dialer group can pass the group's URL test and still be unable to reach `home`'s server, for example when an airport's audit rules drop the port. meowz notices when two chains in a row through that member close before any reply, and probes the chain itself after each health check, then routes the chain around the member until it works again; the group's other traffic keeps its normal pick. On by default, no config, no mihomo equivalent
 - **Keeps the chained node in its group** -- with `home` first in a `fallback` group, a failing front hop no longer moves traffic off `home`: a `url-test` dialer group keeps `home`'s chains on the member that last carried them instead of following its fastest member, a health check of `home` that fails is checked again through up to 3 other members before `home` counts as down, and a member refusing the connection counts against that member, not `home`
 - **Traffic per hop** -- `GET /statistics` credits the group member that carries the front hop, TCP and UDP, so the node in the middle of a chain shows its traffic too; the totals still count each connection once
 - **Connection notes name the hop** -- with `connection-notes: true`, `GET /connections/{id}` shows which member carried the chain, e.g. `Dialing home.example.com:8443 via dialer-proxy fast → HK-01 (Vless)`, one note per hop when chains nest
@@ -80,7 +80,7 @@ MeowZ keeps such chains up and shows what they do:
 
 ### Logbook
 
-A persistent record of the engine events worth reading later, like Surge's Logbook (a meow extension; mihomo has none). `/logs` only streams to a client that is connected at the time; the logbook keeps:
+A persistent record of the engine events worth reading later, like Surge's Logbook (a meowz extension; mihomo has none). `/logs` only streams to a client that is connected at the time; the logbook keeps:
 
 - starts and stops, and runs that ended without a clean stop (a crash, a kill, a power cut)
 - config reloads and API edits, with the error when a reload is rejected
@@ -175,7 +175,7 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 ### REST API
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/` | GET | Greeting (`{"hello":"meow"}`) |
+| `/` | GET | Greeting (`{"hello":"meowz"}`) |
 | `/version` | GET | Version info |
 | `/proxies` | GET | List all proxies |
 | `/proxies/{name}` | GET/PUT/DELETE | Get, switch, or unfix proxy |
@@ -273,7 +273,7 @@ flowchart TD
 | `meowz-config` | YAML configuration parsing, subscription fetcher, config persistence |
 | `meowz-api` | REST API (Axum) + embedded web UI |
 | `meowz` | CLI entry point |
-| `meowz-cli` | `meowz-cli`: controls a running meow over the REST API |
+| `meowz-cli` | `meowz-cli`: controls a running meowz over the REST API |
 
 ## Quick Start
 
@@ -307,8 +307,8 @@ cp config.example.yaml config.yaml
 sudo ./target/release/meowz install -f /path/to/config.yaml
 
 # Manage the service
-sudo systemctl status meow
-sudo systemctl restart meow
+sudo systemctl status meowz
+sudo systemctl restart meowz
 sudo journalctl -u meowz -f
 
 # Uninstall
@@ -323,24 +323,24 @@ Open PowerShell as Administrator, then run:
 # Install, enable automatic startup, and start the service
 .\target\release\meowz.exe install -f 'C:\path\to\config.yaml'
 
-# Optional: pin the meow resource/cache home explicitly. The global -d flag
+# Optional: pin the meowz resource/cache home explicitly. The global -d flag
 # must appear before the install subcommand.
-.\target\release\meowz.exe -d 'D:\meow-data' install -f 'C:\path\to\config.yaml'
+.\target\release\meowz.exe -d 'D:\meowz-data' install -f 'C:\path\to\config.yaml'
 
 # Check status
 .\target\release\meowz.exe status
-Get-Service meow
+Get-Service meowz
 
 # Manage the service
-Stop-Service meow
-Start-Service meow
-Restart-Service meow
+Stop-Service meowz
+Start-Service meowz
+Restart-Service meowz
 
 # List the daily rolling logs (the seven newest files are retained)
-Get-ChildItem "$env:ProgramData\meow\logs\meow.*.log"
+Get-ChildItem "$env:ProgramData\meowz\logs\meowz.*.log"
 
 # Follow the newest log
-$log = Get-ChildItem "$env:ProgramData\meow\logs\meow.*.log" |
+$log = Get-ChildItem "$env:ProgramData\meowz\logs\meowz.*.log" |
   Sort-Object LastWriteTime | Select-Object -Last 1
 Get-Content $log.FullName -Wait
 
@@ -354,8 +354,8 @@ Windows. A relative `-f` follows the same rule as a direct run: it is resolved
 under `-d` when a home directory is given, otherwise under the current
 directory. Running `install` again updates the registered binary/configuration
 and restarts the service. When `-d` is omitted, the installer resolves and
-records the same default meow home used by a normal CLI launch (for example,
-`E:\test\meow` when launched from `E:\test`); the selected path is printed as
+records the same default meowz home used by a normal CLI launch (for example,
+`E:\test\meowz` when launched from `E:\test`); the selected path is printed as
 `Home` after installation. The service runs as LocalSystem, so that account must
 have read/write access to the configuration path and the selected Home. After
 upgrading from an older service build, run `install` again to refresh the SCM
@@ -365,11 +365,11 @@ Security notes:
 
 - The service executes the binary at its install-time location as LocalSystem
   on every boot. Copy `meowz.exe` to a directory writable only by
-  administrators (for example, `C:\Program Files\meow`) and run `install` from
+  administrators (for example, `C:\Program Files\meowz`) and run `install` from
   there, rather than registering a binary inside a user-writable directory.
-- `%ProgramData%\meow\logs` inherits the default ProgramData ACLs, so log
+- `%ProgramData%\meowz\logs` inherits the default ProgramData ACLs, so log
   files (which include destination hosts of proxied connections) are readable
-  by all local users. Tighten the ACL on `%ProgramData%\meow` if that matters
+  by all local users. Tighten the ACL on `%ProgramData%\meowz` if that matters
   on a shared machine.
 
 **macOS (launchd user agent):**
@@ -377,14 +377,14 @@ Security notes:
 ```bash
 ./target/release/meowz install -f /path/to/config.yaml
 
-# Config is copied to ~/Library/Application Support/meow/config.yaml
-# Logs are written to ~/Library/Logs/meow/
+# Config is copied to ~/Library/Application Support/meowz/config.yaml
+# Logs are written to ~/Library/Logs/meowz/
 
 # Check status
 ./target/release/meowz status
 
 # View logs
-tail -f ~/Library/Logs/meow/meow.log
+tail -f ~/Library/Logs/meowz/meowz.log
 
 # Uninstall
 ./target/release/meowz uninstall
@@ -393,7 +393,7 @@ tail -f ~/Library/Logs/meow/meow.log
 **OpenWrt (opkg / apk + LuCI):**
 
 Official `.ipk` (opkg) and `.apk` (OpenWrt 25.12+) packages for aarch64 routers — including a
-`luci-app-meow` that embeds the built-in web panel in LuCI — are attached
+`luci-app-meowz` that embeds the built-in web panel in LuCI — are attached
 to every [release](https://github.com/BryanHeBY/meowz/releases). See
 [docs/openwrt.md](docs/openwrt.md).
 
@@ -532,7 +532,7 @@ See [`config.example.yaml`](config.example.yaml) for a full annotated example.
 
 Dashboard tests run the shipped HTML in Chromium against an isolated simulated
 controller, covering navigation, editing, authentication, error handling, and
-live traffic. They do not access a running meow instance or real subscriptions.
+live traffic. They do not access a running meowz instance or real subscriptions.
 The same suite runs in the `dashboard` CI job; failures retain Playwright traces.
 
 ```bash
@@ -563,7 +563,7 @@ cargo test --test config_persistence_test
 cargo test --test trojan_integration
 
 # Hysteria2 Docker integration tests (requires Docker)
-MEOW_REQUIRE_DOCKER=1 cargo test -p meowz-proxy --features hysteria2 --test hysteria2_integration -- --nocapture
+MEOWZ_REQUIRE_DOCKER=1 cargo test -p meowz-proxy --features hysteria2 --test hysteria2_integration -- --nocapture
 
 # Shadowsocks integration tests (requires ssserver)
 cargo install shadowsocks-rust --features "stream-cipher aead-cipher-2022" --locked

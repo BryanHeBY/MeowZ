@@ -7,7 +7,8 @@
 use async_trait::async_trait;
 use meowz_common::atomic::Uint;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 use meowz_transport::Stream as TransportStream;
 use std::io;
@@ -100,22 +101,22 @@ impl SnellAdapter {
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
         if psk.is_empty() {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "snell[{name}]: psk must not be empty"
             )));
         }
         if port == 0 {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "snell[{name}]: port must be non-zero"
             )));
         }
         if server.is_empty() {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "snell[{name}]: server must not be empty"
             )));
         }
         if version == SnellVersion::V6 && !matches!(obfs, SnellObfs::None) {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "snell[{name}]: v6 has no obfs support"
             )));
         }
@@ -161,7 +162,7 @@ impl SnellAdapter {
     /// Errors for other versions.
     pub fn with_v6_mode(mut self, mode: SnellV6Mode) -> Result<Self> {
         let Some(codec) = &mut self.v6 else {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "snell[{}]: mode needs version 6",
                 self.name
             )));
@@ -184,7 +185,7 @@ impl SnellAdapter {
             // sees — marking it internal would hide real reuse traffic.
             .dial(&self.server, self.port, false)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let inner: Box<dyn TransportStream> = Box::new(tcp);
         self.wrap_stream(inner)
     }
@@ -196,11 +197,11 @@ impl SnellAdapter {
             SnellObfs::None => inner,
             SnellObfs::Http { host } => Box::new(
                 HttpObfs::new(inner, host.clone(), self.port)
-                    .map_err(|e| MeowError::Config(format!("snell obfs: {e}")))?,
+                    .map_err(|e| MeowZError::Config(format!("snell obfs: {e}")))?,
             ),
             SnellObfs::Tls { server } => Box::new(
                 TlsObfs::new(inner, server.clone())
-                    .map_err(|e| MeowError::Config(format!("snell obfs: {e}")))?,
+                    .map_err(|e| MeowZError::Config(format!("snell obfs: {e}")))?,
             ),
         };
         Ok(match (&self.v6, self.version) {
@@ -215,7 +216,7 @@ impl SnellAdapter {
     /// record, so a pooled conn is vetted with a liveness probe instead of
     /// a header write.
     async fn dial_tcp_v6(&self, host: &str, port: u16) -> Result<Box<dyn ProxyConn>> {
-        let request = connect_request(host, port, true).map_err(MeowError::Io)?;
+        let request = connect_request(host, port, true).map_err(MeowZError::Io)?;
         // Captured before the take / dial: see `Pool::generation`.
         let pool_ticket = self.pool_ticket();
         if let Some(pool) = &self.pool {
@@ -225,12 +226,12 @@ impl SnellAdapter {
                     continue;
                 }
                 snell.reset_reply_state();
-                snell.defer_request(request).map_err(MeowError::Io)?;
+                snell.defer_request(request).map_err(MeowZError::Io)?;
                 return Ok(Box::new(PooledConn::new(snell, pool_ticket)));
             }
         }
         let mut snell = self.dial_fresh().await?;
-        snell.defer_request(request).map_err(MeowError::Io)?;
+        snell.defer_request(request).map_err(MeowZError::Io)?;
         Ok(Box::new(PooledConn::new(snell, pool_ticket)))
     }
 
@@ -258,7 +259,7 @@ impl SnellAdapter {
         if let Some(ip) = metadata.dst_ip {
             return Ok((ip.to_string(), port));
         }
-        Err(MeowError::Proxy(
+        Err(MeowZError::Proxy(
             "snell: metadata has neither host nor dst_ip".into(),
         ))
     }
@@ -318,7 +319,7 @@ impl ProxyAdapter for SnellAdapter {
         let reuse = self.pool.is_some();
         write_header(&mut snell, &host, port, reuse)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         Ok(Box::new(PooledConn::new(snell, pool_ticket)))
     }
 
@@ -336,19 +337,19 @@ impl ProxyAdapter for SnellAdapter {
         let inner: Box<dyn TransportStream> = Box::new(stream);
         let mut snell = self.wrap_stream(inner)?;
         if self.v6.is_some() {
-            let request = connect_request(&host, port, true).map_err(MeowError::Io)?;
-            snell.defer_request(request).map_err(MeowError::Io)?;
+            let request = connect_request(&host, port, true).map_err(MeowZError::Io)?;
+            snell.defer_request(request).map_err(MeowZError::Io)?;
         } else {
             write_header(&mut snell, &host, port, false)
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
         }
         Ok(Box::new(PooledConn::new(snell, None)))
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         if !self.support_udp {
-            return Err(MeowError::NotSupported(
+            return Err(MeowZError::NotSupported(
                 "snell UDP is disabled for this proxy (set `udp: true`)".into(),
             ));
         }
@@ -359,7 +360,7 @@ impl ProxyAdapter for SnellAdapter {
         let write_target = match metadata.domain_udp_target() {
             Some((host, port)) if host.len() <= u8::MAX as usize => Some((host.clone(), port)),
             Some(_) => {
-                return Err(MeowError::NotSupported(
+                return Err(MeowZError::NotSupported(
                     "snell: domain UDP target exceeds the length prefix".into(),
                 ));
             }
@@ -370,13 +371,13 @@ impl ProxyAdapter for SnellAdapter {
             // Datagrams are one record each, so the request goes alone.
             snell
                 .defer_request(UDP_REQUEST.to_vec())
-                .map_err(MeowError::Io)?;
-            snell.flush().await.map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
+            snell.flush().await.map_err(MeowZError::Io)?;
         } else {
-            write_udp_header(&mut snell).await.map_err(MeowError::Io)?;
+            write_udp_header(&mut snell).await.map_err(MeowZError::Io)?;
         }
         if self.version.supports_reuse() {
-            snell.read_reply().await.map_err(MeowError::Io)?;
+            snell.read_reply().await.map_err(MeowZError::Io)?;
         }
         Ok(Box::new(SnellPacketConn::with_target(snell, write_target)))
     }

@@ -96,7 +96,7 @@ feature pulls `mux` in, so that default always works).
 
 `certificate`/`private-key` accept inline PEM or a filesystem path
 (relative paths resolve against the config home, `-d`). When they name
-files, meow re-stats them on every dial and hot-reloads the client
+files, meowz re-stats them on every dial and hot-reloads the client
 certificate when the contents change — matching upstream's fswatch
 behaviour without a watcher. A corrupt or half-written reload is ignored
 with a warning: the last known-good pair keeps serving, and the pair is
@@ -274,7 +274,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
     short-id: "0123abcd"
 ```
 
-meow reports a `ClientVer` tracking a current Xray release (26.10.31). A
+meowz reports a `ClientVer` tracking a current Xray release (26.10.31). A
 server pinning `maxClientVer` below that — or `minClientVer` above it —
 diverts the handshake to `dest`; the dial then fails with a REALITY
 authentication error rather than silently connecting to the wrong target.

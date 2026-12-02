@@ -138,7 +138,7 @@ Upstream rules in `rules/common/` plus `logic/` and `provider/`. Rust rules in `
 | DOMAIN-REGEX    | Yes      | Yes         | Yes           | OK |
 | DOMAIN-WILDCARD | Yes      | No          | No            | **Gap** |
 | GEOSITE         | Yes      | Yes (enum)  | No            | **Gap** — parser path missing; no geosite DB loader |
-| GEOIP           | Yes      | Yes         | Yes           | OK — parser threads shared `Arc<Reader>` via `ParserContext`; `meowz-config` lazy-loads `~/.config/meow/Country.mmdb` when any rule references GEOIP and fail-fasts with path + offending-rule on error |
+| GEOIP           | Yes      | Yes         | Yes           | OK — parser threads shared `Arc<Reader>` via `ParserContext`; `meowz-config` lazy-loads `~/.config/meowz/Country.mmdb` when any rule references GEOIP and fail-fasts with path + offending-rule on error |
 | SRC-GEOIP       | Yes      | Yes (enum)  | No            | **Gap** |
 | IP-CIDR / IP-CIDR6 | Yes   | Yes         | Yes           | OK |
 | IP-SUFFIX       | Yes      | No          | No            | **Gap** |
@@ -275,17 +275,17 @@ subscriptions, geodata, external-ui) and latency probes send —
 `clash.meta/<version>` by default, `""` clears, and a request-supplied
 `User-Agent` still wins; `PATCH /configs` applies it live.
 
-Per-node dialer options reach every socket meow itself opens, with three
+Per-node dialer options reach every socket meowz itself opens, with three
 deliberate carve-outs, all matching how the fields behave in mihomo:
 
 - **External SIP003 plugin sockets.** An `obfs`/`v2ray-plugin` node spawns
   the plugin as a subprocess that owns its own outbound sockets — the
   node's `routing-mark`/`interface-name`/`tfo`/`mptcp` cannot reach them
-  (the only socket meow opens is the loopback hop to the plugin's local
+  (the only socket meowz opens is the loopback hop to the plugin's local
   endpoint, which is loopback-exempt anyway). Same boundary as
   `dialer-proxy`: plugins cannot take an injected dialer either.
 - **Managed-tproxy firewall exemptions match only the global mark.** The
-  nftables/pf rules meow installs exempt the top-level `routing-mark`
+  nftables/pf rules meowz installs exempt the top-level `routing-mark`
   from redirection; a per-node `routing-mark` is *not* exempted and its
   traffic is caught by the tproxy rules like any other unmarked flow —
   extend the firewall yourself if a node mark must bypass redirection.

@@ -172,7 +172,7 @@ impl QuicConnector {
                             bound = Some((conn, peer));
                             break;
                         }
-                        Err(e) => last = meowz_common::MeowError::prefer_errno_io(last, e),
+                        Err(e) => last = meowz_common::MeowZError::prefer_errno_io(last, e),
                     }
                 }
                 bound.ok_or_else(|| {
@@ -307,7 +307,7 @@ impl super::Connector for QuicConnector {
                     guard.disarm();
                     return Ok(connection);
                 }
-                Err(error) => last = meowz_common::MeowError::prefer_errno_io(last, error),
+                Err(error) => last = meowz_common::MeowZError::prefer_errno_io(last, error),
             }
         }
         Err(last.unwrap_or_else(|| {

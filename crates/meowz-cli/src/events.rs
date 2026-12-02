@@ -1,4 +1,4 @@
-//! What meow did and carried: the logbook, the live log, traffic rates and
+//! What meowz did and carried: the logbook, the live log, traffic rates and
 //! per-proxy totals.
 
 use std::collections::BTreeMap;

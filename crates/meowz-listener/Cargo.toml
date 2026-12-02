@@ -46,7 +46,7 @@ listener-shadowsocks = [
     "dep:meowz-proxy",
     "meowz-proxy/ss",
 ]
-# WireGuard inbound (`listeners: - type: wireguard`): meow is the WG
+# WireGuard inbound (`listeners: - type: wireguard`): meowz is the WG
 # responder on one UDP port serving a static peer table; inner TCP flows
 # are terminated by a smoltcp userspace stack, inner UDP by a per-flow
 # dial_udp path — semantically a TUN inbound carried over WireGuard.
@@ -92,7 +92,7 @@ listener-vless = [
     # app build that carries this listener `mux` is already present
     # (`full` bundles both, `minimal` neither), so this edge costs real
     # binaries nothing; splitting the server codec out of the client
-    # feature is a meow-proxy-side follow-up.
+    # feature is a meowz-proxy-side follow-up.
     "meowz-proxy/mux",
     # REALITY cover self-loop detection enumerates local interface
     # addresses through GetAdaptersAddresses on Windows (the dep itself is

@@ -353,7 +353,7 @@ async fn dial_candidates(
     for addr in candidates {
         match dialer.dial_udp_conn(UdpTarget::Addr(addr), true).await {
             Ok(conn) => return Ok((conn, addr)),
-            Err(e) => last_err = meowz_common::MeowError::prefer_errno_io(last_err, e),
+            Err(e) => last_err = meowz_common::MeowZError::prefer_errno_io(last_err, e),
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -895,7 +895,7 @@ mod tests {
             &self,
             _metadata: &meowz_common::Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("test front".into()))
+            Err(meowz_common::MeowZError::NotSupported("test front".into()))
         }
         async fn dial_udp(
             &self,
@@ -908,7 +908,7 @@ mod tests {
                     conn.from = SocketAddr::new(ip, metadata.dst_port);
                     Ok(Box::new(conn))
                 }
-                _ => Err(meowz_common::MeowError::NotSupported(
+                _ => Err(meowz_common::MeowZError::NotSupported(
                     "no tunnel address configured for this family".into(),
                 )),
             }
@@ -1292,7 +1292,7 @@ mod tests {
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
             self.seen.lock().unwrap().push((m.dst_ip, m.dst_port));
             if m.domain_udp_target().is_some() {
-                return Err(meowz_common::MeowError::NotSupported(
+                return Err(meowz_common::MeowZError::NotSupported(
                     "front carries literal UDP endpoints only".into(),
                 ));
             }

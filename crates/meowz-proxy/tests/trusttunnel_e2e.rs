@@ -1,10 +1,10 @@
 #![cfg(feature = "trusttunnel")]
 //! Official TrustTunnel H2 endpoint interop. No ignored or implicit-skip legs.
 //! `TRUSTTUNNEL_SERVER_BIN` must point to the official endpoint executable.
-//! `MEOW_TRUSTTUNNEL_E2E_ALLOW_SKIP=1` permits a loud skip only outside CI.
+//! `MEOWZ_TRUSTTUNNEL_E2E_ALLOW_SKIP=1` permits a loud skip only outside CI.
 
 use async_trait::async_trait;
-use meowz_common::{MeowError, Metadata, Network, ProxyAdapter};
+use meowz_common::{MeowZError, Metadata, Network, ProxyAdapter};
 use meowz_proxy::{
     dialer::{DirectDialer, TcpDialer},
     trusttunnel::{CertificateVerificationError, Options, Transport, TrustTunnelAdapter},
@@ -39,13 +39,13 @@ fn endpoint_binary() -> Option<PathBuf> {
         return Some(path.canonicalize().expect("resolve endpoint executable"));
     }
     assert_eq!(
-        std::env::var("MEOW_TRUSTTUNNEL_E2E_ALLOW_SKIP")
+        std::env::var("MEOWZ_TRUSTTUNNEL_E2E_ALLOW_SKIP")
             .ok()
             .as_deref(),
         Some("1"),
         "trusttunnel_e2e requires TRUSTTUNNEL_SERVER_BIN; use \
          scripts/fetch-trusttunnel-endpoint.sh or explicitly set \
-         MEOW_TRUSTTUNNEL_E2E_ALLOW_SKIP=1 for a local-only skip"
+         MEOWZ_TRUSTTUNNEL_E2E_ALLOW_SKIP=1 for a local-only skip"
     );
     assert!(
         std::env::var_os("CI").is_none(),
@@ -368,7 +368,7 @@ async fn official_h2_authentication_and_certificate_fail_closed() {
         .await
         .err()
         .unwrap();
-    assert!(matches!(error, MeowError::ProxyAuthFailed));
+    assert!(matches!(error, MeowZError::ProxyAuthFailed));
     assert!(!error.to_string().contains("wrong-password"));
     for (trust, name) in [(false, "localhost"), (true, "wrong.example.test")] {
         let error = endpoint
@@ -377,7 +377,7 @@ async fn official_h2_authentication_and_certificate_fail_closed() {
             .await
             .err()
             .unwrap();
-        let MeowError::Io(error) = error else {
+        let MeowZError::Io(error) = error else {
             panic!("expected certificate IO failure")
         };
         let certificate = error
@@ -590,7 +590,7 @@ async fn official_h3_tcp_udp_check_and_fail_closed_paths() {
         .await
         .err()
         .unwrap();
-    assert!(matches!(error, MeowError::ProxyAuthFailed), "{error}");
+    assert!(matches!(error, MeowZError::ProxyAuthFailed), "{error}");
     assert!(!error.to_string().contains("wrong-password"));
 
     // Verification on the QUIC path is real: the self-signed leaf is not in
@@ -601,5 +601,5 @@ async fn official_h3_tcp_udp_check_and_fail_closed_paths() {
         .await
         .err()
         .unwrap();
-    assert!(!matches!(error, MeowError::ProxyAuthFailed), "{error}");
+    assert!(!matches!(error, MeowZError::ProxyAuthFailed), "{error}");
 }

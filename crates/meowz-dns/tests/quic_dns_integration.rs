@@ -33,7 +33,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
 use meowz_common::{
-    AdapterType, ConnType, DelayHistory, MeowError, Metadata, Network, Proxy, ProxyAdapter,
+    AdapterType, ConnType, DelayHistory, MeowZError, Metadata, Network, Proxy, ProxyAdapter,
     ProxyConn, ProxyHealth, ProxyPacketConn,
 };
 use meowz_dns::{ClientError, DnsClient};
@@ -665,17 +665,17 @@ impl ProxyAdapter for UdpRelayProxy {
     fn support_udp(&self) -> bool {
         true
     }
-    async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>, MeowError> {
-        Err(MeowError::Io(io::Error::new(
+    async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>, MeowZError> {
+        Err(MeowZError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
             "udp-only test proxy",
         )))
     }
-    async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>, MeowError> {
+    async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>, MeowZError> {
         self.dialed.lock().unwrap().push(metadata.clone());
         let socket = UdpSocket::bind("127.0.0.1:0")
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         Ok(Box::new(RelayPacketConn {
             socket,
             peer: self.peer,
@@ -712,19 +712,19 @@ struct RelayPacketConn {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for RelayPacketConn {
-    async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), MeowError> {
-        self.socket.recv_from(buf).await.map_err(MeowError::Io)
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), MeowZError> {
+        self.socket.recv_from(buf).await.map_err(MeowZError::Io)
     }
-    async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize, MeowError> {
+    async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize, MeowZError> {
         self.socket
             .send_to(buf, self.peer)
             .await
-            .map_err(MeowError::Io)
+            .map_err(MeowZError::Io)
     }
-    fn local_addr(&self) -> Result<SocketAddr, MeowError> {
-        self.socket.local_addr().map_err(MeowError::Io)
+    fn local_addr(&self) -> Result<SocketAddr, MeowZError> {
+        self.socket.local_addr().map_err(MeowZError::Io)
     }
-    fn close(&self) -> Result<(), MeowError> {
+    fn close(&self) -> Result<(), MeowZError> {
         Ok(())
     }
 }

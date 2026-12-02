@@ -5,8 +5,8 @@ Upstream reference: mihomo `C.Rematch` (a control outbound whose `Unwrap`
 verdict the tunnel's match loop consumes), `Metadata.RematchName`,
 `Metadata.SpecialRules`, and `rules/common/rematch.go` (`NewRematchName`).
 The binding parity analysis — including what upstream accepts, what it
-silently ignores, and where meow deliberately diverges — lives in the issue
-history; this document records the contract meow ships.
+silently ignores, and where meowz deliberately diverges — lives in the issue
+history; this document records the contract meowz ships.
 
 ## Motivation
 

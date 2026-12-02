@@ -20,11 +20,11 @@ const IMAGE_SNELL_V3: &str = "geekdada/snell-server:3.0.1";
 const IMAGE_SNELL_V4: &str = "geekdada/snell-server:4.1.1";
 const IMAGE_SNELL_V5: &str = "geekdada/snell-server:5.0.1";
 const IMAGE_SNELL_V6: &str = "geekdada/snell-server:6.0.0rc2";
-const PSK: &str = "meow-snell-docker-psk";
+const PSK: &str = "meowz-snell-docker-psk";
 const T: Duration = Duration::from_secs(30);
 
 fn docker_required() -> bool {
-    std::env::var_os("MEOW_REQUIRE_DOCKER").is_some()
+    std::env::var_os("MEOWZ_REQUIRE_DOCKER").is_some()
         || std::env::var_os("MIHOMO_REQUIRE_INTEGRATION_BINS").is_some()
 }
 
@@ -99,7 +99,7 @@ fn ensure_snell_binary(dir: &Path, image: &str) -> Option<PathBuf> {
     }
 
     let extract_name = format!(
-        "meow-snell-extract-{}-{}",
+        "meowz-snell-extract-{}-{}",
         std::process::id(),
         EXTRACTIONS.fetch_add(1, Ordering::Relaxed)
     );

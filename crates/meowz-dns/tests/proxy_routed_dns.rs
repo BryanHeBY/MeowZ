@@ -20,7 +20,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use meowz_common::{
     AdapterType, ConnType, DelayHistory, Metadata, Network, Proxy, ProxyAdapter, ProxyConn,
-    ProxyHealth, ProxyPacketConn, Result as MeowResult,
+    ProxyHealth, ProxyPacketConn, Result as MeowZResult,
 };
 use meowz_dns::client::DnsClient;
 #[cfg(feature = "encrypted")]
@@ -517,7 +517,7 @@ impl ProxyAdapter for MockProxy {
     fn support_udp(&self) -> bool {
         false
     }
-    async fn dial_tcp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+    async fn dial_tcp(&self, metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
         self.dialed.lock().push(DialRecord {
             host: metadata.host.to_string(),
             dst_ip: metadata.dst_ip,
@@ -532,10 +532,10 @@ impl ProxyAdapter for MockProxy {
         };
         let stream = TcpStream::connect(target)
             .await
-            .map_err(meowz_common::MeowError::Io)?;
+            .map_err(meowz_common::MeowZError::Io)?;
         Ok(Box::new(stream))
     }
-    async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+    async fn dial_udp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyPacketConn>> {
         unimplemented!("test mock has no UDP")
     }
     fn health(&self) -> &ProxyHealth {

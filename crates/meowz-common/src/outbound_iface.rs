@@ -1,10 +1,10 @@
 //! Outbound-socket interface binding for TUN global-route mode (#375).
 //!
 //! In TUN global route scope (`tun.auto-route: true`, or `global`) the
-//! routes into the device send *all* traffic into the TUN device — including, without countermeasures, meow's
+//! routes into the device send *all* traffic into the TUN device — including, without countermeasures, meowz's
 //! own dials to proxy upstreams and DIRECT destinations, which would re-enter
 //! the device and loop. The countermeasure is per-socket: every outbound
-//! socket meow creates is bound to the physical interface **before**
+//! socket meowz creates is bound to the physical interface **before**
 //! `connect()`/`bind()`, so its packets take the physical route regardless of
 //! the routing table. The binding is per platform:
 //!

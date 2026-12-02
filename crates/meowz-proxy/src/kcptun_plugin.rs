@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use meowz_common::atomic::{AtomicU, Uint};
-use meowz_common::error::{MeowError, Result};
+use meowz_common::error::{MeowZError, Result};
 use meowz_common::ProxyPacketConn;
 use meowz_transport::kcptun::{comp_stream, KcpConfig, KcpStream};
 use meowz_transport::Stream;
@@ -61,7 +61,7 @@ where
     T::Err: std::fmt::Display,
 {
     v.parse::<T>()
-        .map_err(|e| MeowError::Config(format!("kcptun: bad {what} '{v}': {e}")))
+        .map_err(|e| MeowZError::Config(format!("kcptun: bad {what} '{v}': {e}")))
 }
 
 /// Parsed `plugin: kcptun` options — SIP003 `key=value;…` tokens carrying
@@ -97,7 +97,7 @@ pub(crate) fn parse_opts(opts: &str) -> Result<KcpConfig> {
             "dscp" => {
                 let dscp: u32 = num(&v, "dscp")?;
                 if dscp > u8::MAX as u32 {
-                    return Err(MeowError::Config(format!(
+                    return Err(MeowZError::Config(format!(
                         "kcptun: dscp {dscp} exceeds the TOS byte"
                     )));
                 }
@@ -138,7 +138,7 @@ pub(crate) fn parse_opts(opts: &str) -> Result<KcpConfig> {
     }
 
     if cfg.smux_ver != 1 {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "kcptun: smuxver={} is not supported (this build speaks smux v1 only)",
             cfg.smux_ver
         )));
@@ -146,7 +146,7 @@ pub(crate) fn parse_opts(opts: &str) -> Result<KcpConfig> {
     if cfg.crypt == "sm4" {
         // Upstream supports sm4 via gmsm; no stable Rust crate exists, and
         // silently substituting AES would guarantee a dead session.
-        return Err(MeowError::Config(
+        return Err(MeowZError::Config(
             "kcptun: crypt=sm4 is not supported by this build".into(),
         ));
     }
@@ -238,11 +238,11 @@ impl KcptunClient {
                     debug!("kcptun: pooled session died ({e}); redialing");
                 }
                 Err(e) => {
-                    return Err(MeowError::io_with("kcptun: smux open_stream", e));
+                    return Err(MeowZError::io_with("kcptun: smux open_stream", e));
                 }
             }
         }
-        Err(MeowError::Proxy(
+        Err(MeowZError::Proxy(
             "kcptun: pooled sessions keep dying; giving up".into(),
         ))
     }
@@ -300,7 +300,7 @@ impl KcptunClient {
             }
             return Ok(session);
         }
-        Err(MeowError::Io(std::io::Error::new(
+        Err(MeowZError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionAborted,
             "kcptun: session pool reset during setup",
         )))
@@ -321,7 +321,7 @@ impl KcptunClient {
     /// session.
     async fn dial(&self) -> Result<Arc<smux::Session>> {
         let candidates = self.resolve().await?;
-        let mut last_err: Option<MeowError> = None;
+        let mut last_err: Option<MeowZError> = None;
         for remote in candidates {
             let socket = match self.dialer.dial_udp_endpoint(remote).await {
                 Ok(s) => s,
@@ -330,13 +330,13 @@ impl KcptunClient {
                     // not per-candidate — propagate as NotSupported so it
                     // stays exempt from dead-marking like the plain-SS arm.
                     if e.kind() == std::io::ErrorKind::Unsupported {
-                        return Err(MeowError::NotSupported(format!(
+                        return Err(MeowZError::NotSupported(format!(
                             "kcptun: udp endpoint for {remote}: {e}"
                         )));
                     }
-                    last_err = MeowError::prefer_errno(
+                    last_err = MeowZError::prefer_errno(
                         last_err,
-                        MeowError::io_with(&format!("kcptun: udp endpoint for {remote}"), e),
+                        MeowZError::io_with(&format!("kcptun: udp endpoint for {remote}"), e),
                     );
                     continue;
                 }
@@ -348,11 +348,11 @@ impl KcptunClient {
             match self.start_session(socket) {
                 Ok(session) => return Ok(session),
                 Err(e) => {
-                    last_err = MeowError::prefer_errno(last_err, e);
+                    last_err = MeowZError::prefer_errno(last_err, e);
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| MeowError::Proxy("kcptun: no server address".into())))
+        Err(last_err.unwrap_or_else(|| MeowZError::Proxy("kcptun: no server address".into())))
     }
 
     async fn resolve(&self) -> Result<Vec<SocketAddr>> {
@@ -362,7 +362,7 @@ impl KcptunClient {
         meowz_common::resolve_host_all(&self.server, self.port)
             .await
             .map_err(|e| {
-                MeowError::io_with(&format!("kcptun: resolve {}:{}", self.server, self.port), e)
+                MeowZError::io_with(&format!("kcptun: resolve {}:{}", self.server, self.port), e)
             })
     }
 
@@ -375,7 +375,7 @@ impl KcptunClient {
     ) -> Result<Arc<smux::Session>> {
         let conv = rand::random::<u32>();
         let kcp = KcpStream::connect(socket, conv, &self.cfg)
-            .map_err(|e| MeowError::io_with("kcptun: kcp connect", e))?;
+            .map_err(|e| MeowZError::io_with("kcptun: kcp connect", e))?;
         let io: Box<dyn Stream> = if self.cfg.no_comp {
             Box::new(kcp)
         } else {
@@ -392,7 +392,7 @@ impl KcptunClient {
             self.cfg.smux_buf as usize,
         )
         .map(Arc::new)
-        .map_err(|e| MeowError::io_with("kcptun: smux session", e))
+        .map_err(|e| MeowZError::io_with("kcptun: smux session", e))
     }
 }
 
@@ -438,13 +438,13 @@ impl ProxyPacketConn for UotPacketConn {
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
         let addr = read_uot_addr(&mut *reader).await?;
         let mut lenb = [0u8; 2];
-        reader.read_exact(&mut lenb).await.map_err(MeowError::Io)?;
+        reader.read_exact(&mut lenb).await.map_err(MeowZError::Io)?;
         let len = u16::from_be_bytes(lenb) as usize;
         if len <= buf.len() {
             reader
                 .read_exact(&mut buf[..len])
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             guard.complete = true;
             return Ok((len, addr));
         }
@@ -452,7 +452,7 @@ impl ProxyPacketConn for UotPacketConn {
         // the u16 length) so the stream stays aligned, serve what fits,
         // drop the rest.
         let mut pkt = vec![0u8; len];
-        reader.read_exact(&mut pkt).await.map_err(MeowError::Io)?;
+        reader.read_exact(&mut pkt).await.map_err(MeowZError::Io)?;
         buf.copy_from_slice(&pkt[..buf.len()]);
         guard.complete = true;
         Ok((buf.len(), addr))
@@ -461,7 +461,7 @@ impl ProxyPacketConn for UotPacketConn {
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         crate::check_not_desynced(&self.poisoned)?;
         if buf.len() > u16::MAX as usize {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "kcptun uot: datagram too large ({})",
                 buf.len()
             )));
@@ -473,11 +473,11 @@ impl ProxyPacketConn for UotPacketConn {
         let mut writer = self.writer.lock().await;
         crate::check_not_desynced(&self.poisoned)?;
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
-        writer.write_all(&frame).await.map_err(MeowError::Io)?;
+        writer.write_all(&frame).await.map_err(MeowZError::Io)?;
         // `write_all` fully buffers the frame through smux's writer
         // channel; a cancelled flush cannot tear the framing.
         guard.complete = true;
-        writer.flush().await.map_err(MeowError::Io)?;
+        writer.flush().await.map_err(MeowZError::Io)?;
         Ok(buf.len())
     }
 

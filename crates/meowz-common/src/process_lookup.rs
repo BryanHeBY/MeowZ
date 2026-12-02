@@ -553,7 +553,7 @@ mod platform {
                         let exe_link = fs::read_link(entry.path().join("exe")).ok();
                         // `/proc/<pid>/comm` is truncated to TASK_COMM_LEN-1 = 15
                         // chars, which mangles long binary names (e.g. cargo test
-                        // harnesses like `meow_tunnel-<16hex>`). Prefer the
+                        // harnesses like `meowz_tunnel-<16hex>`). Prefer the
                         // basename of `/proc/<pid>/exe` and fall back to comm only
                         // when exe is unreadable (kernel threads, perm denied).
                         let name = exe_link

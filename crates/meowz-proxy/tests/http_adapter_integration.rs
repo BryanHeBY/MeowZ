@@ -7,7 +7,7 @@
 //! the unit tests in `http_adapter.rs`.
 
 use base64::Engine as _;
-use meowz_common::{ConnType, MeowError, Metadata, Network, ProxyAdapter};
+use meowz_common::{ConnType, MeowZError, Metadata, Network, ProxyAdapter};
 use meowz_proxy::dialer::DirectDialer;
 use meowz_proxy::HttpAdapter;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -221,7 +221,7 @@ async fn connect_with_wrong_password_returns_proxy_auth_failed() {
         .err()
         .expect("must reject wrong password");
     assert!(
-        matches!(err, MeowError::ProxyAuthFailed),
+        matches!(err, MeowZError::ProxyAuthFailed),
         "expected ProxyAuthFailed, got {err:?}"
     );
 }
@@ -247,7 +247,7 @@ async fn connect_with_missing_auth_header_when_required_returns_proxy_auth_faile
         .err()
         .expect("must reject missing auth");
     assert!(
-        matches!(err, MeowError::ProxyAuthFailed),
+        matches!(err, MeowZError::ProxyAuthFailed),
         "expected ProxyAuthFailed, got {err:?}"
     );
 }
@@ -277,7 +277,7 @@ async fn connect_to_unreachable_target_returns_http_connect_failed() {
         .err()
         .expect("unreachable target must fail");
     match err {
-        MeowError::HttpConnectFailed(code) => assert_eq!(code, 502),
+        MeowZError::HttpConnectFailed(code) => assert_eq!(code, 502),
         other => panic!("expected HttpConnectFailed(502), got {other:?}"),
     }
 }

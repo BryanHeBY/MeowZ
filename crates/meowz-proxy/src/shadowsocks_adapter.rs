@@ -16,7 +16,7 @@ use crate::v2ray_plugin::{self, V2rayPluginConfig};
 use async_trait::async_trait;
 use meowz_common::atomic::{checked_increment, AtomicU};
 use meowz_common::{
-    AdapterType, MeowError, Metadata, Network, PollPacketConn, ProxyAdapter, ProxyConn,
+    AdapterType, MeowZError, Metadata, Network, PollPacketConn, ProxyAdapter, ProxyConn,
     ProxyHealth, ProxyPacketConn, Result,
 };
 #[cfg(feature = "ss-obfs")]
@@ -225,10 +225,10 @@ impl ShadowsocksAdapter {
         let _ = client_fingerprint;
         let cipher_kind = cipher
             .parse::<CipherKind>()
-            .map_err(|_| MeowError::Config("unknown cipher".to_string()))?;
+            .map_err(|_| MeowZError::Config("unknown cipher".to_string()))?;
         let mut server_config =
             ServerConfig::new((server, port), password, cipher_kind).map_err(|e| {
-                MeowError::Config(format!(
+                MeowZError::Config(format!(
                     "invalid ss config: {}",
                     sanitize_server_config_error(&e)
                 ))
@@ -345,7 +345,7 @@ impl ShadowsocksAdapter {
 
             Some(pname) => {
                 if let Some(feature) = missing_plugin_feature(pname) {
-                    return Err(MeowError::Config(format!(
+                    return Err(MeowZError::Config(format!(
                         "plugin '{pname}' is not compiled into this build; rebuild with `--features {feature}`"
                     )));
                 }
@@ -365,7 +365,7 @@ impl ShadowsocksAdapter {
                 let started =
                     Plugin::start(&plugin_config, server_config.addr(), PluginMode::Client)
                         .map_err(|e| {
-                            MeowError::Config(format!("failed to start ss plugin '{pname}': {e}"))
+                            MeowZError::Config(format!("failed to start ss plugin '{pname}': {e}"))
                         })?;
                 server_config.set_plugin_addr(ServerAddr::SocketAddr(started.local_addr()));
                 server_config.set_plugin(plugin_config);
@@ -470,7 +470,7 @@ impl ShadowsocksAdapter {
             // dead-marking (a UDP-less front must not cost the node its
             // health), and every candidate would fail the same way.
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => match &target {
-                UdpTarget::Addr(_) => Err(MeowError::NotSupported(format!(
+                UdpTarget::Addr(_) => Err(MeowZError::NotSupported(format!(
                     "ss udp via dialer-proxy {target}: {e}"
                 ))),
                 UdpTarget::Name { host, port } => {
@@ -478,7 +478,7 @@ impl ShadowsocksAdapter {
                         meowz_common::resolve_host_all(host, *port)
                             .await
                             .map_err(|e| {
-                                MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e)
+                                MeowZError::io_with(&format!("ss udp lookup {host}:{port}"), e)
                             })?;
                     let mut last_err = None;
                     for remote in candidates {
@@ -490,14 +490,14 @@ impl ShadowsocksAdapter {
                         {
                             Ok(conn) => return Ok((conn, UdpTarget::Addr(remote))),
                             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                                return Err(MeowError::NotSupported(format!(
+                                return Err(MeowZError::NotSupported(format!(
                                     "ss udp via dialer-proxy {remote}: {e}"
                                 )));
                             }
                             Err(e) => {
-                                last_err = MeowError::prefer_errno(
+                                last_err = MeowZError::prefer_errno(
                                     last_err,
-                                    MeowError::io_with(
+                                    MeowZError::io_with(
                                         &format!("ss udp via dialer-proxy {remote}"),
                                         e,
                                     ),
@@ -506,11 +506,11 @@ impl ShadowsocksAdapter {
                         }
                     }
                     Err(last_err.unwrap_or_else(|| {
-                        MeowError::Proxy("ss udp via dialer-proxy: no candidates".into())
+                        MeowZError::Proxy("ss udp via dialer-proxy: no candidates".into())
                     }))
                 }
             },
-            Err(e) => Err(MeowError::io_with(
+            Err(e) => Err(MeowZError::io_with(
                 &format!("ss udp via dialer-proxy {target}"),
                 e,
             )),
@@ -573,12 +573,12 @@ impl SsCore {
                     .dialer
                     .dial(&self.server, self.port, internal)
                     .await
-                    .map_err(|e| MeowError::io_with("ss obfs tcp connect", e))?;
+                    .map_err(|e| MeowZError::io_with("ss obfs tcp connect", e))?;
 
                 match obfs.clone() {
                     BuiltinObfs::Http { host } => {
                         let wrapped = HttpObfs::new(tcp, host, self.port)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
+                            .map_err(|e| MeowZError::Config(format!("ss obfs: {e}")))?;
                         let mut stream = self.ss_conn(wrapped, addr);
                         use tokio::io::AsyncWriteExt;
                         // Like mihomo, send the SS salt + target address as
@@ -594,7 +594,7 @@ impl SsCore {
                     }
                     BuiltinObfs::Tls { server } => {
                         let wrapped = TlsObfs::new(tcp, server)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
+                            .map_err(|e| MeowZError::Config(format!("ss obfs: {e}")))?;
                         Ok(self.ss_conn(wrapped, addr))
                     }
                 }
@@ -684,7 +684,7 @@ impl SsCore {
                         self.dialer.dial(host, *port, internal).await
                     }
                 }
-                .map_err(|e| MeowError::io_with("ss tcp connect", e))?;
+                .map_err(|e| MeowZError::io_with("ss tcp connect", e))?;
                 Ok(self.ss_conn(tcp, addr))
             }
             PluginKind::External(_) => {
@@ -698,7 +698,7 @@ impl SsCore {
                         meowz_common::connect_tcp_host(host, *port).await
                     }
                 }
-                .map_err(|e| MeowError::io_with("ss plugin tcp connect", e))?;
+                .map_err(|e| MeowZError::io_with("ss plugin tcp connect", e))?;
                 Ok(self.ss_conn(tcp, addr))
             }
         }
@@ -719,12 +719,12 @@ impl SsCore {
                 let stream = match obfs.clone() {
                     BuiltinObfs::Http { host } => Box::new(
                         HttpObfs::new(stream, host, self.port)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?,
+                            .map_err(|e| MeowZError::Config(format!("ss obfs: {e}")))?,
                     )
                         as Box<dyn meowz_transport::Stream>,
                     BuiltinObfs::Tls { server } => Box::new(
                         TlsObfs::new(stream, server)
-                            .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?,
+                            .map_err(|e| MeowZError::Config(format!("ss obfs: {e}")))?,
                     )
                         as Box<dyn meowz_transport::Stream>,
                 };
@@ -755,7 +755,7 @@ impl SsCore {
                 // stream once it grows a `handshake_over` split — its `dial`
                 // currently owns the TCP dial itself. Until then, fail
                 // loudly rather than send unwrapped traffic.
-                Err(MeowError::NotSupported(
+                Err(MeowZError::NotSupported(
                     "ss: gost-plugin transport does not yet support \
                      terminating on a relay-supplied stream"
                         .into(),
@@ -767,7 +767,7 @@ impl SsCore {
                 // it grows a `handshake_over` split — its `dial` currently
                 // owns the TCP dial itself. Until then, fail loudly rather
                 // than send unwrapped traffic.
-                Err(MeowError::NotSupported(
+                Err(MeowZError::NotSupported(
                     "ss: shadow-tls transport does not yet support \
                      terminating on a relay-supplied stream"
                         .into(),
@@ -779,7 +779,7 @@ impl SsCore {
                 // grows a `handshake_over` split — its `dial` currently owns
                 // the TCP dial itself. Until then, fail loudly rather than
                 // send unwrapped traffic.
-                Err(MeowError::NotSupported(
+                Err(MeowZError::NotSupported(
                     "ss: restls transport does not yet support terminating \
                      on a relay-supplied stream"
                         .into(),
@@ -791,7 +791,7 @@ impl SsCore {
                 // grows a `handshake_over` split — its `dial` currently owns
                 // the TCP dial itself. Until then, fail loudly rather than
                 // send unwrapped traffic.
-                Err(MeowError::NotSupported(
+                Err(MeowZError::NotSupported(
                     "ss: jls transport does not yet support terminating on \
                      a relay-supplied stream"
                         .into(),
@@ -800,7 +800,7 @@ impl SsCore {
             #[cfg(feature = "kcptun")]
             PluginKind::Kcptun(_) => {
                 // KCP is UDP-only — it can never ride a relay TCP stream.
-                Err(MeowError::NotSupported(
+                Err(MeowZError::NotSupported(
                     "ss: kcptun is a UDP transport; it cannot terminate on \
                      a relay-supplied stream"
                         .into(),
@@ -812,7 +812,7 @@ impl SsCore {
                 // The relay-supplied stream already terminates at the real
                 // SS server, so plugin obfuscation cannot be applied to it —
                 // fail loudly rather than send un-obfuscated traffic.
-                Err(MeowError::NotSupported(
+                Err(MeowZError::NotSupported(
                     "ss: external SIP003 plugin owns its outbound leg; \
                      it cannot terminate on a relay-supplied stream"
                         .into(),
@@ -1008,7 +1008,7 @@ pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result
         }
     }
     let mode = mode.ok_or_else(|| {
-        MeowError::Config("simple-obfs plugin-opts must specify mode=http or mode=tls".to_string())
+        MeowZError::Config("simple-obfs plugin-opts must specify mode=http or mode=tls".to_string())
     })?;
     // An empty `host=` is treated as "not set" — fall back to the server.
     let host = host
@@ -1018,14 +1018,14 @@ pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result
     // SNI (tls mode) — reject bytes that could inject into either. The
     // opt arrives verbatim from provider payloads too (issue #648).
     if !meowz_transport::simple_obfs::client::is_valid_obfs_host(&host) {
-        return Err(MeowError::Config(
+        return Err(MeowZError::Config(
             "simple-obfs plugin-opts host is empty, over 253 bytes, or contains whitespace/control bytes".to_string(),
         ));
     }
     match mode.as_str() {
         "http" => Ok(BuiltinObfs::Http { host }),
         "tls" => Ok(BuiltinObfs::Tls { server: host }),
-        other => Err(MeowError::Config(format!(
+        other => Err(MeowZError::Config(format!(
             "simple-obfs unsupported mode '{other}': expected 'http' or 'tls'"
         ))),
     }
@@ -1038,7 +1038,7 @@ pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result
 /// to the first `poll_write` and coalesces it with that payload, so a
 /// client-first connection opens with one chunk carrying both. A
 /// server-first protocol (SMTP, FTP, POP3, IMAP, MySQL, VNC) writes nothing
-/// until the server's banner arrives, and meow's relay never issues an empty
+/// until the server's banner arrives, and meowz's relay never issues an empty
 /// write — without a deadline the SS server waits for the address while the
 /// client waits for the banner, forever.
 ///
@@ -1458,7 +1458,7 @@ impl ProxyPacketConn for SsPacketConn {
                             debug!("ss udp: dropped malformed reply datagram: {e}");
                             continue;
                         }
-                        Err(e) => return Err(MeowError::Proxy(format!("ss udp recv: {e}"))),
+                        Err(e) => return Err(MeowZError::Proxy(format!("ss udp recv: {e}"))),
                     };
                     // §3.2.4: a reply stamped for another session, or a replayed /
                     // out-of-window server packet ID, is dropped — keep reading for
@@ -1542,7 +1542,7 @@ impl ProxyPacketConn for SsPacketConn {
         // under a fresh `SsUdpSession` — sslocal's recovery on counter
         // overflow (socket reset + session renewal).
         let Some(control) = self.session.send_control() else {
-            return Err(MeowError::Proxy(
+            return Err(MeowZError::Proxy(
                 "ss udp: client packet-ID space exhausted".into(),
             ));
         };
@@ -1553,7 +1553,7 @@ impl ProxyPacketConn for SsPacketConn {
                 socket
                     .send_with_ctrl(target, &control, buf)
                     .await
-                    .map_err(|e| MeowError::Proxy(format!("ss udp send: {e}")))?;
+                    .map_err(|e| MeowZError::Proxy(format!("ss udp send: {e}")))?;
             }
             SsUdpIo::Chained {
                 conn,
@@ -1585,7 +1585,7 @@ impl ProxyPacketConn for SsPacketConn {
                 // front's stream permanently, so error the association like
                 // EMSGSIZE does on the raw socket.
                 if send_buf.len() > u16::MAX as usize {
-                    return Err(MeowError::Proxy(format!(
+                    return Err(MeowZError::Proxy(format!(
                         "ss udp: chained datagram {}B exceeds u16 frame limit",
                         send_buf.len()
                     )));
@@ -1597,7 +1597,7 @@ impl ProxyPacketConn for SsPacketConn {
                 // stamps its own resolved target).
                 let sent = conn.write_packet(&send_buf, &remote.write_dst()).await?;
                 if sent != send_buf.len() {
-                    return Err(MeowError::Proxy(format!(
+                    return Err(MeowZError::Proxy(format!(
                         "ss udp: front conn truncated datagram ({sent}/{} B)",
                         send_buf.len()
                     )));
@@ -1609,7 +1609,7 @@ impl ProxyPacketConn for SsPacketConn {
 
     fn local_addr(&self) -> Result<SocketAddr> {
         match &self.io {
-            SsUdpIo::Raw(socket) => socket.local_addr().map_err(MeowError::Io),
+            SsUdpIo::Raw(socket) => socket.local_addr().map_err(MeowZError::Io),
             // Stream-framed front conns (VLESS/Trojan) have no bound UDP
             // socket — they report unspecified, which callers only log.
             SsUdpIo::Chained { conn, .. } => conn.local_addr(),
@@ -1650,7 +1650,7 @@ impl PollPacketConn for SsPacketConn {
     ) -> Poll<Result<(usize, SocketAddr)>> {
         use shadowsocks::relay::udprelay::proxy_socket::ProxySocketError;
         let SsUdpIo::Raw(socket) = &self.io else {
-            return Poll::Ready(Err(MeowError::Proxy(
+            return Poll::Ready(Err(MeowZError::Proxy(
                 "ss udp: poll read on a chained association".into(),
             )));
         };
@@ -1666,7 +1666,7 @@ impl PollPacketConn for SsPacketConn {
                     continue;
                 }
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(MeowError::Proxy(format!("ss udp recv: {e}"))))
+                    return Poll::Ready(Err(MeowZError::Proxy(format!("ss udp recv: {e}"))))
                 }
                 Poll::Pending => return Poll::Pending,
             };
@@ -1693,7 +1693,7 @@ impl PollPacketConn for SsPacketConn {
         addr: &SocketAddr,
     ) -> Poll<Result<usize>> {
         let SsUdpIo::Raw(socket) = &self.io else {
-            return Poll::Ready(Err(MeowError::Proxy(
+            return Poll::Ready(Err(MeowZError::Proxy(
                 "ss udp: poll write on a chained association".into(),
             )));
         };
@@ -1706,7 +1706,7 @@ impl PollPacketConn for SsPacketConn {
             }
         };
         let Some(control) = self.session.send_control() else {
-            return Poll::Ready(Err(MeowError::Proxy(
+            return Poll::Ready(Err(MeowZError::Proxy(
                 "ss udp: client packet-ID space exhausted".into(),
             )));
         };
@@ -1714,7 +1714,7 @@ impl PollPacketConn for SsPacketConn {
             // `poll_send_with_ctrl` yields `payload.len()` on a full
             // send, `WriteZero` on a short one — propagate it verbatim.
             Poll::Ready(res) => {
-                Poll::Ready(res.map_err(|e| MeowError::Proxy(format!("ss udp send: {e}"))))
+                Poll::Ready(res.map_err(|e| MeowZError::Proxy(format!("ss udp send: {e}"))))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -1729,7 +1729,7 @@ impl PollPacketConn for SsPacketConn {
 fn parse_address(metadata: &Metadata) -> Result<Address> {
     if !metadata.host.is_empty() || metadata.dst_ip.is_none() {
         if metadata.host.len() > u8::MAX as usize {
-            return Err(MeowError::NotSupported(format!(
+            return Err(MeowZError::NotSupported(format!(
                 "ss: domain target exceeds 255 bytes ({}B)",
                 metadata.host.len()
             )));
@@ -1912,7 +1912,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
             // falls back to a locally-resolved `UdpTarget::Addr`, which the
             // kcptun path stamps per packet as before.
             if let Some((host, _)) = metadata.domain_udp_target() {
-                return Err(MeowError::NotSupported(format!(
+                return Err(MeowZError::NotSupported(format!(
                     "ss kcptun: cannot carry domain UDP target {host}"
                 )));
             }
@@ -1941,7 +1941,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
         // regardless of chaining — checked before the `is_proxy` branch so
         // the refusal names the plugin, not the chain.
         if let Some(reason) = self.core.plugin.udp_block_reason() {
-            return Err(MeowError::NotSupported(reason.into()));
+            return Err(MeowZError::NotSupported(reason.into()));
         }
 
         // This adapter as a *front*: a host-only UDP destination — the
@@ -1958,7 +1958,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 Some(Address::DomainNameAddress(host.to_string(), port))
             }
             Some((host, _)) => {
-                return Err(MeowError::NotSupported(format!(
+                return Err(MeowZError::NotSupported(format!(
                     "ss: domain UDP target exceeds 255 bytes ({}B)",
                     host.len()
                 )));
@@ -1974,7 +1974,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
         // The authoritative check stays the real dial below: groups may
         // rotate members between this query and it.
         if self.udp_via_chain() && !self.core.dialer.supports_udp() {
-            return Err(MeowError::NotSupported(
+            return Err(MeowZError::NotSupported(
                 "ss: `dialer-proxy` front reports no UDP support; \
                  refusing rather than leaking the real source path"
                     .into(),
@@ -2024,7 +2024,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
             ServerAddr::SocketAddr(sa) => vec![*sa],
             ServerAddr::DomainName(host, port) => meowz_common::resolve_host_all(host, *port)
                 .await
-                .map_err(|e| MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e))?,
+                .map_err(|e| MeowZError::io_with(&format!("ss udp lookup {host}:{port}"), e))?,
         };
 
         // Hand-roll the UDP bind+connect so the installed
@@ -2041,15 +2041,15 @@ impl ProxyAdapter for ShadowsocksAdapter {
         // and keeps UDP relay alive where TcpStream::connect's built-in
         // multi-address loop already keeps TCP alive.
         let mut connected = None;
-        let mut last_err: Option<MeowError> = None;
+        let mut last_err: Option<MeowZError> = None;
         for remote in candidates {
             let remote = meowz_common::canonical_socket_addr(remote);
             let udp = match meowz_common::bind_udp_for_peer(remote.ip()).await {
                 Ok(udp) => udp,
                 Err(e) => {
-                    last_err = MeowError::prefer_errno(
+                    last_err = MeowZError::prefer_errno(
                         last_err,
-                        MeowError::io_with(&format!("ss udp bind for {remote}"), e),
+                        MeowZError::io_with(&format!("ss udp bind for {remote}"), e),
                     );
                     continue;
                 }
@@ -2060,16 +2060,16 @@ impl ProxyAdapter for ShadowsocksAdapter {
                     break;
                 }
                 Err(e) => {
-                    last_err = MeowError::prefer_errno(
+                    last_err = MeowZError::prefer_errno(
                         last_err,
-                        MeowError::io_with(&format!("ss udp connect {remote}"), e),
+                        MeowZError::io_with(&format!("ss udp connect {remote}"), e),
                     );
                 }
             }
         }
         let Some((udp, remote)) = connected else {
             return Err(last_err
-                .unwrap_or_else(|| MeowError::Proxy("ss udp connect: no candidates".into())));
+                .unwrap_or_else(|| MeowZError::Proxy("ss udp connect: no candidates".into())));
         };
         // This association can end up carrying a chained QUIC transport
         // (hy2/trusttunnel-h3 `dialer-proxy` dials a front's `dial_udp`):
@@ -2096,7 +2096,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
 
     /// Issue #695: close every pooled mux session and every pooled kcptun
     /// KCP/smux session so the next dial opens fresh sockets. An external
-    /// SIP003 plugin's own upstream sockets live in a subprocess meow does
+    /// SIP003 plugin's own upstream sockets live in a subprocess meowz does
     /// not control and are not reset.
     fn reset_sessions(&self) {
         #[cfg(feature = "mux")]
@@ -2246,7 +2246,7 @@ mod tests {
                     disabled_feature.is_none(),
                     "disabled {name} unexpectedly constructed"
                 ),
-                Err(MeowError::Config(message)) if disabled_feature.is_some() => {
+                Err(MeowZError::Config(message)) if disabled_feature.is_some() => {
                     // The plugin name and the feature re-enabling it differ
                     // for the split-out pair (`obfs` → `ss-obfs`, …), so
                     // assert on the table's verdict rather than the name.
@@ -2323,7 +2323,7 @@ mod tests {
                 None,
                 std::sync::Arc::new(crate::dialer::DirectDialer),
             ) {
-                Err(MeowError::Config(message)) => {
+                Err(MeowZError::Config(message)) => {
                     assert_eq!(
                         message,
                         format!("plugin '{name}' is not compiled into this build; rebuild with `--features {feature}`")
@@ -2454,7 +2454,7 @@ mod tests {
                 .await
                 .recv()
                 .await
-                .ok_or_else(|| MeowError::Proxy("fake ss server closed".into()))?;
+                .ok_or_else(|| MeowZError::Proxy("fake ss server closed".into()))?;
             let n = pkt.len().min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok((n, self.bound))
@@ -2468,7 +2468,7 @@ mod tests {
             let mut pkt = buf.to_vec();
             let (n, target, control) =
                 decrypt_client_payload(&self.context, self.method, &self.key, &mut pkt, None)
-                    .map_err(|e| MeowError::Proxy(format!("fake server decrypt: {e}")))?;
+                    .map_err(|e| MeowZError::Proxy(format!("fake server decrypt: {e}")))?;
             self.inner
                 .lock()
                 .unwrap()
@@ -2721,7 +2721,7 @@ mod tests {
         // keeps the refusal exempt from group dead-marking — a reworded
         // `Proxy` would silently break the exemption.
         match adapter.dial_udp(&Metadata::default()).await {
-            Err(MeowError::NotSupported(msg)) => assert!(
+            Err(MeowZError::NotSupported(msg)) => assert!(
                 msg.contains("dialer-proxy"),
                 "refusal should name dialer-proxy, got: {msg}"
             ),
@@ -3079,7 +3079,7 @@ mod tests {
                 "{plugin} must not advertise UDP it will refuse"
             );
             match adapter.dial_udp(&Metadata::default()).await {
-                Err(MeowError::NotSupported(m)) => assert!(
+                Err(MeowZError::NotSupported(m)) => assert!(
                     m.contains(tag),
                     "{plugin} refusal should name itself, got: {m}"
                 ),
@@ -3115,7 +3115,7 @@ mod tests {
             .connect_over(Box::new(stream), &Metadata::default())
             .await
         {
-            Err(MeowError::NotSupported(m)) => {
+            Err(MeowZError::NotSupported(m)) => {
                 assert!(m.contains("shadow-tls"), "refusal names itself: {m}");
             }
             Err(e) => panic!("expected NotSupported, got: {e}"),
@@ -3389,7 +3389,7 @@ mod tests {
     fn test_parse_obfs_opts_missing_mode_errors() {
         let err = parse_obfs_opts(Some("host=bing.com"), "1.2.3.4").unwrap_err();
         match err {
-            MeowError::Config(msg) => assert!(
+            MeowZError::Config(msg) => assert!(
                 msg.contains("mode=http") || msg.contains("mode=tls"),
                 "error message should mention valid modes: {msg}"
             ),
@@ -3411,7 +3411,7 @@ mod tests {
     fn test_parse_obfs_opts_invalid_mode_errors() {
         let err = parse_obfs_opts(Some("mode=quic;host=foo"), "1.2.3.4").unwrap_err();
         match err {
-            MeowError::Config(msg) => {
+            MeowZError::Config(msg) => {
                 assert!(msg.contains("quic"), "error should mention bad mode: {msg}");
                 assert!(
                     msg.contains("http") && msg.contains("tls"),
@@ -3448,7 +3448,7 @@ mod tests {
         let Err(e) = parse_address(&meta) else {
             panic!("256-byte domain must error");
         };
-        assert!(matches!(e, MeowError::NotSupported(_)), "{e:?}");
+        assert!(matches!(e, MeowZError::NotSupported(_)), "{e:?}");
 
         // 255 stays encodable.
         let meta = Metadata {
@@ -3478,7 +3478,7 @@ mod tests {
         let Err(e) = adapter.dial_udp(&meta).await else {
             panic!("oversized domain target must error");
         };
-        assert!(matches!(e, MeowError::NotSupported(_)), "{e:?}");
+        assert!(matches!(e, MeowZError::NotSupported(_)), "{e:?}");
     }
 }
 

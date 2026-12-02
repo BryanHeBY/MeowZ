@@ -30,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
     Result, WriteBytes,
 };
 
@@ -180,12 +180,12 @@ impl AnytlsAdapter {
 
         // Same BoringSSL TlsLayer every other TLS outbound uses; the
         // SSL_CTX is shared across proxies with the same shaping key.
-        // `Arc`-shared with `MeowTlsConnect` so `connect_over` can run the
+        // `Arc`-shared with `MeowZTlsConnect` so `connect_over` can run the
         // identical handshake on a relay-supplied stream.
         let tls_layer = Arc::new(
             TlsLayer::new(tls_config).map_err(|e| format!("anytls[{name}]: tls config: {e}"))?,
         );
-        let tls: Arc<dyn TlsConnect> = Arc::new(MeowTlsConnect {
+        let tls: Arc<dyn TlsConnect> = Arc::new(MeowZTlsConnect {
             layer: Arc::clone(&tls_layer),
         });
 
@@ -277,8 +277,8 @@ impl ProxyAdapter for AnytlsAdapter {
             .connect(Box::new(stream))
             .await
             .map_err(|e| match e {
-                meowz_transport::TransportError::Io(e) => MeowError::Io(e),
-                other => MeowError::Proxy(format!("anytls relay tls: {other}")),
+                meowz_transport::TransportError::Io(e) => MeowZError::Io(e),
+                other => MeowZError::Proxy(format!("anytls relay tls: {other}")),
             })?;
         let (stream, session) = self
             .client
@@ -299,7 +299,7 @@ impl ProxyAdapter for AnytlsAdapter {
     /// measure over upstream's lazy `uot.NewLazyConn` shape.
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         if !self.udp {
-            return Err(MeowError::NotSupported(
+            return Err(MeowZError::NotSupported(
                 "anytls: UDP is disabled for this proxy (set `udp: true`)".to_string(),
             ));
         }
@@ -310,7 +310,7 @@ impl ProxyAdapter for AnytlsAdapter {
         let write_target = match metadata.domain_udp_target() {
             Some((host, port)) if host.len() <= u8::MAX as usize => Some((host.clone(), port)),
             Some(_) => {
-                return Err(MeowError::NotSupported(
+                return Err(MeowZError::NotSupported(
                     "anytls: domain UDP target exceeds uot length prefix".into(),
                 ));
             }
@@ -350,10 +350,10 @@ impl ProxyAdapter for AnytlsAdapter {
 /// An `AnyTlsError::Io` carries the real io error — `raw_os_error` survives
 /// for `DialFailureTracker`'s local-resource classification (issue #668);
 /// stringifying it would dead-mark the member for EMFILE & friends.
-fn anytls_err(context: &str, e: meowz_anytls::AnyTlsError) -> MeowError {
+fn anytls_err(context: &str, e: meowz_anytls::AnyTlsError) -> MeowZError {
     match e {
-        meowz_anytls::AnyTlsError::Io(e) => MeowError::Io(e),
-        other => MeowError::Proxy(format!("anytls {context}: {other}")),
+        meowz_anytls::AnyTlsError::Io(e) => MeowZError::Io(e),
+        other => MeowZError::Proxy(format!("anytls {context}: {other}")),
     }
 }
 
@@ -366,10 +366,9 @@ fn anytls_tcp_destination(metadata: &Metadata) -> Result<String> {
     if !metadata.host.is_empty() {
         return Ok(metadata.host.to_string());
     }
-    metadata
-        .dst_ip
-        .map(|ip| ip.to_string())
-        .ok_or_else(|| MeowError::Proxy("anytls dial: missing destination host and IP".to_string()))
+    metadata.dst_ip.map(|ip| ip.to_string()).ok_or_else(|| {
+        MeowZError::Proxy("anytls dial: missing destination host and IP".to_string())
+    })
 }
 
 /// Bridge `(Arc<Stream>, Arc<Session>)` into a `ProxyConn`-shaped value.
@@ -733,7 +732,7 @@ impl ProxyPacketConn for AnytlsPacketConn {
         reader
             .read_exact(&mut len_bytes)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let length = u16::from_be_bytes(len_bytes) as usize;
 
         // Copy what fits and drain the rest, so an undersized caller buffer
@@ -743,7 +742,7 @@ impl ProxyPacketConn for AnytlsPacketConn {
             reader
                 .read_exact(&mut buf[..to_copy])
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
         }
         // Drain the tail through a fixed stack scratch — a peer could
         // otherwise force a ~64 KiB alloc/dealloc cycle per read by
@@ -757,7 +756,7 @@ impl ProxyPacketConn for AnytlsPacketConn {
                 reader
                     .read_exact(&mut sink[..chunk])
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 remaining -= chunk;
             }
         }
@@ -776,7 +775,7 @@ impl ProxyPacketConn for AnytlsPacketConn {
             None => encode_uot_addr(&mut frame, addr),
         }
         let Ok(length) = u16::try_from(buf.len()) else {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "anytls udp: packet too large ({} > {})",
                 buf.len(),
                 u16::MAX
@@ -787,7 +786,7 @@ impl ProxyPacketConn for AnytlsPacketConn {
 
         // The AnyTLS frame header is a u16 too; reject oversized datagrams.
         if frame.len() > MAX_UOT_FRAME {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "anytls udp: framed packet too large ({} > {MAX_UOT_FRAME})",
                 frame.len()
             )));
@@ -838,16 +837,16 @@ fn normalize_name(value: &str, field: &str) -> std::result::Result<String, Strin
 
 /// Bridges `meowz_transport::tls::TlsLayer` into anytls-rs's [`TlsConnect`]
 /// hook so the vendored client links no TLS library of its own.
-struct MeowTlsConnect {
+struct MeowZTlsConnect {
     layer: Arc<TlsLayer>,
 }
 
-impl TlsConnect for MeowTlsConnect {
+impl TlsConnect for MeowZTlsConnect {
     fn connect(&self, tcp: TcpStream) -> TlsConnectFuture<'_> {
         Box::pin(async move {
             let stream = self.layer.connect(Box::new(tcp)).await.map_err(|e| {
                 // Keep the socket io error verbatim — `anytls_err` maps
-                // `Io` back to `MeowError::Io`, so errno survives to the
+                // `Io` back to `MeowZError::Io`, so errno survives to the
                 // group dead-mark classifiers (issue #668); same arm the
                 // `connect_over` path takes.
                 match e {
@@ -915,7 +914,7 @@ impl meowz_anytls::TransportDialer for ChainedTransportDialer {
 //   `meowz_common::connect_tcp_host`, i.e. the installed `HostResolver` +
 //   `SocketProtector` stack. Without it `anytls-rs` resolves the server
 //   hostname with `tokio::net::lookup_host` (the system resolver), which
-//   inside a meow VPN is the in-process fake-IP DNS — the protected socket
+//   inside a meowz VPN is the in-process fake-IP DNS — the protected socket
 //   then dials an unroutable fake IP and times out (the loop-routing
 //   failure mode described in `meowz_common::socket_protect`).
 //

@@ -1145,15 +1145,15 @@ async fn e2e_tls12_tagged_inner(
 /// must exercise the real-peer leg. Build the harness from
 /// `tests/support/restls-server/`:
 /// `(cd tests/support/restls-server && go build -o restls-server .)`
-/// `MEOW_RESTLS_E2E_ALLOW_SKIP=1` prints a loud explicit skip for local
+/// `MEOWZ_RESTLS_E2E_ALLOW_SKIP=1` prints a loud explicit skip for local
 /// runs only — CI builds the harness via `actions/setup-go` and never
 /// sets it.
 async fn e2e_upstream_interop_impl() {
     use std::process::Stdio;
     let Some(bin) = std::env::var_os("RESTLS_SERVER_BIN") else {
-        if std::env::var_os("MEOW_RESTLS_E2E_ALLOW_SKIP").is_some() {
+        if std::env::var_os("MEOWZ_RESTLS_E2E_ALLOW_SKIP").is_some() {
             eprintln!(
-                "SKIP: RESTLS_SERVER_BIN unset and MEOW_RESTLS_E2E_ALLOW_SKIP \
+                "SKIP: RESTLS_SERVER_BIN unset and MEOWZ_RESTLS_E2E_ALLOW_SKIP \
                  is set — upstream interop NOT exercised"
             );
             return;
@@ -1162,7 +1162,7 @@ async fn e2e_upstream_interop_impl() {
             "RESTLS_SERVER_BIN is required for the upstream-interop leg \
              (build tests/support/restls-server and point it at the binary). \
              A green run must exercise real-peer interop, so this test \
-             refuses to silently skip — set MEOW_RESTLS_E2E_ALLOW_SKIP=1 \
+             refuses to silently skip — set MEOWZ_RESTLS_E2E_ALLOW_SKIP=1 \
              only for a loud local skip."
         );
     };

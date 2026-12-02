@@ -26,13 +26,13 @@ The native full-feature candidates:
 | 2 | 27,978,344 | `c1097918ef0fba9aabd65ba63ee2c9810f269c0169286a2cc267b379338295cd` |
 | 3 | 30,023,144 | `06382be7810cb4e3915e248d73a69b81e09e8bb6e05eb20d6b891abff753d34d` |
 
-All three passed `meow -d /tmp/meow-profile-validation -f "$PWD/config-bench.yaml" -t`.
+All three passed `meowz -d /tmp/meowz-profile-validation -f "$PWD/config-bench.yaml" -t`.
 Level 2 is 48.8% larger than z; level 3 is 59.7% larger. These sizes are not
 performance measurements and do not represent an Android artifact.
 
 `cargo fmt --all -- --check`, the benchmark example's optimized offline build,
 its `--help` entry point and `cargo test --offline --locked --profile performance
--p meow-bench --no-run` passed. A synthetic summary was accepted, while a
+-p meowz-bench --no-run` passed. A synthetic summary was accepted, while a
 missing sample and a wrong byte count were rejected. All three compiled
 throughput regression tests need sockets and could not be executed here. The
 launcher was also invoked with the three built binaries and compiled harness,

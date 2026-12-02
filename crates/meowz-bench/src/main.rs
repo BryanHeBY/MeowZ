@@ -27,7 +27,7 @@ struct Args {
     #[arg(long, default_value = "target/release/meowz")]
     rust_binary: PathBuf,
 
-    /// CLI flag the binary takes before the config path (meow: -f, xray: -c)
+    /// CLI flag the binary takes before the config path (meowz: -f, xray: -c)
     #[arg(long, default_value = "-f")]
     binary_arg: String,
 
@@ -177,7 +177,7 @@ fn collect_meta(args: &Args) -> results::BenchMeta {
         (!s.is_empty()).then_some(s)
     }
     results::BenchMeta {
-        meow_version: env!("CARGO_PKG_VERSION").to_string(),
+        meowz_version: env!("CARGO_PKG_VERSION").to_string(),
         tested_version: args
             .rust_binary
             .to_str()
@@ -230,7 +230,7 @@ async fn wait_for_port_guarded(
 /// before any real limit — BOTH sides pay per conn: the harness holds
 /// the client socket and the spawned proxy holds inbound + outbound
 /// (rlimits are inherited across exec, so children get it free).
-/// Twin of the `meow` binary's `raise_nofile_limit`
+/// Twin of the `meowz` binary's `raise_nofile_limit`
 /// (crates/meowz/src/main.rs) — kept as a copy: this bin is
 /// standalone (no meowz-common dep) and reports via eprintln rather
 /// than tracing.
@@ -279,7 +279,7 @@ fn raise_nofile_limit() {
 
 /// Fail fast when a stale process squats the port a spawned child is
 /// about to bind — `wait_for_port` alone cannot tell our listener from
-/// a squatter's, and meow tolerates a `listeners:` bind failure
+/// a squatter's, and meowz tolerates a `listeners:` bind failure
 /// (the child stays alive serving nothing).
 fn ensure_port_free(addr: SocketAddr, what: &str) -> anyhow::Result<()> {
     match std::net::TcpListener::bind(addr) {
@@ -310,7 +310,7 @@ fn ensure_udp_port_free(addr: SocketAddr, what: &str) -> anyhow::Result<()> {
 
 /// Spawn the proxy under test with bench-standard stdio (quiet stdout,
 /// inherited stderr so config rejection is never silent).
-fn spawn_meow(
+fn spawn_meowz(
     binary: &Path,
     binary_arg: &str,
     config: &Path,
@@ -430,7 +430,7 @@ impl ChildGuard {
     }
 
     /// Bail if the child already exited — e.g. it rejected the config.
-    /// Note this does NOT detect the squatter case: meow treats listener
+    /// Note this does NOT detect the squatter case: meowz treats listener
     /// bind failure as non-fatal and stays alive, so a port squatter is
     /// caught by `ensure_port_free` before spawn (with an inherent small
     /// TOCTOU window), not by this check.
@@ -497,7 +497,7 @@ async fn benchmark_target(
     // Start proxy process (SOCKS5 config for W1–W3).  The guard reaps
     // the child on every error path; the success path reaps it
     // explicitly via `ChildGuard::shutdown`.
-    let mut child = ChildGuard::new(spawn_meow(binary, &args.binary_arg, config)?);
+    let mut child = ChildGuard::new(spawn_meowz(binary, &args.binary_arg, config)?);
 
     let pid = child.id();
 
@@ -609,7 +609,7 @@ async fn benchmark_target(
         (true, Some(dns_config)) => {
             eprintln!("[{}] starting DNS proxy: {}", target_name, binary.display());
 
-            // spawn_meow inherits stderr like the primary child: if the
+            // spawn_meowz inherits stderr like the primary child: if the
             // DNS config is rejected (e.g. mihomo chokes on a field) the
             // failure must be visible, not a silent `dns: null` in the
             // results.
@@ -624,7 +624,7 @@ async fn benchmark_target(
                 None
             } else {
                 let mut dns_child =
-                    ChildGuard::new(spawn_meow(binary, &args.binary_arg, dns_config)?);
+                    ChildGuard::new(spawn_meowz(binary, &args.binary_arg, dns_config)?);
 
                 let ready = wait_for_udp_port_guarded(
                     dns_addr,
@@ -866,7 +866,7 @@ async fn run_memleak_test(args: &Args) -> anyhow::Result<()> {
     // The guard reaps the child on every error path below (`?`
     // returns included); the success path stops it gracefully via
     // `ChildGuard::shutdown`.
-    let mut child = ChildGuard::new(spawn_meow(
+    let mut child = ChildGuard::new(spawn_meowz(
         &args.rust_binary,
         &args.binary_arg,
         &args.memleak_config,
@@ -933,7 +933,7 @@ async fn run_footprint_test(args: &Args) -> anyhow::Result<()> {
     let (echo_addr, echo_handle) = echo_server::start_echo_server().await?;
 
     ensure_port_free(proxy_addr, "proxy")?;
-    let mut child = ChildGuard::new(spawn_meow(
+    let mut child = ChildGuard::new(spawn_meowz(
         &args.rust_binary,
         &args.binary_arg,
         &args.config,
@@ -1062,7 +1062,7 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
     let (echo_addr, echo_handle) = echo_server::start_echo_server().await?;
     let (_probe_echo_addr, probe_echo_handle) =
         echo_server::start_echo_server_on(probe_addr).await?;
-    let mut child = ChildGuard::new(spawn_meow(
+    let mut child = ChildGuard::new(spawn_meowz(
         &args.rust_binary,
         &args.binary_arg,
         &args.reload_config,

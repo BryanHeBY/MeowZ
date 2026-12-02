@@ -1,8 +1,8 @@
-//! Repro for issue: meow's SOCKS5 UDP relay returns at most one server→client
+//! Repro for issue: meowz's SOCKS5 UDP relay returns at most one server→client
 //! datagram per session, stalling QUIC handshakes (server first flight is ~3).
 //!
 //! A UDP server replies to ONE client datagram with THREE distinct datagrams;
-//! we assert all three are relayed back through meow's UDP ASSOCIATE path.
+//! we assert all three are relayed back through meowz's UDP ASSOCIATE path.
 #![cfg(feature = "listener-socks5")]
 
 mod common;
@@ -105,7 +105,7 @@ async fn relay_returns_full_server_first_flight() {
     assert_eq!(
         got.len(),
         3,
-        "meow relayed {} of 3 server reply datagrams (QUIC first flight stalls if <3)",
+        "meowz relayed {} of 3 server reply datagrams (QUIC first flight stalls if <3)",
         got.len()
     );
 }

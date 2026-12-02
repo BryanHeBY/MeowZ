@@ -12,7 +12,7 @@
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, ConnType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, ConnType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use meowz_dns::server::{
@@ -81,7 +81,7 @@ impl DnsAdapter {
     /// rather than answer the front's server-bound exchange locally.
     fn reject_inner(&self, metadata: &Metadata) -> Result<()> {
         if metadata.conn_type == ConnType::Inner {
-            Err(MeowError::Proxy(format!(
+            Err(MeowZError::Proxy(format!(
                 "dns outbound '{}' cannot carry a dialer-proxy hop",
                 self.name
             )))
@@ -155,7 +155,7 @@ impl ProxyAdapter for DnsAdapter {
         _stream: Box<dyn ProxyConn>,
         _metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
-        Err(MeowError::Proxy(format!(
+        Err(MeowZError::Proxy(format!(
             "dns outbound '{}' owns no transport — it cannot serve a chained hop",
             self.name
         )))
@@ -268,7 +268,7 @@ impl ProxyPacketConn for DnsPacketConn {
                 buf[..n].copy_from_slice(&bytes[..n]);
                 Ok((n, dst))
             }
-            None => Err(MeowError::Proxy(
+            None => Err(MeowZError::Proxy(
                 "dns outbound packet conn closed".to_string(),
             )),
         }
@@ -276,7 +276,7 @@ impl ProxyPacketConn for DnsPacketConn {
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         if self.closed.load(Ordering::Relaxed) {
-            return Err(MeowError::Proxy(
+            return Err(MeowZError::Proxy(
                 "dns outbound packet conn closed".to_string(),
             ));
         }

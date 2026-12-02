@@ -11,9 +11,9 @@
 //! middleware: under a configured secret an absent map serves this same
 //! configured path on `["*"]`/`true` defaults. Upstream's permissive
 //! `AllowAll` shape fires only under an explicit `secret: ""`
-//! (probe-verified), and meow mounts no CORS layer without a secret at
+//! (probe-verified), and meowz mounts no CORS layer without a secret at
 //! all (deliberate divergence — the origin guard already 403s
-//! cross-origin requests), so AllowAll has no meow counterpart.
+//! cross-origin requests), so AllowAll has no meowz counterpart.
 
 use std::sync::Arc;
 

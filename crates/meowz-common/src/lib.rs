@@ -2,7 +2,7 @@
 //!
 //! This is the workspace contract crate: [`ProxyAdapter`], [`Rule`],
 //! [`Metadata`], connection types, and shared error values used by every
-//! other meow crate.
+//! other meowz crate.
 
 /// Largest `u64` seconds value a config field may carry into
 /// `Duration::from_secs` + `Instant`/`tokio`-timer arithmetic. Beyond a few
@@ -73,9 +73,13 @@ pub use chain_health::{
 pub use conn::{PollPacketConn, ProxyConn, ProxyPacketConn, UdpPacket, WriteBytes};
 pub use dial::{with_dial_timeout, DIAL_TIMEOUT};
 pub use dns_mode::DnsMode;
-pub use error::{MeowError, Result};
+#[deprecated(note = "Use MeowZError")]
+pub use error::MeowZError as MeowError;
+pub use error::{MeowZError, Result};
 pub use fs_util::{sweep_scratch_siblings, sweep_scratch_siblings_excluding, SCRATCH_STALE_AGE};
-pub use home_dir::{meow_home_dir, resolved_home_dir, set_home_dir, xdg_home_dir};
+#[deprecated(note = "Use meowz_home_dir")]
+pub use home_dir::meowz_home_dir as meow_home_dir;
+pub use home_dir::{meowz_home_dir, resolved_home_dir, set_home_dir, xdg_home_dir};
 pub use inbound::InboundRouteOverride;
 pub use metadata::{is_valid_host, metadata_ip_literal, AddrDisplay, Metadata};
 pub use network::Network;

@@ -16,24 +16,24 @@ fn assert_plist_contains(plist: &str, needles: &[&str], context: &str) {
 #[test]
 fn launchd_plist_contains_expected_keys() {
     let plist = meowz::generate_launchd_plist(
-        "/opt/meow/bin/meow",
-        "/Users/alice/Library/Application Support/meow/config.yaml",
-        "/Users/alice/Library/Application Support/meow",
-        "/Users/alice/Library/Logs/meow",
+        "/opt/meowz/bin/meowz",
+        "/Users/alice/Library/Application Support/meowz/config.yaml",
+        "/Users/alice/Library/Application Support/meowz",
+        "/Users/alice/Library/Logs/meowz",
     )
     .expect("benign paths must generate");
     assert_plist_contains(
         &plist,
         &[
-            "<string>com.meow.proxy</string>",
-            "<string>/opt/meow/bin/meow</string>",
-            "<string>/Users/alice/Library/Application Support/meow/config.yaml</string>",
+            "<string>com.meowz.proxy</string>",
+            "<string>/opt/meowz/bin/meowz</string>",
+            "<string>/Users/alice/Library/Application Support/meowz/config.yaml</string>",
             "<key>WorkingDirectory</key>",
-            "<string>/Users/alice/Library/Application Support/meow</string>",
+            "<string>/Users/alice/Library/Application Support/meowz</string>",
             "<key>SoftResourceLimits</key>",
             "<integer>65536</integer>",
-            "<string>/Users/alice/Library/Logs/meow/meow.log</string>",
-            "<string>/Users/alice/Library/Logs/meow/meow.err.log</string>",
+            "<string>/Users/alice/Library/Logs/meowz/meowz.log</string>",
+            "<string>/Users/alice/Library/Logs/meowz/meowz.err.log</string>",
         ],
         "expected keys",
     );
@@ -43,9 +43,9 @@ fn launchd_plist_contains_expected_keys() {
 fn launchd_plist_escapes_xml_special_chars_in_paths() {
     // Every interpolated slot is exercised with a hostile path fragment.
     let plist = meowz::generate_launchd_plist(
-        "/opt/a&b/meow",
-        "/Users/bob <admin>/meow/config.yaml",
-        "/Users/bob <admin>/meow",
+        "/opt/a&b/meowz",
+        "/Users/bob <admin>/meowz/config.yaml",
+        "/Users/bob <admin>/meowz",
         "/tmp/\"quoted\"/logs",
     )
     .expect("XML-escapable paths must generate");
@@ -53,16 +53,16 @@ fn launchd_plist_escapes_xml_special_chars_in_paths() {
     assert_plist_contains(
         &plist,
         &[
-            "<string>/opt/a&amp;b/meow</string>",
-            "<string>/Users/bob &lt;admin&gt;/meow/config.yaml</string>",
-            "<string>/tmp/&quot;quoted&quot;/logs/meow.log</string>",
+            "<string>/opt/a&amp;b/meowz</string>",
+            "<string>/Users/bob &lt;admin&gt;/meowz/config.yaml</string>",
+            "<string>/tmp/&quot;quoted&quot;/logs/meowz.log</string>",
         ],
         "escaped entities",
     );
 
     assert_plist_contains(
         &plist,
-        &["<string>/Users/bob &lt;admin&gt;/meow</string>"],
+        &["<string>/Users/bob &lt;admin&gt;/meowz</string>"],
         "work_dir escaped",
     );
 
@@ -70,9 +70,9 @@ fn launchd_plist_escapes_xml_special_chars_in_paths() {
     // Check the exact values rather than banning chars file-wide (the
     // DOCTYPE line legitimately contains `"` and `/` sequences).
     for raw in [
-        "<string>/opt/a&b/meow</string>",
-        "<string>/Users/bob <admin>/meow/config.yaml</string>",
-        "<string>/Users/bob <admin>/meow</string>",
+        "<string>/opt/a&b/meowz</string>",
+        "<string>/Users/bob <admin>/meowz/config.yaml</string>",
+        "<string>/Users/bob <admin>/meowz</string>",
         "/tmp/\"quoted\"/logs",
     ] {
         assert!(
@@ -114,7 +114,7 @@ fn launchd_plist_string_nodes_are_well_formed() {
     // value containing a legal `\n` can legitimately split a node
     // across lines, so the check is global rather than per-line.)
     let plist = meowz::generate_launchd_plist(
-        "/opt/meow/meow",
+        "/opt/meowz/meowz",
         "/Users/a&b/config.yaml",
         "/Users/a&b",
         "/Users/a&b/logs",

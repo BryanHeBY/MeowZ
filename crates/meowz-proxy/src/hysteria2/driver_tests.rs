@@ -927,35 +927,35 @@ struct BridgedConn {
 impl meowz_common::ProxyPacketConn for BridgedConn {
     async fn read_packet(&self, buf: &mut [u8]) -> meowz_common::Result<(usize, SocketAddr)> {
         if self.killed.load(Ordering::Relaxed) {
-            return Err(meowz_common::MeowError::Proxy(
+            return Err(meowz_common::MeowZError::Proxy(
                 "front association died".into(),
             ));
         }
         tokio::select! {
             n = self.socket.recv(buf) => {
-                n.map(|n| (n, self.remote)).map_err(meowz_common::MeowError::Io)
+                n.map(|n| (n, self.remote)).map_err(meowz_common::MeowZError::Io)
             }
             _ = self.kill.notified() => {
-                Err(meowz_common::MeowError::Proxy("front association died".into()))
+                Err(meowz_common::MeowZError::Proxy("front association died".into()))
             }
         }
     }
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meowz_common::Result<usize> {
         let _ = addr;
         if self.killed.load(Ordering::Relaxed) {
-            return Err(meowz_common::MeowError::Proxy(
+            return Err(meowz_common::MeowZError::Proxy(
                 "front association died".into(),
             ));
         }
         self.socket
             .send(buf)
             .await
-            .map_err(meowz_common::MeowError::Io)
+            .map_err(meowz_common::MeowZError::Io)
     }
     fn local_addr(&self) -> meowz_common::Result<SocketAddr> {
         self.socket
             .local_addr()
-            .map_err(meowz_common::MeowError::Io)
+            .map_err(meowz_common::MeowZError::Io)
     }
     fn close(&self) -> meowz_common::Result<()> {
         self.closed.store(true, Ordering::Relaxed);

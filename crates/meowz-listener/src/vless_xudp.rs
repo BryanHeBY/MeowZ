@@ -16,7 +16,7 @@
 //! Keeps. Here the XUDP session (`sid` → default target, owned by
 //! [`XudpServer`]) is a cheap control-plane object that lives for the
 //! whole connection, while the data plane is one UDP flow per
-//! `(sid, target)` — required because meow's routing evaluates rules per
+//! `(sid, target)` — required because meowz's routing evaluates rules per
 //! destination, unlike xray freedom's single link with per-packet write
 //! destinations. Consequences:
 //!
@@ -24,7 +24,7 @@
 //!   upstream error, flush) simply respawns the flow — the session state
 //!   still resolves bare Keeps to the default target, so nothing
 //!   blackholes and no End needs to be sent. This is the UDP NAT
-//!   philosophy every other meow inbound follows.
+//!   philosophy every other meowz inbound follows.
 //! * The only server-initiated End is the codec's unknown-sid answer
 //!   ([`XudpAction::ReplyEnd`], xray server.go:305-312 parity) — the one
 //!   case where the client truly cannot be served.
@@ -51,7 +51,7 @@
 //! # Cross-crate interfaces this module relies on
 //!
 //! * Oversized replies on stream-framed [`ProxyPacketConn`]s (plain
-//!   VLESS UoT, mux) surface as [`meowz_common::MeowError::UdpPacketTooLarge`],
+//!   VLESS UoT, mux) surface as [`meowz_common::MeowZError::UdpPacketTooLarge`],
 //!   emitted only after the datagram was consumed whole and framing is
 //!   intact — the reply loop drops just that packet and continues, while
 //!   EOF, half-frame and transport errors still retire the flow.
@@ -1057,7 +1057,7 @@ async fn run_xudp_flow(
                 // framing is intact, so only this packet drops and the
                 // flow survives. EOF, half-frame and transport errors
                 // retire the flow; the next uplink datagram respawns it.
-                Err(meowz_common::MeowError::UdpPacketTooLarge { .. }) => {
+                Err(meowz_common::MeowZError::UdpPacketTooLarge { .. }) => {
                     debug!("vless xudp flow to {dst_addr}: dropping oversized upstream reply");
                     continue;
                 }
@@ -1560,7 +1560,7 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("no tcp".into()))
+            Err(meowz_common::MeowZError::NotSupported("no tcp".into()))
         }
         async fn dial_udp(
             &self,

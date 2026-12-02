@@ -395,7 +395,7 @@ pub async fn run_loop(
                                         "resolver change moves the fake-IP pool while \
                                          named `type: tun` listener '{tun_name}' is running \
                                          — the device pins the pool it started with; \
-                                         restart meow to apply it"
+                                         restart meowz to apply it"
                                     );
                                     warn!("subscription '{name}': {msg}; NOT committing");
                                     meowz_api::routes::subscription_failed(&name, &msg);

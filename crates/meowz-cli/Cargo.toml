@@ -21,7 +21,7 @@ clap = { workspace = true, features = ["env"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-# Only for `controller_file`, which meow writes and meowz-cli reads.
+# Only for `controller_file`, which meowz writes and meowz-cli reads.
 meowz-common = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -30,7 +30,7 @@ time = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-# meow_cli_test serves the real meowz-api router to the built binary.
+# meowz_cli_test serves the real meowz-api router to the built binary.
 axum = { workspace = true }
 dashmap = { workspace = true }
 meowz-api = { workspace = true }

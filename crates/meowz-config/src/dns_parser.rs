@@ -305,7 +305,7 @@ pub(crate) async fn parse_dns_with_fallback_geoip(
         // default-nameserver there is no controlled bootstrap view, and a
         // rule-routed hostname upstream would have nothing to resolve
         // through at dial time. Falling back to system DNS is NOT an
-        // option here: the resolution happens at dial time, when meow's own
+        // option here: the resolution happens at dial time, when meowz's own
         // listener may already be the system resolver — the bootstrap query
         // would re-enter the live listener and recurse — and respect-rules
         // exists precisely to control what system DNS would answer
@@ -1405,7 +1405,7 @@ async fn build_nameserver_policy(
             // `makePolicy` inserts each run of them into one
             // `domainTriePolicy` (`DomainTrie.Insert`). Bare, `+.`, `*.` and
             // `.` keys all go into the open domain arm's trie the same way.
-            // meow stays lenient on degenerate keys: the trie drops an empty
+            // meowz stays lenient on degenerate keys: the trie drops an empty
             // rest (`+.`), and a mid-string `*` (e.g. `a.*.b`) is a literal
             // label only an identical query matches (DR-B F4/F15 unchanged).
             if !key_lower.is_empty() {
@@ -3040,10 +3040,10 @@ mod tests {
     /// debounce flush task, both forbidden on a validation run
     /// (issue #974). The flag is a one-way process-global, so the
     /// assertion runs in a child process (same pattern as
-    /// `MEOW_OFFLINE_VALIDATE_CHILD`).
+    /// `MEOWZ_OFFLINE_VALIDATE_CHILD`).
     #[test]
     fn offline_validate_store_fake_ip_stays_memory() {
-        const CHILD: &str = "MEOW_OFFLINE_FAKEIP_CHILD";
+        const CHILD: &str = "MEOWZ_OFFLINE_FAKEIP_CHILD";
         if std::env::var_os(CHILD).is_some() {
             crate::set_offline_validate(true);
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -4685,13 +4685,13 @@ mod tests {
             &self,
             _m: &meowz_common::Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("stub".into()))
+            Err(meowz_common::MeowZError::NotSupported("stub".into()))
         }
         async fn dial_udp(
             &self,
             _m: &meowz_common::Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
-            Err(meowz_common::MeowError::NotSupported("stub".into()))
+            Err(meowz_common::MeowZError::NotSupported("stub".into()))
         }
     }
 
@@ -5626,7 +5626,7 @@ mod tests {
 
     /// No default-nameserver → nothing to bootstrap a rule-routed hostname
     /// upstream through at dial time, and a dial-time system fallback could
-    /// re-enter meow's own listener — so the load rejects the config at
+    /// re-enter meowz's own listener — so the load rejects the config at
     /// parse time rather than letting the dial fail loudly per exchange.
     #[tokio::test]
     async fn respect_rules_hostname_upstream_without_default_nameserver_fails_closed() {

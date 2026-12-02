@@ -2,7 +2,7 @@
 //! proxy/rule providers, geodata, the optional external UI).
 //!
 //! Dials either directly — through `meowz_common::connect_tcp_host`, so the
-//! host app's resolver / `SocketProtector` hooks apply — or through a meow
+//! host app's resolver / `SocketProtector` hooks apply — or through a meowz
 //! `Proxy` adapter, so fetches that target GFW-blocked hosts like
 //! `raw.githubusercontent.com` can route through one of the user's upstream
 //! nodes. HTTPS goes through `meowz_transport::tls::TlsLayer` (BoringSSL), the
@@ -63,7 +63,7 @@ const RESERVED_HEADER_NAMES: [&str; 12] = [
     "proxy-authorization",
 ];
 
-/// Trust mode for internal HTTPS (`MEOW_HTTP_SYSTEM_CA`).
+/// Trust mode for internal HTTPS (`MEOWZ_HTTP_SYSTEM_CA`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpSystemCa {
     /// Mozilla roots only. Exact `false`.
@@ -72,12 +72,12 @@ enum HttpSystemCa {
     On,
 }
 
-/// Parse `MEOW_HTTP_SYSTEM_CA`. Unset and the exact UTF-8 string `true`
+/// Parse `MEOWZ_HTTP_SYSTEM_CA`. Unset and the exact UTF-8 string `true`
 /// enable native roots (the default, matching mihomo). Exact `false` is
 /// Mozilla-only. Empty, padded, other-cased, and non-Unicode values are
 /// invalid: warn and keep the default (Mozilla plus native). Tests pass
 /// `OsStr` values so they never mutate the process env.
-fn parse_meow_http_system_ca(value: Option<&OsStr>) -> HttpSystemCa {
+fn parse_meowz_http_system_ca(value: Option<&OsStr>) -> HttpSystemCa {
     match value {
         None => HttpSystemCa::On,
         Some(raw) => match raw.to_str() {
@@ -86,7 +86,7 @@ fn parse_meow_http_system_ca(value: Option<&OsStr>) -> HttpSystemCa {
             Some(other) => {
                 warn!(
                     value = other,
-                    "MEOW_HTTP_SYSTEM_CA must be exactly `true` or `false` (case-sensitive); \
+                    "MEOWZ_HTTP_SYSTEM_CA must be exactly `true` or `false` (case-sensitive); \
                      ignoring and using the default (Mozilla CA roots plus native store) \
                      for internal HTTPS"
                 );
@@ -94,7 +94,7 @@ fn parse_meow_http_system_ca(value: Option<&OsStr>) -> HttpSystemCa {
             }
             None => {
                 warn!(
-                    "MEOW_HTTP_SYSTEM_CA is not valid Unicode; \
+                    "MEOWZ_HTTP_SYSTEM_CA is not valid Unicode; \
                      ignoring and using the default (Mozilla CA roots plus native store) \
                      for internal HTTPS"
                 );
@@ -109,7 +109,7 @@ fn parse_meow_http_system_ca(value: Option<&OsStr>) -> HttpSystemCa {
 fn http_system_ca() -> HttpSystemCa {
     static DECISION: OnceLock<HttpSystemCa> = OnceLock::new();
     *DECISION.get_or_init(|| {
-        parse_meow_http_system_ca(std::env::var_os("MEOW_HTTP_SYSTEM_CA").as_deref())
+        parse_meowz_http_system_ca(std::env::var_os("MEOWZ_HTTP_SYSTEM_CA").as_deref())
     })
 }
 
@@ -211,7 +211,7 @@ pub async fn fetch(
 }
 
 /// Process-wide policy for native proxy/rule provider downloads. Disabled by
-/// default so ordinary standalone Meow preserves its existing compatibility.
+/// default so ordinary standalone MeowZ preserves its existing compatibility.
 static PROVIDERS_REQUIRE_HTTPS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -524,7 +524,7 @@ async fn fetch_one(
             // user header duplicate or override the request's own framing
             // lines — a second `Host:`/`Content-Length:` is a classic
             // request-smuggling primitive, and a configured
-            // `Accept-Encoding: gzip` would return a body meow can't decode.
+            // `Accept-Encoding: gzip` would return a body meowz can't decode.
             debug!("ignoring reserved provider header {name:?}");
             continue;
         }
@@ -538,7 +538,7 @@ async fn fetch_one(
     let mut stream = if is_https {
         // Same TlsLayer the proxies dial with (BoringSSL). Native OS
         // roots are on by default for internal HTTPS (mihomo-like);
-        // `MEOW_HTTP_SYSTEM_CA=false` restores Mozilla-only. Outbound
+        // `MEOWZ_HTTP_SYSTEM_CA=false` restores Mozilla-only. Outbound
         // proxy TLS is unchanged (always Mozilla-only).
         let tls_config = TlsConfig::new(host.trim_start_matches('[').trim_end_matches(']'));
         let tls = match http_system_ca() {
@@ -1306,7 +1306,7 @@ mod tests {
             m: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
             self.seen.lock().unwrap().push(m.clone());
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "capture mock refuses connections".into(),
             ))
         }
@@ -1468,7 +1468,7 @@ mod tests {
                 });
                 return Ok(Box::new(client));
             }
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "fail-second: second dial refused".into(),
             ))
         }
@@ -1476,7 +1476,7 @@ mod tests {
             &self,
             _m: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "fail-second: dial_udp".into(),
             ))
         }
@@ -1605,7 +1605,7 @@ mod tests {
             &self,
             _m: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "static-dial: dial_udp".into(),
             ))
         }
@@ -1664,20 +1664,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_meow_http_system_ca_table() {
+    fn parse_meowz_http_system_ca_table() {
         use std::ffi::OsStr;
-        assert_eq!(parse_meow_http_system_ca(None), HttpSystemCa::On);
+        assert_eq!(parse_meowz_http_system_ca(None), HttpSystemCa::On);
         assert_eq!(
-            parse_meow_http_system_ca(Some(OsStr::new("true"))),
+            parse_meowz_http_system_ca(Some(OsStr::new("true"))),
             HttpSystemCa::On
         );
         assert_eq!(
-            parse_meow_http_system_ca(Some(OsStr::new("false"))),
+            parse_meowz_http_system_ca(Some(OsStr::new("false"))),
             HttpSystemCa::Off
         );
         for invalid in ["", " true", "true ", "TRUE", "True", "1", "yes", "on"] {
             assert_eq!(
-                parse_meow_http_system_ca(Some(OsStr::new(invalid))),
+                parse_meowz_http_system_ca(Some(OsStr::new(invalid))),
                 HttpSystemCa::On,
                 "{invalid:?} must be invalid and fall back to the default"
             );
@@ -1686,18 +1686,18 @@ mod tests {
         {
             use std::os::windows::ffi::OsStringExt;
             let invalid = std::ffi::OsString::from_wide(&[0xD800]);
-            assert_eq!(parse_meow_http_system_ca(Some(&invalid)), HttpSystemCa::On);
+            assert_eq!(parse_meowz_http_system_ca(Some(&invalid)), HttpSystemCa::On);
         }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
             let invalid = std::ffi::OsString::from_vec(vec![0xff]);
-            assert_eq!(parse_meow_http_system_ca(Some(&invalid)), HttpSystemCa::On);
+            assert_eq!(parse_meowz_http_system_ca(Some(&invalid)), HttpSystemCa::On);
         }
     }
 
-    const CHILD_KIND: &str = "MEOW_INTERNAL_HTTP_CA_CHILD";
-    const CHILD_URL: &str = "MEOW_INTERNAL_HTTP_CA_URL";
+    const CHILD_KIND: &str = "MEOWZ_INTERNAL_HTTP_CA_CHILD";
+    const CHILD_URL: &str = "MEOWZ_INTERNAL_HTTP_CA_URL";
 
     struct TestCert {
         cert: boring::x509::X509,
@@ -1855,11 +1855,11 @@ mod tests {
         ]);
         cmd.env(CHILD_KIND, kind);
         cmd.env(CHILD_URL, url);
-        cmd.env_remove("MEOW_HTTP_SYSTEM_CA");
+        cmd.env_remove("MEOWZ_HTTP_SYSTEM_CA");
         cmd.env_remove("SSL_CERT_FILE");
         cmd.env_remove("SSL_CERT_DIR");
         if let Some(value) = system_ca {
-            cmd.env("MEOW_HTTP_SYSTEM_CA", value);
+            cmd.env("MEOWZ_HTTP_SYSTEM_CA", value);
         }
         if let Some(path) = ca_pem {
             cmd.env("SSL_CERT_FILE", path);
@@ -1908,7 +1908,7 @@ mod tests {
     }
 
     /// BEFORE: a matching-hostname leaf signed by a private CA is rejected
-    /// when `MEOW_HTTP_SYSTEM_CA=false` even if `SSL_CERT_FILE` points at
+    /// when `MEOWZ_HTTP_SYSTEM_CA=false` even if `SSL_CERT_FILE` points at
     /// the CA (Mozilla-only; native loader not used). A CA that is not in
     /// the native store also fails under default On (this process, env
     /// unset, no `SSL_CERT_FILE`).
@@ -1936,7 +1936,7 @@ mod tests {
         assert_child_ok(&false_child);
     }
 
-    /// AFTER: unset (default On) and `MEOW_HTTP_SYSTEM_CA=true` plus the
+    /// AFTER: unset (default On) and `MEOWZ_HTTP_SYSTEM_CA=true` plus the
     /// CA visible to the native loader (`SSL_CERT_FILE`) accept the initial
     /// fetch and a refresh with a changed payload. Wrong hostname and an
     /// untrusted CA still fail with On.

@@ -13,13 +13,13 @@
 # `apk add --allow-untrusted ./<file>.apk`.
 #
 # Usage:
-#   build-apk.sh meow --binary <path> --version <ver> --arch <openwrt-arch> [--outdir <dir>]
+#   build-apk.sh meowz --binary <path> --version <ver> --arch <openwrt-arch> [--outdir <dir>]
 #   build-apk.sh luci --version <ver> [--outdir <dir>]
 #
 # <ver> uses apk syntax, which OpenWrt spells X.Y.Z-rN (not opkg's X.Y.Z-N).
 #
 # Examples:
-#   build-apk.sh meow --binary target/aarch64-unknown-linux-musl/release/meowz \
+#   build-apk.sh meowz --binary target/aarch64-unknown-linux-musl/release/meowz \
 #       --version 0.22.0-r1 --arch aarch64_generic --outdir dist
 #   build-apk.sh luci --version 0.22.0-r1 --outdir dist
 
@@ -28,7 +28,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MAINTAINER="Max Lv <max.c.lv@gmail.com>"
 LICENSE="MIT"
-URL="https://github.com/madeye/meow-rs"
+URL="https://github.com/BryanHeBY/MeowZ"
 APK="${APK:-apk}"
 
 usage() {
@@ -106,7 +106,7 @@ pack_apk() {
         --info "description:${desc}" \
         --info "arch:${arch}" \
         --info "license:${LICENSE}" \
-        --info "origin:meow" \
+        --info "origin:meowz" \
         --info "url:${URL}" \
         --info "maintainer:${MAINTAINER}" \
         --info "depends:${depends}" \
@@ -116,7 +116,7 @@ pack_apk() {
     echo "built ${out}"
 }
 
-build_meow() {
+build_meowz() {
     local binary="" version="" arch="" outdir="."
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -135,21 +135,20 @@ build_meow() {
     staging="$(mktemp -d)"
     d="$staging/files"
     mkdir -p "$staging/scripts" \
-             "$d/usr/bin" "$d/etc/init.d" "$d/etc/config" "$d/etc/meow" \
-             "$d/etc/uci-defaults" "$d/usr/share/meow"
+             "$d/usr/bin" "$d/etc/init.d" "$d/etc/config" "$d/etc/meowz" \
+             "$d/etc/uci-defaults" "$d/usr/share/meowz"
 
-    install -m 755 "$binary" "$d/usr/bin/meow"
-    ln -s meow "$d/usr/bin/meowz"
-    install -m 755 "$SCRIPT_DIR/meow/files/meow.init" "$d/etc/init.d/meow"
-    install -m 600 "$SCRIPT_DIR/meow/files/meow.config" "$d/etc/config/meow"
-    install -m 600 "$SCRIPT_DIR/meow/files/config.yaml" "$d/etc/meow/config.yaml"
-    install -m 755 "$SCRIPT_DIR/meow/files/gateway.sh" "$d/usr/share/meow/gateway.sh"
-    install -m 755 "$SCRIPT_DIR/meow/files/arp-hijack.sh" "$d/usr/share/meow/arp-hijack.sh"
-    install -m 755 "$SCRIPT_DIR/meow/files/meow-arp.init" "$d/etc/init.d/meow-arp"
-    install -m 755 "$SCRIPT_DIR/meow/files/meow.uci-defaults" "$d/etc/uci-defaults/80_meow"
+    install -m 755 "$binary" "$d/usr/bin/meowz"
+    install -m 755 "$SCRIPT_DIR/meowz/files/meowz.init" "$d/etc/init.d/meowz"
+    install -m 600 "$SCRIPT_DIR/meowz/files/meowz.config" "$d/etc/config/meowz"
+    install -m 600 "$SCRIPT_DIR/meowz/files/config.yaml" "$d/etc/meowz/config.yaml"
+    install -m 755 "$SCRIPT_DIR/meowz/files/gateway.sh" "$d/usr/share/meowz/gateway.sh"
+    install -m 755 "$SCRIPT_DIR/meowz/files/arp-hijack.sh" "$d/usr/share/meowz/arp-hijack.sh"
+    install -m 755 "$SCRIPT_DIR/meowz/files/meowz-arp.init" "$d/etc/init.d/meowz-arp"
+    install -m 755 "$SCRIPT_DIR/meowz/files/meowz.uci-defaults" "$d/etc/uci-defaults/80_meowz"
     find "$d" -type d -exec chmod 755 {} +
 
-    write_pkg_meta "$staging" meow /etc/config/meow /etc/meow/config.yaml
+    write_pkg_meta "$staging" meowz /etc/config/meowz /etc/meowz/config.yaml
 
     # Same logic as the ipk postinst. apk runs post-install on a fresh install
     # and post-upgrade on an upgrade; both do the idempotent enable.
@@ -157,11 +156,11 @@ build_meow() {
     cat > "$staging/scripts/post-install" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
-[ -f /etc/uci-defaults/80_meow ] && sh /etc/uci-defaults/80_meow && rm -f /etc/uci-defaults/80_meow
-/etc/init.d/meow enable || true
-# meow-arp self-gates on the (default-off) arp_hijack section, so enabling it
+[ -f /etc/uci-defaults/80_meowz ] && sh /etc/uci-defaults/80_meowz && rm -f /etc/uci-defaults/80_meowz
+/etc/init.d/meowz enable || true
+# meowz-arp self-gates on the (default-off) arp_hijack section, so enabling it
 # is safe: it steers nothing until clients are selected in LuCI.
-/etc/init.d/meow-arp enable || true
+/etc/init.d/meowz-arp enable || true
 exit 0
 EOF
     cp "$staging/scripts/post-install" "$staging/scripts/post-upgrade"
@@ -171,18 +170,18 @@ EOF
     cat > "$staging/scripts/pre-deinstall" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
-/etc/init.d/meow-arp stop 2>/dev/null
-/etc/init.d/meow-arp disable 2>/dev/null
-/etc/init.d/meow stop 2>/dev/null
-/etc/init.d/meow disable || true
+/etc/init.d/meowz-arp stop 2>/dev/null
+/etc/init.d/meowz-arp disable 2>/dev/null
+/etc/init.d/meowz stop 2>/dev/null
+/etc/init.d/meowz disable || true
 exit 0
 EOF
     chmod 755 "$staging"/scripts/*
 
     mkdir -p "$outdir"
-    pack_apk "$staging" meow "$version" "$arch" libc \
-        "A high-performance, rule-based tunneling proxy kernel in Rust, compatible with mihomo (Clash Meta). Static binary; configuration lives in /etc/meow/config.yaml, service settings in /etc/config/meow." \
-        "${outdir}/meow_${version}_${arch}.apk" \
+    pack_apk "$staging" meowz "$version" "$arch" "libc !meow" \
+        "A high-performance, rule-based tunneling proxy kernel in Rust, compatible with mihomo (Clash Meta). Static binary; configuration lives in /etc/meowz/config.yaml, service settings in /etc/config/meowz." \
+        "${outdir}/meowz_${version}_${arch}.apk" \
         "post-install:$staging/scripts/post-install" \
         "post-upgrade:$staging/scripts/post-upgrade" \
         "pre-deinstall:$staging/scripts/pre-deinstall"
@@ -201,7 +200,7 @@ build_luci() {
     [ -n "$version" ] || usage
     check_version "$version"
 
-    local staging app="$SCRIPT_DIR/luci-app-meow" d
+    local staging app="$SCRIPT_DIR/luci-app-meowz" d
     staging="$(mktemp -d)"
     d="$staging/files"
     mkdir -p "$staging/scripts" "$d/www/luci-static"
@@ -211,9 +210,9 @@ build_luci() {
     cp -R "$app/htdocs/luci-static/." "$d/www/luci-static/"
     find "$d" -type d -exec chmod 755 {} +
     find "$d" -type f -exec chmod 644 {} +
-    chmod 755 "$d/usr/libexec/meow-api" "$d/usr/libexec/meow-validate"
+    chmod 755 "$d/usr/libexec/meowz-api" "$d/usr/libexec/meowz-validate"
 
-    write_pkg_meta "$staging" luci-app-meow
+    write_pkg_meta "$staging" luci-app-meowz
 
     cat > "$staging/scripts/post-install" <<'EOF'
 #!/bin/sh
@@ -233,9 +232,9 @@ EOF
     chmod 755 "$staging"/scripts/*
 
     mkdir -p "$outdir"
-    pack_apk "$staging" luci-app-meow "$version" noarch "libc luci-base meow curl" \
-        "LuCI support for meow: status overview, YAML config editor, service and transparent-proxy (gateway / side-router) settings, per-client proxy bypass, opt-in ARP-based client steering, logs, and the built-in meow web panel embedded in LuCI. Client steering uses the built-in unicast ARP sender." \
-        "${outdir}/luci-app-meow_${version}_all.apk" \
+    pack_apk "$staging" luci-app-meowz "$version" noarch "libc luci-base meowz curl !luci-app-meow" \
+        "LuCI support for meowz: status overview, YAML config editor, service and transparent-proxy (gateway / side-router) settings, per-client proxy bypass, opt-in ARP-based client steering, logs, and the built-in meowz web panel embedded in LuCI. Client steering uses the built-in unicast ARP sender." \
+        "${outdir}/luci-app-meowz_${version}_all.apk" \
         "post-install:$staging/scripts/post-install" \
         "post-upgrade:$staging/scripts/post-upgrade" \
         "post-deinstall:$staging/scripts/post-deinstall"
@@ -243,7 +242,7 @@ EOF
 }
 
 case "${1:-}" in
-    meow) shift; build_meow "$@" ;;
+    meowz) shift; build_meowz "$@" ;;
     luci) shift; build_luci "$@" ;;
     *) usage ;;
 esac

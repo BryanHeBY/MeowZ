@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use meowz_common::{
-    AdapterType, HostResolver, MeowError, Metadata, Network, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, HostResolver, MeowZError, Metadata, Network, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use meowz_wgstack::{BridgedEndpoint, Endpoint, ProxyEndpoint};
@@ -208,10 +208,10 @@ impl WireGuardAdapter {
     /// survives; context-only failures become `Dns`.
     async fn resolve_checked(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         self.resolve_all(host, port).await.map_err(|e| {
-            if meowz_common::MeowError::io_errno_backed(&e) {
-                MeowError::Io(e)
+            if meowz_common::MeowZError::io_errno_backed(&e) {
+                MeowZError::Io(e)
             } else {
-                MeowError::Dns(format!("{host}:{port}: {e}"))
+                MeowZError::Dns(format!("{host}:{port}: {e}"))
             }
         })
     }
@@ -228,13 +228,13 @@ impl WireGuardAdapter {
             return Ok(SocketAddr::new(ip, metadata.dst_port));
         }
         if !self.config.remote_dns_resolve {
-            return Err(MeowError::Dns(format!(
+            return Err(MeowZError::Dns(format!(
                 "wireguard {}: domain target {host} but remote-dns-resolve is off",
                 self.config.name
             )));
         }
         if host.is_empty() {
-            return Err(MeowError::Dns(format!(
+            return Err(MeowZError::Dns(format!(
                 "wireguard {}: empty dial destination",
                 self.config.name
             )));
@@ -254,7 +254,7 @@ impl WireGuardAdapter {
             .into_iter()
             .next()
             .ok_or_else(|| {
-                MeowError::Dns(format!(
+                MeowZError::Dns(format!(
                     "wireguard {}: {host} resolved to no addresses",
                     self.config.name
                 ))
@@ -266,13 +266,13 @@ impl WireGuardAdapter {
     fn check_tunnel_target(&self, addr: SocketAddr) -> Result<()> {
         let ip = addr.ip();
         if !self.allowed.iter().any(|net| net.contains(&ip)) {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "wireguard {}: {ip} outside allowed-ips",
                 self.config.name
             )));
         }
         if self.config.tunnel_addr_for(ip).is_none() {
-            return Err(MeowError::NotSupported(format!(
+            return Err(MeowZError::NotSupported(format!(
                 "wireguard {}: no {} tunnel address configured",
                 self.config.name,
                 if ip.is_ipv4() { "IPv4" } else { "IPv6" }
@@ -395,15 +395,15 @@ impl WireGuardAdapter {
                             bound = Some((conn, addr));
                             break;
                         }
-                        Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+                        Err(e) => last_err = MeowZError::prefer_errno_io(last_err, e),
                     }
                 }
                 match bound {
                     Some(v) => v,
                     None => {
                         return Err(match last_err {
-                            Some(e) => MeowError::Io(e),
-                            None => MeowError::Proxy(format!(
+                            Some(e) => MeowZError::Io(e),
+                            None => MeowZError::Proxy(format!(
                                 "wireguard {}: no usable endpoint address",
                                 self.config.name
                             )),
@@ -411,7 +411,7 @@ impl WireGuardAdapter {
                     }
                 }
             }
-            Err(e) => return Err(MeowError::Io(e)),
+            Err(e) => return Err(MeowZError::Io(e)),
         };
         let local_addr = conn.local_addr().unwrap_or_else(|_| {
             warn!(
@@ -450,7 +450,7 @@ impl WireGuardAdapter {
         if self.pump_gen.load(std::sync::atomic::Ordering::Relaxed) != gen {
             // reset_sessions ran while this spawn was in flight — do
             // not resurrect the session it meant to kill.
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "wireguard {}: sessions reset during startup",
                 self.config.name
             )));
@@ -529,20 +529,20 @@ impl WireGuardAdapter {
                     let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
                     return self.install_pump(gen, tx, task);
                 }
-                Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+                Err(e) => last_err = MeowZError::prefer_errno_io(last_err, e),
             }
         }
         Err(match last_err {
-            Some(e) => MeowError::Io(e),
-            None => MeowError::Proxy(format!(
+            Some(e) => MeowZError::Io(e),
+            None => MeowZError::Proxy(format!(
                 "wireguard {}: no usable endpoint address",
                 self.config.name
             )),
         })
     }
 
-    fn dead_pump() -> MeowError {
-        MeowError::Proxy("wireguard: pump actor stopped".into())
+    fn dead_pump() -> MeowZError {
+        MeowZError::Proxy("wireguard: pump actor stopped".into())
     }
 }
 
@@ -588,7 +588,7 @@ impl ProxyAdapter for WireGuardAdapter {
         match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(_)) => Err(Self::dead_pump()),
-            Err(_) => Err(MeowError::Proxy(format!(
+            Err(_) => Err(MeowZError::Proxy(format!(
                 "wireguard {}: dial timed out after {DIAL_TIMEOUT:?}",
                 self.config.name
             ))),
@@ -597,14 +597,14 @@ impl ProxyAdapter for WireGuardAdapter {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         if !self.config.udp {
-            return Err(MeowError::UdpNotSupported);
+            return Err(MeowZError::UdpNotSupported);
         }
         // smoltcp sockets take literal endpoints; a domain-only UDP target
         // (`domain_udp_target`) cannot be expressed — the contract says an
         // adapter answers NotSupported rather than binding a conn whose
         // `write_packet` would stamp an address the caller never had.
         if metadata.domain_udp_target().is_some() {
-            return Err(MeowError::NotSupported(format!(
+            return Err(MeowZError::NotSupported(format!(
                 "wireguard {}: domain UDP target",
                 self.config.name
             )));
@@ -630,7 +630,7 @@ impl ProxyAdapter for WireGuardAdapter {
         match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(_)) => Err(Self::dead_pump()),
-            Err(_) => Err(MeowError::Proxy(format!(
+            Err(_) => Err(MeowZError::Proxy(format!(
                 "wireguard {}: udp bind timed out after {DIAL_TIMEOUT:?}",
                 self.config.name
             ))),
@@ -776,18 +776,18 @@ mod tests {
                     buf[..n].copy_from_slice(&pkt[..n]);
                     Ok((n, self.remote))
                 }
-                _ => Err(MeowError::Proxy("fake conn: dead".into())),
+                _ => Err(MeowZError::Proxy("fake conn: dead".into())),
             }
         }
 
         async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
             if self.closed.load(Ordering::Relaxed) {
-                return Err(MeowError::Proxy("fake conn: closed".into()));
+                return Err(MeowZError::Proxy("fake conn: closed".into()));
             }
             self.outbound
                 .send((Bytes::copy_from_slice(buf), *addr))
                 .await
-                .map_err(|_| MeowError::Proxy("fake conn: outbox gone".into()))?;
+                .map_err(|_| MeowZError::Proxy("fake conn: outbox gone".into()))?;
             Ok(buf.len())
         }
 

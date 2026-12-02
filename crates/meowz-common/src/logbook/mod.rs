@@ -5,7 +5,7 @@
 //! — a config reload, a provider update, members of a group going down, a
 //! run that ended without a clean stop — on disk, so they are still there
 //! after a restart or a crash. Entries are kept for [`RETENTION`] and the
-//! database stays under [`MAX_SIZE`]. A meow extension; mihomo has no
+//! database stays under [`MAX_SIZE`]. A meowz extension; mihomo has no
 //! equivalent.
 //!
 //! The logbook records engine and proxy events only, never the
@@ -21,7 +21,7 @@
 //! place, at most once a minute. A committed write survives a killed
 //! process; a power cut loses at most the writes since the last
 //! checkpoint, never the database. A database that cannot be read is set
-//! aside and the logbook starts over. A lock file keeps a second meow
+//! aside and the logbook starts over. A lock file keeps a second meowz
 //! process off the directory, and a run marker detects a run that ended
 //! without [`engine_stopped`].
 //!
@@ -72,7 +72,7 @@ pub const COALESCE_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// Longest stored message, in bytes.
 pub const MAX_MESSAGE: usize = 1024;
 
-/// The logbook's directory under the meow home.
+/// The logbook's directory under the meowz home.
 pub const DIR_NAME: &str = "logbook";
 
 /// Event kinds: `<area>.<event>`. Clients filter, label and translate by
@@ -417,13 +417,13 @@ pub fn failing(kind: &str, subject: &str) -> bool {
     latest_level(kind, subject) == Some(Level::Error)
 }
 
-/// Set by [`apply`]: this process keeps a logbook under the meow home.
+/// Set by [`apply`]: this process keeps a logbook under the meowz home.
 static MANAGED: AtomicBool = AtomicBool::new(false);
 
 /// Apply the config's `logbook.enable` at startup: install the logbook
-/// under the meow home ([`crate::resolved_home_dir`]) when enabled,
+/// under the meowz home ([`crate::resolved_home_dir`]) when enabled,
 /// uninstall it when not. A failure to open it is logged and leaves
-/// recording off. Called by the embedder (`meow` or a mobile FFI), never by
+/// recording off. Called by the embedder (`meowz` or a mobile FFI), never by
 /// a library path, so a test never opens a logbook under the real home.
 pub fn apply(enable: bool) {
     MANAGED.store(true, Ordering::Relaxed);

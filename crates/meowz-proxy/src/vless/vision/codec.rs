@@ -22,7 +22,7 @@ pub(crate) const TLS_FILTER_PACKETS: usize = 8;
 
 /// xray sizes its vision buffers at 8192 bytes and caps padding so the
 /// whole frame — maximal 21-byte header included — fits one such buffer.
-/// The cap formula keeps that shape even though meow's own padding-length
+/// The cap formula keeps that shape even though meowz's own padding-length
 /// rules never reach it: long padding totals under 1400 bytes and content
 /// at or above 900 bytes is unpadded, so the cap is defence in depth.
 pub(crate) const XRAY_BUFFER_SIZE: usize = 8192;

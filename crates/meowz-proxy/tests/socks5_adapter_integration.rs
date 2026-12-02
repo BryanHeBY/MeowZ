@@ -4,7 +4,7 @@
 //! `127.0.0.1:0` that speaks only the TCP CONNECT subset the adapter exercises.
 //! No TLS — the adapter's TLS-wrap branch is covered by source-level units.
 
-use meowz_common::{ConnType, MeowError, Metadata, Network, ProxyAdapter};
+use meowz_common::{ConnType, MeowZError, Metadata, Network, ProxyAdapter};
 use meowz_proxy::dialer::DirectDialer;
 use meowz_proxy::Socks5Adapter;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -276,7 +276,7 @@ async fn wrong_password_fails_with_proxy_auth_failed() {
         .err()
         .expect("must reject");
     assert!(
-        matches!(err, MeowError::ProxyAuthFailed),
+        matches!(err, MeowZError::ProxyAuthFailed),
         "expected ProxyAuthFailed, got {err:?}"
     );
 }

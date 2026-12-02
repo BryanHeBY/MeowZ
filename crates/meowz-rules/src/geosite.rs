@@ -317,8 +317,8 @@ fn split_category_attrs(category: &str) -> (&str, Vec<String>) {
     (base, attrs)
 }
 
-/// Meow home directory for geosite discovery — the same chain as
-/// `meowz_config::meow_config_dir` (which cannot be depended on here
+/// MeowZ home directory for geosite discovery — the same chain as
+/// `meowz_config::meowz_config_dir` (which cannot be depended on here
 /// without a crate cycle).
 fn geosite_config_dir() -> PathBuf {
     meowz_common::resolved_home_dir()
@@ -336,8 +336,8 @@ pub fn default_geosite_candidates() -> Vec<PathBuf> {
     vec![
         cfg.join("geosite.mrs"),
         cfg.join("geosite.dat"),
-        PathBuf::from("./meow/geosite.mrs"),
-        PathBuf::from("./meow/geosite.dat"),
+        PathBuf::from("./meowz/geosite.mrs"),
+        PathBuf::from("./meowz/geosite.dat"),
     ]
 }
 

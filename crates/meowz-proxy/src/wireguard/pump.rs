@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
 use bytes::{Buf, Bytes};
-use meowz_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
+use meowz_common::{MeowZError, ProxyConn, ProxyPacketConn, Result};
 use meowz_wgstack::{
     note_count, note_drop, reset_scratch, udp_dst_port, ChannelDevice, DropStats, Endpoint,
     StreamEvent, TcpIo, WgStream, CHAINED_TCP_SOCK_BUF, POLL_BURST, POLL_TX_BYTES_BUDGET,
@@ -1219,7 +1219,7 @@ impl WgPump {
             IpAddr::V6(_) => self.src_v6,
         };
         let Some(local_addr) = local_addr else {
-            let _ = reply.send(Err(MeowError::NotSupported(format!(
+            let _ = reply.send(Err(MeowZError::NotSupported(format!(
                 "wireguard {}: no {} tunnel address configured for {remote}",
                 self.name,
                 if remote.is_ipv4() { "IPv4" } else { "IPv6" },
@@ -1227,7 +1227,7 @@ impl WgPump {
             return;
         };
         let Some(port) = self.alloc_port() else {
-            let _ = reply.send(Err(MeowError::Proxy(format!(
+            let _ = reply.send(Err(MeowZError::Proxy(format!(
                 "wireguard {}: ephemeral ports exhausted",
                 self.name
             ))));
@@ -1263,7 +1263,7 @@ impl WgPump {
         );
         if let Err(e) = connect {
             self.used_ports.remove(&port);
-            let _ = reply.send(Err(MeowError::Proxy(format!(
+            let _ = reply.send(Err(MeowZError::Proxy(format!(
                 "wireguard {}: tcp connect {remote}: {e}",
                 self.name
             ))));
@@ -1304,7 +1304,7 @@ impl WgPump {
         reply: oneshot::Sender<Result<Box<dyn ProxyPacketConn>>>,
     ) {
         let Some(port) = self.alloc_port() else {
-            let _ = reply.send(Err(MeowError::Proxy(format!(
+            let _ = reply.send(Err(MeowZError::Proxy(format!(
                 "wireguard {}: ephemeral ports exhausted",
                 self.name
             ))));
@@ -1324,7 +1324,7 @@ impl WgPump {
         // family; per-datagram `local_address` pins the source instead.
         if let Err(e) = socket.bind(IpListenEndpoint::from(port)) {
             self.used_ports.remove(&port);
-            let _ = reply.send(Err(MeowError::Proxy(format!(
+            let _ = reply.send(Err(MeowZError::Proxy(format!(
                 "wireguard {}: udp bind :{port}: {e}",
                 self.name
             ))));
@@ -1442,7 +1442,7 @@ impl WgPump {
                         "timed out"
                     };
                     let p = st.pending.take().expect("pending checked is_some above");
-                    let _ = p.reply.send(Err(MeowError::Proxy(format!(
+                    let _ = p.reply.send(Err(MeowZError::Proxy(format!(
                         "wireguard {}: connect {reason}",
                         self.name
                     ))));
@@ -1828,7 +1828,7 @@ impl WgPump {
                 self.sockets.remove(handle);
                 let mut st = st;
                 if let Some(p) = st.pending.take() {
-                    let _ = p.reply.send(Err(MeowError::Proxy(format!(
+                    let _ = p.reply.send(Err(MeowZError::Proxy(format!(
                         "wireguard {}: connect aborted",
                         self.name
                     ))));
@@ -2358,13 +2358,13 @@ impl ProxyPacketConn for WgPacketConn {
                 buf[..n].copy_from_slice(&data[..n]);
                 Ok((n, addr))
             }
-            None => Err(MeowError::Proxy("wireguard udp: session closed".into())),
+            None => Err(MeowZError::Proxy("wireguard udp: session closed".into())),
         }
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         if self.closed.load(Ordering::Relaxed) {
-            return Err(MeowError::Proxy("wireguard udp: session closed".into()));
+            return Err(MeowZError::Proxy("wireguard udp: session closed".into()));
         }
         let ip = addr.ip();
         let family_ok = match ip {
@@ -2372,13 +2372,13 @@ impl ProxyPacketConn for WgPacketConn {
             IpAddr::V6(_) => self.has_v6,
         };
         if !family_ok {
-            return Err(MeowError::NotSupported(format!(
+            return Err(MeowZError::NotSupported(format!(
                 "wireguard udp: no {} tunnel address configured",
                 if ip.is_ipv4() { "IPv4" } else { "IPv6" }
             )));
         }
         if !self.allowed.iter().any(|net| net.contains(&ip)) {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "wireguard udp: {ip} outside allowed-ips"
             )));
         }
@@ -2389,7 +2389,7 @@ impl ProxyPacketConn for WgPacketConn {
                 addr: *addr,
             })
             .await
-            .map_err(|_| MeowError::Proxy("wireguard udp: session closed".into()))?;
+            .map_err(|_| MeowZError::Proxy("wireguard udp: session closed".into()))?;
         self.wake.notify_one();
         Ok(len)
     }
@@ -3431,7 +3431,7 @@ mod tests {
             Err(e) => panic!("the early Err must be queued inside dial_tcp: {e}"),
         };
         assert!(
-            matches!(err, MeowError::NotSupported(_)),
+            matches!(err, MeowZError::NotSupported(_)),
             "a family miss is NotSupported, matching the udp pre-check: {err:?}"
         );
         assert!(
@@ -4213,7 +4213,7 @@ mod tests {
 
         let v6 = "[fd00::1]:53".parse().unwrap();
         let err = conn.write_packet(b"x", &v6).await.unwrap_err();
-        assert!(matches!(err, MeowError::NotSupported(_)), "{err:?}");
+        assert!(matches!(err, MeowZError::NotSupported(_)), "{err:?}");
 
         let inside = "10.9.9.9:53".parse().unwrap();
         assert_eq!(conn.write_packet(b"x", &inside).await.unwrap(), 1);
@@ -4526,7 +4526,7 @@ mod tests {
             self.sent
                 .send(buf.to_vec())
                 .await
-                .map_err(|_| MeowError::Proxy("recording receiver closed".into()))?;
+                .map_err(|_| MeowZError::Proxy("recording receiver closed".into()))?;
             Ok(buf.len())
         }
 
@@ -4768,7 +4768,7 @@ mod tests {
             std::future::pending().await
         }
         async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
-            Err(MeowError::Proxy("dead write conn".into()))
+            Err(MeowZError::Proxy("dead write conn".into()))
         }
         fn local_addr(&self) -> Result<SocketAddr> {
             Ok("192.0.2.4:41000".parse().unwrap())

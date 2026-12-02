@@ -15,7 +15,7 @@ this node last month". The mobile apps keep a daily total of their own,
 but not by host, app or policy, and every embedder would otherwise have
 to build the same table.
 
-mihomo has no equivalent, so this is a meow extension (ADR-0002).
+mihomo has no equivalent, so this is a meowz extension (ADR-0002).
 
 ## Decision
 
@@ -112,7 +112,7 @@ outbound is dropped.
 
 The app lookup stays off the flow's path. The platform lookup can scan
 every process (macOS walks each process's sockets), so a flow from this
-host is tracked and dialed at once, and one `meow-app-lookup` thread
+host is tracked and dialed at once, and one `meowz-app-lookup` thread
 looks its owner up in turn and hands the counters the app. Until then
 the flow settles nothing: its counters keep its bytes and its request,
 and settle as the app is known. The lookup holds a handle to the
@@ -157,7 +157,7 @@ counted under the previous zone is written under its day first. The day
 is decided as the writer takes what is pending, so a writer held up past
 the change's 5 s wait files that under the new zone's day; this takes a
 change of zone that moves the date while the disk stalls. Without one,
-meow uses UTC. A flush up to two minutes past midnight files what is
+meowz uses UTC. A flush up to two minutes past midnight files what is
 pending under the day that ended; a later one, after the clock jumped (a
 resume from sleep, a clock set at boot), under today. Retention is 62
 days, today included, which always covers last month in full. Older days
@@ -181,9 +181,9 @@ CREATE TABLE traffic (
 A flush is one transaction of `INSERT … ON CONFLICT DO UPDATE` that adds
 to the existing row, so any grouping and drill-down is a `SUM … GROUP BY`
 over a span of days. A writer thread owns the connection. A lock file
-keeps a second meow process off the directory, and a database that cannot
-be read (or carries a schema no meow writes) is set aside and started
-over, as for the logbook. One from a newer meow is left alone, neither
+keeps a second meowz process off the directory, and a database that cannot
+be read (or carries a schema no meowz writes) is set aside and started
+over, as for the logbook. One from a newer meowz is left alone, neither
 read nor rewritten, and the ledger stays off. `PRAGMA user_version` is
 the schema version (3); readers in other processes
 (`traffic_ledger::read`, used by the Android UI process) rely on it.
@@ -274,7 +274,7 @@ API and records nothing.
 - A report lists every group: a month by host can run to the IP cap
   times its days (about 254,000 rows and 0.8 s to read on a desktop when
   every day is full of new addresses).
-- The standalone `meow` sets no time zone, so its days are UTC days.
+- The standalone `meowz` sets no time zone, so its days are UTC days.
 - iOS and tvOS name no app: a packet tunnel does not see a flow's owner.
 
 ## Follow-ups
@@ -283,7 +283,7 @@ API and records nothing.
 - `meowz-cli` support.
 - A row limit on reports (the largest rows and a count of the rest), so
   a month by host stays small for a phone's UI.
-- The standalone `meow` reads the system time zone (UTC today).
+- The standalone `meowz` reads the system time zone (UTC today).
 - A cheaper macOS socket lookup (one `net.inet.tcp.pcblist_n` read
   instead of a walk of every process), which PROCESS-NAME rules would
   share.

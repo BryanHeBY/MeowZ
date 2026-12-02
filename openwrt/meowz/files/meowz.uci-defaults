@@ -1,0 +1,34 @@
+#!/bin/sh
+# Add sections introduced after the first release to preserved configs.
+# Preserve existing credentials on upgrades; initialize an empty install.
+umask 077
+chmod 600 /etc/config/meowz /etc/meowz/config.yaml || exit 1
+if [ -z "$(uci -q get meowz.main.secret)" ]; then
+    secret=$(head -c 32 /dev/urandom | hexdump -v -e '1/1 "%02x"')
+    [ "${#secret}" -eq 64 ] || exit 1
+    uci -q batch <<-UCI || exit 1
+		set meowz.main.secret='$secret'
+	UCI
+    [ "$(uci -q get meowz.main.secret)" = "$secret" ] || exit 1
+fi
+if ! uci -q get meowz.tproxy >/dev/null; then
+	uci -q batch <<-UCI
+		set meowz.tproxy=transparent
+		set meowz.tproxy.enabled='0'
+		set meowz.tproxy.mode='tproxy'
+		set meowz.tproxy.interface='lan'
+		set meowz.tproxy.tproxy_port='7893'
+		set meowz.tproxy.dns_hijack='1'
+		set meowz.tproxy.dns_port='1053'
+		set meowz.tproxy.ipv6='0'
+	UCI
+fi
+if ! uci -q get meowz.arp >/dev/null; then
+	uci -q batch <<-UCI
+		set meowz.arp=arp_hijack
+		set meowz.arp.enabled='0'
+		set meowz.arp.interface='lan'
+		set meowz.arp.interval='2'
+	UCI
+fi
+uci -q commit meowz

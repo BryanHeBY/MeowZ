@@ -4,31 +4,31 @@
 # the synthetic uplink has no peer outside it.
 set -euo pipefail
 test "$#" = 1
-source_meow=$(realpath -e -- "$1")
-test -f "$source_meow"
-test -x "$source_meow"
+source_meowz=$(realpath -e -- "$1")
+test -f "$source_meowz"
+test -x "$source_meowz"
 # Use /tmp explicitly: hosted checkout ancestors may not be traversable
 # after entering a user namespace, even when the outer executable check succeeds.
-work=$(mktemp -d /tmp/meow-tun-offline.XXXXXXXX)
+work=$(mktemp -d /tmp/meowz-tun-offline.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-meow="$work/meow"
-install -m 0700 -- "$source_meow" "$meow"
-digest=$(sha256sum < "$source_meow")
-test "$(sha256sum < "$meow")" = "$digest"
+meowz="$work/meowz"
+install -m 0700 -- "$source_meowz" "$meowz"
+digest=$(sha256sum < "$source_meowz")
+test "$(sha256sum < "$meowz")" = "$digest"
 printf 'Staged CLI SHA-256: %s\n' "${digest%% *}"
-if ! "$meow" --version; then
+if ! "$meowz" --version; then
     id >&2
-    findmnt -n -T "$meow" -o TARGET,OPTIONS >&2
+    findmnt -n -T "$meowz" -o TARGET,OPTIONS >&2
     exit 1
 fi
-unshare --user --map-root-user --net bash -se -- "$meow" "$work" <<'NS'
+unshare --user --map-root-user --net bash -se -- "$meowz" "$work" <<'NS'
 set -euo pipefail
-meow=$1
+meowz=$1
 work=$2
-if ! "$meow" --version; then
+if ! "$meowz" --version; then
     id >&2
-    namei -om "$meow" >&2
-    findmnt -n -T "$meow" -o TARGET,OPTIONS >&2
+    namei -om "$meowz" >&2
+    findmnt -n -T "$meowz" -o TARGET,OPTIONS >&2
     exit 1
 fi
 child=
@@ -80,19 +80,19 @@ dns:
   enable: false
 tun:
   enable: true
-  device: meow-wait
+  device: meowz-wait
   auto-route: global
   dns-hijack: []
 rules:
   - MATCH,DIRECT
 YAML
 start() {
-    "$meow" -d "$work" -f "$work/config.yaml" --ext-ctl-unix "$work/control.sock" "$@" >"$work/core.log" 2>&1 &
+    "$meowz" -d "$work" -f "$work/config.yaml" --ext-ctl-unix "$work/control.sock" "$@" >"$work/core.log" 2>&1 &
     child=$!
 }
 assert_no_capture() {
     test ! -e "$work/control.sock" || return 1
-    if ip link show dev meow-wait >/dev/null 2>&1; then
+    if ip link show dev meowz-wait >/dev/null 2>&1; then
         echo 'Unexpected TUN interface while startup is pending' >&2
         return 1
     fi
@@ -128,7 +128,7 @@ progress_reader=$!
 # Linux O_RDWR avoids a blocking parent open if a failing child never
 # reaches descriptor adoption. Do not let the child inherit the writer.
 exec 7<>"$work/scoped-cancel"
-"$meow" -d "$work" -f "$work/config.yaml" --ext-ctl-unix "$work/control.sock" \
+"$meowz" -d "$work" -f "$work/config.yaml" --ext-ctl-unix "$work/control.sock" \
     --wait-for-physical-route --startup-progress-fd 3 --startup-cancel-fd 4 \
     7>&- 3>"$work/scoped-progress" 4<"$work/scoped-cancel" >"$work/core.log" 2>&1 &
 child=$!
@@ -161,7 +161,7 @@ echo 'Verified exact owned child accepted scoped cancellation before capture wit
 mkfifo -m 600 "$work/progress"
 cat "$work/progress" > "$work/frames" &
 progress_reader=$!
-"$meow" -d "$work" -f "$work/config.yaml" --ext-ctl-unix "$work/control.sock"     --wait-for-physical-route --startup-progress-fd 3 3>"$work/progress" >"$work/core.log" 2>&1 &
+"$meowz" -d "$work" -f "$work/config.yaml" --ext-ctl-unix "$work/control.sock"     --wait-for-physical-route --startup-progress-fd 3 3>"$work/progress" >"$work/core.log" 2>&1 &
 child=$!
 sleep 12
 kill -0 "$child"
@@ -172,7 +172,7 @@ ip route add default tos 0x10 dev peer metric 10
 ip route add default via 192.0.2.1 dev uplink metric 100
 for ((n=0; n<80; n++)); do
     kill -0 "$child" || { cat "$work/core.log" >&2; exit 1; }
-    if ip link show dev meow-wait >/dev/null 2>&1 &&
+    if ip link show dev meowz-wait >/dev/null 2>&1 &&
         curl -fsS --noproxy '*' --max-time 1 --unix-socket "$work/control.sock" http://localhost/version >"$work/version.json" 2>/dev/null; then
         grep -q '"version"' "$work/version.json"
         grep -Fq "outbound sockets bound to 'uplink'" "$work/core.log"

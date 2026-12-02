@@ -54,8 +54,8 @@ const TARGET_PLAIN_TCP: u16 = 10080;
 const TARGET_UDP_A: u16 = 10053;
 const TARGET_UDP_B: u16 = 10054;
 const TARGET_UDP_443: u16 = 443;
-const MEOW_TLS_PORT: u16 = 18443;
-const MEOW_REALITY_PORT: u16 = 18444;
+const MEOWZ_TLS_PORT: u16 = 18443;
+const MEOWZ_REALITY_PORT: u16 = 18444;
 const T: Duration = Duration::from_secs(20);
 static DOCKER_TEST_LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -84,7 +84,7 @@ const OUTER_TLS_NAME: &str = "vision.test";
 const REALITY_NAME: &str = "cover.test";
 
 fn docker_required() -> bool {
-    std::env::var_os("MEOW_REQUIRE_DOCKER").is_some()
+    std::env::var_os("MEOWZ_REQUIRE_DOCKER").is_some()
         || std::env::var_os("MIHOMO_REQUIRE_INTEGRATION_BINS").is_some()
 }
 
@@ -184,7 +184,7 @@ static NAMES: AtomicUsize = AtomicUsize::new(0);
 
 fn unique_name(label: &str) -> String {
     format!(
-        "meow-vless-interop-{label}-{}-{}",
+        "meowz-vless-interop-{label}-{}-{}",
         std::process::id(),
         NAMES.fetch_add(1, Ordering::Relaxed)
     )
@@ -529,7 +529,7 @@ fn docker_linux_arch() -> Result<String, String> {
 }
 
 struct LinuxArtifacts {
-    meow: PathBuf,
+    meowz: PathBuf,
     target: PathBuf,
 }
 
@@ -560,7 +560,7 @@ fn build_linux_artifacts() -> Result<LinuxArtifacts, String> {
             "vless-docker-target",
         ])?;
         Ok(LinuxArtifacts {
-            meow: target_dir.join("debug/meowz"),
+            meowz: target_dir.join("debug/meowz"),
             target: target_dir.join("debug/examples/vless-docker-target"),
         })
     } else {
@@ -595,7 +595,7 @@ fn build_linux_artifacts() -> Result<LinuxArtifacts, String> {
             triple,
         ])?;
         Ok(LinuxArtifacts {
-            meow: target_dir.join(format!("{triple}/debug/meowz")),
+            meowz: target_dir.join(format!("{triple}/debug/meowz")),
             target: target_dir.join(format!("{triple}/debug/examples/vless-docker-target")),
         })
     }
@@ -1068,7 +1068,7 @@ fn start_client_container(
         ClientKind::Mihomo => "/client-config.yaml",
     };
     let name = format!(
-        "meow-vless-interop-{}-{}-{}",
+        "meowz-vless-interop-{}-{}-{}",
         kind.label(),
         std::process::id(),
         CONTAINERS.fetch_add(1, Ordering::Relaxed)
@@ -1188,7 +1188,7 @@ async fn start_tls13_echo(
     names: Vec<String>,
 ) -> (SocketAddr, CertificateDer<'static>, Arc<AtomicUsize>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (ca, ca_key) = new_test_ca("meow VLESS inner test CA");
+    let (ca, ca_key) = new_test_ca("meowz VLESS inner test CA");
     let issued = issue_cert(&ca, &ca_key, names);
     let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
@@ -1220,7 +1220,7 @@ async fn start_tls12_echo(
     names: Vec<String>,
 ) -> (SocketAddr, CertificateDer<'static>, Arc<AtomicUsize>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (ca, ca_key) = new_test_ca("meow VLESS TLS1.2 inner test CA");
+    let (ca, ca_key) = new_test_ca("meowz VLESS TLS1.2 inner test CA");
     let issued = issue_cert(&ca, &ca_key, names);
     let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
         .with_no_client_auth()
@@ -1267,7 +1267,7 @@ async fn start_server_first_echo() -> SocketAddr {
 
 async fn start_tls13_http_cover() -> (SocketAddr, CertificateDer<'static>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (ca, ca_key) = new_test_ca("meow VLESS cover test CA");
+    let (ca, ca_key) = new_test_ca("meowz VLESS cover test CA");
     let issued = issue_cert(&ca, &ca_key, vec![REALITY_NAME.to_string()]);
     let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
@@ -1294,7 +1294,7 @@ async fn start_tls13_http_cover() -> (SocketAddr, CertificateDer<'static>) {
                     }
                     request.extend_from_slice(&buf[..n]);
                 }
-                let body = b"meow reality cover transparent response\n";
+                let body = b"meowz reality cover transparent response\n";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     body.len(),
@@ -2109,7 +2109,7 @@ fn real_app_config(target_ip: &str, outer: &IssuedCert) -> String {
         writeln!(hosts, "  {domain}: \"{target_ip}\"").unwrap();
     }
     format!(
-        "log-level: debug\nmode: rule\nipv6: true\nallow-lan: true\n\nhosts:\n{hosts}\nlisteners:\n  - name: tls-in\n    type: vless\n    listen: 0.0.0.0\n    port: {MEOW_TLS_PORT}\n    certificate: |\n{cert}    private-key: |\n{key}    udp: true\n    users:\n      - username: alice\n        uuid: \"{VALID_UUID}\"\n        flow: xtls-rprx-vision\n  - name: reality-in\n    type: vless\n    listen: 0.0.0.0\n    port: {MEOW_REALITY_PORT}\n    reality-config:\n      dest: \"{target_ip}:{TARGET_TLS13_TCP}\"\n      private-key: \"{reality_private}\"\n      short-id: [\"{SHORT_ID_HEX}\"]\n      server-names: [\"{REALITY_NAME}\"]\n      max-time-difference: 120000000\n    udp: true\n    users:\n      - username: alice\n        uuid: \"{VALID_UUID}\"\n        flow: xtls-rprx-vision\n\nrules:\n  - MATCH,DIRECT\n"
+        "log-level: debug\nmode: rule\nipv6: true\nallow-lan: true\n\nhosts:\n{hosts}\nlisteners:\n  - name: tls-in\n    type: vless\n    listen: 0.0.0.0\n    port: {MEOWZ_TLS_PORT}\n    certificate: |\n{cert}    private-key: |\n{key}    udp: true\n    users:\n      - username: alice\n        uuid: \"{VALID_UUID}\"\n        flow: xtls-rprx-vision\n  - name: reality-in\n    type: vless\n    listen: 0.0.0.0\n    port: {MEOWZ_REALITY_PORT}\n    reality-config:\n      dest: \"{target_ip}:{TARGET_TLS13_TCP}\"\n      private-key: \"{reality_private}\"\n      short-id: [\"{SHORT_ID_HEX}\"]\n      server-names: [\"{REALITY_NAME}\"]\n      max-time-difference: 120000000\n    udp: true\n    users:\n      - username: alice\n        uuid: \"{VALID_UUID}\"\n        flow: xtls-rprx-vision\n\nrules:\n  - MATCH,DIRECT\n"
     )
 }
 
@@ -2184,7 +2184,7 @@ async fn real_app_positive_tcp(
     let context = format!("{} {} real-app", client.kind.label(), security.label());
     bulk_echo(inner, &payload, &context).await;
     eprintln!(
-        "interop evidence: {} {} real-app TLS1.3 echo {} B end-to-end through containerized meow",
+        "interop evidence: {} {} real-app TLS1.3 echo {} B end-to-end through containerized meowz",
         client.kind.label(),
         security.label(),
         payload.len()
@@ -2322,7 +2322,7 @@ async fn reality_cover_https(reality_port: u16, cover_ca: &CertificateDer<'stati
         "cover response head: {text:?}"
     );
     assert!(
-        text.ends_with("meow reality cover transparent response\n"),
+        text.ends_with("meowz reality cover transparent response\n"),
         "cover response body: {text:?}"
     );
     eprintln!("interop evidence: ordinary TLS client relayed to REALITY cover with byte-exact HTTPS-ish response");
@@ -2372,7 +2372,7 @@ async fn reverse_vless_vision_interop_matrix() {
         (NOFLOW_TCP_DOMAIN, negative_echo.ip()),
     ]);
 
-    let (outer_ca, outer_ca_key) = new_test_ca("meow VLESS outer test CA");
+    let (outer_ca, outer_ca_key) = new_test_ca("meowz VLESS outer test CA");
     let outer = issue_cert(&outer_ca, &outer_ca_key, vec![OUTER_TLS_NAME.to_string()]);
     let outer_ca_pin = hex::encode(Sha256::digest(outer_ca.der().as_ref()));
     let (tls_port, tls_listener) = start_vless_listener(
@@ -2484,7 +2484,7 @@ async fn reverse_vless_vision_real_app_isolated_matrix() {
         "pin evidence: xray image index sha256:592ec4d11f656db95598d01e76dbcc6e002d67360b96a5436500a938230f52c7 (tag 26.3.27); mihomo image index sha256:4c2495d705f152897a58eac410350f243835fd01ce2fe44949a571faa824d532 (tag v1.19.34); upstream refs/tags/v1.19.34 is commit {MIHOMO_TAG_COMMIT}"
     );
     eprintln!(
-        "topology evidence: the target network is --internal and only the target plus meow attach to it; clients have no target-network attachment, so SOCKS traffic must cross containerized meow. Docker unpublishes loopback-published ports on --internal networks, so the client/control network is a dedicated non-internal network; that is the documented control-plane deviation, not a client→target data path"
+        "topology evidence: the target network is --internal and only the target plus meowz attach to it; clients have no target-network attachment, so SOCKS traffic must cross containerized meowz. Docker unpublishes loopback-published ports on --internal networks, so the client/control network is a dedicated non-internal network; that is the documented control-plane deviation, not a client→target data path"
     );
 
     let artifacts =
@@ -2498,18 +2498,18 @@ async fn reverse_vless_vision_real_app_isolated_matrix() {
     .unwrap_or_else(|e| panic!("target image build failed: {e}"));
     let app_image = build_test_image(
         "app-image",
-        &artifacts.meow,
-        "meow",
-        &["/meow", "-f", "/etc/meow/config.yaml"],
+        &artifacts.meowz,
+        "meowz",
+        &["/meowz", "-f", "/etc/meowz/config.yaml"],
     )
-    .unwrap_or_else(|e| panic!("meow image build failed: {e}"));
+    .unwrap_or_else(|e| panic!("meowz image build failed: {e}"));
 
     let client_network = create_network("real-clients", false, false)
         .unwrap_or_else(|e| panic!("create real client network: {e}"));
     let target_network = create_network("real-targets", true, true)
         .unwrap_or_else(|e| panic!("create isolated target network: {e}"));
 
-    let (target_ca, target_ca_key) = new_test_ca("meow VLESS docker target CA");
+    let (target_ca, target_ca_key) = new_test_ca("meowz VLESS docker target CA");
     let target_cert = issue_cert(
         &target_ca,
         &target_ca_key,
@@ -2544,35 +2544,35 @@ async fn reverse_vless_vision_real_app_isolated_matrix() {
         .unwrap_or_else(|e| panic!("inspect target network addresses: {e}"));
     let target_ipv6 = target_ipv6.and_then(|text| text.parse::<Ipv6Addr>().ok());
 
-    let (outer_ca, outer_ca_key) = new_test_ca("meow VLESS real-app outer CA");
+    let (outer_ca, outer_ca_key) = new_test_ca("meowz VLESS real-app outer CA");
     let outer = issue_cert(&outer_ca, &outer_ca_key, vec![OUTER_TLS_NAME.to_string()]);
     let outer_ca_pin = hex::encode(Sha256::digest(outer_ca.der().as_ref()));
-    let config_dir = TempDir::new().expect("meow config tempdir");
+    let config_dir = TempDir::new().expect("meowz config tempdir");
     std::fs::write(
         config_dir.path().join("config.yaml"),
         real_app_config(&target_ip, &outer),
     )
     .unwrap();
     let app = run_managed_container(
-        "real-meow",
+        "real-meowz",
         &app_image.tag,
         &client_network,
         vec![
             "-v".into(),
-            format!("{}:/etc/meow:ro", config_dir.path().display()),
+            format!("{}:/etc/meowz:ro", config_dir.path().display()),
         ],
         vec![],
     )
-    .unwrap_or_else(|e| panic!("start real meow container: {e}"));
+    .unwrap_or_else(|e| panic!("start real meowz container: {e}"));
     connect_network(&target_network, &app.name)
-        .unwrap_or_else(|e| panic!("attach meow to target network: {e}"));
+        .unwrap_or_else(|e| panic!("attach meowz to target network: {e}"));
     wait_container_log(&app, "VLESS listener 'tls-in'")
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let (app_client_ip, _) = container_network_ips(&app.name, &client_network)
-        .unwrap_or_else(|e| panic!("inspect meow client-network address: {e}"));
+        .unwrap_or_else(|e| panic!("inspect meowz client-network address: {e}"));
     container_network_ips(&app.name, &target_network)
-        .unwrap_or_else(|e| panic!("meow must also attach to the target network: {e}"));
+        .unwrap_or_else(|e| panic!("meowz must also attach to the target network: {e}"));
     assert!(
         container_network_ips(&target.name, &client_network).is_err(),
         "target container must not be attached to the client network"
@@ -2585,15 +2585,15 @@ async fn reverse_vless_vision_real_app_isolated_matrix() {
     )
     .unwrap_or_else(|e| panic!("client-network bypass probe failed: {e}"));
     eprintln!(
-        "topology evidence: clients connect only to meow at {app_client_ip}; meow is the sole container attached to both networks; target {target_ip} is absent from the client network (asserted; target-network ipv6={})",
+        "topology evidence: clients connect only to meowz at {app_client_ip}; meowz is the sole container attached to both networks; target {target_ip} is absent from the client network (asserted; target-network ipv6={})",
         target_network.ipv6
     );
 
     let reality_public =
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(REALITY_PRIVATE));
     let fixture = ClientFixture {
-        tls_port: MEOW_TLS_PORT,
-        reality_port: MEOW_REALITY_PORT,
+        tls_port: MEOWZ_TLS_PORT,
+        reality_port: MEOWZ_REALITY_PORT,
         server: app_client_ip,
         udp_hosts_ip: target_ip.clone(),
         outer_ca_pin,
@@ -2917,7 +2917,7 @@ struct T5App {
 fn t5_real_app_config(target_ip: &str, reality_dest_port: u16) -> String {
     let reality_private = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(REALITY_PRIVATE);
     format!(
-        "log-level: debug\nmode: rule\nipv6: false\nallow-lan: true\n\nhosts:\n  t5-inner.test: \"{target_ip}\"\n  t5-11101.test: \"{target_ip}\"\n  t5-11102.test: \"{target_ip}\"\n  t5-11103.test: \"{target_ip}\"\n  t5-11104.test: \"{target_ip}\"\n  reality-udp.test: \"{target_ip}\"\n\nlisteners:\n  - name: reality-in\n    type: vless\n    listen: 0.0.0.0\n    port: {MEOW_REALITY_PORT}\n    reality-config:\n      dest: \"{target_ip}:{reality_dest_port}\"\n      private-key: \"{reality_private}\"\n      short-id: [\"{SHORT_ID_HEX}\"]\n      server-names: [\"{REALITY_NAME}\"]\n      max-time-difference: 120000000\n    udp: true\n    users:\n      - username: alice\n        uuid: \"{VALID_UUID}\"\n        flow: xtls-rprx-vision\n\nrules:\n  - MATCH,DIRECT\n"
+        "log-level: debug\nmode: rule\nipv6: false\nallow-lan: true\n\nhosts:\n  t5-inner.test: \"{target_ip}\"\n  t5-11101.test: \"{target_ip}\"\n  t5-11102.test: \"{target_ip}\"\n  t5-11103.test: \"{target_ip}\"\n  t5-11104.test: \"{target_ip}\"\n  reality-udp.test: \"{target_ip}\"\n\nlisteners:\n  - name: reality-in\n    type: vless\n    listen: 0.0.0.0\n    port: {MEOWZ_REALITY_PORT}\n    reality-config:\n      dest: \"{target_ip}:{reality_dest_port}\"\n      private-key: \"{reality_private}\"\n      short-id: [\"{SHORT_ID_HEX}\"]\n      server-names: [\"{REALITY_NAME}\"]\n      max-time-difference: 120000000\n    udp: true\n    users:\n      - username: alice\n        uuid: \"{VALID_UUID}\"\n        flow: xtls-rprx-vision\n\nrules:\n  - MATCH,DIRECT\n"
     )
 }
 
@@ -2936,14 +2936,14 @@ async fn start_t5_apps(
             config_dir.path().join("config.yaml"),
             t5_real_app_config(target_ip, target_port),
         )
-        .map_err(|e| format!("write t5 meow config: {e}"))?;
+        .map_err(|e| format!("write t5 meowz config: {e}"))?;
         let app = run_managed_container(
-            "t5-meow",
+            "t5-meowz",
             app_image,
             client_network,
             vec![
                 "-v".into(),
-                format!("{}:/etc/meow:ro", config_dir.path().display()),
+                format!("{}:/etc/meowz:ro", config_dir.path().display()),
             ],
             vec![],
         )?;
@@ -2958,7 +2958,7 @@ async fn start_t5_apps(
             vec![
                 "--tap".into(),
                 "19444".into(),
-                format!("{app_client_ip}:{MEOW_REALITY_PORT}"),
+                format!("{app_client_ip}:{MEOWZ_REALITY_PORT}"),
                 (t5::build_t5_flight(&[0; 32], spec).wire.len() + 1).to_string(),
             ],
         )?;
@@ -3225,7 +3225,7 @@ fn start_t5_client_container(
     std::fs::write(&host_config, contents).map_err(|e| format!("write t5 client config: {e}"))?;
     let container_config = format!("/{config_name}");
     let name = format!(
-        "meow-vless-t5-{}-{}-{}",
+        "meowz-vless-t5-{}-{}-{}",
         kind.label(),
         std::process::id(),
         CONTAINERS.fetch_add(1, Ordering::Relaxed)
@@ -3284,17 +3284,17 @@ async fn reverse_vless_reality_v2_t5_controlled_target_matrix() {
     .unwrap_or_else(|e| panic!("target image build failed: {e}"));
     let app_image = build_test_image(
         "t5-app-image",
-        &artifacts.meow,
-        "meow",
-        &["/meow", "-f", "/etc/meow/config.yaml"],
+        &artifacts.meowz,
+        "meowz",
+        &["/meowz", "-f", "/etc/meowz/config.yaml"],
     )
-    .unwrap_or_else(|e| panic!("meow image build failed: {e}"));
+    .unwrap_or_else(|e| panic!("meowz image build failed: {e}"));
     let client_network = create_network("t5-clients", false, false)
         .unwrap_or_else(|e| panic!("create t5 client network: {e}"));
     let target_network = create_network("t5-targets", true, true)
         .unwrap_or_else(|e| panic!("create t5 target network: {e}"));
 
-    let (target_ca, target_ca_key) = new_test_ca("meow T5 target CA");
+    let (target_ca, target_ca_key) = new_test_ca("meowz T5 target CA");
     let target_cert = issue_cert(&target_ca, &target_ca_key, vec!["t5-inner.test".into()]);
     let cert_dir = TempDir::new().expect("t5 target cert tempdir");
     std::fs::write(cert_dir.path().join("chain.pem"), &target_cert.chain_pem).unwrap();
@@ -3331,7 +3331,7 @@ async fn reverse_vless_reality_v2_t5_controlled_target_matrix() {
     .unwrap_or_else(|e| panic!("start t5 apps: {e}"));
     for app in &apps {
         container_network_ips(&app.app.name, &target_network)
-            .unwrap_or_else(|e| panic!("meow t5 app missing target-network attachment: {e}"));
+            .unwrap_or_else(|e| panic!("meowz t5 app missing target-network attachment: {e}"));
     }
     assert!(
         container_network_ips(&target.name, &client_network).is_err(),
@@ -3344,7 +3344,7 @@ async fn reverse_vless_reality_v2_t5_controlled_target_matrix() {
         t5::T5_X25519_1301_PORT,
     )
     .unwrap_or_else(|e| panic!("T5 client-network bypass probe failed: {e}"));
-    eprintln!("t5 topology evidence: target network is --internal; meow apps are the only dual-attached containers; active bypass probe to controlled target port failed");
+    eprintln!("t5 topology evidence: target network is --internal; meowz apps are the only dual-attached containers; active bypass probe to controlled target port failed");
 
     let host_server = inprocess_host_server(&client_network)
         .unwrap_or_else(|e| panic!("host server mapping: {e}"));

@@ -1,6 +1,6 @@
 # WireGuard inbound listener (`type: wireguard`)
 
-Implementation spec for the WireGuard *responder* listener — meow as the
+Implementation spec for the WireGuard *responder* listener — meowz as the
 WG server, the mirror image of the `type: wireguard` outbound (#899).
 Semantically this is "a TUN inbound carried over WireGuard" — the same
 shape as sing-box's `wireguard` inbound.
@@ -12,7 +12,7 @@ never `minimal`).
 
 A WireGuard inbound lets any stock WG client (kernel `wg`, `wg-quick`,
 `wireguard-go`, Cloudflare WARP-style tooling) tunnel TCP/UDP through
-meow's rule engine with zero client-side proxy awareness. Peers are
+meowz's rule engine with zero client-side proxy awareness. Peers are
 static — there is no peer provisioning protocol; each entry in
 `peers:` is a pinned public key plus an inner-source ACL.
 

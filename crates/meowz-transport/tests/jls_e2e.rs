@@ -985,16 +985,16 @@ async fn e2e_session_id_mismatch_impl() {
 /// write, not self-consistency.
 ///
 /// Gated on `$JLS_SERVER_BIN`; fails when unset so a green run always
-/// exercised real-peer interop (`MEOW_JLS_E2E_ALLOW_SKIP=1` prints a loud
+/// exercised real-peer interop (`MEOWZ_JLS_E2E_ALLOW_SKIP=1` prints a loud
 /// explicit skip for local runs only — CI must never set it). Build the
 /// harness from `tests/support/jls-server/`:
 /// `(cd tests/support/jls-server && go build -o jls-server .)`
 async fn e2e_upstream_interop_impl() {
     use std::process::Stdio;
     let Some(bin) = std::env::var_os("JLS_SERVER_BIN") else {
-        if std::env::var_os("MEOW_JLS_E2E_ALLOW_SKIP").is_some() {
+        if std::env::var_os("MEOWZ_JLS_E2E_ALLOW_SKIP").is_some() {
             eprintln!(
-                "SKIP: JLS_SERVER_BIN unset and MEOW_JLS_E2E_ALLOW_SKIP \
+                "SKIP: JLS_SERVER_BIN unset and MEOWZ_JLS_E2E_ALLOW_SKIP \
                  is set — upstream interop NOT exercised"
             );
             return;
@@ -1003,7 +1003,7 @@ async fn e2e_upstream_interop_impl() {
             "JLS_SERVER_BIN is required for the upstream-interop leg \
              (build tests/support/jls-server and point it at the binary). \
              A green run must exercise real-peer interop, so this test \
-             refuses to silently skip — set MEOW_JLS_E2E_ALLOW_SKIP=1 \
+             refuses to silently skip — set MEOWZ_JLS_E2E_ALLOW_SKIP=1 \
              only for a loud local skip."
         );
     };

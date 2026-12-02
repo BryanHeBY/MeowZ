@@ -4713,7 +4713,7 @@ mod tests {
             if let Some(gate) = &self.gate {
                 gate.wait().await;
             }
-            Err(meowz_common::MeowError::Io(io::Error::from_raw_os_error(
+            Err(meowz_common::MeowZError::Io(io::Error::from_raw_os_error(
                 EMFILE,
             )))
         }
@@ -4945,7 +4945,7 @@ mod tests {
             .expect_err("all-errno-failed upstream must surface Err");
         assert_eq!(err.raw_os_error(), Some(EMFILE));
         assert!(
-            meowz_common::MeowError::Io(err).is_local_resource_error(),
+            meowz_common::MeowZError::Io(err).is_local_resource_error(),
             "the errno must reach the classifier as local resource pressure"
         );
     }

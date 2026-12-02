@@ -2,7 +2,7 @@ use meowz_common::atomic::AtomicU;
 use meowz_common::logbook::{self, Level};
 use meowz_common::{
     conn_note, failure_reason, AdapterType, Blame, CarrierChange, ChainHealth, ChainTarget,
-    ChainVerdict, MeowError, Metadata, Proxy, ProxyConn, CLOSED_BEFORE_REPLY,
+    ChainVerdict, MeowZError, Metadata, Proxy, ProxyConn, CLOSED_BEFORE_REPLY,
 };
 use parking_lot::Mutex;
 use smol_str::SmolStr;
@@ -115,8 +115,8 @@ impl DialFailureTracker {
 
     /// Record a failed dial; returns `true` when the failure should escalate
     /// (the caller then marks the failed member dead).
-    pub(super) fn on_failure(&self, err: &MeowError) -> bool {
-        // mihomo ignores C.ErrNotSupport failures outright; meow splits that
+    pub(super) fn on_failure(&self, err: &MeowZError) -> bool {
+        // mihomo ignores C.ErrNotSupport failures outright; meowz splits that
         // sentinel into `NotSupported` and `UdpNotSupported`. Both describe a
         // member's capabilities, not its health (e.g. a relay chain without
         // UDP support), so neither may count toward marking a member dead.
@@ -180,7 +180,7 @@ pub(super) fn record_dial_failure(
     group_name: &str,
     tracker: &DialFailureTracker,
     member: &Arc<dyn Proxy>,
-    err: &MeowError,
+    err: &MeowZError,
     chain: Option<&ChainedDial>,
 ) {
     if matches!(
@@ -221,7 +221,7 @@ pub(super) struct ChainedDial {
 /// `dialer-proxy` group reaches its server; either records the recovery.
 /// The reason is [`failure_reason`]'s, so no error text reaches the
 /// logbook.
-fn record_chained_down(group: &str, owner: &str, err: &MeowError, chain: &ChainedDial) {
+fn record_chained_down(group: &str, owner: &str, err: &MeowZError, chain: &ChainedDial) {
     let front = chain.front.name();
     let reason = failure_reason(&err.to_string());
     let path = match &chain.member {
@@ -466,7 +466,7 @@ impl Drop for DialAttempt<'_> {
             .deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
         {
-            let err = MeowError::Io(std::io::Error::new(
+            let err = MeowZError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "outbound dial deadline elapsed",
             ));
@@ -820,9 +820,9 @@ mod tests {
     #[test]
     fn explicit_pool_pressure_never_escalates() {
         let tracker = DialFailureTracker::new();
-        let error = MeowError::RelayHopFailed {
+        let error = MeowZError::RelayHopFailed {
             hop: 1,
-            source: Box::new(MeowError::io_with(
+            source: Box::new(MeowZError::io_with(
                 "adapter",
                 meowz_common::error::local_resource_limit("bounded pool full"),
             )),
@@ -836,8 +836,8 @@ mod tests {
         assert!(tracker.on_failure(&proxy_err("timed out")));
     }
 
-    fn proxy_err(msg: &str) -> MeowError {
-        MeowError::Proxy(msg.into())
+    fn proxy_err(msg: &str) -> MeowZError {
+        MeowZError::Proxy(msg.into())
     }
 
     /// The watched pick is the member the dial took, not the one a peek
@@ -933,7 +933,7 @@ mod tests {
     fn not_supported_failures_never_escalate() {
         let tracker = DialFailureTracker::new();
         for _ in 0..100 {
-            assert!(!tracker.on_failure(&MeowError::NotSupported("udp".into())));
+            assert!(!tracker.on_failure(&MeowZError::NotSupported("udp".into())));
         }
     }
 
@@ -941,7 +941,7 @@ mod tests {
     fn udp_unsupported_failures_never_escalate() {
         let tracker = DialFailureTracker::new();
         for _ in 0..100 {
-            assert!(!tracker.on_failure(&MeowError::UdpNotSupported));
+            assert!(!tracker.on_failure(&MeowZError::UdpNotSupported));
         }
     }
 
@@ -950,16 +950,16 @@ mod tests {
         // A refusal from hop N of a chained front is the same permanent
         // property as a top-level NotSupported (issue #663).
         let tracker = DialFailureTracker::new();
-        let err = MeowError::RelayHopFailed {
+        let err = MeowZError::RelayHopFailed {
             hop: 2,
-            source: Box::new(MeowError::NotSupported("udp".into())),
+            source: Box::new(MeowZError::NotSupported("udp".into())),
         };
         for _ in 0..100 {
             assert!(!tracker.on_failure(&err));
         }
         // io-boundary reconstitution reaches the tracker as
-        // `MeowError::Io` with `Unsupported` kind.
-        let io = MeowError::Io(std::io::Error::new(
+        // `MeowZError::Io` with `Unsupported` kind.
+        let io = MeowZError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "dialer-proxy udp: refused",
         ));
@@ -976,7 +976,7 @@ mod tests {
         // (issue #668).
         let tracker = DialFailureTracker::new();
         for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
-            let err = MeowError::Io(std::io::Error::from_raw_os_error(errno));
+            let err = MeowZError::Io(std::io::Error::from_raw_os_error(errno));
             for _ in 0..100 {
                 assert!(
                     !tracker.on_failure(&err),
@@ -985,9 +985,9 @@ mod tests {
             }
         }
         // The same errno inside a relay-hop wrapper is equally local.
-        let nested = MeowError::RelayHopFailed {
+        let nested = MeowZError::RelayHopFailed {
             hop: 1,
-            source: Box::new(MeowError::Io(std::io::Error::from_raw_os_error(
+            source: Box::new(MeowZError::Io(std::io::Error::from_raw_os_error(
                 libc::EMFILE,
             ))),
         };
@@ -995,7 +995,7 @@ mod tests {
             assert!(!tracker.on_failure(&nested));
         }
         // ...while an unrelated errno still counts toward the threshold.
-        let timed_out = MeowError::Io(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        let timed_out = MeowZError::Io(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
         for _ in 1..DIAL_FAILURE_THRESHOLD {
             assert!(!tracker.on_failure(&timed_out));
         }

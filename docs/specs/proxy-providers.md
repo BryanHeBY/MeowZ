@@ -161,7 +161,7 @@ proxy-groups:
 | `health-check.url` | string | no | `""` | URL used for reachability probes, stored trimmed (upstream `strings.TrimSpace`s it in `execute()`/`registerHealthCheckTask`) — no gstatic default. Empty, whitespace-only or absent means **no probes**: upstream's `NewHealthCheck` zeroes the interval on an empty url, so no sweep runs and the manual endpoint skips too (204). `enable: true` with no url additionally logs a `warn!` naming the provider. |
 | `health-check.interval` | integer | no | `300` | Health-check sweep interval in seconds, run by the refresh supervisor; `0` maps to the default `300`, never to "every tick" (mihomo). Applies only when `enable` and a non-empty `url` both hold. |
 | `health-check.timeout` | integer | no | `5000` | Per-probe timeout in milliseconds; `0` maps to `5000` like an absent value (mihomo `NewHealthCheck`), never to a 1 ms dead probe. |
-| `health-check.lazy` | bool | no | `false` | Upstream (schema default `true`) *skips* a sweep when the provider saw no traffic during the last interval — idle providers stay quiet. **Not honoured**: meow tracks no per-provider last-touch, so sweeps run every interval regardless (same precedent as group `lazy` — #555, ADR-0002); an explicit `lazy: true` logs a `warn!` naming the provider. |
+| `health-check.lazy` | bool | no | `false` | Upstream (schema default `true`) *skips* a sweep when the provider saw no traffic during the last interval — idle providers stay quiet. **Not honoured**: meowz tracks no per-provider last-touch, so sweeps run every interval regardless (same precedent as group `lazy` — #555, ADR-0002); an explicit `lazy: true` logs a `warn!` naming the provider. |
 | `health-check.expected-status` | integer or string | no | any 2xx | HTTP status that counts as healthy: a bare code (`204`), codes and ranges separated by `,` or `/` (`"200-299"`, `"200/204"`), or `*` for any. Validated at load whenever the block is present — a bad spec fails the provider even with `enable: false` (upstream `NewUnsignedRanges` runs before `Enable` is read). |
 | `override` | map | no | `{}` | Key-value overrides applied to every proxy. See §Override. |
 | `filter` | string | no | `""` | Regex. Include only proxies whose `name` matches. Empty = include all. |
@@ -271,7 +271,7 @@ failure, so the provider keeps its last-good generation — the same treatment
 a malformed YAML body gets.
 
 The fallback exists because the same subscription URL answers with YAML to a
-clash `User-Agent` and with base64 links to `mihomo`, and meow otherwise
+clash `User-Agent` and with base64 links to `mihomo`, and meowz otherwise
 ended up with an empty provider. mihomo takes the same route through
 `convert.ConvertsV2Ray`.
 
@@ -296,7 +296,7 @@ node's mapping unconditionally, then the affixes rewrite its name.
 | `ip-version` | string | Node-level `ip-version` |
 | `routing-mark` | integer | Node-level `routing-mark` |
 | `dialer-proxy` | string | Rewrites the node's dialer chain (see below) |
-| `udp-over-tcp`, `proxy-name`, `override-expr` | — | Warn and skip: the first is not a meow node field, the other two need upstream's regexp2 / expression evaluator |
+| `udp-over-tcp`, `proxy-name`, `override-expr` | — | Warn and skip: the first is not a meowz node field, the other two need upstream's regexp2 / expression evaluator |
 | Any other key | — | Warn and skip (forward compatibility) |
 
 A wrongly-typed value fails the provider build — upstream's YAML unmarshal
@@ -315,7 +315,7 @@ warn makes the gap visible.
 
 ## Internal design
 
-### New crate: `meow-providers` or module in `meowz-config`?
+### New crate: `meowz-providers` or module in `meowz-config`?
 
 **Recommendation: module inside `meowz-config`**, not a new crate.
 Reasoning:
@@ -475,7 +475,7 @@ async fn health_check_loop(provider: Arc<ProxyProvider>) {
         // payload landing mid-interval is probed on arrival instead of
         // one interval late. `lazy` is not honoured — upstream skips a
         // tick when the provider saw no traffic during the last interval,
-        // and meow tracks no per-provider last-touch (same precedent as
+        // and meowz tracks no per-provider last-touch (same precedent as
         // group `lazy` — #555, ADR-0002); an explicit `lazy: true` warns
         // at load.
         tokio::select! {
@@ -601,7 +601,7 @@ handlers access providers through `State<Arc<AppState>>` as today.
 | 6 | HTTP fetch failure at startup — upstream skips provider silently | B | We warn-once with the URL and error; matching the rule-provider "best-effort keep running" pattern but with a visible warn. No hard-error at startup because the cache path may still satisfy the load. |
 | 7 | Duplicate proxy name across providers — upstream last-write-wins silently | B | We warn-once per collision naming both source providers and the winning entry. Config-file order (`proxy-providers:` key order) is the deterministic iteration order; last definition wins. Warn text: `"proxy name '<name>' is defined in both provider '<A>' and provider '<B>'; using the entry from '<B>' (later in config). Rename one to disambiguate."` Once per collision per load; new collisions introduced by a refresh also warn. |
 | 8 | `RULE-SET` inside a rule-provider payload — upstream parses it and resolves the name lazily through `tunnel.RuleProviders()` at match time (a payload may reference a provider declared later; references may even cycle — the recursion just never matches) | B | We resolve eagerly against the scoped provider map, so a payload `RULE-SET` fails "unknown rule-provider". Stricter, deliberately: payloads stay self-contained and cycles are impossible. |
-| 9 | `health-check.lazy` — upstream skips a sweep when the provider saw no traffic during the last interval (schema default `true`, `lastTouch` gating) | B | We probe every interval regardless — meow tracks no per-provider last-touch (same precedent as group `lazy`, #555). An explicit `lazy: true` warns at load. |
+| 9 | `health-check.lazy` — upstream skips a sweep when the provider saw no traffic during the last interval (schema default `true`, `lastTouch` gating) | B | We probe every interval regardless — meowz tracks no per-provider last-touch (same precedent as group `lazy`, #555). An explicit `lazy: true` warns at load. |
 | 10 | Empty/absent `health-check.expected-status` — upstream means `*` (any status) | B | We mean 2xx, the shared `parse_expected` default every delay endpoint also uses. Changing it would flip group/delay semantics beyond this PR; recorded as a deliberate divergence. The API echo diverges with it: upstream reports `expectedStatus: "*"` (even for a provider with no block at all), we echo the configured string verbatim — `""` when unset or the block is absent. |
 | 11 | `expected-status` grammar — upstream also tolerates bracketed entries (`[200]`) and inverted bounds, and caps the list at 28 ranges | B | We reject brackets and inverted ranges (the stricter direction is safe there), but enforce no range cap — the divergence runs both ways: a 29+-entry list that upstream's `NewUnsignedRanges` rejects parses fine here, so not everything we accept is upstream-legal. |
 | 12 | A `use:`ing group's own health-check registration onto the provider — upstream `registerHealthCheckTask` lets a group's url/expected-status/filter/interval extend the provider's sweep set (and inherits `testUrl`/`expectedStatus` onto the group when unset) | B | Not implemented: group and provider sweeps are independent. Wiring the provider map into group parsing is out of scope. |

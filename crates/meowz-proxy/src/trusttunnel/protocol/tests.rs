@@ -539,7 +539,7 @@ async fn udp_association_limit_is_local_and_recovers_after_drop() {
         associations.push(client.udp().await.unwrap());
     }
     let error = client.udp().await.err().unwrap();
-    assert!(meowz_common::MeowError::Io(error).is_local_resource_error());
+    assert!(meowz_common::MeowZError::Io(error).is_local_resource_error());
     associations.pop();
     client.udp().await.unwrap();
 }
@@ -686,7 +686,7 @@ async fn peer_stream_limit_at_the_connection_cap_is_a_local_resource_error() {
         .err()
         .unwrap();
     assert!(
-        meowz_common::MeowError::Io(error).is_local_resource_error(),
+        meowz_common::MeowZError::Io(error).is_local_resource_error(),
         "a pool ceiling must not dead-mark the node"
     );
     assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
@@ -740,7 +740,7 @@ async fn the_user_agent_follows_the_specs_per_stream_shape() {
 }
 
 /// The default platform is this host's, and the application name carries no
-/// version: `meow/0.22.0` pinned every session to one build of one client.
+/// version: `meowz/0.22.0` pinned every session to one build of one client.
 #[tokio::test]
 async fn the_default_user_agent_names_the_platform_without_a_version() {
     let mut options = Options::new("fixture".into(), "secret".into());
@@ -750,7 +750,7 @@ async fn the_default_user_agent_names_the_platform_without_a_version() {
     let agent = agent(&mock, "example.test:443");
     let (platform, app) = agent.split_once(' ').expect(&agent);
     assert!(!platform.is_empty() && !platform.contains(' '));
-    assert_eq!(app, "meow");
+    assert_eq!(app, "meowz");
     assert!(!agent.contains(env!("CARGO_PKG_VERSION")), "{agent}");
 }
 

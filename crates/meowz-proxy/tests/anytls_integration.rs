@@ -143,7 +143,7 @@ async fn anytls_round_trip_through_upstream_server() {
         .expect("dial_tcp must not stall")
         .expect("dial_tcp must succeed end-to-end");
 
-    let payload = b"meow<>anytls round-trip";
+    let payload = b"meowz<>anytls round-trip";
     timeout(T, conn.write_all(payload))
         .await
         .expect("write must not stall")
@@ -599,7 +599,7 @@ async fn anytls_udp_round_trip_through_upstream_server() {
         .expect("dial_udp must not stall")
         .expect("dial_udp must succeed end-to-end");
 
-    let payload = b"meow<>anytls udp round-trip";
+    let payload = b"meowz<>anytls udp round-trip";
     let sent = timeout(T, conn.write_packet(payload, &echo_addr))
         .await
         .expect("write_packet must not stall")

@@ -98,7 +98,7 @@ type ListenerBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>
 
 fn parse_listener_cipher(cipher: &str) -> ListenerBuildResult<CipherKind> {
     cipher.parse::<CipherKind>().map_err(|_| {
-        Box::new(meowz_common::MeowError::Config(
+        Box::new(meowz_common::MeowZError::Config(
             "ss listener: unknown cipher".to_string(),
         )) as Box<dyn std::error::Error + Send + Sync>
     })
@@ -114,7 +114,7 @@ fn build_server_config(
         // The upstream error's base64 byte/offset detail is key material —
         // the sanitized rendering keeps the field and the publishable
         // reason only (the same hygiene the outbound adapter applies).
-        Box::new(meowz_common::MeowError::Config(format!(
+        Box::new(meowz_common::MeowZError::Config(format!(
             "ss listener: invalid config: {}",
             meowz_proxy::shadowsocks_adapter::sanitize_server_config_error(&e)
         ))) as Box<dyn std::error::Error + Send + Sync>
@@ -217,7 +217,7 @@ impl ShadowsocksListener {
             return Ok(None);
         }
         let udp_cfg = ServerConfig::new(bound, self.password.clone(), self.method)
-            .map_err(|e| meowz_common::MeowError::Config(format!("udp server config: {e}")))?;
+            .map_err(|e| meowz_common::MeowZError::Config(format!("udp server config: {e}")))?;
         let udp_sock = shadowsocks::ProxySocket::bind(Arc::clone(&self.ctx), &udp_cfg)
             .await
             .map_err(|e| format!("udp bind failed: {e}"))?;

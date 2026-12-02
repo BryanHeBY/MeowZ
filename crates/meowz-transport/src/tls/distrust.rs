@@ -1,8 +1,8 @@
-//! Certificates meow refuses to chain through even when a trusted root
+//! Certificates meowz refuses to chain through even when a trusted root
 //! signed them.
 //!
 //! Browsers block a compromised intermediate before its root is removed
-//! (Firefox through OneCRL, Chrome through CRLSets). meow checks neither OCSP,
+//! (Firefox through OneCRL, Chrome through CRLSets). meowz checks neither OCSP,
 //! CRLs nor Certificate Transparency, so without this list an intermediate
 //! stays trusted for as long as any root in the verify store vouches for it:
 //! the Mozilla bundle, a user's `ca` / `ca-str`, or a cross-sign from another

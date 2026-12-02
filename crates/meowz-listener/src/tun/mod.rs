@@ -28,16 +28,16 @@
 //!
 //! `auto-route` installs one of two scopes ([`TunRouteScope`]). The
 //! classic TUN failure mode is the routing loop: a route into the device
-//! that meow's *own* outbound dials also follow. Each scope rules it out
+//! that meowz's *own* outbound dials also follow. Each scope rules it out
 //! differently.
 //!
 //! **Global** (#375; the default on Linux, macOS and Windows) captures
 //! everything the host originates, IPv6 too when the device has an
 //! `inet6-address`. Loop freedom lives on the outbound path: every socket
-//! meow creates is bound to the physical interface
+//! meowz creates is bound to the physical interface
 //! (`meowz_common::install_outbound_interface`: `SO_BINDTODEVICE` on Linux,
 //! `IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows) before
-//! connect/bind, and hostname dials resolve through meow's own resolver
+//! connect/bind, and hostname dials resolve through meowz's own resolver
 //! hook. Startup fails closed if the binding cannot be installed.
 //!
 //! On Linux the device's default routes live in a routing table of their
@@ -848,7 +848,7 @@ impl TunListener {
         info!("TUN device '{dev_name}' created in {tun_create_ms:.0}ms");
 
         // Global route scope (#375): before any routes go in, the
-        // outbound-interface binding must be installed so meow's own dials
+        // outbound-interface binding must be installed so meowz's own dials
         // cannot loop back into the device — usually it already is (the
         // binary installs it before its first startup dial, a config
         // reload before the reload's first dial; issue #695).
@@ -1720,7 +1720,7 @@ fn global_route_nets(ipv6: bool) -> Vec<ipnet::IpNet> {
 /// unscoped — the kernel falls back to looking the default route up *by
 /// key*, `0.0.0.0` / `::`. A `0.0.0.0/1` (or `::/1`) route shares that key
 /// and is returned instead of the real default; its interface is not the
-/// bound one, so the lookup fails and every dial meow makes dies with
+/// bound one, so the lookup fails and every dial meowz makes dies with
 /// `ENETUNREACH` (IPv4) / `EHOSTUNREACH` (IPv6) — for destinations in
 /// *both* halves. Observed on macOS 26.6 (#375); removing the zero-keyed
 /// route alone restores the bound sockets.
@@ -1761,13 +1761,13 @@ fn global_route_nets_for(ipv6: bool, zero_key_shadows_default: bool) -> Vec<ipne
 /// macOS only accepts `utunN` device names and picks one itself when none is
 /// given, so never invent a name there — pass the configured name through
 /// unchanged (suffix rotation would produce an invalid `utunN-1`). Elsewhere
-/// default to "meow-tun" and rotate a numeric suffix to sidestep stale
+/// default to "meowz-tun" and rotate a numeric suffix to sidestep stale
 /// adapters from unclean shutdowns (common with wintun).
 fn device_name_for_attempt(configured: Option<&str>, attempt: u32) -> Option<String> {
     if cfg!(target_os = "macos") {
         configured.map(str::to_string)
     } else {
-        let base = configured.unwrap_or("meow-tun");
+        let base = configured.unwrap_or("meowz-tun");
         Some(if attempt == 0 {
             base.to_string()
         } else {
@@ -2245,11 +2245,11 @@ mod tests {
     fn default_name_rotates_suffix_on_retries() {
         assert_eq!(
             device_name_for_attempt(None, 0),
-            Some("meow-tun".to_string())
+            Some("meowz-tun".to_string())
         );
         assert_eq!(
             device_name_for_attempt(None, 2),
-            Some("meow-tun-2".to_string())
+            Some("meowz-tun-2".to_string())
         );
         assert_eq!(
             device_name_for_attempt(Some("mytun"), 1),
@@ -2443,10 +2443,10 @@ mod tests {
             pos: 0,
             inner: std::sync::Mutex::new(client),
         };
-        server.write_all(b"EHLO meow\r\n").await.unwrap();
+        server.write_all(b"EHLO meowz\r\n").await.unwrap();
         let mut buf = [0u8; 32];
         let n = conn.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"EHLO meow\r\n");
+        assert_eq!(&buf[..n], b"EHLO meowz\r\n");
     }
 
     #[tokio::test]

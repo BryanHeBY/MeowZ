@@ -9,7 +9,7 @@
 //! do not exist on the wire.
 
 use async_trait::async_trait;
-use meowz_common::{MeowError, ProxyPacketConn, Result};
+use meowz_common::{MeowZError, ProxyPacketConn, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -87,7 +87,7 @@ impl ProxyPacketConn for VmessPacketConn {
         if r.header_pending {
             read_aead_response_header(&mut r.half, &r.resp_key, &r.resp_iv, r.resp_v)
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             r.header_pending = false;
         }
         // A truncated datagram is still one datagram: copy what fits and log
@@ -96,7 +96,7 @@ impl ProxyPacketConn for VmessPacketConn {
             .cipher
             .read_record_into(&mut r.half, &mut r.buf)
             .await
-            .map_err(MeowError::Io)?
+            .map_err(MeowZError::Io)?
         {
             Some(()) => {
                 let n = r.buf.len().min(buf.len());
@@ -111,7 +111,7 @@ impl ProxyPacketConn for VmessPacketConn {
                 guard.complete = true;
                 Ok((n, self.remote))
             }
-            None => Err(MeowError::Io(std::io::Error::new(
+            None => Err(MeowZError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "vmess udp: peer closed the association",
             ))),
@@ -122,7 +122,7 @@ impl ProxyPacketConn for VmessPacketConn {
     async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
         crate::check_not_desynced(&self.poisoned)?;
         if buf.len() > MAX_DATAGRAM {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "vmess udp: packet too large ({} > {MAX_DATAGRAM})",
                 buf.len()
             )));
@@ -139,7 +139,7 @@ impl ProxyPacketConn for VmessPacketConn {
         cipher
             .write_record(half, buf)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         guard.complete = true;
         Ok(buf.len())
     }

@@ -251,7 +251,7 @@ pub enum ListenerSpec {
     Socks5,
     /// Transparent-proxy listener; `sni` is the per-listener override of the
     /// global `tproxy-sni` sniffer default (resolved at config-build time).
-    /// `firewall` (default `true`) selects whether meow installs and owns the
+    /// `firewall` (default `true`) selects whether meowz installs and owns the
     /// platform firewall rules; `false` delegates rule management to an
     /// external system (issue #563).
     /// `udp` (default `false`) adds a Linux UDP TPROXY datagram path on the
@@ -278,7 +278,7 @@ pub enum ListenerSpec {
     /// target address, and hands the decrypted flow to the tunnel. Mirrors
     /// upstream mihomo's `type: shadowsocks` listener.
     Shadowsocks(SsListenerConfig),
-    /// WireGuard server-side inbound (`type: wireguard`): meow is the WG
+    /// WireGuard server-side inbound (`type: wireguard`): meowz is the WG
     /// responder on one UDP port serving a static peer table; inner
     /// TCP/UDP flows are routed by the tunnel — semantically a TUN inbound
     /// carried over WireGuard. The variant always parses (no config-side
@@ -1250,13 +1250,13 @@ pub fn parse_named_tun_config(
     fake_ip_range: Option<&str>,
 ) -> Result<TunConfig, anyhow::Error> {
     let name = &raw_l.name;
-    // Warn on the upstream keys meow does not implement (Class B per
+    // Warn on the upstream keys meowz does not implement (Class B per
     // ADR-0002) — `auto-detect-interface` gets its specific reason: it
-    // never controlled the outbound-interface binding meow installs for
+    // never controlled the outbound-interface binding meowz installs for
     // loop protection under global route scope.
     if raw_l.auto_detect_interface.is_some() {
         warn!(
-            "listeners[{name}].auto-detect-interface: meow's loop-protection \
+            "listeners[{name}].auto-detect-interface: meowz's loop-protection \
              outbound-interface binding is not governed by this flag — ignored"
         );
     }
@@ -1341,7 +1341,7 @@ pub fn parse_named_tun_config(
         Some(s) => s
             .parse::<ipnet::Ipv4Net>()
             .map_err(|e| anyhow::anyhow!("{key4}: invalid CIDR '{s}': {e}"))?,
-        // Deliberate meow behaviour: the fake-IP-range-derived /30, the
+        // Deliberate meowz behaviour: the fake-IP-range-derived /30, the
         // same default the top-level section uses.
         None => default_tun_inet4_address(fake_ip_range),
     };
@@ -1377,7 +1377,7 @@ pub fn parse_named_tun_config(
 
 /// `listeners[].stack` for `type: tun` — like `parse_tun_stack` but
 /// strict: `system`/`mixed` select the kernel TCP path, `mips`/`gvisor`
-/// fold to lwIP with a warning (upstream names; meow has no such stack),
+/// fold to lwIP with a warning (upstream names; meowz has no such stack),
 /// `lwip`/empty select lwIP, and every other value is a hard error —
 /// upstream `-t` rejects an invalid flat `stack`.
 fn parse_named_tun_stack(
@@ -1418,8 +1418,8 @@ fn parse_named_tun_stack(
     }
 }
 
-/// The `dns-hijack` targets meow admits — the wildcard UDP/53 spellings
-/// only. `tcp:`-schemed targets name a TCP diversion meow does not
+/// The `dns-hijack` targets meowz admits — the wildcard UDP/53 spellings
+/// only. `tcp:`-schemed targets name a TCP diversion meowz does not
 /// implement; a specific host address or another port is outside the
 /// hijack's "every UDP :53 flow" contract.
 const DNS_HIJACK_FORMS: &str = "(0.0.0.0:53, any:53, *:53, [::]:53)";
@@ -1654,7 +1654,7 @@ pub struct ApiConfig {
     /// a hostname resolved at bind time (issue #974).
     pub external_controller_tls: Option<String>,
     /// `external-controller-unix` — the Unix-domain socket path (relative
-    /// resolves under the meow home at bind time).
+    /// resolves under the meowz home at bind time).
     pub external_controller_unix: Option<String>,
     /// `external-controller-pipe` — the Windows named-pipe name; parsed
     /// on every platform, served only on Windows.
@@ -3184,7 +3184,7 @@ const BUILTIN_GLOBAL_POLICIES: [&str; 8] = [
 
 /// Built-in adapter names a `proxies:` leaf or `proxy-groups:` entry must
 /// not shadow. Upstream hard-errors on the duplicate (`proxy %s is the
-/// duplicate name`); meow keeps the built-in and drops the shadowing entry
+/// duplicate name`); meowz keeps the built-in and drops the shadowing entry
 /// instead — a shadowed `PASS` would silently invert "skip this rule" into
 /// "proxy it" (issue #533).
 const BUILTIN_ADAPTER_NAMES: [&str; 6] = [
@@ -4144,7 +4144,7 @@ fn build_proxy_layer(
     // A statically known `type: rematch` or `type: dns` hop can never
     // carry a relay chain — rematch's only action is a routing re-entry
     // and a dns leaf answers in-process; neither dials a transport hop
-    // (issue #974: "Rematch is not a meow relay transport hop; reject
+    // (issue #974: "Rematch is not a meowz relay transport hop; reject
     // statically known uses"). Both static memberships a relay can have
     // — a declared `proxies:` name resolving to the leaf, and the
     // `include-all-proxies` expansion — are checked here so the verdict
@@ -6200,11 +6200,11 @@ fn collect_geo_scan_lines(
 
 /// Default path for the GeoIP Country MMDB.
 /// Honours `-d` (set via `meowz_common::set_home_dir`), then `$XDG_CONFIG_HOME`,
-/// then `$HOME/.config/meow`. An existing file is matched ignoring case, so
+/// then `$HOME/.config/meowz`. An existing file is matched ignoring case, so
 /// the `country.mmdb` a mihomo GUI copies into the home directory is used
 /// rather than downloaded again.
 pub fn default_geoip_path() -> PathBuf {
-    existing_or_first(&meow_config_dir(), &["Country.mmdb"])
+    existing_or_first(&meowz_config_dir(), &["Country.mmdb"])
 }
 
 /// Default path for the GeoLite2-ASN MMDB. Same discovery chain as GeoIP,
@@ -6212,7 +6212,7 @@ pub fn default_geoip_path() -> PathBuf {
 /// `ASN.mmdb`, the name mihomo GUIs copy the same database under, is used
 /// when there is no `GeoLite2-ASN.mmdb`.
 pub fn default_asn_path() -> PathBuf {
-    existing_or_first(&meow_config_dir(), &["GeoLite2-ASN.mmdb", "ASN.mmdb"])
+    existing_or_first(&meowz_config_dir(), &["GeoLite2-ASN.mmdb", "ASN.mmdb"])
 }
 
 /// The first of `names`, in order, that exists in `dir` as a file, matched
@@ -6241,19 +6241,22 @@ fn existing_or_first(dir: &Path, names: &[&str]) -> PathBuf {
 /// Uses `geosite.dat` since upstream MetaCubeX stopped publishing the `.mrs`
 /// release artifact; the loader transparently accepts either format.
 pub fn default_geosite_path() -> PathBuf {
-    meow_config_dir().join("geosite.dat")
+    meowz_config_dir().join("geosite.dat")
 }
 
-/// Return the meow home directory.
+/// Return the meowz home directory.
 ///
 /// Priority (highest first):
 /// 1. Value set by `meowz_common::set_home_dir` (from the `-d` CLI flag).
-/// 2. `$XDG_CONFIG_HOME/meow` if `XDG_CONFIG_HOME` is set.
-/// 3. `$HOME/.config/meow` if `HOME` is set.
+/// 2. `$XDG_CONFIG_HOME/meowz` if `XDG_CONFIG_HOME` is set.
+/// 3. `$HOME/.config/meowz` if `HOME` is set.
 /// 4. `.` (current working directory) as last resort.
-pub fn meow_config_dir() -> PathBuf {
+pub fn meowz_config_dir() -> PathBuf {
     meowz_common::resolved_home_dir()
 }
+
+#[deprecated(note = "Use meowz_config_dir")]
+pub use meowz_config_dir as meow_config_dir;
 
 /// Resolve the provider-cache directory for a config file path — the same
 /// directory [`load_config`] threads through as `cache_dir` at startup.
@@ -6265,7 +6268,7 @@ pub fn meow_config_dir() -> PathBuf {
 /// rule-provider `path`s that loaded fine at startup start hard-failing on
 /// every rebuild (issue #429 follow-up).
 pub fn resource_cache_dir_for_config_path(path: &str) -> PathBuf {
-    resource_cache_dir_for_config_path_with_home(path, meowz_common::meow_home_dir())
+    resource_cache_dir_for_config_path_with_home(path, meowz_common::meowz_home_dir())
 }
 
 fn resource_cache_dir_for_config_path_with_home(path: &str, home_dir: Option<PathBuf>) -> PathBuf {
@@ -6403,7 +6406,7 @@ fn parse_listener_spec(
         // mihomo spells the named SOCKS inbound `socks`; `socks5` stays
         // the canonical MeowZ name.
         "socks" | "socks5" => Ok(ListenerSpec::Socks5),
-        // mihomo's REDIRECT inbound: meow's tproxy TCP path without managed
+        // mihomo's REDIRECT inbound: meowz's tproxy TCP path without managed
         // rules — the deployer's REDIRECT rules steer traffic here.
         "redir" => {
             for (key, set) in [
@@ -6445,7 +6448,7 @@ fn parse_listener_spec(
             let firewall = raw_l.firewall.unwrap_or_else(default_tproxy_firewall);
             if raw_l.transparent.is_none() {
                 warn!(
-                    "listeners[{}]: mihomo's `type: tproxy` is real TPROXY — meow \
+                    "listeners[{}]: mihomo's `type: tproxy` is real TPROXY — meowz \
                      defaults to REDIRECT for backward compatibility; set \
                      `transparent: true` for upstream semantics (requires \
                      `firewall: false`)",
@@ -6457,7 +6460,7 @@ fn parse_listener_spec(
             if transparent && firewall {
                 anyhow::bail!(
                     "listeners[{}]: `transparent: true` (TCP by TPROXY) requires \
-                     `firewall: false` — meow's managed rules are REDIRECT",
+                     `firewall: false` — meowz's managed rules are REDIRECT",
                     raw_l.name
                 );
             }
@@ -6469,7 +6472,7 @@ fn parse_listener_spec(
             }
             if udp && firewall {
                 anyhow::bail!(
-                    "listeners[{}]: `udp: true` requires `firewall: false` — meow does \
+                    "listeners[{}]: `udp: true` requires `firewall: false` — meowz does \
                      not manage UDP TPROXY rules/policy routing (managed mode only \
                      installs host TCP REDIRECT); install the UDP rules externally",
                     raw_l.name
@@ -6622,7 +6625,7 @@ fn wg_b64_key(value: Option<&str>, ctx: &str) -> Result<[u8; 32], anyhow::Error>
 /// WARP-style identifier, a YAML list of three bytes or a base64 string
 /// decoding to exactly 3 bytes (the same shapes the outbound `reserved`
 /// accepts). Inbound reserved bytes are cleared unconditionally; this
-/// only stamps the wire datagrams meow sends to the peer.
+/// only stamps the wire datagrams meowz sends to the peer.
 fn wg_peer_reserved(
     value: Option<&serde_json::Value>,
     ctx: &str,
@@ -7044,7 +7047,7 @@ fn build_anytls_listener_spec(
         if on {
             anyhow::bail!(
                 "listeners[{}].{key}: `{key}` front layers are not supported by \
-                 meow's `type: anytls` inbound — remove it or terminate it \
+                 meowz's `type: anytls` inbound — remove it or terminate it \
                  upstream",
                 raw_l.name
             );
@@ -7053,7 +7056,7 @@ fn build_anytls_listener_spec(
 
     // ── mTLS / ECH — any non-empty RAW value is a hard error (never
     // silently ignored). Whitespace-only counts as a request: the key
-    // carries a value the deployer typed, and meow cannot honour it.
+    // carries a value the deployer typed, and meowz cannot honour it.
     for (key, value) in [
         ("client-auth-type", raw_l.client_auth_type.as_deref()),
         ("client-auth-cert", raw_l.client_auth_cert.as_deref()),
@@ -7061,7 +7064,7 @@ fn build_anytls_listener_spec(
     ] {
         if value.is_some_and(|v| !v.is_empty()) {
             anyhow::bail!(
-                "listeners[{}].{key}: `{key}` is not supported by meow's \
+                "listeners[{}].{key}: `{key}` is not supported by meowz's \
                  `type: anytls` inbound — remove it",
                 raw_l.name
             );
@@ -7675,7 +7678,7 @@ fn build_vless_reality_config(
             | "limit-fallback-upload"
             | "limit-fallback-download" => {}
             "target" => anyhow::bail!(
-                "{ctx}.target: Xray's spelling — meow follows mihomo: rename it to `dest`"
+                "{ctx}.target: Xray's spelling — meowz follows mihomo: rename it to `dest`"
             ),
             "proxy" => anyhow::bail!(
                 "{ctx}.proxy: dialing the cover through a proxy is not supported — \
@@ -7692,7 +7695,7 @@ fn build_vless_reality_config(
             }
             "show" | "masterKeyLog" | "master-key-log" | "mldsa65" | "mldsa65-verify"
             | "server-name" | "short_ids" | "short-ids" => anyhow::bail!(
-                "{ctx}.{key}: not a meow REALITY server key — supported keys are \
+                "{ctx}.{key}: not a meowz REALITY server key — supported keys are \
                  `dest`, `private-key`, `short-id`, `server-names`, \
                  `max-time-difference`, `mimic`, `limit-fallback-upload`, `limit-fallback-download`"
             ),
@@ -7748,7 +7751,7 @@ fn build_vless_reality_config(
         };
         if s.is_empty() {
             anyhow::bail!(
-                "{ctx}.short-id[{i}]: empty string is not a wildcard — meow does not \
+                "{ctx}.short-id[{i}]: empty string is not a wildcard — meowz does not \
                  mint implicit credentials; use a real hex short-id"
             );
         }
@@ -7756,7 +7759,7 @@ fn build_vless_reality_config(
             decode_padded_short_id(s).map_err(|e| anyhow::anyhow!("{ctx}.short-id[{i}]: {e}"))?;
         if padded == [0u8; 8] {
             anyhow::bail!(
-                "{ctx}.short-id[{i}]: the all-zero value is not accepted — meow does \
+                "{ctx}.short-id[{i}]: the all-zero value is not accepted — meowz does \
                  not mint implicit credentials; use a real hex short-id"
             );
         }
@@ -7947,7 +7950,7 @@ fn build_vless_listener_spec(
     };
 
     // ── mTLS / ECH — any non-empty raw value is a hard error; a
-    // whitespace-only string still counts as a request meow cannot
+    // whitespace-only string still counts as a request meowz cannot
     // honour (the anytls rule).
     for (key, value) in [
         ("client-auth-type", raw_l.client_auth_type.as_deref()),
@@ -7956,7 +7959,7 @@ fn build_vless_listener_spec(
     ] {
         if value.is_some_and(|v| !v.is_empty()) {
             anyhow::bail!(
-                "listeners[{}].{key}: `{key}` is not supported by meow's \
+                "listeners[{}].{key}: `{key}` is not supported by meowz's \
                  `type: vless` inbound — remove it",
                 raw_l.name
             );
@@ -7975,11 +7978,11 @@ fn build_vless_listener_spec(
     }
 
     // ── `decryption` — absent/`""`/`none` equivalent; anything else
-    // asks for VLESS encryption meow does not serve.
+    // asks for VLESS encryption meowz does not serve.
     if let Some(decryption) = raw_l.decryption.as_deref() {
         if !decryption.is_empty() && decryption != "none" {
             anyhow::bail!(
-                "listeners[{}].decryption: value is not supported — meow's VLESS \
+                "listeners[{}].decryption: value is not supported — meowz's VLESS \
                  inbound serves only `decryption: none` (the outer TLS/REALITY layer \
                  is the encryption); remove the key or set `none`",
                 raw_l.name
@@ -8000,7 +8003,7 @@ fn build_vless_listener_spec(
         if let Some(value) = value.filter(|v| !v.is_null()) {
             let _ = value;
             anyhow::bail!(
-                "listeners[{}].{key}: `{key}` is a mihomo VLESS listener key meow \
+                "listeners[{}].{key}: `{key}` is a mihomo VLESS listener key meowz \
                  does not serve in this release — the inbound runs on native TCP \
                  only; remove it (there is no silent fallback)",
                 raw_l.name
@@ -8030,18 +8033,18 @@ fn build_vless_listener_spec(
                  flat `certificate` + `private-key` pair (or `reality-config`)"
             ),
             "fallback" | "fallbacks" => format!(
-                "`{key}` is not served: meow's VLESS inbound has no fallback — \
+                "`{key}` is not served: meowz's VLESS inbound has no fallback — \
                  unauthenticated connections get no VLESS response (REALITY mode \
                  relays them to the cover `dest` instead)"
             ),
-            "network" => "`network` is not served: meow's VLESS inbound runs on \
+            "network" => "`network` is not served: meowz's VLESS inbound runs on \
                  native TCP only (no ws/grpc/xhttp)"
                 .to_string(),
             "flow" => "`flow` is a per-user key here — write it inside each \
                  `users` entry, not at the listener level"
                 .to_string(),
             "ws-path" | "xhttp-config" | "grpc-service-name" => format!(
-                "`{key}` is a mihomo VLESS listener key meow does not serve in this \
+                "`{key}` is a mihomo VLESS listener key meowz does not serve in this \
                  release — the inbound runs on native TCP only; remove it"
             ),
             other => {
@@ -8058,7 +8061,7 @@ fn build_vless_listener_spec(
                 };
                 match near {
                     Some(near) => format!("unknown key — {near}"),
-                    None => "unknown key — meow's `type: vless` listener rejects keys it \
+                    None => "unknown key — meowz's `type: vless` listener rejects keys it \
                          does not know rather than silently ignoring them (a dead key \
                          on a credential-terminating inbound hides config bugs)"
                         .to_string(),
@@ -8113,7 +8116,7 @@ fn build_vless_listener_spec(
             }
             Some(_) => anyhow::bail!("{ctx}.username: must be a string"),
             None => anyhow::bail!(
-                "{ctx}.username: required — upstream tolerates its absence, meow does \
+                "{ctx}.username: required — upstream tolerates its absence, meowz does \
                  not: the username is what `IN-USER` rules match on"
             ),
         };
@@ -8164,18 +8167,18 @@ fn build_vless_listener_spec(
             Some(serde_json::Value::String(flow)) if flow.is_empty() => {
                 anyhow::bail!(
                     "{ctx}.flow: empty flow means plaintext VLESS without vision \
-                     padding — meow's inbound serves only `xtls-rprx-vision`"
+                     padding — meowz's inbound serves only `xtls-rprx-vision`"
                 )
             }
             Some(serde_json::Value::String(flow)) => {
                 anyhow::bail!(
-                    "{ctx}.flow: '{flow}' is not supported — meow's VLESS inbound \
+                    "{ctx}.flow: '{flow}' is not supported — meowz's VLESS inbound \
                      serves only `xtls-rprx-vision` (there is no plain/legacy flow)"
                 )
             }
             Some(_) => anyhow::bail!("{ctx}.flow: must be a string"),
             None => anyhow::bail!(
-                "{ctx}.flow: required — upstream tolerates its absence, meow does \
+                "{ctx}.flow: required — upstream tolerates its absence, meowz does \
                  not: the only served value is `xtls-rprx-vision`"
             ),
         }
@@ -9483,7 +9486,7 @@ fn build_named_listeners(
         // `type: tun` — a named TUN device, not a socket listener: it owns
         // no port/listen and stays out of the socket-port registry, but it
         // does share the name-uniqueness check (upstream `parseListeners`
-        // rejects duplicate names). meow admits ONE effective TUN — a
+        // rejects duplicate names). meowz admits ONE effective TUN — a
         // named entry, or an enabled top-level `tun:` — because the single
         // handle, the routes, the outbound binding, DNS hijack and the
         // lwIP generation are not isolated for concurrent devices. The
@@ -10011,7 +10014,7 @@ async fn build_config_inner(
     let _ = resolve_outbound_tcp_keepalive(&raw)?;
     // `lan-allowed-ips`/`lan-disallowed-ips` — the shared inbound TCP ACL.
     // Startup-only like `listeners:` (upstream live-patches the prefix
-    // lists; meow deliberately matches its listener-auth lifecycle).
+    // lists; meowz deliberately matches its listener-auth lifecycle).
     let lan_acl = Arc::new(resolve_lan_acl(&raw)?);
     // The `listeners:` shape: duplicate names/ports, `rule:`/`proxy:`
     // declaration checks, the one-TUN gates — all document-local.
@@ -10606,7 +10609,7 @@ mod missing_plugin_placeholder_tests {
     #[cfg(all(feature = "ss", not(feature = "gost-plugin")))]
     #[test]
     fn offline_validate_rejects_the_terminal_node_failure() {
-        const CHILD: &str = "MEOW_OFFLINE_PLACEHOLDER_CHILD";
+        const CHILD: &str = "MEOWZ_OFFLINE_PLACEHOLDER_CHILD";
         if std::env::var_os(CHILD).is_some() {
             crate::set_offline_validate(true);
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -13780,7 +13783,7 @@ rule-providers:
 
     #[test]
     fn provider_cache_dir_prefers_home_override() {
-        let home = PathBuf::from("/tmp/meow-home");
+        let home = PathBuf::from("/tmp/meowz-home");
         let got = super::resource_cache_dir_for_config_path_with_home(
             "/elsewhere/config.yaml",
             Some(home.clone()),
@@ -13848,7 +13851,7 @@ mod load_config_encoding_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        path.push(format!("meow-cfg-{tag}-{pid}-{nanos}.yaml"));
+        path.push(format!("meowz-cfg-{tag}-{pid}-{nanos}.yaml"));
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(bytes).unwrap();
         path
@@ -15932,7 +15935,7 @@ rules:
     /// not a payload defect (issue #533 review).
     #[tokio::test]
     async fn empty_provider_file_is_an_empty_provider() {
-        let dir = std::env::temp_dir().join(format!("meow-empty-prov-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("meowz-empty-prov-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("empty.yaml"), "# nothing here\n").unwrap();
         let raw: raw::RawProxyProvider =
@@ -16252,7 +16255,7 @@ mod dns_provider_sharing_tests {
 mod default_geo_path_tests {
     //! The default GeoIP / ASN paths take the database a mihomo GUI copies
     //! into the home directory (`country.mmdb`, `ASN.mmdb`) instead of
-    //! downloading a second copy under meow's own names.
+    //! downloading a second copy under meowz's own names.
     use super::*;
 
     const GEOIP: &[&str] = &["Country.mmdb"];
@@ -16666,7 +16669,7 @@ mod listener_surface_tests {
             assert!(err.contains("not supported"), "{err}");
         }
         // Emptiness is judged on the RAW value (spec §2.1): a
-        // whitespace-only request is still a request meow cannot honour.
+        // whitespace-only request is still a request meowz cannot honour.
         let err = anytls_named_err(&format!(
             "{ANYTLS_USERS}{ANYTLS_CERT}    client-auth-type: \"  \"\n"
         ));
@@ -17486,7 +17489,7 @@ mod listener_surface_tests {
     }
 }
 
-// This CLI-level option is intentionally opt-in; general Meow downloads and
+// This CLI-level option is intentionally opt-in; general MeowZ downloads and
 // existing third-party callers retain their established behaviour.
 pub fn set_providers_require_https(enabled: bool) {
     internal_http::set_providers_require_https(enabled);

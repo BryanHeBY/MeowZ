@@ -20,7 +20,7 @@ const NFPROTO_NETDEV: u8 = 5;
 const NFPROTO_BRIDGE: u8 = 7;
 const NFPROTO_IPV6: u8 = 10;
 
-/// One nftables set: `family#table#set`, e.g. `inet#fw4#meow_proxy4`.
+/// One nftables set: `family#table#set`, e.g. `inet#fw4#meowz_proxy4`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetRef {
     /// `NFPROTO_*` value of the table family.
@@ -379,10 +379,10 @@ mod tests {
 
     #[test]
     fn spec_parses_like_dnsmasq_minus_the_family_digit() {
-        let s = SetRef::parse("inet#fw4#meow4").unwrap();
+        let s = SetRef::parse("inet#fw4#meowz4").unwrap();
         assert_eq!(
             (s.family, s.table.as_str(), s.set.as_str()),
-            (1, "fw4", "meow4")
+            (1, "fw4", "meowz4")
         );
         assert_eq!(SetRef::parse("ip6#t#s").unwrap().family, 10);
         assert!(SetRef::parse("inet#fw4").is_err());

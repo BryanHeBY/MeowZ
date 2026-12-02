@@ -152,7 +152,7 @@ async fn handle_http_inner(
                 stream
                     .write_all(
                         b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                          Proxy-Authenticate: Basic realm=\"meow-rs\"\r\n\
+                          Proxy-Authenticate: Basic realm=\"meowz\"\r\n\
                           Connection: close\r\n\
                           Content-Length: 0\r\n\r\n",
                     )
@@ -164,7 +164,7 @@ async fn handle_http_inner(
                     stream
                         .write_all(
                             b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                              Proxy-Authenticate: Basic realm=\"meow-rs\"\r\n\
+                              Proxy-Authenticate: Basic realm=\"meowz\"\r\n\
                               Connection: close\r\n\
                               Content-Length: 0\r\n\r\n",
                         )

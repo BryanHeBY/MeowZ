@@ -1,11 +1,11 @@
 //! Which controller to talk to, and with what secret.
 //!
-//! The address comes from `--controller` / `MEOW_CONTROLLER`, else from the
-//! `external-controller` of the config given with `--config` / `MEOW_CONFIG`,
-//! else from the controller file of the one meow running as this user (see
+//! The address comes from `--controller` / `MEOWZ_CONTROLLER`, else from the
+//! `external-controller` of the config given with `--config` / `MEOWZ_CONFIG`,
+//! else from the controller file of the one meowz running as this user (see
 //! `meowz_common::controller_file`), else `127.0.0.1:9090`. The secret comes
-//! from `--secret-stdin`, else `MEOW_SECRET`, else the controller file of the
-//! meow at that address, else the config's `secret`. There is deliberately
+//! from `--secret-stdin`, else `MEOWZ_SECRET`, else the controller file of the
+//! meowz at that address, else the config's `secret`. There is deliberately
 //! no `--secret` flag: a secret on the command line lands in shell history
 //! and in every other user's process list.
 
@@ -17,23 +17,23 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context as _};
 use meowz_common::controller_file;
 
-/// The address meow's `external-controller` examples use.
+/// The address meowz's `external-controller` examples use.
 const DEFAULT_CONTROLLER: &str = "127.0.0.1:9090";
 
 #[derive(clap::Args)]
 pub struct Target {
     /// Controller address, host:port [default: the config's
-    /// external-controller, else the meow running as this user, else
+    /// external-controller, else the meowz running as this user, else
     /// 127.0.0.1:9090]
-    #[arg(short = 'c', long, env = "MEOW_CONTROLLER", global = true)]
+    #[arg(short = 'c', long, env = "MEOWZ_CONTROLLER", global = true)]
     pub controller: Option<String>,
 
-    /// meow config file to read external-controller and secret from
-    #[arg(short = 'f', long = "config", env = "MEOW_CONFIG", global = true)]
+    /// meowz config file to read external-controller and secret from
+    #[arg(short = 'f', long = "config", env = "MEOWZ_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
     /// Read the API secret from the first line of stdin [default:
-    /// MEOW_SECRET, else what the running meow published, else the config's
+    /// MEOWZ_SECRET, else what the running meowz published, else the config's
     /// secret]
     #[arg(long, global = true)]
     pub secret_stdin: bool,
@@ -52,7 +52,7 @@ pub struct Endpoint {
     pub config: Option<PathBuf>,
 }
 
-/// The two keys meowz-cli reads from a meow config.
+/// The two keys meowz-cli reads from a meowz config.
 #[derive(Default)]
 struct ConfigKeys {
     controller: Option<String>,
@@ -81,12 +81,12 @@ impl Target {
         let running = controller_file::running();
         let (authority, published) = match address {
             Some(address) => match serving(&address, running) {
-                // Dial the address meow bound, which `localhost` only names.
-                Some(meow) => (meow.controller.to_string(), Some(meow)),
+                // Dial the address meowz bound, which `localhost` only names.
+                Some(meowz) => (meowz.controller.to_string(), Some(meowz)),
                 None => (address, None),
             },
             None => match <[_; 1]>::try_from(running) {
-                Ok([meow]) => (meow.controller.to_string(), Some(meow)),
+                Ok([meowz]) => (meowz.controller.to_string(), Some(meowz)),
                 Err(running) if running.is_empty() => (DEFAULT_CONTROLLER.to_string(), None),
                 Err(running) => bail!(several_running(&running)),
             },
@@ -94,10 +94,10 @@ impl Target {
         let secret = if self.secret_stdin {
             Some(read_secret_line(std::io::stdin().lock())?)
         } else {
-            std::env::var("MEOW_SECRET")
+            std::env::var("MEOWZ_SECRET")
                 .ok()
                 .filter(|secret| !secret.is_empty())
-                .or_else(|| published.as_ref().and_then(|meow| meow.secret.clone()))
+                .or_else(|| published.as_ref().and_then(|meowz| meowz.secret.clone()))
                 .or_else(|| keys.and_then(|keys| keys.secret))
         };
         Ok(Endpoint {
@@ -106,19 +106,21 @@ impl Target {
             config: self
                 .config
                 .clone()
-                .or_else(|| published.and_then(|meow| meow.config)),
+                .or_else(|| published.and_then(|meowz| meowz.config)),
         })
     }
 }
 
-/// The running meow that serves `address`, as `normalize_address` gives
+/// The running meowz that serves `address`, as `normalize_address` gives
 /// it: the one that bound exactly that address, or for `localhost:PORT` one
 /// on the loopback at that port. Never one on another loopback address: a
-/// meow on `127.0.0.1:9090` does not own `[::1]:9090`, and whoever does must
+/// meowz on `127.0.0.1:9090` does not own `[::1]:9090`, and whoever does must
 /// not get its secret.
 fn serving(address: &str, running: Vec<controller_file::Entry>) -> Option<controller_file::Entry> {
     if let Ok(address) = address.parse::<SocketAddr>() {
-        return running.into_iter().find(|meow| meow.controller == address);
+        return running
+            .into_iter()
+            .find(|meowz| meowz.controller == address);
     }
     let (host, port) = address.rsplit_once(':')?;
     let port = port.parse::<u16>().ok()?;
@@ -127,24 +129,24 @@ fn serving(address: &str, running: Vec<controller_file::Entry>) -> Option<contro
     }
     running
         .into_iter()
-        .find(|meow| meow.controller.ip().is_loopback() && meow.controller.port() == port)
+        .find(|meowz| meowz.controller.ip().is_loopback() && meowz.controller.port() == port)
 }
 
 fn several_running(running: &[controller_file::Entry]) -> String {
     let mut text = format!(
-        "{} meows are running; choose one with --controller:",
+        "{} MeowZ instances are running; choose one with --controller:",
         running.len()
     );
-    for meow in running {
-        let config = meow
+    for meowz in running {
+        let config = meowz
             .config
             .as_deref()
             .map_or_else(|| "--config-string".into(), Path::to_string_lossy);
         let _ = write!(
             text,
             "\n  {:<21}  pid {:<7}  {config}",
-            meow.controller.to_string(),
-            meow.pid
+            meowz.controller.to_string(),
+            meowz.pid
         );
     }
     text
@@ -334,7 +336,7 @@ mod tests {
 
     #[test]
     fn a_published_secret_goes_only_to_its_own_address() {
-        let meow = |pid: u32, controller: &str| controller_file::Entry {
+        let meowz = |pid: u32, controller: &str| controller_file::Entry {
             pid,
             controller: controller.parse().unwrap(),
             secret: Some(format!("secret {pid}")),
@@ -342,9 +344,9 @@ mod tests {
         };
         let running = || {
             vec![
-                meow(1, "127.0.0.1:9090"),
-                meow(2, "[::1]:9091"),
-                meow(3, "192.168.1.2:9092"),
+                meowz(1, "127.0.0.1:9090"),
+                meowz(2, "[::1]:9091"),
+                meowz(3, "192.168.1.2:9092"),
             ]
         };
         let cases = [
@@ -360,7 +362,7 @@ mod tests {
             ("localhost:9092", None),
         ];
         for (address, pid) in cases {
-            let found = serving(address, running()).map(|meow| meow.pid);
+            let found = serving(address, running()).map(|meowz| meowz.pid);
             assert_eq!(found, pid, "{address}");
         }
     }

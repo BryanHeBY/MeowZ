@@ -133,7 +133,7 @@ bug. Keys belonging to other listener types (`cipher`, `password`,
 | `mimic` | map | `{}` | REALITY v2 target-handshake mirroring. Absent and `{}` both mean `mode: dial-first`, `probe-timeout-ms: 3000` (`500..=15000`), `quiescence-min-ms: 15` (`5..=200`), `quiescence-max-ms: 40` (`10..=500`), and `max-concurrent-probes: 64` (`1..=256`), with `min <= max < probe-timeout-ms`. `mode` is literal `dial-first` or `off`. Explicit `null`, non-maps, unknown/duplicate keys, non-integers and out-of-range values are hard errors; explicit numeric fields are validated even in `off`. |
 | `limit-fallback-upload` / `limit-fallback-download` | map | — | Optional cover-only rate limits with `after-bytes`, `bytes-per-sec`, `burst-bytes-per-sec`, all non-negative integers in bytes or bytes/second. `bytes-per-sec: 0` disables shaping for that direction. Unknown keys hard-error. A burst below the rate is raised to the rate; the current transport interface shares the larger of the two configured burst values across both directions. |
 | `proxy` | — | — | Unsupported nested cover-dial control; hard-errors. The top-level listener `proxy`/`rule` still applies to authenticated VLESS flows. |
-| `xver`, client-version pins, `show`, key logs, ML-DSA keys | — | — | Xray extensions meow does not serve; hard-errors. |
+| `xver`, client-version pins, `show`, key logs, ML-DSA keys | — | — | Xray extensions meowz does not serve; hard-errors. |
 
 A literal self-loop (`dest` resolves statically back to this listener's own
 bind) is rejected at config build. At runtime every resolved candidate is
@@ -151,7 +151,7 @@ ClientHello preflight — potentially before any ClientHello byte has arrived.
 After REALITY authentication and profile admission, the original pre-read
 prefix is uploaded once on that same connection. A compatible target
 ServerHello/CCS/encrypted-record prefix supplies only the outer record shape:
-meow replaces the ServerHello random and complete key share, uses its own
+meowz replaces the ServerHello random and complete key share, uses its own
 REALITY certificate and transcript keys, verifies the client Finished, and
 then enters VLESS. An incompatible or late target answer consumes the one
 fallback decision and the same socket becomes the ordinary cover relay when
@@ -284,7 +284,7 @@ UDP New optional tail: GlobalID[8]
 area; it excludes itself, `payload_len`, and the payload. `payload_len` is
 present only when the Data bit is set.
 
-Accepted client shapes include xray's `New+Data`, meow's bare `New` followed
+Accepted client shapes include xray's `New+Data`, meowz's bare `New` followed
 by `Keep+Data`, any session id (including `0`), and per-packet target
 overrides on `Keep`. The override affects only that datagram; bare Keeps use
 the New target. Replies are `Keep+Data` on the same sid, never New, and carry
@@ -337,7 +337,7 @@ fatal error, idle close, cancellation or listener teardown.
 REALITY cover relay is transparent TCP forwarding, not TLS termination. The
 exact pre-read wire prefix is written to the fixed `dest` first, byte-for-byte
 and once; then both directions relay with 16 KiB buffers and half-close
-support. meow neither rewrites SNI/ALPN nor fetches/copies the target's
+support. meowz neither rewrites SNI/ALPN nor fetches/copies the target's
 certificate — a probing TLS client completes its handshake with the target
 itself. In explicit `mimic.mode: off`, authenticated REALITY clients never
 dial the cover target. In the default dial-first mode the bounded early dial
@@ -392,13 +392,13 @@ not enable `listener-anytls` or the outbound REALITY feature separately.
   the outer handshake and no byte replay into arbitrary fallback targets.
 - **Only bounded handshake-record shape mimicry.** Default dial-first mirrors
   the target's TLS 1.3 ServerHello/CCS/encrypted-record envelope within the v2
-  template rules, while replacing the random and key share and using meow's
+  template rules, while replacing the random and key share and using meowz's
   own certificate and keys. It does not copy the target certificate chain,
   target secrets, ALPN behaviour, timing, failure behaviour, or arbitrary TLS
   implementation quirks; incompatible templates become cover before any local
   TLS byte is emitted. `mode: off` keeps the stricter v1 local-flight boundary.
 - **XUDP control/data separation.** Unlike xray freedom's one-flow-per-sid
-  model, meow evaluates UDP routing per `(sid, target)`. Flows can die and
+  model, meowz evaluates UDP routing per `(sid, target)`. Flows can die and
   respawn beneath a long-lived sid; this preserves per-destination routing
   and avoids blackholing bare Keeps, at the cost of not being a literal copy
   of xray session lifetime.
@@ -406,7 +406,7 @@ not enable `listener-anytls` or the outbound REALITY feature separately.
   policy syntax. The wire flow is the 16-byte `xtls-rprx-vision`; the server
   imposes no UDP/443 special case.
 - **Short IDs are explicit credentials.** Unlike mihomo's tolerated empty
-  string/all-zero forms, meow rejects them rather than minting an implicit
+  string/all-zero forms, meowz rejects them rather than minting an implicit
   credential. Padding-equivalent duplicates are rejected.
 - **GlobalID is parsed but not migrated.** It does not resume or move UDP
   sessions across connections/users.
@@ -438,7 +438,7 @@ not enable `listener-anytls` or the outbound REALITY feature separately.
 in-process listener end to end: standard-TLS Vision echo with DIRECT and
 `IN-USER` routing, negative auth/flow/plaintext/TLS 1.2 cases, REALITY
 authenticated echo, transparent REALITY cover relay, and the XUDP matrix
-(meow-client shape, multi-session interleave, per-packet target override and
+(meowz-client shape, multi-session interleave, per-packet target override and
 default fallback, domain reply rewrite, IPv6, datagram boundaries, TCP-New
 fatality, `udp: false`, oversize meta/payload, unknown-sid End, and teardown
 scoping). It is fast and hermetic; it is not a substitute for pinned-client
@@ -453,7 +453,7 @@ v1.19.34 rather than v1.19.17: upstream `refs/tags/v1.19.34` resolves to
 the frozen interop commit `0455d0d28c4526937380505153e65a843d8612e8`,
 while `refs/tags/v1.19.17` resolves to a different commit and cannot
 represent it. A missing Docker daemon or image skips the tests, unless
-`MEOW_REQUIRE_DOCKER=1` — set in CI — makes that a hard failure.
+`MEOWZ_REQUIRE_DOCKER=1` — set in CI — makes that a hard failure.
 
 The evidence splits across two topologies. The **in-process matrix** runs
 the production listener inside the test process with pinned xray/mihomo
@@ -477,17 +477,17 @@ inference from a successful echo. For both clients and both outer modes
 - an ordinary TLS client to the REALITY port receiving the independent cover
   site's real certificate and byte-exact HTTPS response.
 
-The **real-app matrix** instead containerizes the actual `meow` binary and
+The **real-app matrix** instead containerizes the actual `meowz` binary and
 its echo target: the target sits on an `--internal` Docker network that
-only the target and meow attach to, the clients sit on a separate
-client/control network the target never joins, meow is the only container
+only the target and meowz attach to, the clients sit on a separate
+client/control network the target never joins, meowz is the only container
 attached to both networks, and before the matrix runs an active bypass
 probe — a client-network-only container dialling the target directly —
 must fail. The client/control network cannot itself be internal because
 Docker unpublishes loopback-published ports on internal networks; that is
 a documented control-plane deviation, not a client→target data path. For
 both clients and both outer modes this leg asserts end-to-end TLS 1.3 echo
-through the containerized meow and the XUDP matrix: interleaved per-packet
+through the containerized meowz and the XUDP matrix: interleaved per-packet
 targets, UDP/443, and reply source ports, plus an IPv6 target on the TLS
 leg when the daemon gives the target network a global IPv6 address. What
 it cannot do is count DIRECT transitions — the listener is in another

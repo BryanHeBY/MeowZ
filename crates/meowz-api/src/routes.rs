@@ -717,7 +717,7 @@ struct HelloResponse {
 }
 
 async fn hello() -> Json<HelloResponse> {
-    Json(HelloResponse { hello: "meow" })
+    Json(HelloResponse { hello: "meowz" })
 }
 
 #[derive(Serialize)]
@@ -1152,7 +1152,7 @@ async fn get_connections(
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-/// One live or recently closed connection with its notes (a meow
+/// One live or recently closed connection with its notes (a meowz
 /// extension; mihomo only has `DELETE` here). Closed connections stay
 /// readable only when they recorded notes, until the ring ages them out.
 async fn get_connection(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -1181,7 +1181,7 @@ async fn close_connection(
 /// The `ntp:` section as `GET /configs` reports it — the resolved
 /// service configuration (`enable`/`server`/`port`/`interval`/
 /// `dialer-proxy`), with `write-to-system` always `false`: the knob is
-/// parsed for compatibility but meow never writes the OS clock
+/// parsed for compatibility but meowz never writes the OS clock
 /// (issue #974). The offset reaches only the protocol clock — there is
 /// no "synced" claim.
 #[derive(Serialize)]
@@ -1981,7 +1981,7 @@ struct ProxyTotals {
     download: meowz_common::atomic::Int,
 }
 
-/// `GET /statistics` (meow extension, no mihomo equivalent): the byte totals
+/// `GET /statistics` (meowz extension, no mihomo equivalent): the byte totals
 /// and what each proxy carried since the tunnel started, TCP and UDP. A
 /// group's traffic is counted at the member that carried it, so `proxies`
 /// holds the leaves a flow ended at, plus the members of `dialer-proxy`
@@ -2580,7 +2580,7 @@ async fn commit_raw_candidate(
 }
 
 /// A candidate that enables the top-level `tun:` section collides with a
-/// named `listeners: type: tun` — meow runs one effective TUN. Refused
+/// named `listeners: type: tun` — meowz runs one effective TUN. Refused
 /// while the named device owns the slot (it keeps it until a restart
 /// publishes the request's `listeners:` — removing the entry in the same
 /// PUT does not free the slot) and whenever the next-boot document itself
@@ -2633,7 +2633,7 @@ fn named_tun_fake_ip_guard(
                 format!(
                     "resolver change moves the fake-IP pool while named `type: tun` \
                      listener '{name}' is running — the device pins the pool it \
-                     started with; restart meow to apply it"
+                     started with; restart meowz to apply it"
                 ),
             ));
         }
@@ -2783,15 +2783,15 @@ pub fn listener_route_deps_guard(
     Ok(())
 }
 
-/// A candidate that changes `routing-mark` while meow's managed tproxy
-/// rules exempt the current one: applying it would mark meow's own
+/// A candidate that changes `routing-mark` while meowz's managed tproxy
+/// rules exempt the current one: applying it would mark meowz's own
 /// traffic with a mark nothing exempts, and the rules recapture it.
 fn routing_mark_change_refused(candidate: &RawConfig) -> Option<String> {
     let new = candidate.routing_mark.unwrap_or(0);
     (meowz_common::routing_mark_pinned() && new != meowz_common::routing_mark()).then(|| {
         format!(
-            "routing-mark cannot change to {new} at runtime: meow's managed tproxy \
-             rules exempt mark {}; restart meow to apply it",
+            "routing-mark cannot change to {new} at runtime: meowz's managed tproxy \
+             rules exempt mark {}; restart meowz to apply it",
             meowz_common::routing_mark()
         )
     })
@@ -4004,7 +4004,7 @@ struct AppendRuleRequest {
     rule: String,
 }
 
-/// `POST /rules/append` (meow): add one line after the config's rules.
+/// `POST /rules/append` (meowz): add one line after the config's rules.
 async fn append_rule(
     State(state): State<Arc<AppState>>,
     Json(body): Json<AppendRuleRequest>,
@@ -4345,7 +4345,7 @@ impl From<meowz_proxy::health::MemberDiagnosis> for ChainHealthMember {
 
 /// Probe proxy `name` as a chained outbound through each member of
 /// `dialer`, a group or a single proxy, whether or not `name` sets a
-/// `dialer-proxy`. A meow extension: mihomo has no such route. Records
+/// `dialer-proxy`. A meowz extension: mihomo has no such route. Records
 /// nothing, so it is safe to run against the live config.
 async fn get_chain_health(
     State(state): State<Arc<AppState>>,
@@ -4454,7 +4454,7 @@ async fn spawn_tun_from_raw(
     let mut listener = TunListener::new(
         tunnel.clone(),
         crate::tun_config_to_listener_config(&tun_cfg),
-        "meow-tun".to_string(),
+        "meowz-tun".to_string(),
     )
     .with_readiness_signal(ready_tx)
     .with_tcp_dns_hijack(tun_cfg.dns_hijack)
@@ -4650,7 +4650,7 @@ enum RouteInstall {
     CancelTrackedTcp { mode: Option<TunnelMode> },
 }
 
-pub(crate) const CONFIG_RELOAD_TUN_HEADER: &str = "x-meow-config-reload-tun";
+pub(crate) const CONFIG_RELOAD_TUN_HEADER: &str = "x-meowz-config-reload-tun";
 
 /// What a [`swap_config_and_reconcile_tun`] call settled.
 struct PublishReceipt {
@@ -5233,20 +5233,20 @@ async fn swap_config_and_reconcile_tun(
         warn!(
             "geodata update schedule changed (geo-auto-update / geo-update-interval / \
              geodata.auto-update*): the running schedule is a startup snapshot — \
-             restart meow to apply it"
+             restart meowz to apply it"
         );
     }
     if controller_changed {
         warn!(
             "external-controller* / external-controller-cors / tls changed: the \
-             controller listener surface is a startup snapshot — restart meow to \
+             controller listener surface is a startup snapshot — restart meowz to \
              rebind or re-apply it"
         );
     }
     if listeners_changed {
         warn!(
             "listeners: changed (mixed/socks5/http/tproxy/shadowsocks/wireguard/\
-             anytls/tun entries): inbounds are a startup snapshot — restart meow \
+             anytls/tun entries): inbounds are a startup snapshot — restart meowz \
              to apply the committed listener set"
         );
     }
@@ -6570,7 +6570,7 @@ async fn get_metrics(State(_state): State<Arc<AppState>>) -> Response {
         let stats = _state.tunnel.statistics();
         let (upload_total, download_total) = stats.snapshot();
 
-        // meow_traffic_bytes — counter{direction}
+        // meowz_traffic_bytes — counter{direction}
         let traffic = Family::<Vec<(String, String)>, Counter<u64, AtomicU64>>::default();
         traffic
             .get_or_create(&vec![("direction".to_string(), "upload".to_string())])
@@ -6579,21 +6579,21 @@ async fn get_metrics(State(_state): State<Arc<AppState>>) -> Response {
             .get_or_create(&vec![("direction".to_string(), "download".to_string())])
             .inc_by(download_total.max(0) as u64);
         registry.register(
-            "meow_traffic_bytes",
+            "meowz_traffic_bytes",
             "Cumulative bytes transferred since process start",
             traffic,
         );
 
-        // meow_connections_active — gauge
+        // meowz_connections_active — gauge
         let connections_active = Gauge::<i64, AtomicI64>::default();
         connections_active.set(stats.active_connection_count() as i64);
         registry.register(
-            "meow_connections_active",
+            "meowz_connections_active",
             "Number of currently open connections",
             connections_active,
         );
 
-        // meow_proxy_alive and meow_proxy_delay_ms — gauge{proxy_name,adapter_type}
+        // meowz_proxy_alive and meowz_proxy_delay_ms — gauge{proxy_name,adapter_type}
         let proxy_alive = Family::<Vec<(String, String)>, Gauge<i64, AtomicI64>>::default();
         let proxy_delay = Family::<Vec<(String, String)>, Gauge<i64, AtomicI64>>::default();
         let route = _state.tunnel.route_snapshot();
@@ -6614,17 +6614,17 @@ async fn get_metrics(State(_state): State<Arc<AppState>>) -> Response {
             }
         }
         registry.register(
-            "meow_proxy_alive",
+            "meowz_proxy_alive",
             "Proxy alive status (1=alive, 0=dead)",
             proxy_alive,
         );
         registry.register(
-            "meow_proxy_delay_ms",
+            "meowz_proxy_delay_ms",
             "Last measured proxy round-trip delay in milliseconds",
             proxy_delay,
         );
 
-        // meow_rules_matched — counter{rule_type,action}
+        // meowz_rules_matched — counter{rule_type,action}
         let rules_matched = Family::<Vec<(String, String)>, Counter<u64, AtomicU64>>::default();
         for ((rule_type, action), count) in stats.rule_match.snapshot() {
             rules_matched
@@ -6635,28 +6635,28 @@ async fn get_metrics(State(_state): State<Arc<AppState>>) -> Response {
                 .inc_by(count);
         }
         registry.register(
-            "meow_rules_matched",
+            "meowz_rules_matched",
             "Cumulative rule matches by type and action",
             rules_matched,
         );
 
-        // meow_memory_rss_bytes — gauge
+        // meowz_memory_rss_bytes — gauge
         let memory_rss = Gauge::<i64, AtomicI64>::default();
         memory_rss.set(read_rss_bytes().await as i64);
         registry.register(
-            "meow_memory_rss_bytes",
+            "meowz_memory_rss_bytes",
             "Current process RSS in bytes",
             memory_rss,
         );
 
-        // meow_info — gauge{version,mode} always = 1
+        // meowz_info — gauge{version,mode} always = 1
         let info = Family::<Vec<(String, String)>, Gauge<i64, AtomicI64>>::default();
         info.get_or_create(&vec![
             ("version".to_string(), env!("CARGO_PKG_VERSION").to_string()),
             ("mode".to_string(), _state.tunnel.mode().to_string()),
         ])
         .set(1);
-        registry.register("meow_info", "MeowZ runtime info", info);
+        registry.register("meowz_info", "MeowZ runtime info", info);
 
         let mut body = String::new();
         encode(&mut body, &registry).expect("prometheus text encoding is infallible");
@@ -7304,7 +7304,7 @@ async fn get_listeners(State(state): State<Arc<AppState>>) -> Json<serde_json::V
             }
             // TProxy listeners disclose who owns the redirect rules — a
             // deployer checking whether the table/anchor they installed is
-            // supposed to coexist with a meow-managed one reads this field
+            // supposed to coexist with a meowz-managed one reads this field
             // (issue #563). `udp`/`udp-timeout` are disclosed for the same
             // reason: external TPROXY rules are only useful if the UDP
             // path is actually enabled (issue #564).
@@ -7868,7 +7868,7 @@ mod tests {
     #[tokio::test]
     async fn commit_proxy_providers_retries_deferred_reused_provider() {
         use meowz_common::{
-            AdapterType, DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn,
+            AdapterType, DelayHistory, MeowZError, Metadata, Proxy, ProxyAdapter, ProxyConn,
             ProxyHealth, ProxyPacketConn,
         };
         use meowz_config::proxy_provider::ProxyProvider;
@@ -7896,7 +7896,7 @@ mod tests {
             async fn dial_tcp(&self, m: &Metadata) -> meowz_common::Result<Box<dyn ProxyConn>> {
                 let stream = tokio::net::TcpStream::connect((m.host.as_str(), m.dst_port))
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 Ok(Box::new(stream))
             }
             async fn dial_udp(
@@ -8008,7 +8008,7 @@ mod tests {
 
     #[test]
     fn parse_vmrss_bytes_missing_line_is_none() {
-        assert_eq!(parse_vmrss_bytes("Name:\tmeow\nVmHWM:\t   123 kB\n"), None);
+        assert_eq!(parse_vmrss_bytes("Name:\tmeowz\nVmHWM:\t   123 kB\n"), None);
         assert_eq!(parse_vmrss_bytes(""), None);
     }
 
@@ -8081,7 +8081,7 @@ mod outbound_flush_tests {
             secret: None,
             config_path: Some(
                 std::env::temp_dir()
-                    .join("meow-api-695-flush.yaml")
+                    .join("meowz-api-695-flush.yaml")
                     .to_string_lossy()
                     .into_owned(),
             ),
@@ -8440,7 +8440,7 @@ mod global_route_binding_tests {
         } = meowz_config::rebuild_from_raw(&raw).unwrap();
         tunnel.update_proxies(proxies, Default::default());
         tunnel.update_rules_with_sub_rules(rules, sub_rules);
-        let dir = std::env::temp_dir().join(format!("meow-api-695-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("meowz-api-695-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Arc::new(AppState {
             tunnel,
@@ -8807,7 +8807,7 @@ mod global_route_binding_tests {
         assert!(!listener_flow.is_flushed(), "failed binding does not flush");
 
         let restart =
-            format!("{GLOBAL_LO}  mtu: 9000\n  device: meow-name-too-long-for-ifnamsiz\n");
+            format!("{GLOBAL_LO}  mtu: 9000\n  device: meowz-name-too-long-for-ifnamsiz\n");
         let (status, body) = put(&state, &candidate(&restart, &origin, "")).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         assert_eq!(origin.take_seen(), vec![Some("lo".to_string())]);

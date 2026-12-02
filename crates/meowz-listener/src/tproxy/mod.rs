@@ -33,7 +33,7 @@ pub struct TProxyListener {
     routing_mark: Option<u32>,
     name: String,
     max_connections: usize,
-    /// Whether meow installs and owns the platform firewall rules
+    /// Whether meowz installs and owns the platform firewall rules
     /// (nftables/pf) for this listener. `false` leaves rule management to
     /// an external system — no `nft`/`pfctl` invocation, no upstream
     /// bypass-IP collection, no rule cleanup on exit (issue #563).
@@ -163,7 +163,7 @@ impl TProxyListener {
     /// Take TCP by real TPROXY (mihomo `type: tproxy`) instead of
     /// REDIRECT: the accepted socket's local address IS the original
     /// destination, so no `SO_ORIGINAL_DST`/conntrack recovery runs.
-    /// Requires `firewall: false` (meow's managed rules are REDIRECT) and
+    /// Requires `firewall: false` (meowz's managed rules are REDIRECT) and
     /// a socket bound by [`bind_tcp`] with `transparent` — enforced at
     /// config-parse and again at [`Self::prepare`]. Call before `prepare`
     /// — mutating after prepare discards the prepared artifacts.
@@ -246,13 +246,13 @@ impl TProxyListener {
         if self.transparent && self.firewall {
             return Err(
                 "tproxy transparent (TPROXY) tcp requires `firewall: false` — \
-                 meow's managed rules are REDIRECT"
+                 meowz's managed rules are REDIRECT"
                     .into(),
             );
         }
         if self.udp && self.firewall {
             return Err(
-                "tproxy `udp: true` requires `firewall: false` — meow does not \
+                "tproxy `udp: true` requires `firewall: false` — meowz does not \
                  manage UDP TPROXY rules/policy routing"
                     .into(),
             );
@@ -434,10 +434,10 @@ impl TProxyListener {
         // Scope decision for the pf path (#248): the managed ruleset
         // intercepts loopback-traversing IPv4 TCP only; steering real
         // outbound (en0) traffic stays a manual, documented pf detour rather
-        // than something meow rewrites the host's pf config for. Surface that
+        // than something meowz rewrites the host's pf config for. Surface that
         // at startup so "tproxy is on but my browser isn't proxied" is
         // explained by the log, not a silent surprise. Under external
-        // management meow's ruleset isn't installed — the deployer's rules
+        // management meowz's ruleset isn't installed — the deployer's rules
         // decide the scope, so the note would be misleading.
         #[cfg(target_os = "macos")]
         if self.firewall {

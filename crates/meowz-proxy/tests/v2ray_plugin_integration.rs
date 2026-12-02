@@ -15,7 +15,7 @@
 //! Needs `V2RAY_PLUGIN_BIN`, the path of an official release binary
 //! (`bash scripts/fetch-v2ray-plugin.sh <dir>` puts one at
 //! `<dir>/v2ray-plugin`), and `ssserver` (shadowsocks-rust) on `PATH`.
-//! Without them the suite fails; `MEOW_V2RAY_PLUGIN_E2E_ALLOW_SKIP=1`
+//! Without them the suite fails; `MEOWZ_V2RAY_PLUGIN_E2E_ALLOW_SKIP=1`
 //! prints a loud skip for local runs only, and CI never sets it.
 
 use meowz_common::{Metadata, Network, ProxyAdapter, ProxyConn};
@@ -58,14 +58,14 @@ fn plugin_binary() -> Option<PathBuf> {
         None => "V2RAY_PLUGIN_BIN is unset",
     };
     assert_eq!(
-        std::env::var("MEOW_V2RAY_PLUGIN_E2E_ALLOW_SKIP")
+        std::env::var("MEOWZ_V2RAY_PLUGIN_E2E_ALLOW_SKIP")
             .ok()
             .as_deref(),
         Some("1"),
         "v2ray_plugin_integration needs a real v2ray-plugin server: {missing}. \
          Run `bash scripts/fetch-v2ray-plugin.sh <dir>`, export \
          V2RAY_PLUGIN_BIN=<dir>/v2ray-plugin and install ssserver, or set \
-         MEOW_V2RAY_PLUGIN_E2E_ALLOW_SKIP=1 to skip locally"
+         MEOWZ_V2RAY_PLUGIN_E2E_ALLOW_SKIP=1 to skip locally"
     );
     assert!(
         std::env::var_os("CI").is_none(),
@@ -73,7 +73,7 @@ fn plugin_binary() -> Option<PathBuf> {
     );
     eprintln!(
         "SKIP: v2ray_plugin_integration — {missing} \
-         (MEOW_V2RAY_PLUGIN_E2E_ALLOW_SKIP=1, local only)"
+         (MEOWZ_V2RAY_PLUGIN_E2E_ALLOW_SKIP=1, local only)"
     );
     None
 }

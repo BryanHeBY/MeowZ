@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # tproxy-gateway-macos.sh — set up / tear down pf rules that make a macOS host a
-# transparent-proxy LAN gateway for meow.
+# transparent-proxy LAN gateway for meowz.
 #
-# EXPERIMENTAL. meow's built-in macOS transparent proxy targets the host's OWN
+# EXPERIMENTAL. meowz's built-in macOS transparent proxy targets the host's OWN
 # traffic only (a pf anchor on lo0). Using macOS as a *forwarding* LAN gateway
 # is not officially supported and is provided here as a best-effort convenience;
 # the pf syntax is validated but the end-to-end path is not part of CI. On Linux
 # prefer tproxy-gateway-linux.sh (verified). See docs/tproxy-gateway.md.
 #
-# Mechanism: pf `rdr` redirects forwarded TCP to meow's tproxy listener on
-# 127.0.0.1; meow recovers the original destination via the pf NAT state table
-# (DIOCNATLOOK), which is keyed on the listen address — so the meow tproxy
+# Mechanism: pf `rdr` redirects forwarded TCP to meowz's tproxy listener on
+# 127.0.0.1; meowz recovers the original destination via the pf NAT state table
+# (DIOCNATLOOK), which is keyed on the listen address — so the meowz tproxy
 # listener MUST bind 127.0.0.1 (its macOS default; do NOT move it). TCP only.
 #
 # Usage:
@@ -20,14 +20,14 @@
 #
 # Options (for `up`):
 #   -i, --iface IFACE     LAN-facing interface       (default: default-route iface)
-#   -p, --tproxy-port N   meow tproxy listener port  (default: 7893)
-#   -d, --dns-port N      meow DNS listener port     (default: 1053)
-#       --no-dns          do not hijack LAN :53 to meow
+#   -p, --tproxy-port N   meowz tproxy listener port  (default: 7893)
+#   -d, --dns-port N      meowz DNS listener port     (default: 1053)
+#       --no-dns          do not hijack LAN :53 to meowz
 set -euo pipefail
 
 # Nested under com.apple/ so the default /etc/pf.conf `rdr-anchor "com.apple/*"`
 # actually evaluates the rules — a sibling anchor loads but is never referenced.
-ANCHOR="com.apple/com.meow.gateway"
+ANCHOR="com.apple/com.meowz.gateway"
 IFACE=""
 TPROXY_PORT="7893"
 DNS_PORT="1053"
@@ -78,13 +78,13 @@ echo "  pf anchor    : $ANCHOR"
 sysctl -w net.inet.ip.forwarding=1 >/dev/null
 
 # Reserved/private destinations that must NOT be proxied. The fake-ip range
-# (e.g. 198.18.0.0/16) is deliberately absent so meow can map it -> domain.
+# (e.g. 198.18.0.0/16) is deliberately absent so meowz can map it -> domain.
 reserved="{ 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }"
 dns_rdr=""
 [ "$DO_DNS" = 1 ] && dns_rdr="rdr pass on ${IFACE} inet proto { tcp, udp } from any to any port 53 -> 127.0.0.1 port ${DNS_PORT}"
 
 ruleset="$(cat <<EOF
-# meow transparent-gateway anchor (${ANCHOR})
+# meowz transparent-gateway anchor (${ANCHOR})
 no rdr on ${IFACE} inet proto tcp from any to ${reserved}
 ${dns_rdr}
 rdr pass on ${IFACE} inet proto tcp from any to any -> 127.0.0.1 port ${TPROXY_PORT}
@@ -99,7 +99,7 @@ pfctl -e 2>/dev/null || true   # no-op / harmless if pf already enabled
 echo "done. pf anchor '${ANCHOR}' loaded."
 echo
 echo "Next steps:"
-echo "  1. meow config: keep the tproxy listener on 127.0.0.1 (macOS default) —"
+echo "  1. meowz config: keep the tproxy listener on 127.0.0.1 (macOS default) —"
 echo "     the pf NAT-state lookup is keyed to it. Set dns.listen to"
 echo "     127.0.0.1:${DNS_PORT} (or 0.0.0.0:${DNS_PORT})."
 echo "  2. Point LAN clients' default route (and DNS) at this host."

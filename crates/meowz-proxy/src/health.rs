@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures::{future::BoxFuture, FutureExt, Stream, StreamExt, TryStreamExt};
 use meowz_common::logbook::{self, Level};
 use meowz_common::{
-    failure_reason, AdapterType, ChainTarget, ChainVerdict, MeowError, Metadata, Proxy,
+    failure_reason, AdapterType, ChainTarget, ChainVerdict, MeowZError, Metadata, Proxy,
     ProxyAdapter, ProxyConn, ProxyPacketConn,
 };
 use meowz_transport::tls::{TlsConfig, TlsLayer};
@@ -914,7 +914,7 @@ impl ProxyAdapter for ChainProbe {
 
     async fn dial_tcp(&self, metadata: &Metadata) -> meowz_common::Result<Box<dyn ProxyConn>> {
         let result = crate::group::relay::relay_tcp(&self.hops, metadata, None).await;
-        if result.as_ref().is_err_and(MeowError::is_capability_error) {
+        if result.as_ref().is_err_and(MeowZError::is_capability_error) {
             self.unsupported.store(true, Ordering::Relaxed);
         }
         result
@@ -924,7 +924,7 @@ impl ProxyAdapter for ChainProbe {
         &self,
         _metadata: &Metadata,
     ) -> meowz_common::Result<Box<dyn ProxyPacketConn>> {
-        Err(MeowError::UdpNotSupported)
+        Err(MeowZError::UdpNotSupported)
     }
 
     fn health(&self) -> &ProxyHealth {

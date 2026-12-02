@@ -199,7 +199,7 @@ pub trait ProxyAdapter: Send + Sync {
         _stream: Box<dyn ProxyConn>,
         _metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
-        Err(crate::error::MeowError::NotSupported(format!(
+        Err(crate::error::MeowZError::NotSupported(format!(
             "{}: connect_over not supported",
             self.name()
         )))

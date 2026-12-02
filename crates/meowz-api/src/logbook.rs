@@ -1,4 +1,4 @@
-//! `GET /logbook` and `DELETE /logbook` (meow extension, no mihomo
+//! `GET /logbook` and `DELETE /logbook` (meowz extension, no mihomo
 //! equivalent): the persistent record of notable engine events kept by
 //! [`meowz_common::logbook`].
 

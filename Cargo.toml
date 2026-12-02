@@ -127,7 +127,7 @@ indexmap = { version = "2.14", features = ["serde"] }
 # Networking
 # anytls is vendored in-tree as `crates/meowz-anytls` (lib name `meowz_anytls`).
 # crates.io `anytls-rs@0.5.4` is jxo-me's upstream and lacks `Stream::close()`,
-# which meow's adapter requires (madeye/anytls-rs#1, #201 item 4); vendoring the
+# which meowz's adapter requires (madeye/anytls-rs#1, #201 item 4); vendoring the
 # madeye fork removes the registry/git dependency entirely. See #262 and
 # crates/meowz-anytls/README.md.
 shadowsocks = { version = "1.21", default-features = false, features = ["aead-cipher", "aead-cipher-2022", "stream-cipher"] }
@@ -146,7 +146,7 @@ quiche = { version = "0.30", default-features = false, features = ["boringssl-bo
 # reads the OS store, so a root distrust only reaches those connections
 # through this floor: 1.0.10 drops emSign ECC Root CA - G3 after the
 # eMudhra intermediate key compromise (Mozilla bug 2083449). Internal HTTPS
-# (`MEOW_HTTP_SYSTEM_CA=true`) may add a native-store snapshot on top;
+# (`MEOWZ_HTTP_SYSTEM_CA=true`) may add a native-store snapshot on top;
 # BoringSSL still verifies, and the distrust callback still runs.
 webpki-root-certs = "1.0.10"
 # Loads OS trust anchors for the internal-HTTPS opt-in above. Certificate
@@ -271,7 +271,7 @@ bytes = "1"
 
 # Compression (mrs geosite / rule-provider binary format)
 # default-features=false drops the "legacy" (v0.1-v0.7 frame decoders),
-# "arrays" and "zdict_builder" features — meow only uses stream::Decoder/
+# "arrays" and "zdict_builder" features — meowz only uses stream::Decoder/
 # Encoder and encode_all on current-version frames (ADR-0007 size trim).
 zstd = { version = "0.14", default-features = false }
 

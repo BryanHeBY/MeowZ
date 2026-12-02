@@ -64,7 +64,7 @@ enabled (same `external-controller` address). Operators point Prometheus at:
 
 ```
 scrape_configs:
-  - job_name: meow
+  - job_name: meowz
     static_configs:
       - targets: ["127.0.0.1:9090"]
     bearer_token: "<secret>"
@@ -73,17 +73,17 @@ scrape_configs:
 
 ## Metric catalog
 
-All metrics are prefixed `meow_`.
+All metrics are prefixed `meowz_`.
 
 | Registered name | Type | Labels | Description |
 |-----------------|------|--------|-------------|
-| `meow_traffic_bytes` | counter | `direction={upload,download}` | Cumulative bytes transferred since process start. `prometheus-client` auto-appends `_total`; wire label as a single metric with `direction` label. |
-| `meow_connections_active` | gauge | — | Number of currently open connections. |
-| `meow_proxy_alive` | gauge | `proxy_name`, `adapter_type` | 1 = alive, 0 = dead. One series per configured proxy/group. |
-| `meow_proxy_delay_ms` | gauge | `proxy_name`, `adapter_type` | Last measured round-trip delay in milliseconds. **Omitted entirely when `last_delay = None`** (no health check has run). NOT -1. |
-| `meow_rules_matched_total` | counter | `rule_type`, `action` | Cumulative rule matches by type and action. |
-| `meow_memory_rss_bytes` | gauge | — | Current process RSS in bytes (Linux: `/proc/self/status` `VmRSS:`; other platforms: `sysinfo`). |
-| `meow_info` | gauge | `version`, `mode` | Always 1; carries build-time labels (version string, tunnel mode). |
+| `meowz_traffic_bytes` | counter | `direction={upload,download}` | Cumulative bytes transferred since process start. `prometheus-client` auto-appends `_total`; wire label as a single metric with `direction` label. |
+| `meowz_connections_active` | gauge | — | Number of currently open connections. |
+| `meowz_proxy_alive` | gauge | `proxy_name`, `adapter_type` | 1 = alive, 0 = dead. One series per configured proxy/group. |
+| `meowz_proxy_delay_ms` | gauge | `proxy_name`, `adapter_type` | Last measured round-trip delay in milliseconds. **Omitted entirely when `last_delay = None`** (no health check has run). NOT -1. |
+| `meowz_rules_matched_total` | counter | `rule_type`, `action` | Cumulative rule matches by type and action. |
+| `meowz_memory_rss_bytes` | gauge | — | Current process RSS in bytes (Linux: `/proc/self/status` `VmRSS:`; other platforms: `sysinfo`). |
+| `meowz_info` | gauge | `version`, `mode` | Always 1; carries build-time labels (version string, tunnel mode). |
 
 **Label value constraints:**
 
@@ -95,13 +95,13 @@ All metrics are prefixed `meow_`.
 - `action`: `"DIRECT"`, `"REJECT"`, `"PROXY"` (for all non-direct/non-reject
   actions, use `"PROXY"`).
 
-**High-cardinality note**: `meow_proxy_alive` and `meow_proxy_delay_ms` emit
+**High-cardinality note**: `meowz_proxy_alive` and `meowz_proxy_delay_ms` emit
 one series per proxy/group (O(num_proxies)). A typical subscription has 20–500
 proxies. This is the expected cardinality for this endpoint; operators running
 large subscriptions (500+) should be aware that per-scrape encoding cost scales
 linearly. Per-connection labels are intentionally excluded (unbounded cardinality).
 
-**`meow_rules_matched_total` instrumentation**: requires a new
+**`meowz_rules_matched_total` instrumentation**: requires a new
 `RuleMatchCounters` struct in `meowz-tunnel/src/statistics.rs` with a
 `DashMap<(&'static str, &'static str), u64>`. Keys are `&'static str` (not
 `String`) — `increment()` is on the hot path (called per connection); owned
@@ -109,7 +109,7 @@ linearly. Per-connection labels are intentionally excluded (unbounded cardinalit
 `'static` constants. The tunnel's `match_engine.rs` increments the counter at
 each rule match. This is the only new hot-path instrumentation in M1.
 
-**`meow_proxy_delay_ms` omit-when-None**: when `proxy.health().last_delay()`
+**`meowz_proxy_delay_ms` omit-when-None**: when `proxy.health().last_delay()`
 is `None` (no health check has run), do NOT emit a series at all — not even
 `-1`. A `-1` gauge value pollutes aggregations (`avg`, `histogram_quantile`).
 Absence is the correct signal: alert rules should use `absent()` or `unless`
@@ -143,12 +143,12 @@ pub async fn get_metrics(State(state): State<AppState>) -> Response {
     let upload = <Family<Vec<(String, String)>, Counter>>::default();
     let download = <Family<Vec<(String, String)>, Counter>>::default();
     // ... populate from state.tunnel.statistics()
-    registry.register("meow_traffic_bytes", "Cumulative bytes", upload.clone());
+    registry.register("meowz_traffic_bytes", "Cumulative bytes", upload.clone());
 
     // Active connections
     let active_conns = Gauge::<i64, AtomicI64>::default();
     active_conns.set(state.tunnel.statistics().active_connection_count() as i64);
-    registry.register("meow_connections_active", "Active connections", active_conns);
+    registry.register("meowz_connections_active", "Active connections", active_conns);
 
     // ... additional metrics
 
@@ -224,17 +224,17 @@ API and define their own metric names.
 
 1. `GET /metrics` returns `200 OK` with `Content-Type: text/plain; version=0.0.4`.
 2. Response is valid Prometheus text format (parseable by `promtool check metrics`).
-3. `meow_traffic_bytes_total{direction="upload"}` and `{direction="download"}`
+3. `meowz_traffic_bytes_total{direction="upload"}` and `{direction="download"}`
    are present and match `GET /traffic` values.
-4. `meow_connections_active` matches the count from `GET /connections`.
-5. `meow_proxy_alive` has one series per proxy/group; value is 1 for alive,
+4. `meowz_connections_active` matches the count from `GET /connections`.
+5. `meowz_proxy_alive` has one series per proxy/group; value is 1 for alive,
    0 for dead. Label `proxy_name` matches the name from `GET /proxies`.
-6. `meow_proxy_delay_ms` present for proxies with a known delay; **absent** for
+6. `meowz_proxy_delay_ms` present for proxies with a known delay; **absent** for
    proxies where no health check has run (`last_delay = None`). NOT -1, NOT 0.
-7. `meow_rules_matched_total` increments after each proxied connection.
+7. `meowz_rules_matched_total` increments after each proxied connection.
    Unit test: route one connection through a DOMAIN rule → counter increases by 1.
-8. `meow_memory_rss_bytes` is a positive integer.
-9. `meow_info` always equals 1; carries `version` and `mode` labels.
+8. `meowz_memory_rss_bytes` is a positive integer.
+9. `meowz_info` always equals 1; carries `version` and `mode` labels.
 10. `GET /metrics` with wrong/missing Bearer token → 401 (same as other routes).
 11. No global mutable registry — two concurrent scrape requests do not race.
 
@@ -244,19 +244,19 @@ API and define their own metric names.
 
 - `metrics_endpoint_returns_prometheus_text_format` — call handler with mock
   AppState; parse response with `prometheus_parse` or regex; assert
-  `meow_traffic_bytes_total` present.
+  `meowz_traffic_bytes_total` present.
   Upstream: N/A (MeowZ enhancement). NOT JSON — must be Prometheus text.
 - `metrics_traffic_bytes_match_statistics` — pre-populate statistics with known
   upload/download values; assert metric values match.
 - `metrics_connections_active_reflects_count` — add 3 mock connections to
-  statistics; assert `meow_connections_active` = 3.
+  statistics; assert `meowz_connections_active` = 3.
 - `metrics_proxy_alive_label_per_proxy` — mock tunnel with 2 proxies (one alive,
   one dead); assert two series, correct values.
 - `metrics_proxy_delay_absent_when_unknown` — proxy with `last_delay = None`;
-  assert NO `meow_proxy_delay_ms` series emitted for that proxy. NOT -1, NOT 0.
+  assert NO `meowz_proxy_delay_ms` series emitted for that proxy. NOT -1, NOT 0.
   Upstream: N/A (MeowZ enhancement). Omitting series is correct Prometheus
   practice; sentinel values corrupt aggregations.
-- `metrics_info_label_always_one` — assert `meow_info` = 1 with version label.
+- `metrics_info_label_always_one` — assert `meowz_info` = 1 with version label.
 - `metrics_auth_required` — no Bearer token → 401. Same as other REST routes.
 
 **Unit (`statistics.rs`):**

@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use meowz_common::{MeowError, Result};
+use meowz_common::{MeowZError, Result};
 use meowz_transport::Stream;
 
 use super::aead::{
@@ -241,7 +241,7 @@ impl ClientInstance {
                 stream
                     .write_all(&rest[..take])
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 rest = &rest[take..];
             }
             if let Some(gap) = padding_gaps.get(i) {
@@ -251,16 +251,16 @@ impl ClientInstance {
             }
         }
         if !rest.is_empty() {
-            stream.write_all(rest).await.map_err(MeowError::Io)?;
+            stream.write_all(rest).await.map_err(MeowZError::Io)?;
         }
-        stream.flush().await.map_err(MeowError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
 
         // ── Read the server's PFS key exchange ────────────────────────────────
         let mut enc_pfs_pub = vec![0u8; MLKEM768_CT_LEN + X25519_LEN + TAG_LEN];
         stream
             .read_exact(&mut enc_pfs_pub)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let dec = nfs_aead
             .open_max(&enc_pfs_pub)
             .map_err(|_| handshake_err("server PFS key AEAD open failed"))?;
@@ -285,7 +285,7 @@ impl ClientInstance {
         stream
             .read_exact(&mut enc_ticket)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let ticket = peer_aead
             .open(&enc_ticket)
             .map_err(|_| handshake_err("ticket AEAD open failed"))?;
@@ -301,7 +301,7 @@ impl ClientInstance {
         stream
             .read_exact(&mut enc_length)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let dec_len = peer_aead
             .open(&enc_length)
             .map_err(|_| handshake_err("padding length AEAD open failed"))?;
@@ -658,8 +658,8 @@ fn random_array<const N: usize>() -> [u8; N] {
     b
 }
 
-fn handshake_err(msg: &str) -> MeowError {
-    MeowError::Proxy(format!("vless-encryption: {msg}"))
+fn handshake_err(msg: &str) -> MeowZError {
+    MeowZError::Proxy(format!("vless-encryption: {msg}"))
 }
 
 /// Whether the CPU has AES-GCM hardware acceleration — mirrors Go's

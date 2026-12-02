@@ -52,10 +52,10 @@ mod ntp;
 mod windows_service;
 
 #[cfg(target_os = "linux")]
-const SERVICE_NAME: &str = "meow";
+const SERVICE_NAME: &str = "meowz";
 
 #[derive(Parser)]
-#[command(name = "meowz", version = env!("MEOW_VERSION"), about = "A rule-based tunnel in Rust")]
+#[command(name = "meowz", version = env!("MEOWZ_VERSION"), about = "A rule-based tunnel in Rust")]
 struct Args {
     /// Path to configuration file
     #[arg(short = 'f', long = "config", default_value = "config.yaml")]
@@ -288,7 +288,7 @@ fn run_cli() -> Result<()> {
 
     // nyanpasu uses -v to query version (mihomo format)
     if std::env::args_os().any(|a| a == "-v") {
-        println!("MeowZ {}", env!("MEOW_VERSION"));
+        println!("MeowZ {}", env!("MEOWZ_VERSION"));
         return Ok(());
     }
 
@@ -416,7 +416,7 @@ fn init_logging(target: &LogTarget) -> Result<Logging> {
             })?;
             let appender = tracing_appender::rolling::RollingFileAppender::builder()
                 .rotation(tracing_appender::rolling::Rotation::DAILY)
-                .filename_prefix("meow")
+                .filename_prefix("meowz")
                 .filename_suffix("log")
                 .max_log_files(7)
                 .build(log_dir)
@@ -632,7 +632,7 @@ fn run_application_inner(
 
     // Propagate -d to the process-wide home directory so all resource-path
     // helpers (default_geoip_path, default_asn_path, default_geosite_path, …)
-    // resolve under that directory instead of $XDG_CONFIG_HOME/meow.
+    // resolve under that directory instead of $XDG_CONFIG_HOME/meowz.
     if let Some(dir) = &args.directory {
         meowz_common::set_home_dir(std::path::PathBuf::from(dir));
     }
@@ -1590,8 +1590,8 @@ use meowz::LAUNCHD_LABEL;
 fn macos_dirs() -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
     let home = std::env::var("HOME").map_err(|_| anyhow::anyhow!("HOME not set"))?;
     let home = std::path::PathBuf::from(home);
-    let app_support = home.join("Library/Application Support/meow");
-    let log_dir = home.join("Library/Logs/meow");
+    let app_support = home.join("Library/Application Support/meowz");
+    let log_dir = home.join("Library/Logs/meowz");
     let launch_agents = home.join("Library/LaunchAgents");
     Ok((app_support, log_dir, launch_agents))
 }
@@ -1646,7 +1646,7 @@ fn install_service(config_override: Option<&str>, args: &Args) -> Result<()> {
     std::fs::create_dir_all(&log_dir)?;
     std::fs::create_dir_all(&launch_agents)?;
 
-    // Copy config to ~/Library/Application Support/meow/config.yaml
+    // Copy config to ~/Library/Application Support/meowz/config.yaml
     std::fs::copy(&src_config, &dest_config)?;
     println!("Config copied to {}", dest_config.display());
 
@@ -1675,12 +1675,12 @@ fn install_service(config_override: Option<&str>, args: &Args) -> Result<()> {
     println!();
     println!("  Config:  {}", dest_config.display());
     println!("  Binary:  {exe_path}");
-    println!("  Logs:    {}/meow.log", log_dir.display());
+    println!("  Logs:    {}/meowz.log", log_dir.display());
     println!();
     println!("Commands:");
     println!("  {exe_path} status");
     println!("  launchctl kickstart -k {service_target}");
-    println!("  tail -f {}/meow.log", log_dir.display());
+    println!("  tail -f {}/meowz.log", log_dir.display());
 
     Ok(())
 }
@@ -2985,7 +2985,7 @@ async fn run(
                 let mut listener = TunListener::new(
                     tunnel.clone(),
                     tun_config_to_listener_config(&config.tun),
-                    "meow-tun".to_string(),
+                    "meowz-tun".to_string(),
                 )
                 .with_readiness_signal(ready_tx)
                 .with_sniffer(Arc::clone(&sniffer_runtime))
@@ -3470,7 +3470,7 @@ async fn prepare_named_tun_startup<T>(
     Ok(bound)
 }
 
-/// Tell `meowz-cli` where this meow's API is, in a file only this user can
+/// Tell `meowz-cli` where this meowz's API is, in a file only this user can
 /// read (`meowz_common::controller_file`); it stays until the returned
 /// guard drops. Failing costs meowz-cli only its lookup without options.
 fn publish_controller(
@@ -3851,7 +3851,7 @@ mod tests {
         assert_eq!(args.provider_fetch_deadline(), Some(Duration::ZERO));
 
         let args = Args::try_parse_from([
-            "meow",
+            "meowz",
             "--providers-require-https",
             "--provider-fetch-deadline-ms",
             "1000",
@@ -3937,7 +3937,7 @@ mod tests {
     #[test]
     fn api_secret_file_conflicts_with_inline_secret() {
         let result = Args::try_parse_from([
-            "meow",
+            "meowz",
             "--secret",
             "synthetic-token",
             "--secret-file",
@@ -3952,7 +3952,7 @@ mod tests {
         // would erase a configured endpoint — upstream skips empties
         // (issue #974).
         let args = Args::try_parse_from([
-            "meow",
+            "meowz",
             "--ext-ctl-tls",
             "",
             "--ext-ctl-unix",
@@ -3964,8 +3964,8 @@ mod tests {
         let mut api = meowz_config::ApiConfig {
             external_controller: None,
             external_controller_tls: Some("127.0.0.1:9443".into()),
-            external_controller_unix: Some("/tmp/meow.sock".into()),
-            external_controller_pipe: Some(r"\\.\pipe\meow".into()),
+            external_controller_unix: Some("/tmp/meowz.sock".into()),
+            external_controller_pipe: Some(r"\\.\pipe\meowz".into()),
             tls_certificate: None,
             tls_private_key: None,
             cors: Default::default(),
@@ -3985,11 +3985,11 @@ mod tests {
         );
         assert_eq!(
             api.external_controller_unix.as_deref(),
-            Some("/tmp/meow.sock")
+            Some("/tmp/meowz.sock")
         );
         assert_eq!(
             api.external_controller_pipe.as_deref(),
-            Some(r"\\.\pipe\meow")
+            Some(r"\\.\pipe\meowz")
         );
 
         // Nonempty overrides replace — and a mix replaces only its own key.
@@ -4010,7 +4010,7 @@ mod tests {
         );
         assert_eq!(
             api.external_controller_pipe.as_deref(),
-            Some(r"\\.\pipe\meow")
+            Some(r"\\.\pipe\meowz")
         );
     }
 
@@ -4046,9 +4046,9 @@ mod tests {
         // lingering TLS endpoint would answer true on an api-tls
         // Windows build before the unix arm is even asked.
         api.external_controller_tls = None;
-        api.external_controller_unix = Some("meow.sock".into());
+        api.external_controller_unix = Some("meowz.sock".into());
         assert_eq!(api_endpoint_servable(&api), cfg!(unix));
-        api.external_controller_pipe = Some(r"\\.\pipe\meow".into());
+        api.external_controller_pipe = Some(r"\\.\pipe\meowz".into());
         assert_eq!(api_endpoint_servable(&api), cfg!(any(unix, windows)));
     }
 
@@ -4501,7 +4501,7 @@ mod tests {
         use std::sync::Arc;
 
         let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("meow");
+        let home = temp.path().join("meowz");
         let log_dir = temp.path().join("logs");
         let mmdb_path = temp.path().join("Country.mmdb");
         let config_path = temp.path().join("test.yaml");
@@ -4517,7 +4517,7 @@ mod tests {
         .unwrap();
 
         let args = Args::try_parse_from(vec![
-            OsString::from("meow"),
+            OsString::from("meowz"),
             OsString::from("-f"),
             config_path.as_os_str().to_os_string(),
             OsString::from("-d"),

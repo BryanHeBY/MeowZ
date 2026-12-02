@@ -35,7 +35,7 @@ Patch 1 — Rewrite Cargo.toml (deps)
            subtle "2" (crypto.rs facade dep — see Patch 13 note on
            constant_time_eq), hmac (see Patch 13), and the publishable-
            crate metadata (description/license/repository/homepage/
-           readme) — the crate is published under the `meow-` name like
+           readme) — the crate is published under the `meowz-` name like
            meowz-anytls/meowz-lwip so meowz-proxy's optional `wireguard`
            feature resolves from crates.io; do not add `publish=false`
 

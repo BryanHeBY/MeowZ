@@ -198,7 +198,7 @@ pub fn parse_one_rule_or_subrule(
     }
     // `SUB-RULE` references take the shared structured grammar: the
     // plain `,<name>` form, mihomo's `,(cond),<name>` conditional, and
-    // MEOW's `,(cond),<name>,<target>` fallback (issue #974). Malformed
+    // MEOWZ's `,(cond),<name>,<target>` fallback (issue #974). Malformed
     // heads — trailing junk fields, unbalanced cond parens, a cond that
     // is not a parenthesized predicate — are errors, not silent drops:
     // a silent drop would route by a different block than written (#625).
@@ -270,7 +270,7 @@ mod tests {
     /// comma field (a typo) must be rejected, not silently dropped onto
     /// the first field. A silent drop would route by a different block
     /// than written. Issue #974 adds the two conditional shapes —
-    /// mihomo's `,(cond),<name>` and MEOW's `,(cond),<name>,<target>` —
+    /// mihomo's `,(cond),<name>` and MEOWZ's `,(cond),<name>,<target>` —
     /// which must parse cleanly while `,name,junk` keeps failing.
     #[test]
     fn sub_rule_rejects_trailing_fields() {

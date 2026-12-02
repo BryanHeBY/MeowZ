@@ -6,7 +6,7 @@
 
 This document records the local implementation design and validation method for
 VLESS + Reality + XTLS-Vision. The runtime test sample is
-`/tmp/meow-reality-one.yml`, but this document intentionally does not include
+`/tmp/meowz-reality-one.yml`, but this document intentionally does not include
 real proxy server details.
 
 ## Redaction Rules
@@ -44,9 +44,9 @@ proxies:
       support-x25519mlkem768: false
 ```
 
-`/tmp/meow-reality-one.yml` is a local test sample and must not be committed.
+`/tmp/meowz-reality-one.yml` is a local test sample and must not be committed.
 Downloaded subscription configs should stay under `/tmp`, for example
-`/tmp/meow-clash.yml`.
+`/tmp/meowz-clash.yml`.
 
 ## Design Constraints
 
@@ -250,11 +250,11 @@ Important coverage:
 
 ## Config Sample Test
 
-`/tmp/meow-reality-one.yml` is the single-node Reality test sample. First run
+`/tmp/meowz-reality-one.yml` is the single-node Reality test sample. First run
 config validation:
 
 ```bash
-cargo run -p meowz --features boring-tls -- -f /tmp/meow-reality-one.yml -t
+cargo run -p meowz --features boring-tls -- -f /tmp/meowz-reality-one.yml -t
 ```
 
 Expected:
@@ -268,8 +268,8 @@ commit it:
 
 ```bash
 SUB_URL='<user-provided-subscription-url>'
-curl -fsSL "$SUB_URL" -o /tmp/meow-clash.yml
-cargo run -p meowz --features boring-tls -- -f /tmp/meow-clash.yml -t
+curl -fsSL "$SUB_URL" -o /tmp/meowz-clash.yml
+cargo run -p meowz --features boring-tls -- -f /tmp/meowz-clash.yml -t
 ```
 
 The full subscription may contain currently unsupported proxy types such as
@@ -286,11 +286,11 @@ If port 18080 already has an old process, either use a sample with another
 listener port or confirm the old process is the intended test process. Do not
 kill a process the user may be observing without confirming it first.
 
-Start meow:
+Start meowz:
 
 ```bash
 RUST_LOG=meowz=info,meowz_config=warn,meowz_proxy=debug,meowz_tunnel=debug,meowz_transport=debug \
-cargo run -p meowz --features boring-tls -- -f /tmp/meow-reality-one.yml
+cargo run -p meowz --features boring-tls -- -f /tmp/meowz-reality-one.yml
 ```
 
 Default curl, HTTP/2 acceptance:
@@ -299,7 +299,7 @@ Default curl, HTTP/2 acceptance:
 curl -fsS --max-time 30 \
   --proxy socks5h://127.0.0.1:18080 \
   https://www.gstatic.com/generate_204 \
-  -o /tmp/meow-reality-generate-204.out \
+  -o /tmp/meowz-reality-generate-204.out \
   -w 'http_code=%{http_code} http_version=%{http_version} time_total=%{time_total}\n'
 ```
 
@@ -315,7 +315,7 @@ HTTP/1.1 comparison:
 curl -fsS --http1.1 --max-time 30 \
   --proxy socks5h://127.0.0.1:18080 \
   https://www.gstatic.com/generate_204 \
-  -o /tmp/meow-reality-generate-204-http11.out \
+  -o /tmp/meowz-reality-generate-204-http11.out \
   -w 'http_code=%{http_code} http_version=%{http_version} time_total=%{time_total}\n'
 ```
 
@@ -344,8 +344,8 @@ Local validation during this branch:
 - `cargo test -p meowz-proxy --features vless-vision vision --lib` passed.
 - `cargo test -p meowz-transport --features boring-tls` passed.
 - `cargo test -p meowz-config --test vless_config_test --features boring-tls` passed.
-- `/tmp/meow-reality-one.yml` config validation passed.
-- Running `/tmp/meow-reality-one.yml`, the default curl HTTPS smoke test returned
+- `/tmp/meowz-reality-one.yml` config validation passed.
+- Running `/tmp/meowz-reality-one.yml`, the default curl HTTPS smoke test returned
   `http_code=204 http_version=2`.
 - The HTTP/1.1 comparison smoke test returned `http_code=204 http_version=1.1`.
 

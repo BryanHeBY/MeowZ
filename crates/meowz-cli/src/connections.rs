@@ -202,7 +202,7 @@ pub async fn close(ctx: &Ctx, ids: &[String], all: bool) -> anyhow::Result<()> {
         return ctx.done("closed every connection");
     }
     for id in ids {
-        // meow answers 204 for any well-formed id, so look it up first.
+        // meowz answers 204 for any well-formed id, so look it up first.
         let id = open_id(ctx, id).await?;
         ctx.client
             .call(
@@ -216,7 +216,7 @@ pub async fn close(ctx: &Ctx, ids: &[String], all: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A full id as given, as meow still shows a connection that closed a
+/// A full id as given, as meowz still shows a connection that closed a
 /// moment ago; a prefix matched against the open connections.
 async fn resolve_id(ctx: &Ctx, id: &str) -> anyhow::Result<String> {
     if id.len() == FULL_ID {
@@ -242,7 +242,7 @@ async fn open_id(ctx: &Ctx, id: &str) -> anyhow::Result<String> {
     }
 }
 
-/// Open connections, oldest first, each with what meow wrote for it.
+/// Open connections, oldest first, each with what meowz wrote for it.
 async fn open_connections(ctx: &Ctx) -> anyhow::Result<Vec<(Value, Connection)>> {
     let answer: Connections = serde_json::from_value(ctx.client.get("/connections").await?)?;
     let mut entries = Vec::with_capacity(answer.connections.len());

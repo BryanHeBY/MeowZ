@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # tproxy-gateway-linux.sh — set up / tear down the firewall rules that make a
-# Linux host a transparent-proxy LAN gateway for meow.
+# Linux host a transparent-proxy LAN gateway for meowz.
 #
-# meow's built-in tproxy firewall only redirects the host's OWN traffic
+# meowz's built-in tproxy firewall only redirects the host's OWN traffic
 # (nftables `output` chain). This script adds the `prerouting` rules needed to
 # intercept traffic FORWARDED from other LAN devices, plus a DNS hijack — the
-# pieces meow does not create itself. See docs/tproxy-gateway.md for the full
+# pieces meowz does not create itself. See docs/tproxy-gateway.md for the full
 # explanation and the systemd wiring.
 #
-# Mechanism: nftables `nat` REDIRECT; meow recovers the original destination
+# Mechanism: nftables `nat` REDIRECT; meowz recovers the original destination
 # (incl. fake-ip addresses) via SO_ORIGINAL_DST. TCP only — UDP/QUIC is not
 # intercepted (suppress it at the DNS layer with fake-ip's AAAA suppression).
 #
@@ -20,16 +20,16 @@
 # Options (for `up`):
 #   -i, --iface IFACE     LAN-facing interface        (default: default-route iface)
 #   -a, --lan-ip IP       this host's IP on IFACE     (default: autodetected)
-#   -p, --tproxy-port N   meow tproxy listener port   (default: 7893)
-#   -d, --dns-port N      meow DNS listener port      (default: 1053)
-#       --no-dns          do not hijack LAN :53 to meow
+#   -p, --tproxy-port N   meowz tproxy listener port   (default: 7893)
+#   -d, --dns-port N      meowz DNS listener port      (default: 1053)
+#       --no-dns          do not hijack LAN :53 to meowz
 #       --no-ipv6         do not redirect IPv6 (return it unproxied)
-#       --table NAME      nftables table name         (default: meow_gateway)
+#       --table NAME      nftables table name         (default: meowz_gateway)
 #
 # Idempotent: `up` replaces any existing table of the same name.
 set -euo pipefail
 
-TABLE="meow_gateway"
+TABLE="meowz_gateway"
 IFACE=""
 LAN_IP=""
 TPROXY_PORT="7893"
@@ -99,7 +99,7 @@ nft -f - <<EOF
 table inet ${TABLE} {
     # Destinations that must NOT be proxied. NOTE: the fake-ip range
     # (e.g. 198.18.0.0/16) is deliberately absent — those MUST be redirected
-    # so meow can map fake IP -> domain.
+    # so meowz can map fake IP -> domain.
     set reserved4 {
         type ipv4_addr; flags interval
         elements = {
@@ -127,7 +127,7 @@ EOF
 echo "done. nftables table 'inet ${TABLE}' is active."
 echo
 echo "Next steps:"
-echo "  1. meow config: declare the tproxy listener on a NON-loopback address"
+echo "  1. meowz config: declare the tproxy listener on a NON-loopback address"
 echo "     (the top-level 'tproxy-port' binds 127.0.0.1 and will not catch"
 echo "     forwarded traffic):"
 echo "        listeners:"

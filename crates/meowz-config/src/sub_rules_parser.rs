@@ -226,7 +226,7 @@ fn topo_order_with_cycle_check(
 }
 
 /// Construct a `SubRuleRule` from a resolved block reference — plain,
-/// conditional, or conditional with the MEOW fourth-field fallback
+/// conditional, or conditional with the MEOWZ fourth-field fallback
 /// (issue #974). The condition is fully validated here: `parse_cond`'s
 /// grammar and the shared inner-leg exclusion apply identically at every
 /// level the line can appear (top-level `rules:`, block bodies, API

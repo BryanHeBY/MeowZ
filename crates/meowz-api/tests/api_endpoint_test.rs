@@ -116,7 +116,7 @@ fn preflight(
 // Probe-corrected (issue #974): under a configured secret an absent
 // `external-controller-cors:` map serves the configured `cors.New` path
 // on `["*"]`/`true` defaults — upstream's permissive AllowAll fires only
-// on an explicit `secret: ""`, which meow serves no CORS for at all.
+// on an explicit `secret: ""`, which meowz serves no CORS for at all.
 
 #[tokio::test]
 async fn cors_absent_map_preflight_uses_configured_defaults() {
@@ -690,7 +690,7 @@ mod tls {
             let _ = body.flow_control().release_capacity(chunk.len());
             payload.extend_from_slice(&chunk);
         }
-        assert_eq!(String::from_utf8(payload).unwrap(), "{\"hello\":\"meow\"}");
+        assert_eq!(String::from_utf8(payload).unwrap(), "{\"hello\":\"meowz\"}");
 
         // http/1.1-only offer: negotiated http/1.1 and a real request answers
         // the shared router — auth enforced like every other transport.
@@ -717,7 +717,7 @@ mod tls {
         tls.read_to_end(&mut buf).await.unwrap();
         let text = String::from_utf8_lossy(&buf);
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-        assert!(text.contains("{\"hello\":\"meow\"}"), "{text}");
+        assert!(text.contains("{\"hello\":\"meowz\"}"), "{text}");
     }
 
     #[tokio::test]
@@ -839,7 +839,7 @@ mod tls {
 
         let resp = https_get(addr, &format!("https://{addr}")).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        assert!(resp.contains("{\"hello\":\"meow\"}"), "{resp}");
+        assert!(resp.contains("{\"hello\":\"meowz\"}"), "{resp}");
         let resp = https_get(addr, &format!("http://{addr}")).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     }
@@ -1021,7 +1021,7 @@ mod tls {
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
         let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
         let mut name_b = X509Name::builder().unwrap();
-        name_b.append_entry_by_text("CN", "meow-test").unwrap();
+        name_b.append_entry_by_text("CN", "meowz-test").unwrap();
         let name = name_b.build();
         let mut b = X509::builder().unwrap();
         b.set_version(2).unwrap();
@@ -1070,8 +1070,8 @@ mod unix {
 
     #[tokio::test]
     async fn unix_endpoint_serves_and_keeps_bearer_auth() {
-        // Deliberate meow divergence: upstream's unix socket is
-        // unauthenticated — meow keeps the same Bearer auth as TCP.
+        // Deliberate meowz divergence: upstream's unix socket is
+        // unauthenticated — meowz keeps the same Bearer auth as TCP.
         let state = test_state(Default::default(), Some("s3cret"));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("api.sock");
@@ -1082,7 +1082,7 @@ mod unix {
         tokio::spawn(async move { axum::serve(endpoint, create_router(state)).await });
         let resp = unix_get(&path, Some("s3cret")).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        assert!(resp.contains("{\"hello\":\"meow\"}"), "{resp}");
+        assert!(resp.contains("{\"hello\":\"meowz\"}"), "{resp}");
         let resp = unix_get(&path, None).await;
         assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
         // The bound socket is owner-only — never upstream's 0666.
@@ -1276,7 +1276,7 @@ async fn put_configs_persists_controller_surface_without_binding() {
         "mode: rule\n\
          external-controller-tls: 127.0.0.1:9443\n\
          external-controller-unix: {}\n\
-         external-controller-pipe: '\\\\.\\pipe\\meow'\n\
+         external-controller-pipe: '\\\\.\\pipe\\meowz'\n\
          tls:\n  certificate: /nonexistent/cert.pem\n  private-key: /nonexistent/key.pem\n\
          external-controller-cors:\n  allow-origins: ['https://ok.example']\n\
          rules:\n  - MATCH,DIRECT\n",
@@ -1318,7 +1318,7 @@ async fn put_configs_persists_controller_surface_without_binding() {
         );
         assert_eq!(
             committed.external_controller_pipe.as_deref(),
-            Some("\\\\.\\pipe\\meow")
+            Some("\\\\.\\pipe\\meowz")
         );
         let cors = committed.external_controller_cors.as_ref().unwrap();
         assert_eq!(

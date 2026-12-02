@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use ctr::cipher::StreamCipher;
-use meowz_common::{MeowError, Result};
+use meowz_common::{MeowZError, Result};
 use meowz_transport::Stream;
 
 use super::aead::{
@@ -104,7 +104,7 @@ impl ServerInstance {
         stream
             .read_exact(&mut iv_and_relays)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let iv: [u8; 16] = iv_and_relays[..16].try_into().unwrap();
         let mut relays = iv_and_relays[16..].to_vec();
 
@@ -164,7 +164,7 @@ impl ServerInstance {
         stream
             .read_exact(&mut enc_length)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let dec = match nfs_aead.open(&enc_length) {
             Ok(d) => d,
             Err(_) => {
@@ -191,7 +191,7 @@ impl ServerInstance {
         stream
             .read_exact(&mut enc_pfs)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let client_pfs = nfs_aead
             .open(&enc_pfs)
             .map_err(|_| server_err("client PFS AEAD open failed"))?;
@@ -247,7 +247,7 @@ impl ServerInstance {
                 stream
                     .write_all(&rest[..take])
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 rest = &rest[take..];
             }
             if let Some(gap) = padding_gaps.get(i) {
@@ -257,21 +257,21 @@ impl ServerInstance {
             }
         }
         if !rest.is_empty() {
-            stream.write_all(rest).await.map_err(MeowError::Io)?;
+            stream.write_all(rest).await.map_err(MeowZError::Io)?;
         }
-        stream.flush().await.map_err(MeowError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
 
         // ── Read the client's clientHello padding (discard) ───────────────────
         let mut enc_len2 = vec![0u8; 18];
         stream
             .read_exact(&mut enc_len2)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let dec2 = nfs_aead
             .open(&enc_len2)
             .map_err(|_| server_err("client padding length open failed"))?;
         let mut pad = vec![0u8; decode_length(&dec2[..2])];
-        stream.read_exact(&mut pad).await.map_err(MeowError::Io)?;
+        stream.read_exact(&mut pad).await.map_err(MeowZError::Io)?;
         nfs_aead
             .open(&pad)
             .map_err(|_| server_err("client padding open failed"))?;
@@ -314,7 +314,7 @@ impl ServerInstance {
         stream
             .read_exact(&mut enc_ticket)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let ticket = nfs_aead
             .open(&enc_ticket)
             .map_err(|_| server_err("0-RTT ticket open failed"))?;
@@ -373,6 +373,6 @@ fn rand_between(from: i64, to: i64) -> i64 {
     from + (rand::random::<u64>() % (to - from) as u64) as i64
 }
 
-fn server_err(msg: &str) -> MeowError {
-    MeowError::Proxy(format!("vless-encryption(server): {msg}"))
+fn server_err(msg: &str) -> MeowZError {
+    MeowZError::Proxy(format!("vless-encryption(server): {msg}"))
 }

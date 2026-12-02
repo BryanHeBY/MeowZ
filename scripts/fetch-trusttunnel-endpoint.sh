@@ -30,7 +30,7 @@ if ! curl --fail --location --retry 3 --connect-timeout 15 --max-time 180 --prot
   "https://github.com/TrustTunnel/TrustTunnel/releases/download/v${version}/${archive}" \
   --output "$temporary/$archive"; then
   curl --fail --location --retry 3 --connect-timeout 15 --max-time 180 --proto '=https' --tlsv1.2 \
-    -H 'Accept: application/octet-stream' -H 'User-Agent: meow-trusttunnel-e2e' \
+    -H 'Accept: application/octet-stream' -H 'User-Agent: meowz-trusttunnel-e2e' \
     "https://api.github.com/repos/TrustTunnel/TrustTunnel/releases/assets/${asset_id}?download=1" \
     --output "$temporary/$archive"
 fi

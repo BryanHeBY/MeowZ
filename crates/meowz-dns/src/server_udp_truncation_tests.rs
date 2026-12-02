@@ -27,7 +27,7 @@ async fn bound_udp_truncation_negotiates_payload_and_tcp_retries_full_answer() {
             let fixture = tokio::spawn(async move {
                 let mut packet = [0; 1024];
                 // A truncated client request is retried over TCP to
-                // Meow, not necessarily over TCP to its upstream.
+                // MeowZ, not necessarily over TCP to its upstream.
                 for _ in 0..if truncated { 2 } else { 1 } {
                     let (len, source) = upstream.recv_from(&mut packet).await.unwrap();
                     let request = Message::from_vec(&packet[..len]).unwrap();

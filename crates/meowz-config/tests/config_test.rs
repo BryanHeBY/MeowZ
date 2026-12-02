@@ -2396,7 +2396,7 @@ proxy-groups:
 proxy-providers:
   prov:
     type: file
-    path: /nonexistent/meow-issue-390-provider.yaml
+    path: /nonexistent/meowz-issue-390-provider.yaml
     health-check:
       enable: true
       interval: 300
@@ -2836,7 +2836,7 @@ listeners:
 // ── Issue #564: opt-in `udp`/`udp-timeout` on tproxy ─────────────
 //
 // `udp: true` adds the Linux UDP TPROXY path on the same port. It requires
-// `firewall: false` (meow's managed rules are host TCP REDIRECT only and
+// `firewall: false` (meowz's managed rules are host TCP REDIRECT only and
 // cannot promise LAN UDP TPROXY policy routing), is IPv4-only in this
 // release, and defaults off — an omitted `udp` creates no socket, needs no
 // extra privileges, and changes nothing about the TCP path.
@@ -3929,7 +3929,7 @@ fn test_outbound_keepalive_bounds() {
     assert!(!ka.enabled);
 }
 
-/// `redir-port` is mihomo's REDIRECT inbound — meow's tproxy
+/// `redir-port` is mihomo's REDIRECT inbound — meowz's tproxy
 /// TCP path, no managed rules, bound per allow-lan / bind-address.
 #[tokio::test]
 async fn test_redir_port_is_mihomo_redirect() {
@@ -5260,7 +5260,7 @@ mod ntp_resolution {
     #[test]
     fn declared_dialer_target_never_spawns_external_plugins() {
         let raw = meowz_config::parse_raw_yaml(
-            "ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    type: ss\n    server: s\n    port: 1\n    cipher: aes-128-gcm\n    password: p\n    plugin: meow-no-such-sip003-plugin\n",
+            "ntp:\n  enable: true\n  dialer-proxy: front\nproxies:\n  - name: front\n    type: ss\n    server: s\n    port: 1\n    cipher: aes-128-gcm\n    password: p\n    plugin: meowz-no-such-sip003-plugin\n",
         )
         .unwrap();
         let ntp = meowz_config::resolve_ntp(&raw).unwrap();
@@ -5300,8 +5300,8 @@ mod api_listener_config {
         let yaml = r#"
 external-controller: "127.0.0.1:9090"
 external-controller-tls: "127.0.0.1:9443"
-external-controller-unix: "meow.sock"
-external-controller-pipe: '\\.\pipe\meow'
+external-controller-unix: "meowz.sock"
+external-controller-pipe: '\\.\pipe\meowz'
 "#;
         let config = load_config_from_str(yaml).await.unwrap();
         assert_eq!(
@@ -5310,11 +5310,11 @@ external-controller-pipe: '\\.\pipe\meow'
         );
         assert_eq!(
             config.api.external_controller_unix.as_deref(),
-            Some("meow.sock")
+            Some("meowz.sock")
         );
         assert_eq!(
             config.api.external_controller_pipe.as_deref(),
-            Some("\\\\.\\pipe\\meow")
+            Some("\\\\.\\pipe\\meowz")
         );
         assert!(config.api.external_controller.is_some());
     }
@@ -5412,14 +5412,14 @@ external-controller-pipe: '\\.\pipe\meow'
         assert!(config.api.has_servable_endpoint());
         #[cfg(unix)]
         {
-            let config = load_config_from_str("external-controller-unix: 'meow.sock'\n")
+            let config = load_config_from_str("external-controller-unix: 'meowz.sock'\n")
                 .await
                 .unwrap();
             assert!(config.api.has_servable_endpoint());
         }
         // The pipe endpoint serves nowhere but Windows — on Darwin/Linux
         // a pipe-only config is not servable, on Windows it is.
-        let config = load_config_from_str("external-controller-pipe: '\\\\.\\pipe\\meow'\n")
+        let config = load_config_from_str("external-controller-pipe: '\\\\.\\pipe\\meowz'\n")
             .await
             .unwrap();
         assert_eq!(config.api.has_servable_endpoint(), cfg!(windows));
@@ -6179,7 +6179,7 @@ async fn redaction_preserves_cipher_diagnostic_vocabulary() {
 /// offline tests.
 #[test]
 fn skip_safe_path_warning_never_echoes_tls_material() {
-    const CHILD: &str = "MEOW_TLS_MATERIAL_SKIP_CHILD";
+    const CHILD: &str = "MEOWZ_TLS_MATERIAL_SKIP_CHILD";
     const KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
     if std::env::var_os(CHILD).is_some() {
         tracing_subscriber::fmt()

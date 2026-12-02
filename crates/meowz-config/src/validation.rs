@@ -346,10 +346,10 @@ pub(crate) fn validate_and_warn(raw: &crate::raw::RawConfig) {
     if let Some(ntp) = &raw.ntp {
         warn_extra("ntp", &ntp.extra);
         // Always warn-and-ignore, even when disabled: the knob reads like
-        // it writes the OS clock and meow never invokes one (issue #974).
+        // it writes the OS clock and meowz never invokes one (issue #974).
         if ntp.write_to_system == Some(true) {
             warn!(
-                "ntp.write-to-system: ignored — meow never writes the system clock;                  the offset adjusts VMess/REALITY protocol timestamps only"
+                "ntp.write-to-system: ignored — meowz never writes the system clock;                  the offset adjusts VMess/REALITY protocol timestamps only"
             );
         }
     }

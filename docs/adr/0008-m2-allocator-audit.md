@@ -52,7 +52,7 @@ affects latency tail or RSS growth over hours.
 
 **HP-1 — TCP relay inner loop.**
 
-Scope: the meow-rs-side wrapping around `tokio::io::copy_bidirectional`
+Scope: the meowz-side wrapping around `tokio::io::copy_bidirectional`
 in `crates/meowz-tunnel/src/tcp.rs` — Statistics counter increments,
 drop / teardown bookkeeping, any per-chunk logging or tracing spans.
 The relay itself is already zero-copy via tokio's
@@ -275,7 +275,7 @@ tolerance does. A silent acceptance of non-zero is blocked.
 ### 7. Divergence classification (per ADR-0002)
 
 Upstream Go mihomo has no allocator audit discipline. No Class A/B rows
-apply — the audit is a meow-rs-only concern.
+apply — the audit is a meowz-only concern.
 
 ### 8. "Adding a new hot-path feature" checklist
 

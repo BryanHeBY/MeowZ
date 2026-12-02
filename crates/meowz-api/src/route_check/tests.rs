@@ -86,7 +86,7 @@ impl ProxyAdapter for MockProxy {
         match action {
             Action::Stream(stream) => Ok(Box::new(Pipe(stream))),
             Action::Pending => std::future::pending().await,
-            Action::Fail => Err(meowz_common::MeowError::Proxy(
+            Action::Fail => Err(meowz_common::MeowZError::Proxy(
                 "fixture dial failure".into(),
             )),
         }

@@ -5,10 +5,10 @@
     "os": "macOS 27.0",
     "rust": "1.98.1",
     "application_source_commit": "3c27aca92d64c7194c6b590e529da46465fbb7eb",
-    "meow_version": "0.22.0",
+    "meowz_version": "0.22.0",
     "mihomo_version": "1.19.31 (go1.26.8 darwin arm64)",
     "binaries": {
-      "meow-original": {
+      "meowz-original": {
         "bytes": 8277120,
         "sha256": "a430c7af6da67604c03991d62723da3c4527719c4992e8ef1cf60e10f32ca443"
       },
@@ -36,14 +36,14 @@
     {
       "name": "interleaved-final",
       "variants": [
-        "meow-original",
+        "meowz-original",
         "rejected-tokio-and-tunnel-opt3",
         "mihomo"
       ],
       "summary": [
         {
           "workload": "4 KB x 10000",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 1.019398896275042,
           "min_gbps": 0.5880395203940125,
@@ -67,7 +67,7 @@
         },
         {
           "workload": "1 MB x 10",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 13.748275618352245,
           "min_gbps": 0.6654702925938859,
@@ -91,7 +91,7 @@
         },
         {
           "workload": "64 MB x 1",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 14.895206274976076,
           "min_gbps": 11.1646280429185,
@@ -4441,13 +4441,13 @@
     {
       "name": "interleaved-current",
       "variants": [
-        "meow-original",
+        "meowz-original",
         "mihomo"
       ],
       "summary": [
         {
           "workload": "4 KB x 10000",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 0.9388268746793345,
           "min_gbps": 0.4339270343640336,
@@ -4463,7 +4463,7 @@
         },
         {
           "workload": "1 MB x 10",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 13.273442326721264,
           "min_gbps": 0.3464594680279488,
@@ -4479,7 +4479,7 @@
         },
         {
           "workload": "64 MB x 1",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 14.44207414110352,
           "min_gbps": 9.721028080581496,
@@ -7381,14 +7381,14 @@
     {
       "name": "interleaved-cancel",
       "variants": [
-        "meow-original",
+        "meowz-original",
         "rejected-cancellation-cache",
         "mihomo"
       ],
       "summary": [
         {
           "workload": "4 KB x 10000",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 0.8467036061058228,
           "min_gbps": 0.33607793648167517,
@@ -7396,7 +7396,7 @@
         },
         {
           "workload": "1 MB x 10",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 12.726085476014699,
           "min_gbps": 0.6664788325182742,
@@ -7404,7 +7404,7 @@
         },
         {
           "workload": "64 MB x 1",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 13.93955498247535,
           "min_gbps": 3.4725822545300478,
@@ -14727,13 +14727,13 @@
       "name": "interleaved-harness-fixed",
       "harness_tcp_nodelay": true,
       "variants": [
-        "meow-original",
+        "meowz-original",
         "mihomo"
       ],
       "summary": [
         {
           "workload": "4 KB x 10000",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 0.7633428537832523,
           "min_gbps": 0.5282150498616759,
@@ -14741,7 +14741,7 @@
         },
         {
           "workload": "1 MB x 10",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 11.451342932232393,
           "min_gbps": 4.471489868342611,
@@ -14749,7 +14749,7 @@
         },
         {
           "workload": "64 MB x 1",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 14.033164864907182,
           "min_gbps": 10.494971284611372,
@@ -17667,13 +17667,13 @@
       "name": "interleaved-harness-fixed-2",
       "harness_tcp_nodelay": true,
       "variants": [
-        "meow-original",
+        "meowz-original",
         "mihomo"
       ],
       "summary": [
         {
           "workload": "4 KB x 10000",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 0.7816346977923679,
           "min_gbps": 0.6049987452664267,
@@ -17681,7 +17681,7 @@
         },
         {
           "workload": "1 MB x 10",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 11.361364364422236,
           "min_gbps": 7.84873070391219,
@@ -17689,7 +17689,7 @@
         },
         {
           "workload": "64 MB x 1",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 13.82295633215705,
           "min_gbps": 12.049306620667199,
@@ -20607,13 +20607,13 @@
       "name": "interleaved-harness-fixed-3",
       "harness_tcp_nodelay": true,
       "variants": [
-        "meow-original",
+        "meowz-original",
         "mihomo"
       ],
       "summary": [
         {
           "workload": "4 KB x 10000",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 0.8416540678182431,
           "min_gbps": 0.37791370712783334,
@@ -20621,7 +20621,7 @@
         },
         {
           "workload": "1 MB x 10",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 11.6722999650476,
           "min_gbps": 7.142394446160568,
@@ -20629,7 +20629,7 @@
         },
         {
           "workload": "64 MB x 1",
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "samples": 60,
           "median_gbps": 14.145171663032723,
           "min_gbps": 11.586652303676562,
@@ -23549,7 +23549,7 @@
       "name": "medium-nodelay",
       "harness_tcp_nodelay": false,
       "variants": [
-        "meow-original",
+        "meowz-original",
         "rejected-proxy-tcp-nodelay",
         "mihomo"
       ],
@@ -23558,7 +23558,7 @@
       "workload": "1 MB x 10",
       "summary": [
         {
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "median_gbps": 11.142167153493222,
           "batches_below_1_gbps": 18,
           "transfers_above_15_ms": 19
@@ -26830,7 +26830,7 @@
       "name": "medium-harness-nodelay",
       "harness_tcp_nodelay": true,
       "variants": [
-        "meow-original",
+        "meowz-original",
         "rejected-proxy-tcp-nodelay",
         "mihomo"
       ],
@@ -26839,7 +26839,7 @@
       "workload": "1 MB x 10",
       "summary": [
         {
-          "variant": "meow-original",
+          "variant": "meowz-original",
           "median_gbps": 11.742257862599775,
           "batches_below_1_gbps": 1,
           "transfers_above_15_ms": 1
@@ -29859,21 +29859,21 @@
     "workloads": [
       {
         "workload": "4 KB x 10000",
-        "meow_gbps": 0.7816346977923679,
+        "meowz_gbps": 0.7816346977923679,
         "mihomo_gbps": 0.6713011405501929,
-        "meow_relative_difference_percent": 16.435776818693704
+        "meowz_relative_difference_percent": 16.435776818693704
       },
       {
         "workload": "1 MB x 10",
-        "meow_gbps": 11.451342932232393,
+        "meowz_gbps": 11.451342932232393,
         "mihomo_gbps": 11.360895206574234,
-        "meow_relative_difference_percent": 0.7961320302102504
+        "meowz_relative_difference_percent": 0.7961320302102504
       },
       {
         "workload": "64 MB x 1",
-        "meow_gbps": 14.033164864907182,
+        "meowz_gbps": 14.033164864907182,
         "mihomo_gbps": 15.778434793097944,
-        "meow_relative_difference_percent": -11.061109362724665
+        "meowz_relative_difference_percent": -11.061109362724665
       }
     ]
   }

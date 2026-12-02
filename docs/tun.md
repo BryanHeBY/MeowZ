@@ -11,7 +11,7 @@ Linux, `utun` on macOS), terminates the raw IP packets — by default in a
 userspace TCP/IP stack ([lwIP](https://github.com/madeye/lwip), via the
 in-tree tun2socks bindings); on Linux `stack: system` hands TCP to the
 host kernel instead — and dispatches the
-resulting TCP/UDP flows through meow's normal routing engine — rules, proxy
+resulting TCP/UDP flows through meowz's normal routing engine — rules, proxy
 groups, statistics, and the REST API all behave exactly as they do for the
 other inbounds.
 
@@ -42,14 +42,14 @@ Then:
 1. **Windows**: official release zips already contain [`wintun.dll`](https://www.wintun.net/)
    next to `meowz.exe`. From-source builds embed the official signed DLL in
    `meowz.exe` and extract it on first TUN start if no sidecar is found
-   (override the compile-time file with `MEOW_WINTUN_DLL=`). You can still
+   (override the compile-time file with `MEOWZ_WINTUN_DLL=`). You can still
    fetch a sidecar with `scripts/fetch-wintun.sh --target x86_64-pc-windows-msvc --outdir .`.
    Run the shell elevated ("Run as administrator"). **Linux/macOS**: run as root
    or grant `CAP_NET_ADMIN`.
-2. Start meow. With `auto-route` and `dns-hijack` left at their defaults,
+2. Start meowz. With `auto-route` and `dns-hijack` left at their defaults,
    everything the host sends goes through the device (global route scope,
    below) — IPv4, and IPv6 too once the device has an `inet6-address` —
-   and DNS is answered in-process: in fake-ip mode meow points the OS
+   and DNS is answered in-process: in fake-ip mode meowz points the OS
    resolver at an address inside the fake-ip range (`198.18.0.2`; the
    loopback DNS server on Windows) and restores it on stop, and a UDP :53
    query to any other server that enters the device is answered too.
@@ -62,20 +62,20 @@ Then:
 ## Windows: address setup, adapter reuse, and conflicts
 
 On Windows the adapter's addresses do not go through the OS's
-duplicate-address detection: meow turns that check off on its own adapter
+duplicate-address detection: meowz turns that check off on its own adapter
 and creates each configured address ready to use, so traffic and DNS work
 the moment the TUN listener reports ready. Without it a fresh address
 stays *tentative* while the OS checks it for duplicates, and a tentative
 address cannot send packets. Three consequences of how that is done:
 
 - **A reused adapter is reconfigured.** An adapter left behind by an
-  unclean shutdown carries its previous run's addresses; meow logs a
+  unclean shutdown carries its previous run's addresses; meowz logs a
   warning, opens it — or recreates it, when the driver has orphaned the
   leftover — and assigns exactly the configured addresses, replacing
   every non-link-local one it finds, IPv6 included. Stale IPv6 addresses
   are removed even when no `inet6-address` is configured: the adapter
   ends up with exactly what the config says. An adapter that outlives
-  meow also keeps duplicate-address detection off.
+  meowz also keeps duplicate-address detection off.
 - **A conflicted address fails loudly, then rotates.** An address another
   adapter still holds fails the attempt instead of starting the device
   half-configured; each retry gets a new adapter name, and from the third
@@ -88,7 +88,7 @@ address cannot send packets. Three consequences of how that is done:
   next one.
 
 When TUN and fake-IP DNS are enabled without an authored general upstream
-or DNS routing policy, Meow uses DNSPod and AliDNS over direct HTTPS:
+or DNS routing policy, MeowZ uses DNSPod and AliDNS over direct HTTPS:
 `https://120.53.53.53/dns-query` and `https://223.5.5.5/dns-query`. The
 IP-literal endpoints avoid a hostname bootstrap through the new TUN.
 A dedicated `dns.proxy-server-nameserver` still resolves proxy hostnames
@@ -99,12 +99,12 @@ resolver or to `[]` to opt out of these defaults.
 ## Route scopes
 
 The classic TUN failure mode is the routing loop: with a default route
-into the device, meow's *own* outbound dials (proxy upstreams and DIRECT
+into the device, meowz's *own* outbound dials (proxy upstreams and DIRECT
 traffic alike) re-enter the tun and recurse. `auto-route` picks one of
 two scopes, which rule the loop out differently:
 
 - **`true` (the default) — global scope.** Everything the host sends is
-  routed into the device, IP literals included; meow's own sockets are
+  routed into the device, IP literals included; meowz's own sockets are
   bound to the physical interface so they cannot loop (*Global route
   scope* below). Linux, macOS and Windows; on other targets `true` means
   fake-ip scope. `global` is an explicit spelling of the same.
@@ -186,7 +186,7 @@ Linux lab had no IPv6 uplink.
 How each loop-avoidance piece works:
 
 1. **Routes into the device.** On Linux the device's default routes go in
-   a routing table of meow's own (`1835364215`, "meow" in ASCII), and
+   a routing table of meowz's own (`1835364215`, "meowz" in ASCII), and
    policy rules send the host's own traffic there while leaving the
    replies on connections it accepted, and traffic it forwards, on the
    main table:
@@ -214,13 +214,13 @@ How each loop-avoidance piece works:
      sends the rest to the device.
    - `iif lo` limits all of this to the host's own traffic: forwarded
      traffic (containers, VMs, a gateway's LAN clients) keeps the main
-     table, where meow routes the configured fake-IP ranges into the device,
+     table, where meowz routes the configured fake-IP ranges into the device,
      so their domain flows are still captured. With `inet6-address`, this
      includes `dns.fake-ip-range6`; without an IPv6 device address no IPv6
      route is installed. Changing either pool on reload rebuilds these routes.
 
    The rules need a kernel with policy routing (`CONFIG_IP_MULTIPLE_TABLES`)
-   and the `dport` selector (Linux 4.17); without them meow warns and falls
+   and the `dport` selector (Linux 4.17); without them meowz warns and falls
    back to the split routes below.
 
    **macOS and Windows install split default routes**: `0.0.0.0/1` and
@@ -237,7 +237,7 @@ How each loop-avoidance piece works:
    of its own, so the kernel falls back to looking the default route up
    by key (`0.0.0.0` / `::`) — and finds `0.0.0.0/1` on the `utun`
    instead of the real default. The interface does not match the
-   socket's, and every dial meow makes fails with `Network is
+   socket's, and every dial meowz makes fails with `Network is
    unreachable` (IPv6: `No route to host`), for destinations in both
    halves. So on macOS the lower half is covered without that key:
    `1.0.0.0/8`, `2.0.0.0/7`, `4.0.0.0/6`, `8.0.0.0/5`, `16.0.0.0/4`,
@@ -246,7 +246,7 @@ How each loop-avoidance piece works:
    `4000::/2`, plus `8000::/1`. The skipped `0.0.0.0/8` is never a
    destination; the skipped `::/8` contains the IPv4-mapped and NAT64
    (`64:ff9b::/96`) ranges, which are therefore not captured on macOS.
-2. **Outbound interface binding.** Every outbound socket meow creates (proxy
+2. **Outbound interface binding.** Every outbound socket meowz creates (proxy
    upstream dials including Hysteria2's QUIC socket, DIRECT, DNS upstreams,
    marked sockets) is bound to the physical interface *before*
    connect/bind, so its packets take the physical route regardless of the
@@ -267,7 +267,7 @@ How each loop-avoidance piece works:
    **fails closed** — no default routes are installed without loop
    avoidance.
 3. **Own-resolver hostname dials.** Proxy-server domains are resolved
-   through meow's resolver hook (installed at startup), not libc's
+   through meowz's resolver hook (installed at startup), not libc's
    `getaddrinfo`, so those lookups don't depend on the OS resolver's
    routing either.
 
@@ -280,7 +280,7 @@ Scope and caveats:
   binding is installed. If the physical interface is destroyed and
   re-created (not a plain link flap), the index changes and outbound dials
   fail until the TUN listener restarts (`PUT /configs` with a changed
-  `tun:` section, or a restart of meow). Linux binds by name and follows
+  `tun:` section, or a restart of meowz). Linux binds by name and follows
   the re-created interface.
 - **Loopback upstreams on macOS and Windows are left unbound.** A socket
   scoped to a physical interface cannot connect to `127.0.0.1` on macOS,
@@ -304,15 +304,15 @@ Scope and caveats:
 - **Only traffic that follows the default route is captured.** Anything
   more specific wins: destinations on a directly connected subnet (the
   LAN, a Docker bridge) and any static route you added keep using their
-  own interface and never reach meow — on Linux except DNS (rule 9200).
+  own interface and never reach meowz — on Linux except DNS (rule 9200).
 - **Traffic the host forwards** (containers, VMs, LAN clients of a
   gateway) is captured only when it goes to a fake IP. On Linux it is
-  never sent to meow's table; making a host a gateway for other devices
+  never sent to meowz's table; making a host a gateway for other devices
   is covered in [tproxy-gateway.md](tproxy-gateway.md).
 - **Inbound connections from other networks.** On Linux the replies on
   connections the host accepted keep the physical route (policy rules
   above): an SSH session from another subnet, a server on the host, and
-  meow's own `allow-lan` listeners and `external-controller` keep working.
+  meowz's own `allow-lan` listeners and `external-controller` keep working.
   Before the policy rules — and still on a Linux kernel that falls back to
   split routes — such a reply was routed into the device and never
   reached the peer. On macOS and Windows the split routes are in the main
@@ -333,8 +333,8 @@ Scope and caveats:
   rules stay but point at an empty table, which lookups fall through, and
   the next start replaces them. The `dns-hijack` resolver redirect
   survives too: `/etc/resolv.conf` still names an address in the fake-ip
-  range, so name resolution fails until meow starts again (it recovers
-  the original from `/etc/resolv.conf.meow-backup`) or you restore that
+  range, so name resolution fails until meowz starts again (it recovers
+  the original from `/etc/resolv.conf.meowz-backup`) or you restore that
   file by hand.
 
 Verification on a Linux host (or VM). Pick targets *off* the local subnet
@@ -345,27 +345,27 @@ Verification on a Linux host (or VM). Pick targets *off* the local subnet
 sudo ./meowz -f config.yaml            # global scope active; the log shows
                                       #   outbound sockets bound to 'eth0'
 ip rule | grep '^92'                  # the policy rules (9200-9202)
-ip route show table 1835364215        # default dev meow-tun
-ip route get 1.1.1.1                  # dev meow-tun table 1835364215
-curl 1.1.1.1                          # IP literal — captured (check meow logs)
+ip route show table 1835364215        # default dev meowz-tun
+ip route get 1.1.1.1                  # dev meowz-tun table 1835364215
+curl 1.1.1.1                          # IP literal — captured (check meowz logs)
 curl https://example.com              # domain flow — still captured
 dig @9.9.9.9 example.com              # UDP: answered by dns-hijack with a fake IP
 dig +tcp @9.9.9.9 example.com         # TCP fallback: same in-process resolver
-# no loop: meow's own dials leave by the physical interface, never the tun
+# no loop: meowz's own dials leave by the physical interface, never the tun
 sudo tcpdump -ni eth0 'tcp[tcpflags] & tcp-syn != 0'       # the outbound SYNs
-sudo tcpdump -ni meow-tun src host <eth0 address>          # stays empty
+sudo tcpdump -ni meowz-tun src host <eth0 address>          # stays empty
 # inbound: from another network, ssh / curl to the host still connects
 # with tun.inet6-address set:
-ip -6 addr show dev meow-tun          # the configured address
+ip -6 addr show dev meowz-tun          # the configured address
 ip -6 rule | grep '^92'               # 9200-9205
 curl 'http://[2606:4700:4700::1111]/' # IPv6 literal — captured (the reply needs
                                       #   IPv6 connectivity on the physical interface)
-# teardown: stop meow, then confirm the rules are gone:
+# teardown: stop meowz, then confirm the rules are gone:
 { ip rule; ip -6 rule; } | grep -c '^92'   # → 0
 ```
 
 On Linux, before starting a global-route TUN with an automatically selected
-outbound interface, Meow normally waits up to ten seconds for a physical
+outbound interface, MeowZ normally waits up to ten seconds for a physical
 IPv4 default route and exits with status 75 if it is still missing. The
 opt-in CLI flag `--wait-for-physical-route` keeps startup pending with
 capped polling backoff instead, including after a longer DHCP delay.
@@ -390,14 +390,14 @@ x86_64, `CAP_NET_ADMIN` only, debug build), with a `tun:` section of just
 
 - the rules, the table's default routes and the fake-ip route in the main
   table go in; IPv4 and IPv6 literals to the server are captured, and
-  `curl` to a domain through the system resolver (redirected by meow) is
+  `curl` to a domain through the system resolver (redirected by meowz) is
   captured with its domain;
 - connections from the router's far-side address (another subnet) and
   from the LAN reach a server on the host, IPv4 and IPv6;
 - DNS to an on-link LAN resolver and to a remote one is answered with
   fake IPs, with no `dns-hijack` key in the config;
 - a second container using the host as its gateway reaches a fake IP
-  through meow, and an IP literal past it, untouched;
+  through meowz, and an IP literal past it, untouched;
 - `PATCH /configs` restarts (`mtu`, `auto-route: fake-ip` and back) leave
   exactly one set of rules; SIGTERM removes them all; after `kill -9` the
   host's direct connectivity works with the rules left behind, and the
@@ -425,7 +425,7 @@ x86_64, `CAP_NET_ADMIN` only, debug build), with a `tun:` section of just
   routes, device and resolver consistent; 30 consecutive global → global
   restarts keep the device name.
 - **Fail-closed**: a non-existent `outbound-interface`, or no IPv4 default
-  route to auto-detect from, starts meow without the TUN listener and
+  route to auto-detect from, starts meowz without the TUN listener and
   without any `/1` route.
 
 The same checks on macOS:
@@ -433,28 +433,28 @@ The same checks on macOS:
 ```bash
 sudo ./meowz -f config.yaml
 route -n get 1.1.1.1 | grep interface   # → the utun device
-curl 1.1.1.1                            # captured (check meow logs)
-netstat -rn -f inet | grep -c utun      # after stopping meow: 0
+curl 1.1.1.1                            # captured (check meowz logs)
+netstat -rn -f inet | grep -c utun      # after stopping meowz: 0
 ```
 
 ### Verified on macOS
 
 Run on macOS 26.6 (arm64 VM, one interface `en0`, `MATCH,DIRECT`), each
-checked against meow's log and `tcpdump` on both `en0` and the `utun`:
+checked against meowz's log and `tcpdump` on both `en0` and the `utun`:
 
 - Startup auto-detects `en0`, logs the `IP_BOUND_IF` binding and installs
   the eight IPv4 routes above on the `utun`; an explicit
   `outbound-interface: en0` behaves the same, and a non-existent
   interface fails closed — the device is removed, no route is installed
-  and the rest of meow keeps running with TUN off.
+  and the rest of meowz keeps running with TUN off.
 - IP-literal TCP (`curl http://1.1.1.1`) and fake-ip domain flows are
-  captured and relayed. meow's own dial leaves `en0` from the interface
+  captured and relayed. meowz's own dial leaves `en0` from the interface
   address; nothing sourced from that address re-enters the `utun`, and
   CPU and the connection count stay flat over an idle minute.
 - UDP round-trips through the device (`dig @223.5.5.5` with `dns-hijack`
   off, NTP).
 - Loopback is unaffected: the REST API, a `127.0.0.1` listener, and a
-  dial meow itself makes to `127.0.0.1` through the mixed port.
+  dial meowz itself makes to `127.0.0.1` through the mixed port.
 - With `inet6-address`: the address is assigned, the eight IPv6 routes
   are installed, and IPv6-literal TCP and UDP flows are captured and
   leave `en0` from its IPv6 address.
@@ -464,7 +464,7 @@ checked against meow's log and `tcpdump` on both `en0` and the `utun`:
   `kill -9` the kernel destroys the `utun` and its routes with the
   process, so connectivity returns on its own — but with `dns-hijack`
   the system DNS servers stay pointed at the fake-ip range and name
-  resolution is broken until meow is started and stopped cleanly once
+  resolution is broken until meowz is started and stopped cleanly once
   (or `networksetup -setdnsservers <service> empty`).
 
 Not covered by that run: proxy outbounds (only DIRECT was dialed), a
@@ -480,9 +480,9 @@ Run on Windows 11 arm64 (VM, Wintun adapter, one physical NIC `Ethernet`,
   binding and puts `0.0.0.0/1` + `128.0.0.0/1` on the Wintun adapter; an
   explicit `outbound-interface: Ethernet` (the interface *alias*) behaves
   the same, and an unknown alias fails closed — no routes, no adapter,
-  meow keeps running without TUN.
+  meowz keeps running without TUN.
 - IP-literal TCP and UDP to a LAN and a public address, and a domain
-  through `dns-hijack` / fake-ip, are captured and relayed; meow's own
+  through `dns-hijack` / fake-ip, are captured and relayed; meowz's own
   dial leaves from the physical address while the captured client socket
   sits on the TUN address, and CPU and the connection count stay flat.
 - The REST API on `127.0.0.1` keeps answering with the routes up.
@@ -493,7 +493,7 @@ Run on Windows 11 arm64 (VM, Wintun adapter, one physical NIC `Ethernet`,
 - A hard kill (`taskkill /F`) cannot leak the routes — they disappear
   with the Wintun adapter — but with `dns-hijack` it leaves the physical
   adapter's DNS servers pointing at `127.0.0.1` / `::1`, so name
-  resolution fails until meow runs again: the next start detects the
+  resolution fails until meowz runs again: the next start detects the
   leftover and resets the adapter to DHCP DNS when it stops cleanly.
 
 Not covered by that run: proxy outbounds (only DIRECT was dialed) and
@@ -506,8 +506,8 @@ on #375:
 # Windows (elevated)
 .\meowz.exe -f config.yaml
 Find-NetRoute -RemoteIPAddress 1.1.1.1 | Select-Object InterfaceAlias  # → the tun adapter
-curl.exe 1.1.1.1                       # captured (check meow logs)
-Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meow: none
+curl.exe 1.1.1.1                       # captured (check meowz logs)
+Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meowz: none
 ```
 
 ## `tun:` reference
@@ -526,7 +526,7 @@ Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meow: 
 | `udp-timeout` | `60` | Seconds of idle before a UDP flow is evicted. |
 | `max-connections` | `256` | Inherited from the top-level `max-connections` (`0` = unlimited); bounds **TCP** flows — on lwIP the slot is taken at accept, before the flow's 200 ms sniff window, so one that closes inside the window still occupies its slot briefly; under `stack: system` the slot is taken when the kernel accepts the connection, just before the window — a change while TUN runs restarts the listener. The UDP flow table has its own fixed bound (1024 live flows, least-recently-active eviction) that `max-connections` does not adjust. |
 
-mihomo fields meow does not implement (`strict-route`,
+mihomo fields meowz does not implement (`strict-route`,
 `auto-detect-interface`, `mtu-v6`, `endpoint-independent-nat`,
 UID filters, …) are accepted with a startup warning and ignored — same
 forward-compat policy as the rest of the config surface.
@@ -606,7 +606,7 @@ form, where the `TunOption` fields sit **flat** on the entry:
 listeners:
   - name: edge
     type: tun
-    device: meow0
+    device: meowz0
     mtu: 9000
     auto-route: global
     outbound-interface: en0
@@ -632,7 +632,7 @@ Differences from the top-level `tun:` section:
   top-level section alongside a named entry is fine.
 - **Startup-only** — the device is created at boot, before the first
   outbound dial (global scope binds `outbound-interface` early exactly
-  like the section does), and a failed spawn is **fatal**: meow exits
+  like the section does), and a failed spawn is **fatal**: meowz exits
   rather than starting half-configured. `PUT /configs` may stage changes
   for the next boot but never spawns or stops a named device, and a
   `tun.enable` patch/PUT is refused with 400 while a named device holds

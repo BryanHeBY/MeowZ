@@ -26,7 +26,7 @@
 //! option has no effect here. UDP relay is rejected (upstream jls is
 //! TCP-only).
 
-use meowz_common::error::{MeowError, Result};
+use meowz_common::error::{MeowZError, Result};
 use meowz_transport::{jls::JlsConfig, Stream};
 use tracing::{debug, warn};
 
@@ -81,7 +81,7 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
             // silently swallowing a request to weaken it would lie to the
             // user (upstream has no such option either).
             "skip-cert-verify" | "skip_cert_verify" => {
-                return Err(MeowError::Config(format!(
+                return Err(MeowZError::Config(format!(
                     "{PLUGIN}: 'skip-cert-verify' is not supported — jls \
                      authenticates inside the TLS handshake itself"
                 )));
@@ -97,7 +97,7 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
         ("password", &cfg.password),
     ] {
         if val.is_empty() {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "{PLUGIN}: missing required '{key}' opt"
             )));
         }
@@ -109,7 +109,7 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
         .chars()
         .any(|c| c.is_whitespace() || c == ':' || c == '/')
     {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "{PLUGIN}: invalid 'host' opt {:?}",
             cfg.host
         )));
@@ -126,7 +126,7 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
     let mut alpn_wire = 0usize;
     for proto in &cfg.alpn {
         if proto.len() > u8::MAX as usize {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "{PLUGIN}: ALPN id too long ({} bytes)",
                 proto.len()
             )));
@@ -134,7 +134,7 @@ pub fn parse_opts(s: &str) -> Result<JlsPluginConfig> {
         alpn_wire += 1 + proto.len();
     }
     if alpn_wire > u16::MAX as usize {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "{PLUGIN}: ALPN list too long ({alpn_wire} bytes)"
         )));
     }
@@ -157,7 +157,7 @@ pub async fn dial(
     let tcp = dialer
         .dial(server_host, server_port, internal)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
     let config = JlsConfig {
         server_name: cfg.host.clone(),
         username: cfg.username.clone(),

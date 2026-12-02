@@ -12,7 +12,7 @@ mixed-port: 7890
 # routing-mark: 9527     # SO_MARK for DIRECT loop avoidance on Linux
 #
 # A named `listeners:` tproxy entry also accepts `firewall: false` to leave
-# all rule management to an external system (no nft/pfctl calls from meow).
+# all rule management to an external system (no nft/pfctl calls from meowz).
 # The tproxy-port shorthand always stays managed — a top-level `firewall:`
 # key does not exist and is ignored (with a warning). Linux only: `udp: true`
 # enables UDP TPROXY on the same port (requires `firewall: false` and
@@ -24,7 +24,7 @@ mixed-port: 7890
 # `enable: true` alone captures all traffic and answers DNS in-process;
 # `auto-route: fake-ip` narrows it to the fake-ip range, `dns-hijack: []`
 # turns the DNS answering off. Needs root / an elevated process. Official
-# Windows zips ship wintun.dll next to meow.exe; if it is missing the
+# Windows zips ship wintun.dll next to meowz.exe; if it is missing the
 # official DLL embedded in the binary is extracted. See docs/tun.md.
 # tun:
 #   enable: true

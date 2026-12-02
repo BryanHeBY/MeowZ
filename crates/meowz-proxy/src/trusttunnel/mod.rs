@@ -5,7 +5,8 @@
 mod protocol;
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 use meowz_transport::{
     tls::{ConnectTypedError, TlsConfig, TlsLayer},
@@ -184,7 +185,7 @@ impl TrustTunnelAdapter {
     ) -> Result<Arc<dyn protocol::Connector>> {
         tls.alpn = vec!["h2".into()];
         tls.min_version = Some(meowz_transport::tls::TlsVersion::Tls12);
-        let tls = TlsLayer::new(&tls).map_err(|e| MeowError::Config(e.to_string()))?;
+        let tls = TlsLayer::new(&tls).map_err(|e| MeowZError::Config(e.to_string()))?;
         Ok(Arc::new(H2Connector::new(Arc::new(TlsConnector {
             server: server.into(),
             port,
@@ -194,14 +195,14 @@ impl TrustTunnelAdapter {
     }
 }
 
-fn protocol_error(error: io::Error) -> MeowError {
+fn protocol_error(error: io::Error) -> MeowZError {
     if error
         .get_ref()
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<protocol::AuthenticationFailed>)
     {
-        MeowError::ProxyAuthFailed
+        MeowZError::ProxyAuthFailed
     } else {
-        MeowError::Io(error)
+        MeowZError::Io(error)
     }
 }
 #[async_trait]
@@ -243,7 +244,7 @@ impl ProxyAdapter for TrustTunnelAdapter {
         // parses as a URI authority: `a@evil.com:443` would read as host
         // `evil.com` while the rules matched `a@evil.com` (issue #734).
         if !metadata.host.is_empty() && !meowz_common::is_valid_host(&metadata.host) {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "TrustTunnel: destination host {:?} is not a hostname",
                 metadata.host
             )));
@@ -257,10 +258,10 @@ impl ProxyAdapter for TrustTunnelAdapter {
     }
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         if !self.udp {
-            return Err(MeowError::UdpNotSupported);
+            return Err(MeowZError::UdpNotSupported);
         }
         if metadata.domain_udp_target().is_some() {
-            return Err(MeowError::NotSupported(
+            return Err(MeowZError::NotSupported(
                 "TrustTunnel UDP requires a resolved destination".into(),
             ));
         }

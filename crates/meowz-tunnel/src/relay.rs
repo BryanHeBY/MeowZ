@@ -105,7 +105,7 @@ const RELAY_BULK_UPGRADE_BYTES: u64 = 128 * 1024;
 /// Without a bound, a peer that closes one half of the connection and then
 /// holds its read side open forever pins this future — and with it both
 /// underlying sockets. That surfaces as leaked CLOSE-WAIT sockets on the
-/// inbound (client) side (the client sent FIN but meow never `close()`s its
+/// inbound (client) side (the client sent FIN but meowz never `close()`s its
 /// socket) and FIN-WAIT-2 on the outbound side. The reference mihomo kernel
 /// avoids this by tearing the whole relay down once *either* direction
 /// completes; this linger is the equivalent, but lenient.
@@ -1008,7 +1008,7 @@ pub(crate) mod splice {
     }
 
     /// `splice(2)` into a socket whose peer is gone raises `SIGPIPE`, as
-    /// it takes no `MSG_NOSIGNAL`. The meow binary ignores the signal (the
+    /// it takes no `MSG_NOSIGNAL`. The meowz binary ignores the signal (the
     /// Rust runtime does so before `main`); a process that embeds the
     /// engine may not, and there the relay keeps to the copy rather than
     /// risk the signal's default action.

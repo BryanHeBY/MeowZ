@@ -49,13 +49,13 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `external-controller-tls` | ✓ | Additional HTTPS controller listener (BoringSSL, ALPN `h2`/`http/1.1`), coexisting with the plain one. A build feature: `api-tls` (in `full`/`default`, not `minimal` — there the key parses and startup warns it is not compiled in). Identity from nested `tls.certificate`/`tls.private-key` (inline PEM or home/`SAFE_PATHS`-contained file pair — never mixed); both unset generates an ephemeral self-signed RSA-2048 cert at bind. Like upstream, every identity failure — one-sided pair, malformed inline PEM, unreadable path — defers to endpoint bind and logs/skips only that listener (`-t` stays shape-only). Bare `:port` binds the dual-stack wildcard. See [api-listener.md](specs/api-listener.md). |
 | `external-controller-unix` | ✓ | HTTP over a Unix socket, relative path resolved under the daemon home, coexisting listeners. **Divergences (deliberate):** refuses non-socket/other-user paths, reclaims only a verified stale same-owner socket (`ECONNREFUSED` probe), binds `0600` not `0666` (chmod failure fails the endpoint), keeps Bearer auth on, and the cleanup guard unlinks only the exact socket it bound — re-verified by type and `(dev, ino)`. |
 | `external-controller-pipe` | ~ | Parsed on every platform; served on Windows only (byte mode, remote clients rejected, owner-only SDDL ACL on every instance). Warn-ignored elsewhere. |
-| `external-controller-cors` | ✓ | Controller CORS policy — the configured `cors.New` wire shape (`allow-origins` globs/echo — `[]` is allow-all — `allow-private-network` default `true`, max-age 300, method allowlist sans `HEAD`, request-header allowlist `{content-type, authorization, origin}`). Upstream gates its permissive `AllowAll` on `secret: ""` only; an absent map under a set/unset secret resolves `["*"]`/`true` defaults, and meow mounts no CORS layer without a secret at all. |
+| `external-controller-cors` | ✓ | Controller CORS policy — the configured `cors.New` wire shape (`allow-origins` globs/echo — `[]` is allow-all — `allow-private-network` default `true`, max-age 300, method allowlist sans `HEAD`, request-header allowlist `{content-type, authorization, origin}`). Upstream gates its permissive `AllowAll` on `secret: ""` only; an absent map under a set/unset secret resolves `["*"]`/`true` defaults, and meowz mounts no CORS layer without a secret at all. |
 | `tls:` (top-level) | ~ | Only `certificate`/`private-key` apply (the `external-controller-tls` identity — never start a listener alone, warn without it). `client-auth-type`, `client-auth-certificates`, `ech-key`, `custom-certifactes` (sic) parse and warn-ignore. Top-level `certificate`/`private-key` warn as *misplaced* — mihomo reads them nested only. |
 | `external-controller-routing-mark` | — | Parsed, warn-ignored (controller listener `SO_MARK` not implemented). |
 | `secret` (Bearer auth) | ✓ | Enforced (security fix vs upstream). Applies to every controller transport — plain, TLS, Unix socket and pipe alike (upstream's unix socket is unauthenticated). |
 | `authentication` + `skip-auth-prefixes` | ✓ | Inbound proxy auth (M1.F-3). |
 | `listeners:` named listeners | ✓ | Named listener array (M1.F-1). `type: socks` is accepted as an alias of `type: socks5` (canonical name stays `socks5`); the named-listener `udp` SOCKS option is not ported. Per-listener `proxy:`/`rule:` route overrides and `routing-mark` are supported (see below). Server inbounds include Shadowsocks, AnyTLS, WireGuard and VLESS Vision (`type: vless`, standard TLS 1.3 or REALITY, `listener-vless` in `full` not `minimal`; see §VLESS). `type: tun` declares a flat-form TUN device (`listeners:`-tuned defaults: `mtu` 9000, `udp-timeout` 300, `auto-route` off; presence is the enabled state — `enable`/nested `tun:`/`port`/`listen` are hard errors; one effective TUN — a named entry plus `tun.enable: true`, or two named entries, fails to parse). Starts at boot only and a failed spawn is fatal; `PUT`/`PATCH` `tun.enable` is refused while a named device runs. Same `listener-tun` feature; see [tun.md](tun.md#named-listeners-type-tun-entries). |
-| `listeners:` construction validation in `-t` | stricter validation | `meow -t` runs the listener crates' shared offline constructors for Shadowsocks cipher/key material and AnyTLS/VLESS PEM/TLS material and exits nonzero on a failure it can prove without binding sockets or using the network. Runtime startup keeps each type's own contract: a Shadowsocks endpoint whose construction fails is logged and skipped while the remaining listeners serve; an AnyTLS or VLESS endpoint whose construction fails aborts startup with an error. |
+| `listeners:` construction validation in `-t` | stricter validation | `meowz -t` runs the listener crates' shared offline constructors for Shadowsocks cipher/key material and AnyTLS/VLESS PEM/TLS material and exits nonzero on a failure it can prove without binding sockets or using the network. Runtime startup keeps each type's own contract: a Shadowsocks endpoint whose construction fails is logged and skipped while the remaining listeners serve; an AnyTLS or VLESS endpoint whose construction fails aborts startup with an error. |
 | `lan-allowed-ips`, `lan-disallowed-ips` | ✓ | CIDR admission on the mixed/HTTP/SOCKS TCP accept loops only — rejected peers drop silently at `accept` before auth or sniffing. Omitted allow list admits all; explicit `[]` admits none. Top-level keys only; nested under `listeners:` they are a hard parse error. Startup-only like the listeners themselves: `PUT /configs` validates and stores for the next boot. |
 | `proxies:` — Shadowsocks | ✓ | Including AEAD 2022 ciphers. |
 | `proxies:` — Trojan | ✓ | TLS + WebSocket transport. |
@@ -69,9 +69,9 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
 | `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG + Cloudflare WARP `reserved`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. Phase-1: `dns` is ignored and `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
 | `proxies:` — TUIC / SSH | ✗ | Not implemented. |
-| `proxies:` invalid static entries | differs deliberately | [ADR-0002](adr/0002-upstream-divergence-policy.md) Class A: a declared target vanishing changes routing and privacy properties, so lenient startup binds a failed named static leaf as a dead unavailable placeholder — the name keeps resolving and every dial through it fails closed instead of sliding to another target. Strict mode and `meow -t` reject the document. The boundary is deliberate: a name that was never declared (or was removed) keeps mihomo's scan-continuation semantics ([#513](https://github.com/MetaCubeX/mihomo/issues/513)), groups keep their member/liveness rules — a `load-balance` with no usable UDP member and a relay whose chain cannot expand still decline UDP and let ordinary scanning continue — and provider-supplied nodes keep provider-specific filtering/drop semantics. |
+| `proxies:` invalid static entries | differs deliberately | [ADR-0002](adr/0002-upstream-divergence-policy.md) Class A: a declared target vanishing changes routing and privacy properties, so lenient startup binds a failed named static leaf as a dead unavailable placeholder — the name keeps resolving and every dial through it fails closed instead of sliding to another target. Strict mode and `meowz -t` reject the document. The boundary is deliberate: a name that was never declared (or was removed) keeps mihomo's scan-continuation semantics ([#513](https://github.com/MetaCubeX/mihomo/issues/513)), groups keep their member/liveness rules — a `load-balance` with no usable UDP member and a relay whose chain cannot expand still decline UDP and let ordinary scanning continue — and provider-supplied nodes keep provider-specific filtering/drop semantics. |
 | `proxies:` — rematch | ✓ | Control outbound (upstream `C.Rematch`): carries no address and never dials — a rule that selects it stamps `Metadata.rematchName` (`target-rematch-name`) and/or switches the active rule list (`target-sub-rule`) and re-enters the scan iteratively. At least one `target-*` field required; `""` is the explicit clear form (clears the marker / returns to the top-level rules), `null`/omitted leaves the field unchanged. No `server`/`port`; `udp:` is ignored (the transition precedes the capability check) and `dialer-proxy` is a hard error. Re-visiting an adapter or exceeding 32 transitions rejects the flow — no slide to a later rule. |
-| `proxies:` — dns | ✓ | Resolver leaf (upstream `C.Dns`): consumes the flow's raw DNS payload through meow's own resolver — the nominal destination is never contacted, `DST-PORT,53,dns-out` is routing syntax only. No endpoint keys; `server`/`port`/`udp`/transport keys are ignored with warnings (any shape, even ill-typed) and `dialer-proxy` is ignored. Works on `proxies:` entries and inside `proxy-providers:`. See [specs/dns-outbound.md](specs/dns-outbound.md). |
+| `proxies:` — dns | ✓ | Resolver leaf (upstream `C.Dns`): consumes the flow's raw DNS payload through meowz's own resolver — the nominal destination is never contacted, `DST-PORT,53,dns-out` is routing syntax only. No endpoint keys; `server`/`port`/`udp`/transport keys are ignored with warnings (any shape, even ill-typed) and `dialer-proxy` is ignored. Works on `proxies:` entries and inside `proxy-providers:`. See [specs/dns-outbound.md](specs/dns-outbound.md). |
 | `proxy-groups:` — selector, url-test, fallback | ✓ | Fully supported. |
 | `proxy-groups:` — load-balance | ✓ | round-robin + consistent-hashing (M1.C-1). |
 | `proxy-groups:` — relay | ✓ | Chain multiple outbounds (M1.C-2). |
@@ -100,13 +100,13 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `dns:` — `default-nameserver` | ✓ | Bootstrap resolver for encrypted upstream hostnames. |
 | `dns:` — `nameserver-policy` | ✓ | Exact, `+.`/`*.`/`.` wildcard, `geosite:`/`rule-set:` policy keys. Key order is the lookup priority (document order = first match wins); a matcher key shadows domain keys written after it, and same-slot collisions resolve to the document-last key. |
 | `dns:` — `proxy-server-nameserver-policy` | ✓ with safeguards | Dedicated node-domain policy; active only with nonempty `proxy-server-nameserver`. Same ordered keys/values; uses `nameserver-policy-exclusive`. HTTP condition providers and hostname/group/chained proxy dependencies are rejected before policy construction; see [bootstrap requirements](specs/proxy-server-dns-policy.md). |
-| `dns:` — `nameserver-policy-exclusive` | ✓ | MeowZ opt-in for upstream's ordering: a policy match is terminal — no `fallback-filter` domain/IP gate, no main/`fallback:` tiers. Off by default (meow's default tiers defer to `fallback-filter`). |
+| `dns:` — `nameserver-policy-exclusive` | ✓ | MeowZ opt-in for upstream's ordering: a policy match is terminal — no `fallback-filter` domain/IP gate, no main/`fallback:` tiers. Off by default (meowz's default tiers defer to `fallback-filter`). |
 | `dns:` — `fallback-filter` | ✓ | GeoIP/IP-CIDR/domain gates. |
 | `hosts:` (top level) + `dns:` `use-system-hosts` | ✓ | M1.E-5, wildcards supported. |
 | `dns:` — `fake-ip` mode | ✓ | v4/v6 pools, `fake-ip-filter`, `fake-ip-filter-mode`, `store-fake-ip` JSON persistence. See §fake-ip mode. |
 | `tproxy-port` | ✓ | Linux nftables / macOS pf. Managed-REDIRECT semantic (TCP, host `output` chain) — mihomo's real-TPROXY shorthand maps to `listeners:` `type: tproxy transparent: true` instead. |
-| `redir-port` | ✓ | Deployer-REDIRECT listener, meow owns no rules. Same as `listeners:` `type: redir`. |
-| `routing-mark` | ✓ | Linux only. `SO_MARK` on every outbound socket; the deployer's rules exempt meow's own traffic. |
+| `redir-port` | ✓ | Deployer-REDIRECT listener, meowz owns no rules. Same as `listeners:` `type: redir`. |
+| `routing-mark` | ✓ | Linux only. `SO_MARK` on every outbound socket; the deployer's rules exempt meowz's own traffic. |
 | `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. |
 | `global-ua` | ✓ | `User-Agent` override on internal HTTP fetches (providers, subscriptions, geodata, external-ui) and latency probes; `""`/unset = `clash.meta/<version>`. A request-supplied `User-Agent` still wins; values with CR/LF/NUL/control bytes are rejected at admission. `PATCH /configs` applies it live. |
 | `proxy-providers:` | ✓ | http/file sources, provider filters, health checks, and group `use:`. |
@@ -146,7 +146,7 @@ These fields parse without error but behave differently from Go mihomo:
 | `nameserver-policy` key with `rule-set:` prefix | Resolved via rule-provider | Same — resolved via rule-provider (domain/classical); `ipcidr` behavior and missing provider are hard errors | — |
 | `IN-TYPE` with unknown value (e.g. `IN-TYPE,QUIC`) | Silently no-match | Hard parse error | A |
 | `PUT /configs` in-flight connections | Graceful handover | Cold reload, connections dropped + logged | A |
-| `PUT /configs` commits other settings but cannot start TUN | — | Returns 204 for compatibility, with `X-Meow-Config-Reload-Tun: rolled-back` to report that TUN was turned off | A |
+| `PUT /configs` commits other settings but cannot start TUN | — | Returns 204 for compatibility, with `X-MeowZ-Config-Reload-Tun: rolled-back` to report that TUN was turned off | A |
 | `PUT /configs` payload with raw YAML (not base64) | Accepted in some versions | 400 with helpful message | B |
 | `GET /configs` response includes null Option fields | Full struct with nulls | Only non-null fields returned | B |
 | `geodata-mode`, `geodata-loader`, `geoip-matcher`, `geosite-matcher` (flat or nested) | Valid fields | Accepted and merged onto the `geodata:` machinery; the unsupported selectors warn-once (nested wins over flat), even under `strict: true` | B |
@@ -341,7 +341,7 @@ Migration traps:
 - Inbound uses `reality-config`; `reality-opts` is outbound spelling and
   hard-errors. Xray's nested `target` is spelled `dest`, and `xver` /
   PROXY-protocol handoff is unsupported.
-- Empty and all-zero short IDs are credentials meow refuses to mint, not
+- Empty and all-zero short IDs are credentials meowz refuses to mint, not
   wildcards; entries are right-zero-padded to eight bytes, so padded
   duplicates (`"ab"` and `"ab00"`) are rejected too.
 - A wrong UUID closes the connection silently after outer authentication —
@@ -401,7 +401,7 @@ reality-config:
     mode: off
 ```
 
-and restart meow. `off` is chosen before the handshake and preserves the v1
+and restart meowz. `off` is chosen before the handshake and preserves the v1
 local REALITY handshake plus ordinary unauthenticated cover dialing. Editing
 the committed config through `PUT /configs` does not hot-swap an active
 listener: absent, `{}` and explicit default-valued mimic blocks compare as the
@@ -522,7 +522,7 @@ or a built-in — are a hard error at load time, same as upstream
 (`proxy group %s: the duplicate name`). Duplicate `proxies:` leaf names are
 more permissive than upstream: the last declaration wins instead of
 erroring. Cyclic group declarations are likewise a hard error matching
-upstream's `proxyGroupsDagSort`; meow reports the actual cycle path
+upstream's `proxyGroupsDagSort`; meowz reports the actual cycle path
 (`proxy-group cycle detected: A -> B -> A`) where upstream lists only the
 involved names.
 
@@ -612,7 +612,7 @@ proxy hops that remain decide:
   the chain's TCP. Its own `udp` support decides;
 - two or more (`[ss-a, ss-b]`): `dial_udp()` returns `UdpNotSupported`,
   and the group reports no UDP support, so a UDP flow skips the rule that
-  targets it. meow cannot yet chain UDP through relay hops.
+  targets it. meowz cannot yet chain UDP through relay hops.
 
 To get chained UDP today, give the exit node a `dialer-proxy` instead of
 a relay group. Shadowsocks and SOCKS5 then open their UDP association
@@ -658,9 +658,9 @@ See quick checklist above for status of each rule type.
 Supported. Uses MaxMind MMDB format (`Country.mmdb`). Discovery chain:
 
 ```
-$XDG_CONFIG_HOME/meow/Country.mmdb
-$HOME/.config/meow/Country.mmdb
-./meow/Country.mmdb
+$XDG_CONFIG_HOME/meowz/Country.mmdb
+$HOME/.config/meowz/Country.mmdb
+./meowz/Country.mmdb
 ```
 
 The file name is matched ignoring case, so a `country.mmdb` is picked up too;
@@ -773,7 +773,7 @@ parity — and the document order round-trips through config saves.
 Dead keys are surfaced, not rejected outright: a key whose body still holds
 an empty label (`a..b`, `..x`, `+..x`) builds a trie node no query can
 reach, and an all-dots or prefix-only body (`"."`, `"+."`) is refused by
-the insert — meow warns naming the key in lenient mode and fails the load
+the insert — meowz warns naming the key in lenient mode and fails the load
 under `strict: true`, where mihomo's `ValidAndSplitDomain` rejects both
 classes outright. Trailing-dot spellings (`x.com.`, `x.com..`) stay legal:
 they normalize onto the same slot as `x.com`. The check covers config
@@ -865,7 +865,7 @@ matching upstream) restores `select`-group choices at load and records
 successful `PUT /proxies/{name}` selections — but MeowZ stores the map
 as JSON next to the config file, while mihomo uses BoltDB `cache.db`.
 The files are not interchangeable: migrating means keeping the directory
-contents and letting meow write its own store (nothing crashes; the old
+contents and letting meowz write its own store (nothing crashes; the old
 `cache.db` is simply never read). `store-selected: false` disables both
 restoration and writes, like upstream, and does not delete an existing
 cache file. Configs loaded via `--config-string` have no backing path
@@ -908,7 +908,7 @@ per-carrier surface; per-flow accounting lives in `/connections` and
 `/traffic`. `0/0/0` pool sizing keeps warning it disables sharing; the
 shipped defaults are `4/4/4` from a single source (`MuxOptions::default`).
 
-## meow-rs-only features
+## meowz-only features
 
 These exist in MeowZ but have no equivalent in Go mihomo. Dashboard
 tools built for Go mihomo will ignore them.
@@ -916,8 +916,8 @@ tools built for Go mihomo will ignore them.
 | Feature | Path / Field | Notes |
 |---------|-------------|-------|
 | Prometheus metrics | `GET /metrics` | Native scrape endpoint; Go mihomo has no equivalent (M1.H-2) |
-| Subscription management API | `GET\|POST /api/subscriptions`, `DELETE /api/subscriptions/{name}`, `POST /api/subscriptions/{name}/refresh` | meow-rs-specific |
-| Extended proxy group API | `GET\|POST\|PUT\|DELETE /api/proxy-groups[/:name]` | meow-rs-specific |
+| Subscription management API | `GET\|POST /api/subscriptions`, `DELETE /api/subscriptions/{name}`, `POST /api/subscriptions/{name}/refresh` | meowz-specific |
+| Extended proxy group API | `GET\|POST\|PUT\|DELETE /api/proxy-groups[/:name]` | meowz-specific |
 | Rule CRUD API | `POST\|PUT\|DELETE /rules[/:index]`, `POST /rules/append`, `POST /rules/reorder` | Runtime rule editing; `PATCH /rules/disable` and `GET/PUT/DELETE /storage/{key}` match upstream |
 | Logbook | `GET\|DELETE /logbook`, `logbook: {enable: true}` | Persistent record of notable engine events, kept 7 days in `<home>/logbook/logbook.db`; not in `minimal` builds ([ADR-0014](adr/0014-logbook.md)) |
 | Traffic ledger | `GET\|DELETE /traffic/ledger`, `traffic-ledger: {enable: true, hosts: true, apps: true}` | Per-day traffic by host, app, policy and interface, kept 62 days in `<home>/traffic/traffic.db`; not in `minimal` builds ([ADR-0015](adr/0015-traffic-ledger.md)) |
@@ -998,14 +998,14 @@ Most common format from public providers. Typical issues:
    `auto-redirect` / `strict-route` needed; see `docs/tun.md`), or use
    `tproxy-port` with nftables `TPROXY`/`REDIRECT` rules.
 2. **`redir-port`** — supported: a `type: redir` REDIRECT inbound whose
-   rules the deployer owns entirely (meow installs nothing). Upstream's
+   rules the deployer owns entirely (meowz installs nothing). Upstream's
    `tproxy-port` real-TPROXY semantic is a `listeners:` `type: tproxy`
    entry with `transparent: true` (Linux only, `firewall: false`
-   required) — meow's `tproxy-port` shorthand keeps the managed-REDIRECT
+   required) — meowz's `tproxy-port` shorthand keeps the managed-REDIRECT
    behaviour the crate has always had. `routing-mark` is also supported
    (Linux only) — `SO_MARK` on all outbound sockets so the deployer's
-   nftables `meta mark` accept rule keeps meow's own traffic out of its
-   TPROXY/REDIRECT rules; meow's managed firewall installs the matching
+   nftables `meta mark` accept rule keeps meowz's own traffic out of its
+   TPROXY/REDIRECT rules; meowz's managed firewall installs the matching
    exemption itself and refuses runtime `routing-mark` changes while it
    is up.
 3. **PROCESS-NAME / PROCESS-PATH rules** — platform lookup wired (Linux netlink,
@@ -1020,15 +1020,15 @@ Most common format from public providers. Typical issues:
    `listeners:` tproxy entry and defaults **on** (managed nftables/pf table),
    and the `tproxy-port` shorthand is always managed. A config that ran
    externally-managed rules upstream must set `firewall: false` explicitly on
-   the listener, or meow will install its own `inet meow_tproxy_<pid>_<seq>` /
-   `com.apple/com.meow.tproxy.<pid>.<seq>` pf anchor alongside yours. A stray top-level `firewall:` key warns and is ignored —
+   the listener, or meowz will install its own `inet meowz_tproxy_<pid>_<seq>` /
+   `com.apple/com.meowz.tproxy.<pid>.<seq>` pf anchor alongside yours. A stray top-level `firewall:` key warns and is ignored —
    it is not the upstream top-level `iptables:` equivalent; the upstream
    `iptables:` block itself (`enable`/`inbound-interface`/`bypass`/
    `dns-redirect`) is likewise ignored.
 5. **UDP TPROXY is opt-in and externally managed.** Upstream's
    `tproxy-port` intercepts TCP **and** UDP; MeowZ's shorthand is TCP-only —
    a migrated deployer steering UDP at it silently blackholes the datagrams
-   (they never reach a socket meow owns). To serve UDP, declare a
+   (they never reach a socket meowz owns). To serve UDP, declare a
    `listeners:` tproxy entry with `udp: true`, which requires
    `firewall: false` (the managed firewall only covers host output-chain TCP
    REDIRECT) — upstream's `udp: true` + managed `iptables` combination has no
@@ -1054,7 +1054,7 @@ Most common format from public providers. Typical issues:
    `x509.SystemCertPool()` (disable with `DISABLE_SYSTEM_CA`). MeowZ
    now matches that default for provider, subscription, geodata and
    external-UI HTTPS: Mozilla roots plus the OS store. Set
-   `MEOW_HTTP_SYSTEM_CA=false` (exact) to restore Mozilla-only. There is
+   `MEOWZ_HTTP_SYSTEM_CA=false` (exact) to restore Mozilla-only. There is
    no `DISABLE_SYSTEM_CA` alias and no YAML/REST toggle; hostname
    verification stays on. Outbound proxy TLS is always Mozilla-only.
 
@@ -1134,7 +1134,7 @@ The following are unsupported or intentionally rejected:
   bounded at 16 hops and fails the dial — Go's growable stacks tolerate
   unbounded recursion where Rust's fixed async frames cannot.
 
-  **Chain-aware member selection** (a meow extension; mihomo has none). A
+  **Chain-aware member selection** (a meowz extension; mihomo has none). A
   `url-test`, `fallback` or `load-balance` group used as a `dialer-proxy`
   keeps per-server verdicts for its members, because a member can pass the
   group's URL test and still be unable to reach the chained outbound's

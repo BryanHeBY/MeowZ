@@ -151,7 +151,7 @@ async fn non_list_value_is_rejected() {
 
 #[tokio::test]
 async fn nested_under_listener_is_hard_error() {
-    // Upstream would pass it as an unknown key — meow refuses a dead
+    // Upstream would pass it as an unknown key — meowz refuses a dead
     // access guard instead of silently ignoring it.
     let yaml = "listeners:\n  - name: lan\n    type: http\n    port: 8081\n    lan-allowed-ips: [127.0.0.0/8]\n";
     let err = expect_load_err(yaml).await;

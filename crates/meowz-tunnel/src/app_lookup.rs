@@ -196,7 +196,7 @@ fn enqueue(lookup: Lookup) {
 fn start() -> Option<SyncSender<Lookup>> {
     let (lookups, queue) = sync_channel::<Lookup>(QUEUE);
     let thread = std::thread::Builder::new()
-        .name("meow-app-lookup".into())
+        .name("meowz-app-lookup".into())
         .spawn(move || {
             let mut addresses = LocalAddresses::default();
             for Lookup {

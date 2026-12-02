@@ -22,7 +22,7 @@ PM so the spec can be updated.
   `connect_over`.
 - UDP relay: sent from the chain's exit (DIRECT hops dropped), and
   `UdpNotSupported` with no `dial_udp` call once two proxy hops remain.
-- Error type: `MeowError::RelayHopFailed { hop, source }` at each hop
+- Error type: `MeowZError::RelayHopFailed { hop, source }` at each hop
   boundary, NOT raw inner error.
 - Parse-time errors: single proxy, empty proxies (Class A); inert
   health-check fields (`url`/`interval`/`lazy`/`tolerance`/
@@ -75,14 +75,14 @@ mod tests {
         visits: Arc<parking_lot::Mutex<Vec<u8>>>,
         marker: u8,
         /// If Some, connect_over returns this error instead of passing stream.
-        fail_with: Option<MeowError>,
+        fail_with: Option<MeowZError>,
     }
 
     impl MockProxy {
         fn new(name: &str, marker: u8) -> Arc<Self> { ... }
         fn new_udp(name: &str, marker: u8) -> Arc<Self> { ... }
         fn no_udp(name: &str, marker: u8) -> Arc<Self> { ... }
-        fn failing(name: &str, err: MeowError) -> Arc<Self> { ... }
+        fn failing(name: &str, err: MeowZError) -> Arc<Self> { ... }
     }
 
     // impl ProxyAdapter for MockProxy:
@@ -147,11 +147,11 @@ an `AsyncRead + AsyncWrite + ProxyConn` that accepts all bytes and returns EOF.
 
 | # | Case | Asserts |
 |---|------|---------|
-| D1 | `relay_hop_failure_includes_hop_index` | Proxy[1] (second hop) is configured to return `Err(MeowError::Proxy("inner".into()))`; `relay_tcp()` → assert `matches!(err, MeowError::RelayHopFailed { hop: 1, .. })`. <br/> **Destructure the enum variant** — NOT `err.to_string().contains("hop 1")`. NOT `anyhow::Error`. |
+| D1 | `relay_hop_failure_includes_hop_index` | Proxy[1] (second hop) is configured to return `Err(MeowZError::Proxy("inner".into()))`; `relay_tcp()` → assert `matches!(err, MeowZError::RelayHopFailed { hop: 1, .. })`. <br/> **Destructure the enum variant** — NOT `err.to_string().contains("hop 1")`. NOT `anyhow::Error`. |
 | D2 | `relay_first_hop_failure_includes_hop_0` | Proxy[0] `dial_tcp` fails; error → `hop == 0`. Guards that hop-0 failures are also wrapped (not passed through raw). |
 | D3 | `relay_last_hop_failure_includes_correct_index` | 3-proxy chain; proxy[2] (last) fails; error → `hop == 2`. |
-| D4 | `relay_hop_failure_source_is_inner_error` | `RelayHopFailed.source` contains the original inner `MeowError`. Verify by destructuring: `MeowError::RelayHopFailed { hop: 1, source }` and asserting `source` matches the mock's error variant. |
-| D5 | `relay_no_anyhow_at_public_boundary` **[guard-rail]** | `grep "anyhow::Context\|\.context(" crates/meowz-proxy/src/group/relay.rs` → zero matches. `MeowError::RelayHopFailed` is used at every hop boundary — NOT `anyhow` wrapping at the return type. |
+| D4 | `relay_hop_failure_source_is_inner_error` | `RelayHopFailed.source` contains the original inner `MeowZError`. Verify by destructuring: `MeowZError::RelayHopFailed { hop: 1, source }` and asserting `source` matches the mock's error variant. |
+| D5 | `relay_no_anyhow_at_public_boundary` **[guard-rail]** | `grep "anyhow::Context\|\.context(" crates/meowz-proxy/src/group/relay.rs` → zero matches. `MeowZError::RelayHopFailed` is used at every hop boundary — NOT `anyhow` wrapping at the return type. |
 
 ---
 

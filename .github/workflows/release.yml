@@ -64,6 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      RELEASE_TAG: ${{ needs.verify.outputs.tag }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -105,7 +106,7 @@ jobs:
           for file in *.ipk *.apk; do sha256sum "$file" > "$file.sha256"; done
 
       - name: Verify checksums and assemble SHA256SUMS
-        run: bash .release-tools/scripts/release/stage-assets.sh incoming dist
+        run: bash .release-tools/scripts/release/stage-assets.sh incoming dist "$RELEASE_TAG"
 
       - name: Prepare curated release notes
         if: needs.verify.outputs.publish == 'true'

@@ -50,7 +50,7 @@ async fn ask(stream: &mut TcpStream, octet: u8) {
 #[cfg(unix)]
 #[test]
 fn tcp_emfile_preserves_cached_tcp_udp_and_recovers() {
-    const CHILD: &str = "MEOW_DNS_EMFILE_CHILD";
+    const CHILD: &str = "MEOWZ_DNS_EMFILE_CHILD";
     if std::env::var_os(CHILD).is_some() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

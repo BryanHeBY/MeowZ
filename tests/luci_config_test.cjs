@@ -5,11 +5,11 @@ const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
 const vm = require('node:vm');
 const resources = require('node:path').join(__dirname,
-  '../openwrt/luci-app-meow/htdocs/luci-static/resources');
-const source = readFileSync(require('node:path').join(resources, 'view/meow/config.js'), 'utf8');
-const helperSource = readFileSync(require('node:path').join(resources, 'tools/meow.js'), 'utf8');
-const scratchPattern = /^\/tmp\/meow-luci-settings-[0-9a-f]{32}\.yaml$/;
-const path = '/etc/meow/config.yaml';
+  '../openwrt/luci-app-meowz/htdocs/luci-static/resources');
+const source = readFileSync(require('node:path').join(resources, 'view/meowz/config.js'), 'utf8');
+const helperSource = readFileSync(require('node:path').join(resources, 'tools/meowz.js'), 'utf8');
+const scratchPattern = /^\/tmp\/meowz-luci-settings-[0-9a-f]{32}\.yaml$/;
+const path = '/etc/meowz/config.yaml';
 
 function setup(options = {}) {
   const uploads = [], notifications = [], removed = [], calls = [], timers = [];
@@ -17,7 +17,7 @@ function setup(options = {}) {
   const context = vm.createContext({
     Blob, FormData, crypto: require('node:crypto').webcrypto,
     baseclass: { extend: value => value },
-    rpc: { declare: () => async () => ({ meow: { instances: { meow: { running: !!options.running } } } }) },
+    rpc: { declare: () => async () => ({ meowz: { instances: { meowz: { running: !!options.running } } } }) },
     setTimeout: (callback, timeout) => { timers.push({ callback, timeout }); },
     settings: { prepare: value => {
       if (options.transformError) throw new Error(options.transformError);
@@ -47,12 +47,12 @@ function setup(options = {}) {
       },
       write: async () => { throw new Error('XHR request aborted by browser'); },
       exec: async (command, args) => {
-        if (command === '/etc/init.d/meow') {
+        if (command === '/etc/init.d/meowz') {
           assert.deepEqual(Array.from(args), ['restart']);
           calls.push('restart');
           return options.restartResult ?? { code: 0 };
         }
-        assert.equal(command, '/usr/libexec/meow-validate');
+        assert.equal(command, '/usr/libexec/meowz-validate');
         assert.match(args[0], /^[0-9a-f]{32}$/);
         calls.push('validate');
         if (options.execError) throw new Error(options.execError);
@@ -79,7 +79,7 @@ function setup(options = {}) {
     } }
   });
   vm.runInContext("String.prototype.format = function(value) { return this.replace('%s', value); };", context);
-  context.meow = vm.runInContext('(function() {\n' + helperSource + '\n})()', context);
+  context.meowz = vm.runInContext('(function() {\n' + helperSource + '\n})()', context);
   const view = vm.runInContext('(function() {\n' + source + '\n})()', context);
   return { view, content, uploads, notifications, removed, calls, timers };
 }
@@ -169,12 +169,12 @@ test('read failures cannot silently turn an existing configuration into an empty
 // Imported subscriptions must not remove the gateway configuration selected
 // in Settings. Use the shipped parser/transformer, not an emulated YAML edit.
 test('Configuration Save reapplies LuCI settings before validation and live upload', async () => {
-  const resources = require('node:path').join(__dirname, '../openwrt/luci-app-meow/htdocs/luci-static/resources');
+  const resources = require('node:path').join(__dirname, '../openwrt/luci-app-meowz/htdocs/luci-static/resources');
   const load = (name, globals = {}) => vm.runInNewContext('(function() {' +
     readFileSync(require('node:path').join(resources, name), 'utf8') + '\n})()',
     { _: s => s, baseclass: { extend: x => x }, ...globals });
-  const yaml = load('tools/meow_yaml.js');
-  const helper = load('tools/meow_settings.js', { yaml, uci: { get: (_, section, key) => ({
+  const yaml = load('tools/meowz_yaml.js');
+  const helper = load('tools/meowz_settings.js', { yaml, uci: { get: (_, section, key) => ({
     enabled: '1', mode: 'redirect', dns_hijack: '1', tproxy_port: '7893', dns_port: '1053', panel_port: '9090'
   })[key] } });
   const state = setup({ content: 'rules: []\ndns: {enable: true, listen: 127.0.0.1:7874}\n', prepare: helper.prepare });

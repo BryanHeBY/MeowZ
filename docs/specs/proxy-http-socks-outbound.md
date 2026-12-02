@@ -194,13 +194,13 @@ pub struct Socks5Adapter {
 
 ### Error types
 
-Add to `MeowError` in `meowz-common`:
+Add to `MeowZError` in `meowz-common`:
 
 ```rust
-MeowError::ProxyAuthFailed,          // 407 or SOCKS5 auth failure
-MeowError::HttpConnectFailed(u16),   // non-2xx from HTTP CONNECT
-MeowError::Socks5ConnectFailed(u8),  // non-zero rep from SOCKS5
-MeowError::NoAcceptableMethod,       // SOCKS5 server returned 0xFF
+MeowZError::ProxyAuthFailed,          // 407 or SOCKS5 auth failure
+MeowZError::HttpConnectFailed(u16),   // non-2xx from HTTP CONNECT
+MeowZError::Socks5ConnectFailed(u8),  // non-zero rep from SOCKS5
+MeowZError::NoAcceptableMethod,       // SOCKS5 server returned 0xFF
 ```
 
 Error log messages must include a protocol prefix so debugging is unambiguous: log `"http proxy auth failed"` (not generic `"auth failed"`) for HTTP 407, and `"socks5 auth failed"` for SOCKS5 auth rejection.
@@ -302,7 +302,7 @@ This enables using HTTP CONNECT or SOCKS5 as hops in a relay chain.
 **Sequencing: M1.A-1 must land (TLS transport) before `tls: true` is wired.
 `connect_over` requires M1.B-1 (VMess) to have added the trait method.**
 
-- [ ] Add `MeowError::ProxyAuthFailed`, `HttpConnectFailed(u16)`,
+- [ ] Add `MeowZError::ProxyAuthFailed`, `HttpConnectFailed(u16)`,
       `Socks5ConnectFailed(u8)`, `NoAcceptableMethod` to `meowz-common`.
 - [ ] Implement `http_adapter.rs`. Comment cites upstream:
       `// upstream: adapter/outbound/http.go`.

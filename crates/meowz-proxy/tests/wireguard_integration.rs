@@ -28,7 +28,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use meowz_common::{AdapterType, MeowError, Metadata, Network, ProxyAdapter};
+use meowz_common::{AdapterType, MeowZError, Metadata, Network, ProxyAdapter};
 use meowz_proxy::dialer::DirectDialer;
 use meowz_proxy::{WireGuardAdapter, WireGuardConfig};
 use meowz_wireguard::x25519::{PublicKey, StaticSecret};
@@ -189,7 +189,7 @@ async fn adapter_handshake_and_udp_datagram_decapsulates_at_peer() {
         ..Metadata::default()
     };
     let conn = adapter.dial_udp(&meta).await.expect("udp bind");
-    conn.write_packet(b"meow-ping", &dst_addr)
+    conn.write_packet(b"meowz-ping", &dst_addr)
         .await
         .expect("write_packet");
 
@@ -203,7 +203,7 @@ async fn adapter_handshake_and_udp_datagram_decapsulates_at_peer() {
         Ipv4Addr::new(10, 0, 0, 2),
         Ipv4Addr::new(10, 9, 9, 9),
         53,
-        b"meow-ping",
+        b"meowz-ping",
     );
 
     adapter.reset_sessions();
@@ -231,7 +231,7 @@ async fn adapter_udp_datagram_via_udp_dialer_decapsulates_at_peer() {
         ..Metadata::default()
     };
     let conn = adapter.dial_udp(&meta).await.expect("udp bind via dialer");
-    conn.write_packet(b"meow-ping-dialer", &dst_addr)
+    conn.write_packet(b"meowz-ping-dialer", &dst_addr)
         .await
         .expect("write_packet");
 
@@ -244,7 +244,7 @@ async fn adapter_udp_datagram_via_udp_dialer_decapsulates_at_peer() {
         Ipv4Addr::new(10, 0, 0, 2),
         Ipv4Addr::new(10, 9, 9, 9),
         53,
-        b"meow-ping-dialer",
+        b"meowz-ping-dialer",
     );
 
     adapter.reset_sessions();
@@ -271,7 +271,7 @@ async fn remote_dns_resolve_false_rejects_domain_dial() {
         ..Metadata::default()
     };
     match adapter.dial_tcp(&meta).await {
-        Err(MeowError::Dns(e)) => {
+        Err(MeowZError::Dns(e)) => {
             assert!(
                 e.contains("remote-dns-resolve"),
                 "flag error must name remote-dns-resolve, got: {e}"
@@ -618,15 +618,18 @@ async fn tcp_stream_echoes_through_full_tunnel() {
         .await
         .expect("dial must finish within the WG handshake window")
         .expect("dial_tcp");
-    conn.write_all(b"meow-tcp-echo")
+    conn.write_all(b"meowz-tcp-echo")
         .await
         .expect("stream write");
-    let mut buf = vec![0u8; b"meow-tcp-echo".len()];
+    let mut buf = vec![0u8; b"meowz-tcp-echo".len()];
     tokio::time::timeout(Duration::from_secs(10), conn.read_exact(&mut buf))
         .await
         .expect("echo must return within 10s")
         .expect("stream read");
-    assert_eq!(&buf, b"meow-tcp-echo", "echo must round-trip byte-for-byte");
+    assert_eq!(
+        &buf, b"meowz-tcp-echo",
+        "echo must round-trip byte-for-byte"
+    );
 
     adapter.reset_sessions();
     responder_task.abort();
@@ -662,7 +665,7 @@ async fn udp_ingress_reaches_read_packet() {
         let sport = u16::from_be_bytes([u[0], u[1]]);
         let dport = u16::from_be_bytes([u[2], u[3]]);
         let payload = &u[8..];
-        if payload != b"meow-ping" {
+        if payload != b"meowz-ping" {
             return None;
         }
         Some(build_ipv4_udp(
@@ -670,7 +673,7 @@ async fn udp_ingress_reaches_read_packet() {
             Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]),
             dport,
             sport,
-            b"meow-pong",
+            b"meowz-pong",
         ))
     })
     .await;
@@ -683,7 +686,7 @@ async fn udp_ingress_reaches_read_packet() {
         ..Metadata::default()
     };
     let conn = adapter.dial_udp(&meta).await.expect("udp bind");
-    conn.write_packet(b"meow-ping", &dst_addr)
+    conn.write_packet(b"meowz-ping", &dst_addr)
         .await
         .expect("write_packet");
 
@@ -692,7 +695,7 @@ async fn udp_ingress_reaches_read_packet() {
         .await
         .expect("reply must arrive within 15s")
         .expect("read_packet");
-    assert_eq!(&buf[..n], b"meow-pong", "ingress payload byte-for-byte");
+    assert_eq!(&buf[..n], b"meowz-pong", "ingress payload byte-for-byte");
     assert_eq!(src, dst_addr, "reply source is the inner destination");
 
     adapter.reset_sessions();
@@ -739,7 +742,7 @@ async fn adapter_rejects_outside_allowed_ips_and_family() {
         .err()
         .expect("v6 dial without a v6 tunnel address must fail");
     assert!(
-        matches!(err, MeowError::NotSupported(_)),
+        matches!(err, MeowZError::NotSupported(_)),
         "v6 dial without a v6 tunnel address must be NotSupported: {err:?}"
     );
 }
@@ -881,13 +884,15 @@ async fn tcp_window_scale_negotiates_scaled_window() {
         .await
         .expect("dial must finish within the WG handshake window")
         .expect("dial_tcp");
-    conn.write_all(b"meow-ws-echo").await.expect("stream write");
-    let mut buf = vec![0u8; b"meow-ws-echo".len()];
+    conn.write_all(b"meowz-ws-echo")
+        .await
+        .expect("stream write");
+    let mut buf = vec![0u8; b"meowz-ws-echo".len()];
     tokio::time::timeout(Duration::from_secs(10), conn.read_exact(&mut buf))
         .await
         .expect("echo must return within 10s")
         .expect("stream read");
-    assert_eq!(&buf, b"meow-ws-echo", "scaled path echoes byte-for-byte");
+    assert_eq!(&buf, b"meowz-ws-echo", "scaled path echoes byte-for-byte");
     assert_eq!(
         ws_seen.load(std::sync::atomic::Ordering::Relaxed),
         7,

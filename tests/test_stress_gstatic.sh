@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Real-world stress test: hammer gstatic / google probe URLs through a
-# rule-mode meow using a live VLESS+WS+TLS+ECH proxy from a subscription.
+# rule-mode meowz using a live VLESS+WS+TLS+ECH proxy from a subscription.
 # Samples RSS at 1 Hz throughout and reports peak.
 #
 # Goal: verify peak RSS stays under MAX_RSS_MB (default 50 MB) under
@@ -33,22 +33,22 @@ URLS=(
 )
 
 cleanup() {
-    if [[ -n "${MEOW_PID:-}" ]]; then
-        kill "$MEOW_PID" 2>/dev/null || true
-        wait "$MEOW_PID" 2>/dev/null || true
+    if [[ -n "${MEOWZ_PID:-}" ]]; then
+        kill "$MEOWZ_PID" 2>/dev/null || true
+        wait "$MEOWZ_PID" 2>/dev/null || true
     fi
     [[ -n "${SAMPLE_PID:-}" ]] && kill "$SAMPLE_PID" 2>/dev/null || true
     [[ -n "${WORKER_PIDS:-}" ]] && for p in $WORKER_PIDS; do kill "$p" 2>/dev/null || true; done
-    rm -f "$RSS_LOG" "$MEOW_LOG" 2>/dev/null || true
+    rm -f "$RSS_LOG" "$MEOWZ_LOG" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
-MEOW_LOG="$(mktemp -t meow-stress.XXXXXX)"
-RSS_LOG="$(mktemp -t meow-stress-rss.XXXXXX)"
+MEOWZ_LOG="$(mktemp -t meowz-stress.XXXXXX)"
+RSS_LOG="$(mktemp -t meowz-stress-rss.XXXXXX)"
 
-echo "==> Starting meow with $CONFIG"
-"$ROOT_DIR/target/release/meowz" -f "$CONFIG" >"$MEOW_LOG" 2>&1 &
-MEOW_PID=$!
+echo "==> Starting meowz with $CONFIG"
+"$ROOT_DIR/target/release/meowz" -f "$CONFIG" >"$MEOWZ_LOG" 2>&1 &
+MEOWZ_PID=$!
 
 # Wait for the proxy port to come up.
 for _ in $(seq 1 30); do
@@ -56,22 +56,22 @@ for _ in $(seq 1 30); do
         -o /dev/null "http://www.gstatic.com/generate_204" 2>/dev/null; then
         break
     fi
-    if ! kill -0 "$MEOW_PID" 2>/dev/null; then
-        echo "ERROR: meow died during startup. Log:" >&2
-        cat "$MEOW_LOG" >&2
+    if ! kill -0 "$MEOWZ_PID" 2>/dev/null; then
+        echo "ERROR: meowz died during startup. Log:" >&2
+        cat "$MEOWZ_LOG" >&2
         exit 1
     fi
     sleep 1
 done
 
-echo "==> meow PID=$MEOW_PID, proxy port=$PROXY_PORT"
+echo "==> meowz PID=$MEOWZ_PID, proxy port=$PROXY_PORT"
 echo "==> Stress: concurrency=$CONCURRENCY duration=${DURATION}s cap=${MAX_RSS_MB}MB"
 
 # RSS sampler in background.
 (
     end=$(( $(date +%s) + DURATION + 10 ))
     while [[ $(date +%s) -lt $end ]]; do
-        rss_kb=$(ps -o rss= -p "$MEOW_PID" 2>/dev/null | tr -d ' ')
+        rss_kb=$(ps -o rss= -p "$MEOWZ_PID" 2>/dev/null | tr -d ' ')
         [[ -n "$rss_kb" ]] && echo "$(date +%s) $rss_kb" >> "$RSS_LOG"
         sleep "$SAMPLE_INTERVAL"
     done

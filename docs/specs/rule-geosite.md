@@ -60,9 +60,9 @@ rules:
 
 # No extra YAML config needed in M1.
 # Geosite DB discovered automatically:
-#   $XDG_CONFIG_HOME/meow/geosite.mrs
-#   $HOME/.config/meow/geosite.mrs
-#   ./meow/geosite.mrs
+#   $XDG_CONFIG_HOME/meowz/geosite.mrs
+#   $HOME/.config/meowz/geosite.mrs
+#   ./meowz/geosite.mrs
 ```
 
 **Rule syntax:** `GEOSITE,<category>,<target>[,no-resolve]`
@@ -107,7 +107,7 @@ impl GeositeDB {
             // Return the error; do NOT log here. Callsite (main.rs / config/lib.rs)
             // knows the actual path and logs the actionable message:
             //   error!("geosite.dat detected at {path}; convert with: metacubex convert-geo")
-            return Err(MeowError::GeositeWrongFormat);
+            return Err(MeowZError::GeositeWrongFormat);
         }
     }
 
@@ -163,9 +163,9 @@ impl Rule for GeoSiteRule {
 ```rust
 fn find_geosite_db() -> Option<PathBuf> {
     let candidates = vec![
-        xdg_config_dir().join("meow/geosite.mrs"),
-        home_dir().join(".config/meow/geosite.mrs"),
-        PathBuf::from("./meow/geosite.mrs"),
+        xdg_config_dir().join("meowz/geosite.mrs"),
+        home_dir().join(".config/meowz/geosite.mrs"),
+        PathBuf::from("./meowz/geosite.mrs"),
     ];
     let result = candidates.into_iter().find(|p| p.exists());
     if result.is_none() {

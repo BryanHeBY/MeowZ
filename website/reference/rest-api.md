@@ -24,7 +24,7 @@ tls:
   certificate: /path/to/cert.pem          # or an inline PEM pair
   private-key: /path/to/key.pem           # unset pair = ephemeral self-signed
 external-controller-unix: api.sock        # Unix socket under the daemon home
-external-controller-pipe: '\\.\pipe\meow' # Windows only
+external-controller-pipe: '\\.\pipe\meowz' # Windows only
 external-controller-cors:
   allow-origins: ["https://board.example"]
   allow-private-network: true
@@ -53,7 +53,7 @@ static files instead.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/` | Health check — returns `{"hello":"meow"}` |
+| `GET` | `/` | Health check — returns `{"hello":"meowz"}` |
 | `GET` | `/version` | `{ version, meta: true }` |
 
 ## Proxies

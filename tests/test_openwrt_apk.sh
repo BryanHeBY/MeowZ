@@ -11,7 +11,7 @@
 # Needs apk-tools 3 (set APK, or run openwrt/install-apk-tools.sh <dir> and
 # point APK at <dir>/apk) and root (build-apk.sh requirement; the script
 # re-execs itself under sudo). Step 2 additionally needs Docker; without it
-# the install check is skipped, unless MEOW_REQUIRE_DOCKER=1 (set in CI).
+# the install check is skipped, unless MEOWZ_REQUIRE_DOCKER=1 (set in CI).
 #
 # Environment overrides:
 #   APK               path to apk-tools 3 binary (default: apk)
@@ -45,7 +45,7 @@ esac
 IMAGE="${OPENWRT_IMAGE:-openwrt/rootfs:${OW_TAG}-25.12.5}"
 
 WORK="$(mktemp -d)"
-CNAME="meow-apk-test-$$"
+CNAME="meowz-apk-test-$$"
 cleanup() {
     docker rm -f "$CNAME" >/dev/null 2>&1 || true
     rm -rf "$WORK"
@@ -53,52 +53,52 @@ cleanup() {
 trap cleanup EXIT
 
 # Placeholder payload: this test is about packaging, not the proxy binary.
-printf '#!/bin/sh\necho meow-placeholder\n' > "$WORK/meow-bin"
-chmod 755 "$WORK/meow-bin"
+printf '#!/bin/sh\necho meowz-placeholder\n' > "$WORK/meowz-bin"
+chmod 755 "$WORK/meowz-bin"
 
 echo "=== Building apks ($OW_ARCH) ==="
-bash "$ROOT_DIR/openwrt/build-apk.sh" meow --binary "$WORK/meow-bin" --version "$VERSION" --arch "$OW_ARCH" --outdir "$WORK"
+bash "$ROOT_DIR/openwrt/build-apk.sh" meowz --binary "$WORK/meowz-bin" --version "$VERSION" --arch "$OW_ARCH" --outdir "$WORK"
 bash "$ROOT_DIR/openwrt/build-apk.sh" luci --version "$VERSION" --outdir "$WORK"
-MEOW_APK="$WORK/meow_${VERSION}_${OW_ARCH}.apk"
-LUCI_APK="$WORK/luci-app-meow_${VERSION}_all.apk"
+MEOWZ_APK="$WORK/meowz_${VERSION}_${OW_ARCH}.apk"
+LUCI_APK="$WORK/luci-app-meowz_${VERSION}_all.apk"
 
 echo "=== Static checks ==="
 check "build-apk.sh rejects an opkg-style version" \
     bash -c "! bash '$ROOT_DIR/openwrt/build-apk.sh' luci --version 0.0.0-1 --outdir '$WORK/x'"
-check "apk verify (meow)" "$APK" verify --allow-untrusted "$MEOW_APK"
-check "apk verify (luci-app-meow)" "$APK" verify --allow-untrusted "$LUCI_APK"
-MEOW_DUMP="$("$APK" adbdump "$MEOW_APK")"
+check "apk verify (meowz)" "$APK" verify --allow-untrusted "$MEOWZ_APK"
+check "apk verify (luci-app-meowz)" "$APK" verify --allow-untrusted "$LUCI_APK"
+MEOWZ_DUMP="$("$APK" adbdump "$MEOWZ_APK")"
 LUCI_DUMP="$("$APK" adbdump "$LUCI_APK")"
 dump_has() { grep -qF -- "$2" <<<"$1"; }
-for needle in "name: meow" "version: $VERSION" "arch: $OW_ARCH" "license: MIT" "- libc" \
-              "name: meow.conffiles" "name: meow.conffiles_static" "name: meow.list" \
-              "post-install:" "post-upgrade:" "pre-deinstall:" "name: 80_meow" "name: meow-arp" "name: meowz"; do
-    if dump_has "$MEOW_DUMP" "$needle"; then ok "meow metadata has '$needle'"; else bad "meow metadata has '$needle'"; fi
+for needle in "name: meowz" "version: $VERSION" "arch: $OW_ARCH" "license: MIT" "- libc" \
+              "name: meowz.conffiles" "name: meowz.conffiles_static" "name: meowz.list" \
+              "post-install:" "post-upgrade:" "pre-deinstall:" "name: 80_meowz" "name: meowz-arp" "name: meowz"; do
+    if dump_has "$MEOWZ_DUMP" "$needle"; then ok "meowz metadata has '$needle'"; else bad "meowz metadata has '$needle'"; fi
 done
-for needle in "name: luci-app-meow" "arch: noarch" "- luci-base" "- meow" "- curl" \
-              "name: luci-app-meow.list" "post-install:" "post-deinstall:"; do
+for needle in "name: luci-app-meowz" "arch: noarch" "- luci-base" "- meowz" "- curl" \
+              "name: luci-app-meowz.list" "post-install:" "post-deinstall:"; do
     if dump_has "$LUCI_DUMP" "$needle"; then ok "luci metadata has '$needle'"; else bad "luci metadata has '$needle'"; fi
 done
-if dump_has "$MEOW_DUMP" "user: root" && ! grep -E '(user|group): ' <<<"$MEOW_DUMP" | grep -qvE ': root$'; then
-    ok "meow payload is owned by root:root"
+if dump_has "$MEOWZ_DUMP" "user: root" && ! grep -E '(user|group): ' <<<"$MEOWZ_DUMP" | grep -qvE ': root$'; then
+    ok "meowz payload is owned by root:root"
 else
-    bad "meow payload is owned by root:root"
+    bad "meowz payload is owned by root:root"
 fi
 
 echo "=== Install check ($IMAGE) ==="
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-    if [ "${MEOW_REQUIRE_DOCKER:-0}" = 1 ]; then echo "FAIL: docker required"; exit 1; fi
+    if [ "${MEOWZ_REQUIRE_DOCKER:-0}" = 1 ]; then echo "FAIL: docker required"; exit 1; fi
     echo "SKIP: docker not available"
 else
     docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE" >/dev/null
-    # Stand-in for the feed package luci-app-meow depends on (no network here).
+    # Stand-in for the feed package luci-app-meowz depends on (no network here).
     # luci-base already ships in the 25.12 rootfs image.
     mkdir -p "$WORK/empty"
     "$APK" mkpkg --info name:curl --info version:1-r1 --info arch:noarch \
         --info description:stub --files "$WORK/empty" --output "$WORK/curl-stub.apk"
 
     docker run -d --name "$CNAME" "$IMAGE" tail -f /dev/null >/dev/null
-    docker cp "$MEOW_APK" "$CNAME:/tmp/meow.apk"
+    docker cp "$MEOWZ_APK" "$CNAME:/tmp/meowz.apk"
     docker cp "$LUCI_APK" "$CNAME:/tmp/luci.apk"
     docker cp "$WORK/curl-stub.apk" "$CNAME:/tmp/curl.apk"
     dx() { docker exec "$CNAME" sh -c "$1"; }
@@ -108,35 +108,35 @@ else
     dx 'mkdir -p /var/lock'   # procd's lock dir; absent in the bare rootfs
 
     # --no-network: only the local files; deps resolve against what is installed.
-    check "apk add meow + luci-app-meow" \
-        apkx 'add --allow-untrusted --no-network /tmp/curl.apk /tmp/meow.apk /tmp/luci.apk'
+    check "apk add meowz + luci-app-meowz" \
+        apkx 'add --allow-untrusted --no-network /tmp/curl.apk /tmp/meowz.apk /tmp/luci.apk'
 
-    check "/usr/bin/meow installed, executable" dx 'test -x /usr/bin/meow'
-    check "/usr/bin/meowz runs the same binary" dx 'test "$(readlink /usr/bin/meowz)" = meow && /usr/bin/meowz | grep -qx meow-placeholder'
-    check "init scripts installed" dx 'test -x /etc/init.d/meow && test -x /etc/init.d/meow-arp'
-    check "gateway helper scripts installed" dx 'test -x /usr/share/meow/gateway.sh && test -x /usr/share/meow/arp-hijack.sh'
-    check "default config installed" dx 'test -f /etc/meow/config.yaml && test -f /etc/config/meow'
-    check "luci files installed" dx 'test -x /usr/libexec/meow-api && test -f /www/luci-static/resources/view/meow/overview.js'
+    check "/usr/bin/meowz installed, executable" dx 'test -x /usr/bin/meowz'
+    check "/usr/bin/meowz is the installed engine" dx 'test ! -L /usr/bin/meowz && /usr/bin/meowz | grep -qx meowz-placeholder'
+    check "init scripts installed" dx 'test -x /etc/init.d/meowz && test -x /etc/init.d/meowz-arp'
+    check "gateway helper scripts installed" dx 'test -x /usr/share/meowz/gateway.sh && test -x /usr/share/meowz/arp-hijack.sh'
+    check "default config installed" dx 'test -f /etc/meowz/config.yaml && test -f /etc/config/meowz'
+    check "luci files installed" dx 'test -x /usr/libexec/meowz-api && test -f /www/luci-static/resources/view/meowz/overview.js'
     # shellcheck disable=SC2016  # runs in the container's shell, not here
     check "post-install ran uci-defaults (consumed, uci sections created)" \
-        dx '! test -e /etc/uci-defaults/80_meow && uci -q get meow.tproxy && uci -q get meow.arp && test -n "$(uci -q get meow.main.secret)"'
-    check "services enabled by post-install" dx 'ls /etc/rc.d/S95meow /etc/rc.d/S96meow-arp'
-    check "conffiles list recorded" dx 'grep -qx /etc/config/meow /lib/apk/packages/meow.conffiles && grep -qx /etc/meow/config.yaml /lib/apk/packages/meow.conffiles'
-    check "apk lists owned files" dx 'apk info -L meow | grep -q usr/bin/meow'
+        dx '! test -e /etc/uci-defaults/80_meowz && uci -q get meowz.tproxy && uci -q get meowz.arp && test -n "$(uci -q get meowz.main.secret)"'
+    check "services enabled by post-install" dx 'ls /etc/rc.d/S95meowz /etc/rc.d/S96meowz-arp'
+    check "conffiles list recorded" dx 'grep -qx /etc/config/meowz /lib/apk/packages/meowz.conffiles && grep -qx /etc/meowz/config.yaml /lib/apk/packages/meowz.conffiles'
+    check "apk lists owned files" dx 'apk info -L meowz | grep -q usr/bin/meowz'
 
     # Config protection: a user edit must survive a reinstall; the packaged
     # copy lands beside it as *.apk-new.
-    dx 'echo "# user edit" >> /etc/meow/config.yaml'
+    dx 'echo "# user edit" >> /etc/meowz/config.yaml'
     check "apk add --force-reinstall (post-upgrade path)" \
-        apkx 'add --allow-untrusted --no-network --force-reinstall /tmp/meow.apk'
-    check "edited conffile preserved across reinstall" dx 'tail -1 /etc/meow/config.yaml | grep -qx "# user edit"'
-    check "packaged conffile staged as .apk-new" dx 'test -f /etc/meow/config.yaml.apk-new'
-    check "service still enabled after reinstall" dx 'ls /etc/rc.d/S95meow'
+        apkx 'add --allow-untrusted --no-network --force-reinstall /tmp/meowz.apk'
+    check "edited conffile preserved across reinstall" dx 'tail -1 /etc/meowz/config.yaml | grep -qx "# user edit"'
+    check "packaged conffile staged as .apk-new" dx 'test -f /etc/meowz/config.yaml.apk-new'
+    check "service still enabled after reinstall" dx 'ls /etc/rc.d/S95meowz'
 
-    check "apk del luci-app-meow meow" apkx 'del luci-app-meow meow'
-    check "pre-deinstall disabled the service" dx '! test -e /etc/rc.d/S95meow && ! test -e /etc/rc.d/S96meow-arp'
-    check "binary, alias and luci files removed" dx '! test -e /usr/bin/meow && ! test -L /usr/bin/meowz && ! test -e /usr/libexec/meow-api'
-    check "conffiles kept on plain del" dx 'test -f /etc/config/meow'
+    check "apk del luci-app-meowz meowz" apkx 'del luci-app-meowz meowz'
+    check "pre-deinstall disabled the service" dx '! test -e /etc/rc.d/S95meowz && ! test -e /etc/rc.d/S96meowz-arp'
+    check "binary and LuCI files removed" dx '! test -e /usr/bin/meowz && ! test -L /usr/bin/meowz && ! test -e /usr/libexec/meowz-api'
+    check "conffiles kept on plain del" dx 'test -f /etc/config/meowz'
 fi
 
 echo

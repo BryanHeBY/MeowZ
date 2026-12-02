@@ -106,7 +106,7 @@ test('leaving the page cancels retries; restoring it opens a fresh socket', () =
 
 test('a #token= fragment from an embedding page seeds the secret and is stripped', () => {
   const ui = dashboard('http:', '#token=from%20luci');
-  assert.equal(ui.storage.get('meow-secret'), 'from luci');
+  assert.equal(ui.storage.get('meowz-secret'), 'from luci');
   assert.equal(ui.element('api-secret').value, 'from luci');
   // The fragment never reaches the server, but must not linger in the URL either.
   assert.deepEqual(ui.history, ['/ui/?x=1']);
@@ -116,6 +116,6 @@ test('a #token= fragment from an embedding page seeds the secret and is stripped
 
 test('without a fragment the stored secret is kept and the URL is untouched', () => {
   const ui = dashboard();
-  assert.equal(ui.storage.has('meow-secret'), false);
+  assert.equal(ui.storage.has('meowz-secret'), false);
   assert.deepEqual(ui.history, []);
 });

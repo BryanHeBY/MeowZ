@@ -292,7 +292,7 @@ impl TlsLayer {
     /// process-lifetime snapshot of the OS trust store.
     ///
     /// Internal HTTPS (`meowz-config::internal_http`) uses this unless
-    /// `MEOW_HTTP_SYSTEM_CA=false`. Outbound proxy TLS stays on [`Self::new`].
+    /// `MEOWZ_HTTP_SYSTEM_CA=false`. Outbound proxy TLS stays on [`Self::new`].
     /// Hostname, chain, and distrust checks are unchanged. Native anchors
     /// are loaded once; restart to pick up trust-store changes.
     pub fn with_system_roots(config: &TlsConfig) -> Result<Self> {

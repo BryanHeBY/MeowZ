@@ -30,7 +30,7 @@ What *is* in scope:
 - Embedded servers used only by the test suite, such as the Trojan mock
   server in `tests/` or the server half of the vendored `meowz-anytls` crate
   that the AnyTLS integration test spawns. These exist to make tests
-  hermetic and must not be wired into the `meow` binary or its config.
+  hermetic and must not be wired into the `meowz` binary or its config.
 
 If you are unsure whether a feature is client-side, open an issue first and
 describe the use case.
@@ -45,7 +45,7 @@ When adding a new feature, proxy type, rule type, or config option:
 
 - **Match the mihomo mainline config schema.** Use the same keys, the same
   value formats, and the same defaults as upstream mihomo. Do not invent
-  meow-rs-specific spellings for things mihomo already has a name for.
+  meowz-specific spellings for things mihomo already has a name for.
 - **Prefer features that exist in mihomo mainline** (the `Alpha`/`Meta`
   branches of MetaCubeX/mihomo). A feature that only exists in a fork, or
   that mihomo has deprecated, needs a strong justification.
@@ -105,7 +105,7 @@ justification in the commit body. The ones contributors most often run into:
 
 | ADR | What it constrains |
 |-----|--------------------|
-| [0001](docs/adr/0001-meow-transport-crate.md) | `meowz-transport` stays protocol-agnostic with no dependency on other MeowZ crates |
+| [0001](docs/adr/0001-meowz-transport-crate.md) | `meowz-transport` stays protocol-agnostic with no dependency on other MeowZ crates |
 | [0002](docs/adr/0002-upstream-divergence-policy.md) | How and when to diverge from mihomo behaviour |
 | [0006](docs/adr/0006-m2-benchmark-methodology.md) / [0011](docs/adr/0011-m2-footprint-targets.md) | Throughput, latency, and key-type struct-size targets; byte deltas required in the commit body when touching `Metadata`, `ConnectionInfo`, `UdpSession`, or the DNS cache entries |
 | [0007](docs/adr/0007-m2-footprint-budget.md) | Stripped binary size caps per profile and target |

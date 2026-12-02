@@ -135,11 +135,11 @@ impl Options {
             timeout: Duration::from_secs(10),
             health_check: false,
             platform: headers::default_platform().to_owned(),
-            // Deliberately unversioned: `meow/0.22.0` narrowed every session
+            // Deliberately unversioned: `meowz/0.22.0` narrowed every session
             // to one build of one client, which is the opposite of what a
             // protocol designed to look like ordinary HTTPS wants. Operators
             // who need to match a specific client set `platform`/`app-name`.
-            app_name: "meow".to_owned(),
+            app_name: "meowz".to_owned(),
             headers: ExtraHeaders::default(),
         }
     }

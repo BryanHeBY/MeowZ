@@ -7,7 +7,7 @@
 //! that sent something) per registrable domain, app, leaf proxy (and the
 //! member that carried its `dialer-proxy` hop) and interface label, for
 //! [`RETENTION_DAYS`] — enough for a client to show today, this month and
-//! last month, grouped any of the four ways. A meow extension; mihomo has
+//! last month, grouped any of the four ways. A meowz extension; mihomo has
 //! no equivalent.
 //!
 //! Unlike the logbook (ADR-0014), the ledger records destinations: with
@@ -24,7 +24,7 @@
 //! interface; readers in
 //! other processes ([`read`]) rely on its schema. A database that cannot be read
 //! is set aside and the ledger starts over, and a lock file keeps a second
-//! meow process off the directory, as for the logbook.
+//! meowz process off the directory, as for the logbook.
 //!
 //! Built without the `traffic-ledger` feature (the `minimal` bundle), the
 //! API stays and nothing is recorded.
@@ -62,7 +62,7 @@ pub const RETENTION_DAYS: i32 = 62;
 /// reader in another process sees the traffic up to this long late.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The ledger's directory under the meow home.
+/// The ledger's directory under the meowz home.
 pub const DIR_NAME: &str = "traffic";
 
 /// Distinct IP-address hosts kept per day; past it, a day's other flows to
@@ -620,7 +620,7 @@ pub fn query(query: &Query) -> Option<io::Result<Report>> {
 
 /// Delete everything the installed ledger holds, and what is pending; with
 /// none installed, the database a process that called [`apply`] keeps
-/// under the meow home, as a config that turned the ledger off leaves it
+/// under the meowz home, as a config that turned the ledger off leaves it
 /// on disk. Waits on the disk.
 pub fn clear() -> io::Result<()> {
     match current() {
@@ -653,11 +653,11 @@ pub fn clear_at(dir: &Path) -> io::Result<()> {
     store::clear_at(dir)
 }
 
-/// Set by [`apply`]: this process keeps a ledger under the meow home.
+/// Set by [`apply`]: this process keeps a ledger under the meowz home.
 static MANAGED: AtomicBool = AtomicBool::new(false);
 
 /// Apply a config's `traffic-ledger` at startup: install the ledger under
-/// the meow home ([`crate::resolved_home_dir`]) when enabled, uninstall it
+/// the meowz home ([`crate::resolved_home_dir`]) when enabled, uninstall it
 /// when not. A failure to open it is logged and leaves recording off.
 /// Called by the embedder, never by a library path.
 pub fn apply(enable: bool, options: Options) {

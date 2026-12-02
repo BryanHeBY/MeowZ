@@ -22,7 +22,7 @@
 //! policy the operator asked for.
 
 use meowz_common::{
-    AdapterType, DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, DelayHistory, MeowZError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use parking_lot::RwLock;
@@ -34,7 +34,7 @@ use std::sync::Arc;
 /// existing `?proxy=`/`#PROXY` resolution path needs no special case. The
 /// spelling is reserved: `meowz-config` rejects a config that declares a proxy
 /// with this name, so an entry can never be silently routed by a user node.
-pub const RESPECT_RULES_PROXY: &str = "__meow_respect_rules__";
+pub const RESPECT_RULES_PROXY: &str = "__meowz_respect_rules__";
 
 /// Shared slot holding the rule-routed dialer for one DNS generation.
 ///
@@ -74,7 +74,7 @@ impl RespectRulesProxy {
 
     fn resolve(&self) -> Result<Arc<dyn Proxy>> {
         self.cell.read().clone().ok_or_else(|| {
-            MeowError::Proxy(
+            MeowZError::Proxy(
                 "dns.respect-rules: the rule-routed dialer has not been installed yet".into(),
             )
         })
@@ -188,10 +188,10 @@ mod tests {
             true
         }
         async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-            Err(MeowError::Proxy(format!("{} reached", self.label)))
+            Err(MeowZError::Proxy(format!("{} reached", self.label)))
         }
         async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-            Err(MeowError::Proxy(format!("{} reached", self.label)))
+            Err(MeowZError::Proxy(format!("{} reached", self.label)))
         }
     }
 

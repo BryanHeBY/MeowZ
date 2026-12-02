@@ -71,7 +71,7 @@ Out of scope:
 - **Health-check on relay groups.** Upstream Go mihomo does run
   health-check sweeps on a relay group's static members (since
   `90bf158`, v1.18.4 — the sweep was extended to every group type).
-  We do NOT match: meow relay has no probe loop, so probe fields warn
+  We do NOT match: meowz relay has no probe loop, so probe fields warn
   at parse instead (Class B, ADR-0002; parity tracked in #555). If the
   user wants health-aware relay, they compose a Fallback group whose
   members are relay groups.
@@ -223,7 +223,7 @@ questions §1.)
 - `DirectAdapter::connect_over` — returns the passed stream unchanged.
   A direct hop in a relay chain is a no-op (useful for
   `relay: [direct, ss-node]`).
-- `RejectAdapter::connect_over` — returns `Err(MeowError::Proxy("rejected"))`.
+- `RejectAdapter::connect_over` — returns `Err(MeowZError::Proxy("rejected"))`.
 
 **Breaking change scope:** this trait change touches every
 `ProxyAdapter` impl (Direct, Reject, Shadowsocks, Trojan, and M1.B
@@ -247,19 +247,19 @@ async fn relay_tcp(
     // non-empty-addr member's server:port (or final_target if none).
     let mut conn: Box<dyn ProxyConn> =
         proxies[0].dial_tcp(&metadata_for_next_hop(&proxies, 1, final_target)).await
-            .map_err(|e| MeowError::relay_hop_failed(0, e))?;
+            .map_err(|e| MeowZError::relay_hop_failed(0, e))?;
 
     // proxy[1..N-2]: connect_over the previous hop's established stream
     for i in 1..proxies.len() - 1 {
         let meta = metadata_for_next_hop(&proxies, i + 1, final_target);
         conn = proxies[i].connect_over(conn, &meta).await
-            .map_err(|e| MeowError::relay_hop_failed(i, e))?;
+            .map_err(|e| MeowZError::relay_hop_failed(i, e))?;
     }
 
     // proxy[N-1]: final hop connects to the actual target
     let last = proxies.len() - 1;
     conn = proxies[last].connect_over(conn, final_target).await
-        .map_err(|e| MeowError::relay_hop_failed(last, e))?;
+        .map_err(|e| MeowZError::relay_hop_failed(last, e))?;
     Ok(conn)
 }
 ```
@@ -315,17 +315,17 @@ impl ProxyAdapter for RelayGroup {
 
 ### Error handling
 
-Intermediate hop failures surface wrapped in `MeowError::RelayHopFailed`:
+Intermediate hop failures surface wrapped in `MeowZError::RelayHopFailed`:
 
 ```rust
-MeowError::RelayHopFailed { hop: usize, source: Box<MeowError> }
+MeowZError::RelayHopFailed { hop: usize, source: Box<MeowZError> }
 ```
 
 Error message shape: `"relay chain failed at hop {hop}: {source}"`
 (`RelayHopFailed`'s `Display`; hop is the flattened chain index).
 
-Add `RelayHopFailed` to `MeowError` in `meowz-common`. Do NOT use
-`anyhow::Context::context()` at the public boundary — `MeowError`
+Add `RelayHopFailed` to `MeowZError` in `meowz-common`. Do NOT use
+`anyhow::Context::context()` at the public boundary — `MeowZError`
 is the error type for all `ProxyAdapter` results. Use anyhow only for
 internal plumbing within the relay implementation, not at the return
 boundary.
@@ -356,7 +356,7 @@ boundary.
     `resolve_proxy` (groups do not implement `connect_over`).
 11. Nested relay-of-relay (outer relay whose proxy[0] is itself a
     RelayGroup) delivers bytes to mock target without panicking.
-12. `MeowError::RelayHopFailed { hop, source }` is used at hop
+12. `MeowZError::RelayHopFailed { hop, source }` is used at hop
     boundaries — NOT `anyhow::Context` at the public return type.
 
 ## Test plan (starting point — qa owns final shape)
@@ -381,7 +381,7 @@ boundary.
   assert `Err(UdpNotSupported)` and that neither `dial_udp` ran.
   Class A per ADR-0002. NOT sent from hop 0.
 - `relay_hop_failure_includes_hop_index` — mock proxy[1] errors;
-  assert the returned `MeowError::RelayHopFailed` contains `hop == 1`.
+  assert the returned `MeowZError::RelayHopFailed` contains `hop == 1`.
   NOT a raw inner error with no relay context. `anyhow` NOT at boundary.
 - `relay_url_field_warns_not_errors` / `relay_interval_field_warns_not_errors`
   / `relay_lazy_and_tolerance_warn_not_errors` /
@@ -419,7 +419,7 @@ streams.
       to the `ProxyAdapter` trait in `meowz-common`. Required method —
       no default impl. Update ALL existing adapters (Direct, Reject,
       Shadowsocks, Trojan) before implementing RelayGroup.
-- [ ] Add `MeowError::RelayHopFailed { hop: usize, source: Box<MeowError> }`
+- [ ] Add `MeowZError::RelayHopFailed { hop: usize, source: Box<MeowZError> }`
       to `meowz-common`.
 - [ ] Implement `group/relay.rs`. Comment at top cites upstream:
       `// upstream: adapter/outbound/relay.go`.

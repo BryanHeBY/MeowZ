@@ -739,7 +739,7 @@ mod tests {
             );
         }
         // Go-valid hosts keep their value, including IPv6 literals and
-        // non-ASCII (Go punycodes it first; meow sends it as-is).
+        // non-ASCII (Go punycodes it first; meowz sends it as-is).
         for (host, want) in [
             ("[::1]", "Host: [::1]:8443\r\n"),
             ("例え.jp", "Host: 例え.jp:8443\r\n"),

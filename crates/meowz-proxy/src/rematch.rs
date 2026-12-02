@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
     RematchAction, Result,
 };
 use smol_str::SmolStr;
@@ -39,8 +39,8 @@ impl RematchAdapter {
         }
     }
 
-    fn control_error(&self) -> MeowError {
-        MeowError::Proxy(format!(
+    fn control_error(&self) -> MeowZError {
+        MeowZError::Proxy(format!(
             "rematch '{}' is a control outbound — it cannot open a socket",
             self.name
         ))

@@ -20,7 +20,7 @@ pub fn reload_log_level(level: &str) -> Result<(), String> {
     }
 }
 
-/// The `log-level` values meow accepts (mihomo names — `warning`/`silent`
+/// The `log-level` values meowz accepts (mihomo names — `warning`/`silent`
 /// are normalized to `warn`/`off` by the filter's caller). Shared by the
 /// PATCH whitelist and the startup `log-level:` application so a typo can
 /// never reach `EnvFilter::new`, which would parse a bare word as a

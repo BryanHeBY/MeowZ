@@ -219,9 +219,9 @@ impl Drop for PoisonOnIncomplete<'_> {
 ))]
 pub(crate) fn check_not_desynced(
     flag: &std::sync::atomic::AtomicBool,
-) -> Result<(), meowz_common::MeowError> {
+) -> Result<(), meowz_common::MeowZError> {
     if flag.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(meowz_common::MeowError::Proxy(
+        return Err(meowz_common::MeowZError::Proxy(
             "udp-over-tcp: connection desynced by an earlier incomplete frame".into(),
         ));
     }
@@ -230,9 +230,9 @@ pub(crate) fn check_not_desynced(
 
 // ─── Error bridge ────────────────────────────────────────────────────────────
 
-/// Convert a `TransportError` into a `MeowError`.
+/// Convert a `TransportError` into a `MeowZError`.
 ///
-/// A `From<TransportError> for MeowError` blanket impl is not possible here
+/// A `From<TransportError> for MeowZError` blanket impl is not possible here
 /// due to Rust's orphan rules (neither type is local to `meowz-proxy`).
 /// Adapters call `.map_err(transport_to_proxy_err)?` at the connection
 /// boundary instead — or hand-roll the identical `Io`-arm-preserving
@@ -245,12 +245,12 @@ pub(crate) fn check_not_desynced(
 #[allow(clippy::needless_pass_by_value)] // used as map_err(fn) callback — must take by value
 pub(crate) fn transport_to_proxy_err(
     e: meowz_transport::TransportError,
-) -> meowz_common::MeowError {
+) -> meowz_common::MeowZError {
     // An `Io` arm carries the real io error — `raw_os_error` survives for
     // `DialFailureTracker`'s local-resource classification (issue #668);
     // stringifying it would dead-mark members for EMFILE & friends.
     match e {
-        meowz_transport::TransportError::Io(e) => meowz_common::MeowError::Io(e),
-        other => meowz_common::MeowError::Proxy(other.to_string()),
+        meowz_transport::TransportError::Io(e) => meowz_common::MeowZError::Io(e),
+        other => meowz_common::MeowZError::Proxy(other.to_string()),
     }
 }

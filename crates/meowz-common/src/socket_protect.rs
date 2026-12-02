@@ -117,7 +117,7 @@ impl HostResolverPublisher {
         true
     }
 
-    /// Clear Meow's protected system-answer cache only while this engine owns
+    /// Clear MeowZ's protected system-answer cache only while this engine owns
     /// the process resolver slot. A stale API controller cannot clear the next
     /// engine's cache. This does not flush the OS resolver or interrupt dials.
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -457,7 +457,7 @@ impl DialerOpts {
         self.routing_mark.is_some() || self.interface_name.is_some() || self.tfo || self.mptcp
     }
 
-    /// The global dialer fields with no node overlay — the scope meow's
+    /// The global dialer fields with no node overlay — the scope meowz's
     /// own DNS plumbing resolves under (`resolve_via_hook`): a node's
     /// `interface-name`/`routing-mark`/`tfo`/`mptcp` must not steer the
     /// shared resolver's upstream sockets, and mihomo likewise resolves
@@ -517,7 +517,7 @@ pub async fn dialer_opts_scope<F: std::future::Future>(opts: DialerOpts, fut: F)
 // carrier (sing-mux's `_BrutalBwExchange` control stream) and applies it to
 // the carrier's *physical* socket: `SetBrutalOptions` unwraps every
 // TLS/proxy wrapper down to the bottom `syscall.Conn` — under
-// `dialer-proxy` that is the *front hop's* socket. meow's socket helpers
+// `dialer-proxy` that is the *front hop's* socket. meowz's socket helpers
 // already sit at that bottom: a mux session dial wrapped in
 // [`brutal_carrier_scope`] collects the `TcpStream` clone every
 // [`connect_tcp`] hands upward, and `apply_rate` sets the negotiated rate
@@ -613,7 +613,7 @@ impl BrutalCarrier {
 tokio::task_local! {
     /// The [`BrutalCarrier`] collecting kernel sockets for the mux session
     /// dial it wraps. `None` inside resolver internals (`resolve_via_hook`
-    /// / `resolve_host_all_via`): DNS plumbing sockets are meow's own, not
+    /// / `resolve_host_all_via`): DNS plumbing sockets are meowz's own, not
     /// the dialing node's carrier egress.
     static BRUTAL_CARRIER: Option<Arc<BrutalCarrier>>;
 }
@@ -844,9 +844,9 @@ pub use android::{
 };
 
 /// mihomo's `routing-mark` — `SO_MARK` on every outbound
-/// socket meow opens through this module (proxy servers, DIRECT, DNS,
+/// socket meowz opens through this module (proxy servers, DIRECT, DNS,
 /// health checks, provider fetches, TCP and UDP), so the deployer's
-/// TPROXY/REDIRECT rules can exempt meow's own traffic. `0` = unset.
+/// TPROXY/REDIRECT rules can exempt meowz's own traffic. `0` = unset.
 /// OpenHarmony is `target_os = "linux"` too, but its dials go through the
 /// VPN protector — every mark consumer below is `not(target_env = "ohos")`,
 /// so the state itself is excluded there as well.
@@ -910,7 +910,7 @@ pub fn set_listener_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> std::io::R
 }
 
 /// mihomo's top-level `interface-name` (issue #974): every outbound socket
-/// meow opens binds to this interface unless the node's own
+/// meowz opens binds to this interface unless the node's own
 /// `interface-name` overrides it — and unless the socket's peer is
 /// loopback, which stays exempt like the TUN owner binding. The name is
 /// resolved to an index per dial (no cache), so a destroyed-and-recreated
@@ -982,9 +982,9 @@ pub fn effective_user_agent() -> Arc<str> {
     global_ua().unwrap_or_else(|| Arc::from(DEFAULT_USER_AGENT))
 }
 
-/// Holders of firewall rules that exempt the current routing mark (meow's
+/// Holders of firewall rules that exempt the current routing mark (meowz's
 /// managed tproxy tables): while any is alive the mark cannot change at
-/// runtime, or meow's own traffic would stop matching the exemption.
+/// runtime, or meowz's own traffic would stop matching the exemption.
 static ROUTING_MARK_PINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Keeps the routing mark pinned until dropped (see [`routing_mark_pinned`]).
@@ -1460,7 +1460,7 @@ pub async fn resolve_host_all_via(
 ///
 /// The lookup itself runs under [`DialerOpts::global_only`]: the hook's
 /// upstream sockets — a DNS exchange's UDP/TCP dials, the pooled DoH H2
-/// conn — are meow's own plumbing, not the dialing node's egress, so a
+/// conn — are meowz's own plumbing, not the dialing node's egress, so a
 /// node `interface-name`/`routing-mark` must not steer them (a node bound
 /// to an interface the DNS upstream is unreachable over would break its
 /// own resolution; mihomo resolves through the central resolver without
@@ -1591,8 +1591,8 @@ where
         tokio::pin!(attempt);
         last_err = match timeout_at(now + ceiling, &mut attempt).await {
             Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(error)) => crate::MeowError::prefer_errno_io(last_err, error),
-            Err(_) => crate::MeowError::prefer_errno_io(
+            Ok(Err(error)) => crate::MeowZError::prefer_errno_io(last_err, error),
+            Err(_) => crate::MeowZError::prefer_errno_io(
                 last_err,
                 io::Error::new(io::ErrorKind::TimedOut, "TCP candidate timed out"),
             ),
@@ -1683,7 +1683,7 @@ where
             result = pending.next(), if !pending.is_empty() => {
                 match result.expect("pending candidate") {
                     Ok(stream) => return Ok(stream),
-                    Err(error) => last_err = crate::MeowError::prefer_errno_io(last_err, error),
+                    Err(error) => last_err = crate::MeowZError::prefer_errno_io(last_err, error),
                 }
                 next = Instant::now();
             }
@@ -1723,7 +1723,7 @@ where
                 Err(error) => connect_address_family(fallback, &dial)
                     .await
                     .map_err(|other| {
-                        crate::MeowError::prefer_errno_io(Some(error), other)
+                        crate::MeowZError::prefer_errno_io(Some(error), other)
                             .expect("prefer_errno_io yields Some for a Some prev")
                     }),
             };
@@ -1737,14 +1737,14 @@ where
         result = &mut first => match result {
             Ok(stream) => Ok(stream),
             Err(error) => second.await.map_err(|other| {
-                crate::MeowError::prefer_errno_io(Some(error), other)
+                crate::MeowZError::prefer_errno_io(Some(error), other)
                     .expect("prefer_errno_io yields Some for a Some prev")
             }),
         },
         result = &mut second => match result {
             Ok(stream) => Ok(stream),
             Err(error) => first.await.map_err(|other| {
-                crate::MeowError::prefer_errno_io(Some(error), other)
+                crate::MeowZError::prefer_errno_io(Some(error), other)
                     .expect("prefer_errno_io yields Some for a Some prev")
             }),
         },
@@ -1760,7 +1760,7 @@ where
     for addr in addrs {
         match dial(addr).await {
             Ok(stream) => return Ok(stream),
-            Err(error) => last_err = crate::MeowError::prefer_errno_io(last_err, error),
+            Err(error) => last_err = crate::MeowZError::prefer_errno_io(last_err, error),
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -1845,7 +1845,7 @@ const UDP_RECV_BUFFER_BYTES: usize = 7 << 20;
 /// kernel drops at a full receive buffer is a loss the transport must
 /// detect and resend, so the association's kernel queue gets the same
 /// headroom as the raw path's. Linux caps the request at
-/// `net.core.rmem_max`, so a privileged meow forces it past the cap as
+/// `net.core.rmem_max`, so a privileged meowz forces it past the cap as
 /// quic-go does; macOS rejects a size above `kern.ipc.maxsockbuf`, so the
 /// request halves until one is taken. The send buffer keeps the OS
 /// default: the driver does not pace, and a full send buffer is what holds
@@ -1888,7 +1888,7 @@ pub fn enlarge_udp_recv_buffer(socket: &UdpSocket) {
 pub fn enlarge_udp_recv_buffer(_socket: &UdpSocket) {}
 
 /// `SO_RCVBUFFORCE` needs `CAP_NET_ADMIN`, so it fails harmlessly (EPERM)
-/// for an unprivileged meow.
+/// for an unprivileged meowz.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn force_recv_buffer(socket: &UdpSocket) {
     use std::os::fd::AsRawFd;
@@ -3159,7 +3159,7 @@ mod tests {
     }
 
     /// Inside the resolver hook the scope is global-only — DNS upstream
-    /// sockets are meow plumbing, not the node's egress — while the
+    /// sockets are meowz plumbing, not the node's egress — while the
     /// node's `ip-version` still filters the lookup's *result* on this
     /// side of the scope (issue #974 review).
     struct ScopeCapturingResolver {
@@ -3566,7 +3566,7 @@ mod candidate_progress_regression {
                 }
             })
             .await
-            .map_err(crate::MeowError::Io)
+            .map_err(crate::MeowZError::Io)
         })
         .await;
         assert!(result.is_err());
@@ -3866,7 +3866,7 @@ mod tcp_concurrent_policy {
                 false,
             )
             .await
-            .map_err(crate::MeowError::Io)
+            .map_err(crate::MeowZError::Io)
         })
         .await;
         assert!(result.is_err());
@@ -3929,11 +3929,11 @@ mod tcp_concurrent_policy {
                 false,
             )
             .await
-            .map_err(crate::MeowError::Io)
+            .map_err(crate::MeowZError::Io)
         })
         .await
         .unwrap_err();
-        let crate::MeowError::Io(err) = err else {
+        let crate::MeowZError::Io(err) = err else {
             panic!("expected io error, got {err:?}");
         };
         assert_eq!(err.raw_os_error(), Some(61));
@@ -3947,11 +3947,11 @@ mod tcp_concurrent_policy {
         let err = crate::dial::with_dial_timeout::<_, ()>("seq empty", async {
             dispatch_tcp_candidates(Vec::new(), |_| async { Ok(()) }, false)
                 .await
-                .map_err(crate::MeowError::Io)
+                .map_err(crate::MeowZError::Io)
         })
         .await
         .unwrap_err();
-        let crate::MeowError::Io(err) = err else {
+        let crate::MeowZError::Io(err) = err else {
             panic!("expected io error, got {err:?}");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -3972,11 +3972,11 @@ mod tcp_concurrent_policy {
                 false,
             )
             .await
-            .map_err(crate::MeowError::Io)
+            .map_err(crate::MeowZError::Io)
         })
         .await
         .unwrap_err();
-        let crate::MeowError::Io(err) = err else {
+        let crate::MeowZError::Io(err) = err else {
             panic!("expected io error, got {err:?}");
         };
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -4076,7 +4076,7 @@ mod tcp_concurrent_policy {
                 false,
             )
             .await;
-            Ok::<(), crate::MeowError>(())
+            Ok::<(), crate::MeowZError>(())
         }));
         tokio::task::yield_now().await;
         assert_eq!(live.load(Ordering::SeqCst), 1);

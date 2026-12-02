@@ -3,18 +3,18 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const resources = join(__dirname, '../openwrt/luci-app-meow/htdocs/luci-static/resources');
+const resources = join(__dirname, '../openwrt/luci-app-meowz/htdocs/luci-static/resources');
 function moduleFile(file, globals) {
   return vm.runInNewContext('(function() {\n' + readFileSync(join(resources, file), 'utf8') + '\n})()', {
     _: s => s, baseclass: { extend: x => x }, ...globals
   });
 }
-const yaml = moduleFile('tools/meow_yaml.js');
+const yaml = moduleFile('tools/meowz_yaml.js');
 const defaults = { panel_port: '9090', secret: '', enabled: '1', mode: 'redirect',
   tproxy_port: '7893', dns_hijack: '1', dns_port: '1053', ipv6: '0' };
 const plain = value => JSON.parse(JSON.stringify(value));
 const parse = text => plain(yaml.parseDocument(text).toJS());
-const transform = moduleFile('tools/meow_settings.js', { yaml }).transform;
+const transform = moduleFile('tools/meowz_settings.js', { yaml }).transform;
 const input = `# Private subscription\nallow-lan: true\ndns:\n  enable: true\n  listen: 127.0.0.1:7874\n  nameserver: [https://dns.example/dns-query]\nproxies:\n  - &node {name: 香港, type: ss, server: example.com, port: 443, cipher: aes-128-gcm, password: private}\nrules:\n  - MATCH,香港 # keep rule\n`;
 
 test('imported YAML gets matching gateway, DNS and service settings; unrelated content survives', () => {
@@ -92,13 +92,13 @@ test('custom listener conflicts are rejected instead of silently replacing it', 
 function setup(options = {}) {
   let live = input, reads = 0;
   const calls = [], removed = [];
-  const path = '/etc/meow/config.yaml';
+  const path = '/etc/meowz/config.yaml';
   const uci = { get: (_, section, key) => {
     if (key === 'config_file') return path;
-    if (key === 'work_dir') return '/etc/meow';
+    if (key === 'work_dir') return '/etc/meowz';
     return defaults[key];
   }, sections() {}, load: async () => {} };
-  const helper = moduleFile('tools/meow_settings.js', {
+  const helper = moduleFile('tools/meowz_settings.js', {
     yaml, uci, Blob, FormData, crypto: require('node:crypto').webcrypto,
     L: { env: { sessionid: 'test', cgi_base: '/cgi-bin' } },
     fs: {
@@ -110,7 +110,7 @@ function setup(options = {}) {
       },
       exec: async (cmd, args) => {
         calls.push('validate');
-        assert.equal(cmd, '/usr/libexec/meow-validate');
+        assert.equal(cmd, '/usr/libexec/meowz-validate');
         assert.equal(args.length, 1);
         assert.match(args[0], /^[a-f0-9]{32}$/);
         return options.invalid ? { code: 1, stdout: 'ERROR invalid candidate' } : { code: 0 };
@@ -161,7 +161,7 @@ test('Settings map synchronizes after parsing and rolls back when UCI save fails
       calls.push('uci-save');
       if (fail) throw new Error('UCI save failed');
     };
-    const view = moduleFile('view/meow/settings.js', {
+    const view = moduleFile('view/meowz/settings.js', {
       view: { extend: x => x }, form: { Map }, uci: state.uci,
       settings: { save: async () => { calls.push('yaml-save'); return state.helper.save(); } }
     });

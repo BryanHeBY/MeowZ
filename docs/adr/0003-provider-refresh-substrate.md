@@ -331,7 +331,7 @@ of a complete value, which means holding two copies of the proxy list (old
 for rule-providers (`RuleSet` is cheap to rebuild); not acceptable for
 proxy-providers at 1k+ entries per provider. Keep storage typed per-impl.
 
-### A.3 — Extract to a new `meow-providers` crate
+### A.3 — Extract to a new `meowz-providers` crate
 
 **Rejected.** `ParserContext` threading and the `meowz-rules::RuleSet`
 dependency would push the new crate to re-export half of `meowz-config`.

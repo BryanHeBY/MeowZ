@@ -11,7 +11,7 @@
 //! | `version` | protocol version 1, 2 or 3 | *(required)* |
 //! | `alpn` | comma-separated ALPN list for the cover handshake | `h2,http/1.1` |
 //! | `skip-cert-verify` | disable cover cert verification | `false` |
-//! | `name-cert-verify` | cert-verify hostname when it differs from SNI — meow extension, upstream ignores this key | `host` |
+//! | `name-cert-verify` | cert-verify hostname when it differs from SNI — meowz extension, upstream ignores this key | `host` |
 //! | `fingerprint` | SHA-256 **certificate pin** (upstream
 //!   `FingerprintVerifier`), *not* a uTLS profile | — |
 //! | `certificate` / `private-key` | mTLS pair — inline PEM or file path | — |
@@ -27,7 +27,7 @@
 //! the HMAC patch needs is emitted), and a TLS 1.2 cover authorizes at
 //! its ServerHello exactly as upstream (`authorized = !isTLS13`).
 
-use meowz_common::error::{MeowError, Result};
+use meowz_common::error::{MeowZError, Result};
 use meowz_transport::{
     shadow_tls,
     tls::{ClientCert, TlsConfig, TlsLayer, TlsVersion},
@@ -55,7 +55,7 @@ pub struct ShadowTlsConfig {
     pub alpn: Vec<String>,
     pub skip_cert_verify: bool,
     /// Cert-verify hostname when it differs from `host`/SNI
-    /// (`name-cert-verify` — a meow extension; mihomo's
+    /// (`name-cert-verify` — a meowz extension; mihomo's
     /// `shadowTLSOption` has no such field and warn-ignores it).
     pub verify_name: Option<String>,
     /// SHA-256 certificate pin (`fingerprint` — SSL pinning per upstream
@@ -103,7 +103,7 @@ pub fn parse_opts(s: &str) -> Result<ShadowTlsConfig> {
                     .ok()
                     .filter(|v| (1..=3).contains(v))
                     .ok_or_else(|| {
-                        MeowError::Config(format!(
+                        MeowZError::Config(format!(
                             "{PLUGIN}: 'version' must be 1, 2 or 3, got '{value}'"
                         ))
                     })?;
@@ -136,7 +136,7 @@ pub fn parse_opts(s: &str) -> Result<ShadowTlsConfig> {
     }
 
     if cfg.host.is_empty() {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "{PLUGIN}: missing required 'host' opt (cover server name)"
         )));
     }
@@ -144,7 +144,7 @@ pub fn parse_opts(s: &str) -> Result<ShadowTlsConfig> {
     // rejects it.  Fail loud the same way rather than silently picking
     // a wire protocol the operator did not ask for.
     if !version_seen {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "{PLUGIN}: missing required 'version' opt (1, 2 or 3)"
         )));
     }
@@ -163,7 +163,7 @@ pub fn parse_opts(s: &str) -> Result<ShadowTlsConfig> {
         }
         (None, None) => {}
         _ => {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "{PLUGIN}: 'certificate' and 'private-key' must both be set"
             )));
         }
@@ -254,7 +254,7 @@ pub async fn dial(
     let tcp = dialer
         .dial(server_host, server_port, internal)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
     shadow_tls::dial(
         Box::new(tcp),
         tls,

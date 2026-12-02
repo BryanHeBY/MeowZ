@@ -243,7 +243,7 @@ impl ClientError {
     /// from dead-marking healthy proxy members, so it must survive the
     /// resolver boundary (#682).
     pub(crate) fn is_errno_backed(&self) -> bool {
-        // `OutOfMemory` parity with `MeowError::io_errno_backed`: an
+        // `OutOfMemory` parity with `MeowZError::io_errno_backed`: an
         // errno-less allocation failure is still local resource
         // pressure and must not lose `prefer_errno` ordering.
         matches!(self, Self::Io(e) if e.raw_os_error().is_some()
@@ -268,7 +268,7 @@ impl ClientError {
 }
 
 /// Multi-candidate error accumulator, mirroring
-/// `MeowError::prefer_errno`: an errno-backed failure outranks a
+/// `MeowZError::prefer_errno`: an errno-backed failure outranks a
 /// context-only one, because it is the concrete local cause the caller's
 /// error classifier must see (#682).
 pub(crate) fn prefer_errno(
@@ -2056,7 +2056,7 @@ impl DnsClient {
             .method(http::Method::POST)
             .version(http::Version::HTTP_2)
             .uri(doh_h2_uri(sni, path))
-            .header(http::header::USER_AGENT, "meow-rs")
+            .header(http::header::USER_AGENT, "meowz")
             .header(http::header::ACCEPT, "application/dns-message")
             // As on HTTP/1.1 (`doh_http_exchange`): no coding is decoded,
             // so ask for none and refuse one a server applies anyway.
@@ -2787,7 +2787,7 @@ async fn doh_http_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     let head = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
-         User-Agent: meow-rs\r\n\
+         User-Agent: meowz\r\n\
          Accept: application/dns-message\r\n\
          Accept-Encoding: identity\r\n\
          Content-Type: application/dns-message\r\n\
@@ -5104,7 +5104,7 @@ mod tests {
             m: &meowz_common::Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
             self.seen.lock().unwrap().push(m.clone());
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "capture mock refuses connections".into(),
             ))
         }
@@ -5191,7 +5191,7 @@ mod tests {
             &self,
             _m: &meowz_common::Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::Io(io::Error::from_raw_os_error(
+            Err(meowz_common::MeowZError::Io(io::Error::from_raw_os_error(
                 EMFILE,
             )))
         }

@@ -1,6 +1,6 @@
 //! WireGuard inbound listener (`listeners:` entry `type: wireguard`).
 //!
-//! meow is the WireGuard *responder* here: it binds one UDP socket and
+//! meowz is the WireGuard *responder* here: it binds one UDP socket and
 //! serves a static peer table. Each peer owns a vendored-boringtun
 //! [`meowz_wireguard::Tunn`]; a handshake initiation is dispatched by the
 //! peer public key it decrypts to, every other packet by the

@@ -57,7 +57,7 @@ routes correctly on MeowZ. Priority is breadth over polish.
 Before VMess/VLESS land we need transports as composable layers, not
 bespoke code glued into a single adapter. Today `ws` and `tls` live inside
 `v2ray_plugin.rs` / `trojan.rs`. Architecture is settled in
-[ADR-0001](adr/0001-meow-transport-crate.md): new `meowz-transport`
+[ADR-0001](adr/0001-meowz-transport-crate.md): new `meowz-transport`
 leaf crate; `Transport` trait with `connect(Box<dyn Stream>) -> Box<dyn
 Stream>`; five initial layers (tls / ws / grpc / h2 / httpupgrade), each
 behind a Cargo feature.
@@ -235,7 +235,7 @@ Scope per `vision.md` §M3. Specs drafted only after M2 exit:
 
 - Hot config reload without dropping connections where safe.
 - OpenTelemetry trace/metric export (opt-in).
-- `meow check` CLI with actionable errors + schema export.
+- `meowz check` CLI with actionable errors + schema export.
 - Subscription robustness: retry/backoff, signed subscriptions.
 - API auth hardening: per-endpoint authz, audit log for mutating calls.
 - Documented config-compat policy across releases.

@@ -228,7 +228,7 @@ async fn ui_serves_html() {
 }
 
 /// Issue #563: `GET /listeners` discloses the tproxy firewall mode so a
-/// deployer can tell whether redirect rules are meow-managed or their own.
+/// deployer can tell whether redirect rules are meowz-managed or their own.
 #[tokio::test]
 async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
     use meowz_config::{ListenerSpec, NamedListener};
@@ -767,7 +767,7 @@ fn put_configs_vless_mimic_equivalence_and_restart_warning() {
                 );
                 let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
                 assert!(
-                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    logs.contains("listeners: changed") && logs.contains("restart meowz"),
                     "a numeric-only mimic change must produce the restart warning: {logs}"
                 );
                 sink.0.lock().unwrap().clear();
@@ -785,7 +785,7 @@ fn put_configs_vless_mimic_equivalence_and_restart_warning() {
                 );
                 let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
                 assert!(
-                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    logs.contains("listeners: changed") && logs.contains("restart meowz"),
                     "mode off must produce the startup-snapshot restart warning: {logs}"
                 );
 
@@ -905,7 +905,7 @@ async fn root_returns_hello() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
-    assert_eq!(json["hello"], "meow");
+    assert_eq!(json["hello"], "meowz");
 }
 
 #[tokio::test]
@@ -2835,7 +2835,7 @@ async fn put_configs_force_fallback_gates_sub_rules_shape() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     // Structurally sound `sub-rules:` — a conditional reference carrying
-    // the MEOW fourth-field fallback included — still commits verbatim.
+    // the MEOWZ fourth-field fallback included — still commits verbatim.
     let resp = put(&format!(
         "mode: rule\n{UNBUILDABLE}\
          sub-rules:\n  blk:\n    - DOMAIN,x.test,DIRECT\n\
@@ -2878,7 +2878,7 @@ async fn put_configs_force_fallback_gates_sub_rules_shape() {
 
 /// Issue #974: `/rules/append` dry-parses a candidate line against the
 /// committed `sub-rules:` — conditional references (any leaf type but
-/// MATCH/SUB-RULE), the MEOW four-field fallback, and plain names all
+/// MATCH/SUB-RULE), the MEOWZ four-field fallback, and plain names all
 /// resolve; a broken `sub-rules:` section reports its own error rather
 /// than a phantom undefined block.
 #[tokio::test]
@@ -4432,7 +4432,7 @@ async fn refresh_subscription_deleted_mid_fetch_returns_404() {
 async fn add_subscription_proxy_resolution() {
     let _globals_lane = process_globals_lane().await;
     use meowz_common::{
-        AdapterType, DelayHistory, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth,
+        AdapterType, DelayHistory, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth,
         ProxyPacketConn,
     };
     use std::sync::Mutex;
@@ -4467,7 +4467,7 @@ async fn add_subscription_proxy_resolution() {
                 .push((m.host.to_string(), m.dst_port));
             let stream = tokio::net::TcpStream::connect((m.host.as_str(), m.dst_port))
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             Ok(Box::new(stream))
         }
         async fn dial_udp(&self, _m: &Metadata) -> meowz_common::Result<Box<dyn ProxyPacketConn>> {
@@ -5615,7 +5615,7 @@ async fn auth_middleware_table() {
 
 mod delay_support {
     use meowz_common::{
-        AdapterType, DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn,
+        AdapterType, DelayHistory, MeowZError, Metadata, Proxy, ProxyAdapter, ProxyConn,
         ProxyHealth, ProxyPacketConn, Result,
     };
     use std::net::SocketAddr;
@@ -5746,13 +5746,13 @@ mod delay_support {
     #[async_trait::async_trait]
     impl ProxyPacketConn for NopPacketConn {
         async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-            Err(MeowError::Proxy("nop".into()))
+            Err(MeowZError::Proxy("nop".into()))
         }
         async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
             Ok(0)
         }
         fn local_addr(&self) -> Result<SocketAddr> {
-            Err(MeowError::Proxy("nop".into()))
+            Err(MeowZError::Proxy("nop".into()))
         }
         fn close(&self) -> Result<()> {
             Ok(())
@@ -5781,7 +5781,7 @@ mod delay_support {
             self.dial_starts.lock().unwrap().push(Instant::now());
             match &self.behavior {
                 DialBehavior::RefusesPort(port) if metadata.dst_port == *port => {
-                    Err(MeowError::Proxy("connection refused".into()))
+                    Err(MeowZError::Proxy("connection refused".into()))
                 }
                 DialBehavior::InstantOk | DialBehavior::RefusesPort(_) => {
                     Ok(Box::new(CannedConn::ok()))
@@ -5792,9 +5792,9 @@ mod delay_support {
                 }
                 DialBehavior::SleepThenError(d) => {
                     tokio::time::sleep(*d).await;
-                    Err(MeowError::Proxy("test sleep-then-error".into()))
+                    Err(MeowZError::Proxy("test sleep-then-error".into()))
                 }
-                DialBehavior::ImmediateError => Err(MeowError::Proxy("test immediate".into())),
+                DialBehavior::ImmediateError => Err(MeowZError::Proxy("test immediate".into())),
                 DialBehavior::InstantStatus(code, reason) => {
                     Ok(Box::new(CannedConn::with_status(*code, reason)))
                 }
@@ -5809,7 +5809,7 @@ mod delay_support {
             _metadata: &Metadata,
         ) -> Result<Box<dyn ProxyConn>> {
             if !self.relays {
-                return Err(MeowError::NotSupported(format!(
+                return Err(MeowZError::NotSupported(format!(
                     "{}: connect_over not supported",
                     self.name
                 )));
@@ -7732,12 +7732,12 @@ async fn get_metrics_returns_prometheus_text() {
 
     let body = body_string(resp).await;
     assert!(
-        body.contains("meow_traffic_bytes"),
-        "missing meow_traffic_bytes in metrics output"
+        body.contains("meowz_traffic_bytes"),
+        "missing meowz_traffic_bytes in metrics output"
     );
     assert!(
-        body.contains("meow_connections_active"),
-        "missing meow_connections_active in metrics output"
+        body.contains("meowz_connections_active"),
+        "missing meowz_connections_active in metrics output"
     );
 }
 
@@ -8807,7 +8807,7 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
     );
     let response = put(&yaml_a).await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert!(!response.headers().contains_key("x-meow-config-reload-tun"));
+    assert!(!response.headers().contains_key("x-meowz-config-reload-tun"));
     assert!(
         state
             .dns_server
@@ -9550,13 +9550,13 @@ async fn put_configs_tun_param_change_reconciles_running_listener() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        resp.headers()["x-meow-config-reload-tun"],
+        resp.headers()["x-meowz-config-reload-tun"],
         "rolled-back",
         "a committed config with TUN off must report the partial result"
     );
     assert_eq!(
         resp.headers()["access-control-expose-headers"],
-        "x-meow-config-reload-tun",
+        "x-meowz-config-reload-tun",
         "an allowed dashboard origin must be able to read the result"
     );
     assert!(
@@ -10762,7 +10762,7 @@ async fn api_boot_hold_rejects_tun_acquire_but_not_unrelated_config_edits() {
             "tun": {
                 "enable": true,
                 "auto-route": "global",
-                "outbound-interface": "meow-fixture-absent-interface",
+                "outbound-interface": "meowz-fixture-absent-interface",
             },
             "mode": "global",
         }),
@@ -10775,7 +10775,7 @@ async fn api_boot_hold_rejects_tun_acquire_but_not_unrelated_config_edits() {
             concat!(
                 "mode: global\nrules:\n  - MATCH,DIRECT\n",
                 "tun:\n  enable: true\n  auto-route: global\n",
-                "  outbound-interface: meow-fixture-absent-interface\n",
+                "  outbound-interface: meowz-fixture-absent-interface\n",
             ),
             "",
         )
@@ -10785,7 +10785,7 @@ async fn api_boot_hold_rejects_tun_acquire_but_not_unrelated_config_edits() {
             concat!(
                 "mode: global\nrules:\n  - MATCH,DIRECT\n",
                 "tun:\n  enable: true\n  auto-route: global\n",
-                "  outbound-interface: meow-fixture-absent-interface\n",
+                "  outbound-interface: meowz-fixture-absent-interface\n",
             ),
             "?force=true",
         )

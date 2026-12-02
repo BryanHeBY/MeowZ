@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use meowz_common::error::Result as MeowResult;
+use meowz_common::error::Result as MeowZResult;
 use meowz_common::{ConnType, DnsMode, Metadata, Network, ProxyPacketConn};
 use meowz_tunnel::udp::{new_nat_table, UdpSession};
 use meowz_tunnel::Statistics;
@@ -90,16 +90,16 @@ impl HeapConn {
 }
 #[async_trait]
 impl ProxyPacketConn for HeapConn {
-    async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+    async fn read_packet(&self, _buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
         Ok((0, "0.0.0.0:0".parse().unwrap()))
     }
-    async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+    async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowZResult<usize> {
         Ok(buf.len())
     }
-    fn local_addr(&self) -> MeowResult<SocketAddr> {
+    fn local_addr(&self) -> MeowZResult<SocketAddr> {
         Ok("0.0.0.0:0".parse().unwrap())
     }
-    fn close(&self) -> MeowResult<()> {
+    fn close(&self) -> MeowZResult<()> {
         Ok(())
     }
 }

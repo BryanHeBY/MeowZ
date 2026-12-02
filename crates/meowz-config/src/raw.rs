@@ -773,7 +773,7 @@ pub struct RawCors {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawTls {
-    /// `certificate` — inline PEM or a path (resolved under the meow
+    /// `certificate` — inline PEM or a path (resolved under the meowz
     /// home, subject to the home/`SAFE_PATHS` check), paired with
     /// `private-key`. Scalar coercion like the listener keys.
     #[serde(default, deserialize_with = "deserialize_weak_string")]
@@ -951,8 +951,8 @@ pub struct RawConfig {
     /// rejects real-world mihomo subscriptions that mix in node types
     /// MeowZ does not support.
     pub strict: Option<bool>,
-    /// mihomo's `tproxy-port` shorthand. Maps to meow's managed-REDIRECT
-    /// listener (TCP, host `output` chain, meow-owned rules) for backward
+    /// mihomo's `tproxy-port` shorthand. Maps to meowz's managed-REDIRECT
+    /// listener (TCP, host `output` chain, meowz-owned rules) for backward
     /// compatibility — mihomo's real-TPROXY semantic is a `listeners:`
     /// `type: tproxy` entry with `transparent: true`.
     pub tproxy_port: Option<u16>,
@@ -1006,16 +1006,16 @@ pub struct RawConfig {
     pub find_process_mode: Option<meowz_common::ProcessLookupMode>,
     /// `connection-notes: true` records a timestamped account of how each
     /// TCP connection was handled (fake-IP reversal, DNS lookups, matched
-    /// rule, dial, close), served by `GET /connections/{id}`. A meow
+    /// rule, dial, close), served by `GET /connections/{id}`. A meowz
     /// extension; off by default.
     pub connection_notes: Option<bool>,
     /// `logbook:` — the persistent record of notable engine events served
-    /// by `GET /logbook` (see `meowz_common::logbook`). A meow extension; on
+    /// by `GET /logbook` (see `meowz_common::logbook`). A meowz extension; on
     /// by default.
     pub logbook: Option<RawLogbook>,
     /// `traffic-ledger:` — per-day traffic by host, app, policy and
     /// interface, served by `GET /traffic/ledger` (see
-    /// `meowz_common::traffic_ledger`). A meow extension; on by default.
+    /// `meowz_common::traffic_ledger`). A meowz extension; on by default.
     pub traffic_ledger: Option<RawTrafficLedger>,
     /// Static host mappings, preferred over upstream DNS lookups. Values may
     /// be a single IP, a list of IPs, or one domain-name alias. **Document
@@ -1198,7 +1198,7 @@ pub struct RawNtp {
     /// absent or empty dials direct.
     pub dialer_proxy: Option<String>,
     /// `write-to-system` — parsed for compatibility and always ignored
-    /// (with a warning when true): meow never invokes a clock syscall.
+    /// (with a warning when true): meowz never invokes a clock syscall.
     pub write_to_system: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
@@ -1270,7 +1270,7 @@ pub struct RawTun {
     /// Master switch; the listener is spawned only when true.
     #[serde(default)]
     pub enable: bool,
-    /// Device name. Default: platform-chosen (`meow` on Windows/Linux,
+    /// Device name. Default: platform-chosen (`meowz` on Windows/Linux,
     /// `utunN` auto-assigned on macOS).
     pub device: Option<String>,
     /// Device MTU. Default 1500; hard parse error below 1280 (the
@@ -1340,7 +1340,7 @@ pub struct RawListener {
     pub port: Option<u16>,
     pub listen: Option<String>,
     pub tproxy_sni: Option<bool>,
-    /// `tproxy` listeners only: whether meow installs and owns the platform
+    /// `tproxy` listeners only: whether meowz installs and owns the platform
     /// firewall rules (default `true`). `false` leaves rule management to
     /// an external system — no nft/pfctl invocation, no bypass-IP
     /// collection, no cleanup on exit (issue #563).
@@ -1351,7 +1351,7 @@ pub struct RawListener {
     /// "default" on the named-TUN path. The companion `udp`
     /// key itself lives in the shadowsocks field block below — one raw key,
     /// two consumers: for tproxy `udp` defaults to `false` and requires
-    /// `firewall: false` (meow does not manage UDP gateway rules); for
+    /// `firewall: false` (meowz does not manage UDP gateway rules); for
     /// wireguard `udp` defaults to `true` and gates the inner-UDP path.
     pub udp_timeout: Option<u64>,
     /// Per-listener override of the global `max-connections` cap. `0`
@@ -1406,7 +1406,7 @@ pub struct RawListener {
     /// Device name; absent = platform-chosen (like `tun.device`).
     pub device: Option<String>,
     /// Stack selector — free-form like `RawTun::stack`: `system`/`mixed`
-    /// pick the kernel TCP path, `lwip` (meow extension) and the upstream
+    /// pick the kernel TCP path, `lwip` (meowz extension) and the upstream
     /// `mips`/`gvisor` spellings stay on lwIP (the latter two warn);
     /// any other value is a hard error on the named path.
     pub stack: Option<serde_json::Value>,
@@ -1475,7 +1475,7 @@ pub struct RawListener {
     // ── vless-listener fields (only meaningful when `type: vless`) ──
     /// `decryption` — the inbound VLESS encryption selector. Absent,
     /// `""` and `none` are equivalent (no encryption — the only mode
-    /// meow serves); any other value hard-errors in the typed builder.
+    /// meowz serves); any other value hard-errors in the typed builder.
     pub decryption: Option<String>,
     /// `alpn` — the standard-TLS outer ALPN list. Captured as a value so
     /// a non-list shape errors in the typed builder with the listener
@@ -1627,7 +1627,7 @@ pub struct RawDns {
     /// failure aborts the dial before the rule scan. The bootstrap resolver
     /// is dual-stack regardless of the `ipv6` flag (DNS-infrastructure
     /// connectivity invariant). Because resolution happens at dial time —
-    /// when meow's own listener may already be the system resolver — there
+    /// when meowz's own listener may already be the system resolver — there
     /// is deliberately no system-DNS fallback: a rule-routed hostname
     /// upstream with an empty `default-nameserver` fails validation at load
     /// (mihomo hard-requires default-nameserver for any `dns.enable`).
@@ -1647,7 +1647,7 @@ pub struct RawDns {
     /// value is a single server URL or a list of URLs. **Document order is
     /// the lookup priority** — see [`RawNameserverPolicy`].
     pub nameserver_policy: Option<RawNameserverPolicy>,
-    /// Ordered DNS wire responses (meow extension, see the response-policy spec).
+    /// Ordered DNS wire responses (meowz extension, see the response-policy spec).
     pub response_rules: Option<Vec<RawDnsResponseRule>>,
     /// Confine queries matching a `nameserver-policy` key to that entry's
     /// nameservers: their answer is used as-is — or the query fails —

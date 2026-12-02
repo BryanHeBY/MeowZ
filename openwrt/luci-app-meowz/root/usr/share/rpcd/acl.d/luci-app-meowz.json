@@ -1,0 +1,43 @@
+{
+	"luci-app-meowz": {
+		"description": "Grant access to meowz service configuration",
+		"read": {
+			"uci": [ "meowz", "network", "dhcp" ],
+			"ubus": {
+				"luci-rpc": [ "getHostHints", "getDHCPLeases" ],
+				"service": [ "list" ],
+				"file": [ "exec" ],
+				"uci": [ "get", "changes" ]
+			},
+			"file": {
+				"/sbin/logread -e meowz": [ "exec" ],
+				"/usr/share/meowz/gateway.sh status": [ "exec" ],
+				"/usr/share/meowz/arp-hijack.sh clients": [ "exec" ],
+				"/usr/libexec/meowz-api GET /version": [ "exec" ],
+				"/usr/libexec/meowz-api GET /configs": [ "exec" ],
+				"/usr/libexec/meowz-api GET /connections": [ "exec" ],
+				"/etc/meowz/config.yaml": [ "read" ]
+			},
+			"cgi-io": [ "download", "exec" ]
+		},
+		"write": {
+			"uci": [ "meowz" ],
+			"file": {
+				"/tmp/meowz-luci-check.yaml": [ "write" ],
+				"/tmp/meowz-luci-settings-*.yaml": [ "write" ],
+				"/etc/init.d/meowz start": [ "exec" ],
+				"/etc/init.d/meowz stop": [ "exec" ],
+				"/etc/init.d/meowz restart": [ "exec" ],
+				"/etc/init.d/meowz-arp restart": [ "exec" ],
+				"/usr/libexec/meowz-api PATCH /configs *": [ "exec" ],
+				"/etc/meowz/config.yaml": [ "write" ],
+				"/usr/libexec/meowz-validate *": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec", "remove" ],
+				"uci": [ "add", "apply", "confirm", "delete", "order", "rename", "set" ]
+			},
+			"cgi-io": [ "upload" ]
+		}
+	}
+}

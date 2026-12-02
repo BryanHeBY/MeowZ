@@ -35,7 +35,7 @@ inspect the flamegraph, and identify allocations on HP-1 and HP-2 paths.
 
 ```bash
 cargo build --release --features dhat-heap
-DHAT_PROFILING=1 ./target/release/meowz -f bench/config-meow-rs.yaml &
+DHAT_PROFILING=1 ./target/release/meowz -f bench/config-meowz.yaml &
 # run load for 30s, then kill, inspect dhat output
 ```
 

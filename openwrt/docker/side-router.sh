@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Run OpenWrt in a Docker container attached to the physical LAN (macvlan in
 # bridge mode) and configure it as a side router ("bypass router") running
-# meow + luci-app-meow.
+# meowz + luci-app-meowz.
 #
 #   main router (DHCP, NAT)  ── LAN ──  clients
 #            │                            │ gateway + DNS = OPENWRT_IP
-#            └──── OpenWrt container (OPENWRT_IP, no DHCP, meow tproxy)
+#            └──── OpenWrt container (OPENWRT_IP, no DHCP, meowz tproxy)
 #
 # Usage:
 #   side-router.sh up [ipk-dir]   create network + container, provision it,
 #                                 install *.ipk from ipk-dir (if given)
-#   side-router.sh install <dir>  (re)install meow/luci-app-meow ipks
+#   side-router.sh install <dir>  (re)install meowz/luci-app-meowz ipks
 #   side-router.sh down           remove container, network and host shim
 #   side-router.sh status
 #
@@ -39,7 +39,7 @@ NET=${NAME}-lan
 SHIM=${NAME}-shim
 PREFIX=${SUBNET#*/}
 
-# Host kernel modules fw4 and meow's nftables rules need; containers cannot
+# Host kernel modules fw4 and meowz's nftables rules need; containers cannot
 # load modules themselves.
 MODULES="nf_tables nft_chain_nat nft_nat nft_redir nft_masq nft_ct nft_fib
 nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nft_reject nft_reject_inet
@@ -192,15 +192,15 @@ install_ipks() {
     local dir=$1 f
     docker exec "$NAME" rm -rf /tmp/ipk
     docker exec "$NAME" mkdir -p /tmp/ipk
-    for f in "$dir"/meow_*.ipk "$dir"/luci-app-meow_*.ipk; do
+    for f in "$dir"/meowz_*.ipk "$dir"/luci-app-meowz_*.ipk; do
         [ -f "$f" ] && docker cp "$f" "$NAME:/tmp/ipk/"
     done
     ow <<'EOF'
 set -e
 mkdir -p /var/lock
-opkg install --force-reinstall /tmp/ipk/meow_*.ipk
-[ -n "$(ls /tmp/ipk/luci-app-meow_*.ipk 2>/dev/null)" ] &&
-	opkg install --force-reinstall /tmp/ipk/luci-app-meow_*.ipk
+opkg install --force-reinstall /tmp/ipk/meowz_*.ipk
+[ -n "$(ls /tmp/ipk/luci-app-meowz_*.ipk 2>/dev/null)" ] &&
+	opkg install --force-reinstall /tmp/ipk/luci-app-meowz_*.ipk
 rm -rf /tmp/ipk /tmp/luci-*
 /etc/init.d/rpcd restart
 EOF
@@ -226,7 +226,7 @@ case "${1:-}" in
         ;;
     status)
         docker ps --filter "name=^${NAME}$"
-        docker exec "$NAME" sh -c 'ip -4 addr show eth0; ip route; /etc/init.d/meow status; nft list tables'
+        docker exec "$NAME" sh -c 'ip -4 addr show eth0; ip route; /etc/init.d/meowz status; nft list tables'
         ;;
     *)
         sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'

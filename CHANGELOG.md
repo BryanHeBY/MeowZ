@@ -8,6 +8,17 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Changed
+
+- Use MeowZ naming throughout the project, including services, default data
+  paths, environment variables, Prometheus metrics, tooling, and the website.
+- Ship `meowz` and `luci-app-meowz` for OpenWrt in both IPK and APK formats.
+  The new packages use `/etc/config/meowz` and `/etc/meowz/`. For an existing
+  installation, follow the [OpenWrt upgrade guide][openwrt-upgrade] to preserve
+  configuration and credentials.
+
+[openwrt-upgrade]: https://github.com/BryanHeBY/MeowZ/blob/v1.0.1/docs/openwrt.md#upgrade-from-100-or-earlier
+
 ## [1.0.0] - 2026-12-02
 
 ### Changed

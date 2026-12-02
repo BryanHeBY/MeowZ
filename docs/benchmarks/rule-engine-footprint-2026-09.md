@@ -14,7 +14,7 @@ much as the byte column):
 
 ```bash
 # meowz-rules structures (+ a real config / GeoIP DB when the env vars are set)
-MEOW_RULES_FIXTURE=config.yaml MEOW_GEOIP_MMDB=Country.mmdb \
+MEOWZ_RULES_FIXTURE=config.yaml MEOWZ_GEOIP_MMDB=Country.mmdb \
   cargo test -p meowz-rules --test footprint_test --release -- --ignored --nocapture
 
 # compiled rule IR over a synthetic 7.5k-rule config

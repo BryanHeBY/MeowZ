@@ -34,7 +34,7 @@ fn parse_value_err(doc: &str) -> String {
 }
 
 /// YAML-1.1 boolean spellings must stay strings under `strict_booleans` —
-/// the serde_norway semantics meow grew up with.
+/// the serde_norway semantics meowz grew up with.
 #[test]
 fn yaml_11_bool_spellings_stay_strings() {
     for spelling in ["yes", "no", "on", "off", "y", "n"] {
@@ -370,7 +370,7 @@ hosts:
 }
 
 /// Regression for the production stack overflow (serde-saphyr migration
-/// review, F1): the shipped `meow`/`meowz-cli` binaries parse on a 1 MiB
+/// review, F1): the shipped `meowz`/`meowz-cli` binaries parse on a 1 MiB
 /// main thread already ~350-400 KiB deep in async-poll frames, where the
 /// descend's ≈26 KiB/level debug cost overflows at document depth ≈25 —
 /// *below* the `MAX_DEPTH` budget that exists to trip first. `cargo test`
@@ -389,7 +389,7 @@ fn deep_documents_error_not_abort_on_a_production_sized_stack() {
     /// The shipped binaries' main-thread stack reserve: 1 MiB.
     const CALLER_STACK: usize = 1 << 20;
     /// Stack burned before parsing, standing in for the async-poll frame
-    /// chain `meow -t` / startup sit under when `parse_raw_yaml` runs.
+    /// chain `meowz -t` / startup sit under when `parse_raw_yaml` runs.
     const CALLER_FRAMES: usize = 480 * 1024;
 
     /// Consume `budget` bytes of stack in ~4 KiB frames, then run the real
@@ -515,7 +515,7 @@ dns:
     "+.a-last.example": [3.3.3.3, 8.8.8.8]
 tun:
   enable: true
-  device: meow0
+  device: meowz0
   mtu: 1400
 sniffer:
   enable: true
@@ -568,7 +568,7 @@ listeners:
 
     let tun = raw.tun.expect("tun present");
     assert!(tun.enable);
-    assert_eq!(tun.device.as_deref(), Some("meow0"));
+    assert_eq!(tun.device.as_deref(), Some("meowz0"));
     assert_eq!(tun.mtu, Some(1400));
 
     let sniffer = raw.sniffer.expect("sniffer present");

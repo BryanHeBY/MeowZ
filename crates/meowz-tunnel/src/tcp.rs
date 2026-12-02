@@ -54,7 +54,7 @@ pub(crate) const MAX_CHAIN_HOPS: usize = 16;
 ///
 /// Upstream builds the chain on the dialed conn (each group appends its
 /// name once its member's dial returns) and registers the flow afterwards.
-/// meow registers before dialing, so an in-flight dial is listed and
+/// meowz registers before dialing, so an in-flight dial is listed and
 /// cancellable; the walk therefore peeks `unwrap_proxy(metadata, false)`,
 /// which reports the member the next dial takes (Selector, URLTest and
 /// Fallback deterministically; round-robin while no other dial commits in
@@ -877,13 +877,13 @@ mod tests {
             true
         }
         async fn dial_tcp(&self, _metadata: &Metadata) -> meowz_common::Result<Box<dyn ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("stub".to_string()))
+            Err(meowz_common::MeowZError::NotSupported("stub".to_string()))
         }
         async fn dial_udp(
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
-            Err(meowz_common::MeowError::NotSupported("stub".to_string()))
+            Err(meowz_common::MeowZError::NotSupported("stub".to_string()))
         }
         fn health(&self) -> &meowz_common::ProxyHealth {
             static H: std::sync::OnceLock<meowz_common::ProxyHealth> = std::sync::OnceLock::new();

@@ -48,10 +48,10 @@ per-user `gui/<uid>` launchd domain and your `~/Library` directories.
 ### Linux (systemd)
 
 ```bash
-sudo ./meowz install -f /etc/meow/config.yaml
+sudo ./meowz install -f /etc/meowz/config.yaml
 ```
 
-Writes `/etc/systemd/system/meow.service`, then reloads, enables, and starts it. The
+Writes `/etc/systemd/system/meowz.service`, then reloads, enables, and starts it. The
 service runs as root (required so the transparent-proxy firewall rules can be installed),
 with the config path baked into the unit.
 
@@ -67,18 +67,18 @@ in your own `~/Library` (or `/var/root` under `sudo -i`/`-H`) while the `gui/0`
 bootstrap fails either way. The same goes for `meowz uninstall` and `meowz status`,
 which refuse a sudo that would touch the wrong user's files or domain.
 
-Copies the config under `~/Library/Application Support/meow/`, writes
-`~/Library/LaunchAgents/com.meow.proxy.plist`, and bootstraps it. Runs as your user (the
-pf rules use a UID bypass for loop avoidance). Logs go to `~/Library/Logs/meow/`.
+Copies the config under `~/Library/Application Support/meowz/`, writes
+`~/Library/LaunchAgents/com.meowz.proxy.plist`, and bootstraps it. Runs as your user (the
+pf rules use a UID bypass for loop avoidance). Logs go to `~/Library/Logs/meowz/`.
 
 ### Windows (Service Control Manager)
 
 ```powershell
 # From an elevated prompt, with wintun.dll next to meowz.exe
-.\meowz.exe install -f C:\meow\config.yaml
+.\meowz.exe install -f C:\meowz\config.yaml
 ```
 
-Installs the `meow` service (LocalSystem). Wintun TUN / `tun:` needs that elevation.
+Installs the `meowz` service (LocalSystem). Wintun TUN / `tun:` needs that elevation.
 Official Windows zips ship `wintun.dll` beside the executable; if it is missing
 the official DLL embedded in `meowz.exe` is extracted on first TUN start.
 
@@ -106,7 +106,7 @@ secret requires a restart.
 ```bash
 curl -X PUT 'http://127.0.0.1:9090/configs' \
   -H 'Authorization: Bearer <secret>' \
-  -d '{"path":"/etc/meow/config.yaml"}'
+  -d '{"path":"/etc/meowz/config.yaml"}'
 ```
 
 See [`PUT /configs`](../reference/rest-api#config) for the payload options and the

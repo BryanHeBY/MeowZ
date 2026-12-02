@@ -462,7 +462,7 @@ mod tests {
         use crate::vless::header::{Cmd, VlessAddr};
         use crate::vless::VlessConn;
         use crate::StreamConn;
-        use meowz_common::{MeowError, ProxyConn};
+        use meowz_common::{MeowZError, ProxyConn};
 
         // b831381d-6324-4d53-ad4f-8cda48b30811
         const UUID: [u8; 16] = [
@@ -473,7 +473,7 @@ mod tests {
             Box::pin(async move {
                 let tcp = tokio::net::TcpStream::connect(("127.0.0.1", 4411))
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 let addr = VlessAddr::domain(super::super::MUX_DESTINATION_FQDN).unwrap();
                 let conn = VlessConn::new(
                     Box::new(tcp),

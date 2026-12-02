@@ -817,7 +817,7 @@ async fn test_ss_connect_over_external_plugin_not_supported() {
         .expect("upstream connect");
 
     match adapter.connect_over(Box::new(upstream), &metadata).await {
-        Err(meowz_common::MeowError::NotSupported(_)) => {}
+        Err(meowz_common::MeowZError::NotSupported(_)) => {}
         Err(other) => panic!("expected NotSupported, got {other:?}"),
         Ok(_) => panic!("external SIP003 plugin must not support connect_over"),
     }
@@ -940,7 +940,7 @@ async fn test_ss_connect_over_builtin_obfs_tls() {
 
 // ─── Server-first protocols (SMTP/FTP/POP3/IMAP/MySQL/VNC) ──────────────────
 
-const BANNER: &[u8] = b"220 meow-test ESMTP ready\r\n";
+const BANNER: &[u8] = b"220 meowz-test ESMTP ready\r\n";
 
 /// Start a server-first TCP server: it greets every connection before
 /// reading anything, then answers one `QUIT` line.
@@ -967,7 +967,7 @@ async fn start_banner_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 /// A client that sends nothing until it gets the server's banner, behind a
-/// relay that — like meow's — only ever writes bytes it read, so it never
+/// relay that — like meowz's — only ever writes bytes it read, so it never
 /// issues the empty write that would push out the SS request header. The
 /// adapter must send the header on its own, or ssserver waits for the target
 /// address while the client waits for the banner.

@@ -11,7 +11,7 @@ pub mod geodata_fetch;
 pub mod subscription_refresh;
 
 /// launchd label for the macOS user agent plist.
-pub const LAUNCHD_LABEL: &str = "com.meow.proxy";
+pub const LAUNCHD_LABEL: &str = "com.meowz.proxy";
 
 /// True when `a` and `b` resolve to the same directory entry, with `..`,
 /// repeated separators, and symlinks (e.g. macOS `/var` → `/private/var`)
@@ -65,7 +65,7 @@ fn check_plist_char(field: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Generate a launchd user-agent plist for the meow service (macOS).
+/// Generate a launchd user-agent plist for the meowz service (macOS).
 ///
 /// Every interpolated path goes through `plist_escape` — the plist is
 /// XML, so an unescaped `&`/`<`/`"` in the binary, config, work, or log
@@ -75,7 +75,7 @@ fn check_plist_char(field: &str, value: &str) -> anyhow::Result<()> {
 /// represent at all (see `check_plist_char`).
 ///
 /// # Arguments
-/// * `exe_path` - Absolute path to the meow binary
+/// * `exe_path` - Absolute path to the meowz binary
 /// * `config_path` - Absolute path to the installed configuration file
 /// * `work_dir` - `WorkingDirectory` for the service
 /// * `log_dir` - Directory receiving `Standard{Out,Error}Path` logs
@@ -114,9 +114,9 @@ pub fn generate_launchd_plist(
         <integer>65536</integer>
     </dict>
     <key>StandardOutPath</key>
-    <string>{log_dir}/meow.log</string>
+    <string>{log_dir}/meowz.log</string>
     <key>StandardErrorPath</key>
-    <string>{log_dir}/meow.err.log</string>
+    <string>{log_dir}/meowz.err.log</string>
 </dict>
 </plist>
 "#,
@@ -248,7 +248,7 @@ fn systemd_raw_path(field: &str, value: &str) -> anyhow::Result<String> {
     Ok(value.replace('%', "%%"))
 }
 
-/// Generate a systemd unit file for the meow service.
+/// Generate a systemd unit file for the meowz service.
 ///
 /// Each interpolated path is emitted per its directive's grammar
 /// (issue #689): `ExecStart=` argv words are quoted and escaped,
@@ -260,7 +260,7 @@ fn systemd_raw_path(field: &str, value: &str) -> anyhow::Result<String> {
 /// a character the setting cannot represent.
 ///
 /// # Arguments
-/// * `exe_path` - Absolute path to the meow binary
+/// * `exe_path` - Absolute path to the meowz binary
 /// * `config_path` - Absolute path to the configuration file
 pub fn generate_systemd_unit(exe_path: &str, config_path: &str) -> anyhow::Result<String> {
     systemd_check_absolute("exe_path", exe_path)?;
@@ -292,9 +292,9 @@ WorkingDirectory={work_dir_raw}
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=1048576
-# /run/meow, for the file meowz-cli finds the controller through;
+# /run/meowz, for the file meowz-cli finds the controller through;
 # ProtectSystem=strict leaves the rest of /run read-only.
-RuntimeDirectory=meow
+RuntimeDirectory=meowz
 RuntimeDirectoryMode=0700
 
 # Hardening

@@ -7,7 +7,7 @@
 
 ## Context
 
-meow has two ways to see what the engine did, and neither keeps anything:
+meowz has two ways to see what the engine did, and neither keeps anything:
 
 - `GET /logs` streams every tracing line while a client is connected. On a
   phone nobody is connected when it matters, and the lines are written for
@@ -17,11 +17,11 @@ meow has two ways to see what the engine did, and neither keeps anything:
   in memory for the last 256.
 
 Questions like "why did my subscription stop updating on Tuesday", "when did
-half of my `Proxy` group go down" or "did meow crash overnight" need the
+half of my `Proxy` group go down" or "did meowz crash overnight" need the
 events that matter, kept across restarts and crashes, readable by a client
 without parsing log lines. Surge has this as the Logbook, next to its log.
 
-mihomo has no equivalent, so this is a meow extension (ADR-0002).
+mihomo has no equivalent, so this is a meowz extension (ADR-0002).
 
 ## Decision
 
@@ -131,7 +131,7 @@ CREATE INDEX entries_rev ON entries (rev);
 A row is an entry as the API serves it (`last` is served once `count` is
 above 1). The schema is a contract with readers in other processes: a
 later version may add columns, indexes or tables, and raises
-`user_version` only for a change an older reader cannot read. meow
+`user_version` only for a change an older reader cannot read. meowz
 neither reads nor writes a database with a higher version than it knows,
 and leaves the file alone: it checks the version on a read-only
 connection, so not even the write-ahead log is checkpointed.
@@ -172,7 +172,7 @@ connection, so not even the write-ahead log is checkpointed.
   increasing past deleted rows, after `DELETE /logbook` too. Expired
   entries are never served, from memory or the database.
 - **Damage.** `PRAGMA quick_check` runs at open. A file that is not a
-  database, fails the check, or holds rows meow cannot read (a text
+  database, fails the check, or holds rows meowz cannot read (a text
   `count`) is renamed to `logbook.db.corrupt`
   (replacing an older one), and the logbook starts over with a
   `logbook.reset` entry. Ids then start again from 1, so a client drops
@@ -181,12 +181,12 @@ connection, so not even the write-ahead log is checkpointed.
   increasing across restarts even when a crash lost the last writes, and a
   client polling with `since` never misses an entry.
 - **One writer per directory**: `logbook.lock` is taken with
-  `File::try_lock`. SQLite's own locks only order transactions; two meow
+  `File::try_lock`. SQLite's own locks only order transactions; two meowz
   processes would hand out the same ids.
 - **Unclean exits**: `run.json` (`started`, `version`) is written once the
   engine is up (`engine_started`) and removed when it stops. A marker left
   behind at the next start is the `engine.unclean-exit` entry. It is not
-  written earlier because a signal that arrives before `meow` installs its
+  written earlier because a signal that arrives before `meowz` installs its
   handler kills the process: a `systemctl restart` during a slow start
   would read as a crash. Turning the logbook off mid-run removes the
   marker, so it does not report a false unclean exit.
@@ -211,11 +211,11 @@ language reads the schema above. Every reader:
   files: a read-only connection to a WAL database still writes the
   shared-memory index;
 - uses one SQLite library per process for this file. Two copies in one
-  process (the one bundled in meow's library and the platform's) do not
+  process (the one bundled in meowz's library and the platform's) do not
   see each other's POSIX locks, and closing a handle in one drops the
-  other's locks. A process that links meow reads through `logbook::read`.
-  On iOS and tvOS meow links the system library, so the app's own SQLite
-  and meow's are one;
+  other's locks. A process that links meowz reads through `logbook::read`.
+  On iOS and tvOS meowz links the system library, so the app's own SQLite
+  and meowz's are one;
 - on iOS, does not hold the database open while the app is suspended: an
   app that holds an SQLite lock in an App Group container at suspension is
   killed (`0xdead10cc`);
@@ -291,8 +291,8 @@ embedder that runs a config from `meowz_config::load_config` calls
 `config.dropped_providers.record()` once it runs it, after committing its
 rule providers. An
 embedder that wants the logbook enables `meowz-common/logbook`; the `full`
-bundle of `meow` does. On iOS and tvOS the logbook links the system
-libsqlite3, so an embedder that builds meow into a static library adds
+bundle of `meowz` does. On iOS and tvOS the logbook links the system
+libsqlite3, so an embedder that builds meowz into a static library adds
 `-lsqlite3` to its app's link.
 
 ## Consequences

@@ -7,7 +7,7 @@
 - **Related:** roadmap §M2 items 3 (feature flags + minimal build) and 5
   (release CI), vision §M2 goal 3 ("single static binary, minimal runtime
   allocations… aggressive feature-gating"),
-  [ADR-0001](0001-meow-transport-crate.md) (feature-gating scheme),
+  [ADR-0001](0001-meowz-transport-crate.md) (feature-gating scheme),
   [ADR-0006](0006-m2-benchmark-methodology.md) (also includes a default-build
   size threshold vs Go),
   [ADR-0008](0008-m2-allocator-audit.md) (allocator choice affects binary size)
@@ -477,7 +477,7 @@ Consequences:
 release binary with and without `--features wireguard` using:
 ```
 cargo build --release --target aarch64-unknown-linux-musl --features full
-strip target/.../meow && wc -c meow
+strip target/.../meowz && wc -c meowz
 ```
 Compare to the last recorded `default`/`full` baseline in this document.
 
@@ -541,7 +541,7 @@ strip=true, codegen-units=1, panic=abort, opt-level="z"`):
 - `zstd` workspace dep → `default-features = false`. zstd 0.14
   default-enables `legacy` (the v0.1–v0.7 frame decoders), `arrays` and
   `zdict_builder`; `ZSTD_decompress` keeps a dispatch slot for the
-  legacy decoders so they survive LTO even though meow only ever
+  legacy decoders so they survive LTO even though meowz only ever
   produces/consumes current-version frames via `zstd::encode_all` and
   `zstd::stream::Decoder`. **−125,632 B** in-tree (measured on top of
   the unwind-flags build; earlier isolated A/B measured −130,752 B).
@@ -690,7 +690,7 @@ path rather than leave the headroom parked.
 
 - `docs/roadmap.md` §M2 items 3 + 5 — pinned by this ADR.
 - `docs/vision.md` §M2 goal 3.
-- [ADR-0001](0001-meow-transport-crate.md) §5 — the feature-flag
+- [ADR-0001](0001-meowz-transport-crate.md) §5 — the feature-flag
   scheme this ADR's profiles consume.
 - [ADR-0006](0006-m2-benchmark-methodology.md) §5 — the default-build
   size row vs Go; this ADR's §2 absolute cap complements it.

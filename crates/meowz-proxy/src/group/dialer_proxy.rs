@@ -31,7 +31,7 @@
 //!   framing and cannot accept an injected dialer — routing a UDP
 //!   association through an arbitrary dialer needs per-protocol
 //!   UDP-over-proxy framing, so for a non-transparent inner `dial_udp`
-//!   returns [`MeowError::UdpNotSupported`] (Class A, ADR-0002) here. The
+//!   returns [`MeowZError::UdpNotSupported`] (Class A, ADR-0002) here. The
 //!   one exception is a *transparent* inner (a direct-class adapter: a
 //!   `type: direct` node, which `reject_unthreaded_dialer` turns away from
 //!   the injected path precisely because it owns no transport to inject
@@ -60,8 +60,8 @@
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, DelayHistory, MeowError, Metadata, PollPacketConn, Proxy, ProxyAdapter, ProxyConn,
-    ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, DelayHistory, MeowZError, Metadata, PollPacketConn, Proxy, ProxyAdapter,
+    ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,7 +213,7 @@ impl ProxyAdapter for DialerProxyAdapter {
         crate::dialer::scoped_chain_dial(
             self.dialer.name(),
             |name| {
-                MeowError::Proxy(format!(
+                MeowZError::Proxy(format!(
                     "dialer-proxy '{name}': chain exceeds {} hops; a provider \
                      member or group is routing the dial back into itself",
                     crate::dialer::MAX_DIALER_CHAIN_DEPTH
@@ -223,7 +223,7 @@ impl ProxyAdapter for DialerProxyAdapter {
                 let front = self
                     .dialer
                     .resolve()
-                    .ok_or_else(|| MeowError::Proxy(self.dialer.missing_error()))?;
+                    .ok_or_else(|| MeowZError::Proxy(self.dialer.missing_error()))?;
                 // `relay_tcp` resolves the front's groups against the final
                 // target, so the note's and the counters' walks use that
                 // metadata too.
@@ -253,7 +253,7 @@ impl ProxyAdapter for DialerProxyAdapter {
                     self.dialer.name()
                 );
             }
-            return Err(MeowError::UdpNotSupported);
+            return Err(MeowZError::UdpNotSupported);
         }
         // The transparent inner contributes nothing but a raw egress, so
         // the front's association to the *flow destination* is the whole
@@ -270,7 +270,7 @@ impl ProxyAdapter for DialerProxyAdapter {
             None => match metadata.dst_ip {
                 Some(ip) => UdpTarget::Addr(SocketAddr::new(ip, metadata.dst_port)),
                 None => {
-                    return Err(MeowError::Proxy(format!(
+                    return Err(MeowZError::Proxy(format!(
                         "dialer-proxy '{}': UDP flow carries no destination",
                         self.dialer.name()
                     )));
@@ -280,7 +280,7 @@ impl ProxyAdapter for DialerProxyAdapter {
         let conn = NamedProxyDialer::new(self.dialer.clone())
             .dial_udp_conn(target, metadata.is_internal())
             .await
-            .map_err(|e| MeowError::io_with("dialer-proxy udp", e))?;
+            .map_err(|e| MeowZError::io_with("dialer-proxy udp", e))?;
         Ok(Box::new(ArcPacketConn(conn)))
     }
 
@@ -388,7 +388,7 @@ mod tests {
     use super::*;
     use crate::dialer::ProxyRegistry;
     use crate::group::test_support::{registry_of, MockProxy};
-    use meowz_common::{MeowError, Network};
+    use meowz_common::{MeowZError, Network};
     use smol_str::SmolStr;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -439,7 +439,7 @@ mod tests {
         // front proxy first. The inner adapter is only reached via connect_over,
         // so its dial_tcp counter stays at zero.
         match adapter.dial_tcp(&meta("example.com", 443)).await {
-            Err(MeowError::RelayHopFailed { hop: 0, .. }) => {}
+            Err(MeowZError::RelayHopFailed { hop: 0, .. }) => {}
             other => panic!("expected relay hop-0 failure, got {:?}", other.err()),
         }
         assert_eq!(dialer.dials(), 1, "front dialer must be dialled");
@@ -493,7 +493,7 @@ mod tests {
         );
 
         match adapter.dial_tcp(&meta("example.com", 443)).await {
-            Err(MeowError::Proxy(msg)) => {
+            Err(MeowZError::Proxy(msg)) => {
                 assert!(
                     msg.contains("ghost"),
                     "the error must name the missing dialer: {msg}"
@@ -565,12 +565,12 @@ mod tests {
             self.udp
         }
         async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-            Err(MeowError::NotSupported("test mock: no TCP".into()))
+            Err(MeowZError::NotSupported("test mock: no TCP".into()))
         }
         async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
             self.seen.lock().unwrap().push(metadata.clone());
             if !self.udp {
-                return Err(MeowError::UdpNotSupported);
+                return Err(MeowZError::UdpNotSupported);
             }
             Ok(Box::new(SinkPacketConn))
         }
@@ -619,7 +619,7 @@ mod tests {
         );
         assert!(!adapter.support_udp());
         match adapter.dial_udp(&meta("example.com", 53)).await {
-            Err(MeowError::UdpNotSupported) => {}
+            Err(MeowZError::UdpNotSupported) => {}
             other => panic!("expected UdpNotSupported, got {:?}", other.err()),
         }
     }
@@ -725,7 +725,7 @@ mod tests {
         let adapter = DialerProxyAdapter::new(dead, target);
         assert!(!adapter.support_udp());
         match adapter.dial_udp(&meta("example.com", 53)).await {
-            Err(MeowError::UdpNotSupported) => {}
+            Err(MeowZError::UdpNotSupported) => {}
             other => panic!("expected UdpNotSupported, got {:?}", other.err()),
         }
     }

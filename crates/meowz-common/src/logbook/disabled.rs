@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn nothing_is_recorded_without_the_feature() {
-        let dir = std::env::temp_dir().join(format!("meow-logbook-off-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("meowz-logbook-off-{}", std::process::id()));
         let error = logbook::install(&dir, Options::default()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(!dir.exists(), "opening must not create the directory");

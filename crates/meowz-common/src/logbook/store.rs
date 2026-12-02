@@ -31,7 +31,7 @@ const LOCK_FILE: &str = "logbook.lock";
 /// Present while a run is going; left behind by a run that never stopped.
 const RUN_MARKER: &str = "run.json";
 
-/// `PRAGMA user_version` of [`SCHEMA`]. A database from a newer meow is
+/// `PRAGMA user_version` of [`SCHEMA`]. A database from a newer meowz is
 /// left alone, neither read nor rewritten.
 const SCHEMA_VERSION: i64 = 1;
 
@@ -208,7 +208,7 @@ struct RunMarker {
 
 impl Logbook {
     /// Open the logbook in `dir`, creating it if needed. Fails when another
-    /// process holds it, or when a newer meow wrote its database.
+    /// process holds it, or when a newer meowz wrote its database.
     pub fn open(dir: &Path, options: Options) -> io::Result<Self> {
         Self::open_at(dir, options, SystemTime::now())
     }
@@ -225,7 +225,7 @@ impl Logbook {
             Err(TryLockError::WouldBlock) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "in use by another meow process",
+                    "in use by another meowz process",
                 ));
             }
             Err(TryLockError::Error(e)) => return Err(e),
@@ -296,7 +296,7 @@ impl Logbook {
             upkeep_failing: false,
         };
         let thread = std::thread::Builder::new()
-            .name("meow-logbook".into())
+            .name("meowz-logbook".into())
             .spawn(move || writer.run(&rx))?;
 
         let book = Self {
@@ -495,7 +495,7 @@ impl Logbook {
                 kind::ENGINE_UNCLEAN_EXIT,
                 Level::Warning,
                 format!(
-                    "The previous run (meow {}, started {since}) ended without a clean stop",
+                    "The previous run (meowz {}, started {since}) ended without a clean stop",
                     previous.version
                 ),
             )
@@ -533,7 +533,7 @@ impl Logbook {
             super::event(
                 kind::ENGINE_START,
                 Level::Info,
-                format!("Started meow {VERSION}"),
+                format!("Started meowz {VERSION}"),
             )
             .field("version", VERSION)
             .field("config", config),
@@ -829,7 +829,7 @@ fn fold_due(written: Option<SystemTime>) -> SystemTime {
 
 /// Why the database could not be opened.
 enum Unusable {
-    /// Not a database, a damaged one, or rows meow cannot read: set it
+    /// Not a database, a damaged one, or rows meowz cannot read: set it
     /// aside and start over.
     Damaged(String),
     Failed(io::Error),
@@ -884,7 +884,7 @@ fn open_db(
 /// Open the database for writing, creating its schema.
 fn connect(path: &Path) -> Result<Connection, Unusable> {
     if path.exists() {
-        // Refuse a newer meow's database before opening it for writing:
+        // Refuse a newer meowz's database before opening it for writing:
         // closing a writer checkpoints its log into the file.
         let probe = Connection::open_with_flags(
             path,
@@ -923,13 +923,13 @@ fn connect(path: &Path) -> Result<Connection, Unusable> {
     Ok(conn)
 }
 
-/// The database's `user_version`; one from a newer meow is an error.
+/// The database's `user_version`; one from a newer meowz is an error.
 fn schema_version(conn: &Connection) -> Result<i64, Unusable> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(Unusable::Failed(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("written by a newer meow (schema {version})"),
+            format!("written by a newer meowz (schema {version})"),
         )));
     }
     Ok(version)

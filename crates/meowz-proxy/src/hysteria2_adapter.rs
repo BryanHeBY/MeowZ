@@ -8,7 +8,8 @@ use crate::hysteria2::{gecko_packet_sizes, ObfsConfig};
 use async_trait::async_trait;
 use bytes::Bytes;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 use smol_str::SmolStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -160,7 +161,7 @@ impl Hy2Adapter {
     ) -> std::result::Result<Self, String> {
         if options.up_bps > 0 {
             tracing::warn!(
-                "hysteria2 {}: `up` is ignored — meow runs BBRv2 (no Brutal in quiche)",
+                "hysteria2 {}: `up` is ignored — meowz runs BBRv2 (no Brutal in quiche)",
                 options.name
             );
         }
@@ -195,7 +196,7 @@ fn hy2_server_addr(server: &str, port: u16) -> String {
 
 fn target_from_metadata(metadata: &Metadata) -> Result<String> {
     if metadata.dst_port == 0 {
-        return Err(MeowError::Proxy(
+        return Err(MeowZError::Proxy(
             "hysteria2: metadata has no destination port".into(),
         ));
     }
@@ -208,15 +209,15 @@ fn target_from_metadata(metadata: &Metadata) -> Result<String> {
     if let Some(ip) = metadata.dst_ip {
         return Ok(SocketAddr::new(ip, metadata.dst_port).to_string());
     }
-    Err(MeowError::Proxy(
+    Err(MeowZError::Proxy(
         "hysteria2: metadata has no destination".into(),
     ))
 }
 
-fn hy2_error(context: &str, err: crate::hysteria2::Error) -> MeowError {
+fn hy2_error(context: &str, err: crate::hysteria2::Error) -> MeowZError {
     match err {
-        crate::hysteria2::Error::Io(e) => MeowError::Io(e),
-        other => MeowError::Proxy(format!("hysteria2 {context}: {other}")),
+        crate::hysteria2::Error::Io(e) => MeowZError::Io(e),
+        other => MeowZError::Proxy(format!("hysteria2 {context}: {other}")),
     }
 }
 
@@ -380,7 +381,7 @@ impl ProxyPacketConn for Hy2PacketConn {
                 Ok((n, addr))
             }
             Some(Err(e)) => Err(e),
-            None => Err(MeowError::Proxy("hysteria2 udp: session closed".into())),
+            None => Err(MeowZError::Proxy("hysteria2 udp: session closed".into())),
         }
     }
 
@@ -397,10 +398,10 @@ impl ProxyPacketConn for Hy2PacketConn {
                 done: done_tx,
             })
             .await
-            .map_err(|_| MeowError::Proxy("hysteria2 udp: session closed".into()))?;
+            .map_err(|_| MeowZError::Proxy("hysteria2 udp: session closed".into()))?;
         done_rx
             .await
-            .map_err(|_| MeowError::Proxy("hysteria2 udp: send task stopped".into()))?
+            .map_err(|_| MeowZError::Proxy("hysteria2 udp: send task stopped".into()))?
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
@@ -451,7 +452,7 @@ impl ProxyAdapter for Hy2Adapter {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         if !self.support_udp {
-            return Err(MeowError::NotSupported(
+            return Err(MeowZError::NotSupported(
                 "Hysteria2 UDP is disabled for this proxy".into(),
             ));
         }
@@ -471,7 +472,7 @@ impl ProxyAdapter for Hy2Adapter {
             Some((host, port)) => {
                 let target = format!("{host}:{port}");
                 if target.len() > crate::hysteria2::MAX_ADDRESS_LENGTH {
-                    return Err(MeowError::NotSupported(format!(
+                    return Err(MeowZError::NotSupported(format!(
                         "hy2: domain UDP target exceeds MAX_ADDRESS_LENGTH ({}B)",
                         target.len()
                     )));
@@ -658,7 +659,7 @@ mod tests {
             .unwrap();
         let metadata = Metadata::default();
         match adapter.connect_over(Box::new(upstream), &metadata).await {
-            Err(MeowError::NotSupported(_)) => {}
+            Err(MeowZError::NotSupported(_)) => {}
             Err(other) => panic!("expected NotSupported, got {other:?}"),
             Ok(_) => panic!("hysteria2 must not support connect_over"),
         }
@@ -680,7 +681,7 @@ mod tests {
             ..Default::default()
         };
         match adapter.dial_udp(&meta).await {
-            Err(MeowError::NotSupported(_)) => {}
+            Err(MeowZError::NotSupported(_)) => {}
             Err(other) => panic!("expected NotSupported, got {other:?}"),
             Ok(_) => panic!("oversized domain target must not associate"),
         }

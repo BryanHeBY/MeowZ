@@ -26,7 +26,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # server: the AnyTLS *server* side (rustls acceptor, certificate hot-reload
-# and analysis). meow ships only the client — whose TLS is supplied by the
+# and analysis). meowz ships only the client — whose TLS is supplied by the
 # host through `util::tls::TlsConnect` (meowz-transport's BoringSSL layer) —
 # so this is off by default and is the only place rustls is used. Enabled by
 # meowz-proxy's dev-dependencies for the loopback integration tests.

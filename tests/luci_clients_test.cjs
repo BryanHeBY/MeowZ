@@ -3,7 +3,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
-const root = join(__dirname, '../openwrt/luci-app-meow/htdocs/luci-static/resources');
+const root = join(__dirname, '../openwrt/luci-app-meowz/htdocs/luci-static/resources');
 
 // Minimal LuCI shims: E() builds plain nodes, `checked: ''` maps to a live
 // `.checked` property like the real DOM, and uci is an in-memory store.
@@ -54,8 +54,8 @@ function load(config, dhcpHosts = []) {
       'return this.replace(/%[ds]/g, function() { return a[i++]; }); };' +
       '(function() {' + source + '\n})()', scope);
   }
-  modules['tools.meow'] = loadModule('tools/meow.js');
-  const view = loadModule('view/meow/clients.js');
+  modules['tools.meowz'] = loadModule('tools/meowz.js');
+  const view = loadModule('view/meowz/clients.js');
   return { view, store, writes, execs, notifications, timers };
 }
 
@@ -122,7 +122,7 @@ test('Save writes lowercase bypass MACs and keeps hidden steer selections', asyn
   assert.deepEqual(plain(store.tproxy.bypass_mac), ['aa:bb:cc:00:00:01']);
   assert.equal(store.arp.enabled, '0');
   assert.deepEqual(plain(store.arp.client), ['aa:bb:cc:00:00:02']);
-  assert.deepEqual(plain(execs), [['/etc/init.d/meow-arp', ['restart']]]);
+  assert.deepEqual(plain(execs), [['/etc/init.d/meowz-arp', ['restart']]]);
   assert.deepEqual(notifications.map(n => n[2]), ['info']);
 });
 

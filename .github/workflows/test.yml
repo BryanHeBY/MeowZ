@@ -30,14 +30,14 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: openwrt/luci-app-meow/package-lock.json
+          cache-dependency-path: openwrt/luci-app-meowz/package-lock.json
       - name: Check vendored YAML bundle is reproducible
         run: |
-          npm --prefix openwrt/luci-app-meow ci
-          npm --prefix openwrt/luci-app-meow run build
-          git diff --exit-code -- openwrt/luci-app-meow/htdocs/luci-static/resources/tools/meow_yaml.js openwrt/luci-app-meow/htdocs/luci-static/resources/tools/meow_yaml.LICENSE
+          npm --prefix openwrt/luci-app-meowz ci
+          npm --prefix openwrt/luci-app-meowz run build
+          git diff --exit-code -- openwrt/luci-app-meowz/htdocs/luci-static/resources/tools/meowz_yaml.js openwrt/luci-app-meowz/htdocs/luci-static/resources/tools/meowz_yaml.LICENSE
       - name: LuCI syntax, ACL and save regression tests
-        run: bash tests/test_luci_meow.sh
+        run: bash tests/test_luci_meowz.sh
 
   dashboard:
     # Playwright 1.58.2 (tests/dashboard/package.json) cannot install its
@@ -451,8 +451,8 @@ jobs:
           # And for v2ray_plugin_integration's official server plugin.
           V2RAY_PLUGIN_BIN: ${{ runner.temp }}/v2ray-plugin/v2ray-plugin
         run: |
-          export MEOW_TEST_OUTBOUND_INTERFACE="$(ip -4 route get 1.1.1.1 | awk '{for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
-          test -n "$MEOW_TEST_OUTBOUND_INTERFACE"
+          export MEOWZ_TEST_OUTBOUND_INTERFACE="$(ip -4 route get 1.1.1.1 | awk '{for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
+          test -n "$MEOWZ_TEST_OUTBOUND_INTERFACE"
           # `proxy_routed_dns` covers `?proxy=` upstream routing, DoT/DoH
           # conn pooling and (#968) the DoH h2 shared-conn paths; it was
           # never named here, so it never ran. Loopback-only, CI-safe.
@@ -470,7 +470,7 @@ jobs:
             --test statistics_test \
             --test rules_test \
             --test api_test --test api_endpoint_test --test api_logs_ws_test \
-            --test meow_cli_test \
+            --test meowz_cli_test \
             --test raii_guard_test \
             --test http_connection_close \
             --test config_persistence_test \
@@ -541,7 +541,7 @@ jobs:
 
       - name: Docker integration tests (Hysteria2 + Snell v3–v6 + Xray VMess/VLESS encryption/Vision)
         env:
-          MEOW_REQUIRE_DOCKER: "1"
+          MEOWZ_REQUIRE_DOCKER: "1"
         run: |
           cargo nextest run -p meowz-proxy --features "hysteria2,snell,vmess,vless-encryption,vless-vision" \
             --test hysteria2_integration \
@@ -557,9 +557,9 @@ jobs:
           cargo nextest run -p meowz-transport --features reality             --test tls_server_test --test reality_mirror_public_test --retries 2 --no-fail-fast
           cargo nextest run -p meowz --features listener-vless             --test vless_reality_mimic_runtime --retries 2 --no-fail-fast
 
-      - name: "Docker integration tests (VLESS Vision reverse interop: xray/mihomo clients -> meow server)"
+      - name: "Docker integration tests (VLESS Vision reverse interop: xray/mihomo clients -> meowz server)"
         env:
-          MEOW_REQUIRE_DOCKER: "1"
+          MEOWZ_REQUIRE_DOCKER: "1"
         run: |
           cargo nextest run -p meowz-listener --features listener-vless \
             --test vless_interop_docker --retries 2 --no-fail-fast
@@ -793,7 +793,7 @@ jobs:
           if [ ! -f "$RUNNER_TEMP/wintun/wintun.dll" ]; then
             bash scripts/fetch-wintun.sh --target x86_64-pc-windows-msvc --outdir "$RUNNER_TEMP/wintun"
           fi
-          echo "MEOW_WINTUN_DLL=$RUNNER_TEMP/wintun/wintun.dll" >> "$GITHUB_ENV"
+          echo "MEOWZ_WINTUN_DLL=$RUNNER_TEMP/wintun/wintun.dll" >> "$GITHUB_ENV"
 
       - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
@@ -814,15 +814,15 @@ jobs:
       - name: Unit + integration tests (windows)
         shell: bash
         run: |
-          export MEOW_TEST_OUTBOUND_INTERFACE="$(powershell.exe -NoProfile -Command '(Find-NetRoute -RemoteIPAddress 1.1.1.1 | Select-Object -First 1).InterfaceAlias' | tr -d '\r')"
-          test -n "$MEOW_TEST_OUTBOUND_INTERFACE"
+          export MEOWZ_TEST_OUTBOUND_INTERFACE="$(powershell.exe -NoProfile -Command '(Find-NetRoute -RemoteIPAddress 1.1.1.1 | Select-Object -First 1).InterfaceAlias' | tr -d '\r')"
+          test -n "$MEOWZ_TEST_OUTBOUND_INTERFACE"
           cargo nextest run --lib --bin meowz --bin meowz-bench --bin meowz-cli \
             --test direct_udp_binding \
             --test common_test \
             --test config_test \
             --test rules_test \
             --test api_test --test api_endpoint_test --test api_logs_ws_test \
-            --test meow_cli_test \
+            --test meowz_cli_test \
             --test trojan_integration \
             --test tls_test \
             --test boring_tls_test \
@@ -911,15 +911,15 @@ jobs:
 
       - name: Core smoke tests
         run: |
-          export MEOW_TEST_OUTBOUND_INTERFACE="$(route -n get default | awk '/interface:/ {print $2}')"
-          test -n "$MEOW_TEST_OUTBOUND_INTERFACE"
+          export MEOWZ_TEST_OUTBOUND_INTERFACE="$(route -n get default | awk '/interface:/ {print $2}')"
+          test -n "$MEOWZ_TEST_OUTBOUND_INTERFACE"
           cargo nextest run --lib --bin meowz --bin meowz-bench --bin meowz-cli \
             --test direct_udp_binding \
             --test common_test \
             --test config_test \
             --test rules_test \
             --test api_test --test api_endpoint_test --test api_logs_ws_test \
-            --test meow_cli_test \
+            --test meowz_cli_test \
             --test trojan_integration \
             --test tls_test \
             --test boring_tls_test \
@@ -960,7 +960,7 @@ jobs:
 
       - name: TProxy integration tests
         env:
-          MEOW_REQUIRE_DOCKER: "1"
+          MEOWZ_REQUIRE_DOCKER: "1"
         run: bash tests/test_tproxy_docker.sh
 
   # OpenWrt packaging and gateway e2e: native Docker router, origin and LAN
@@ -1009,7 +1009,7 @@ jobs:
 
       - name: OpenWrt Docker e2e tests
         env:
-          MEOW_REQUIRE_DOCKER: "1"
+          MEOWZ_REQUIRE_DOCKER: "1"
         run: bash tests/test_openwrt_docker.sh
 
   # OpenWrt .apk packaging (apk-tools v3, OpenWrt 25.12+; #466): builds both
@@ -1032,7 +1032,7 @@ jobs:
 
       - name: Build, verify and install the apks
         env:
-          MEOW_REQUIRE_DOCKER: "1"
+          MEOWZ_REQUIRE_DOCKER: "1"
         run: |
           APK="$HOME/.cache/apk-tools/apk" bash tests/test_openwrt_apk.sh
 

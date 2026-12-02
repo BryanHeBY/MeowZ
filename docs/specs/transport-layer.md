@@ -3,7 +3,7 @@
 Status: Approved (architect 2026-04-18, amendments applied)
 Owner: pm
 Tracks roadmap item: **M1.A-1 … M1.A-4**
-Architecture source of truth: [ADR-0001](../adr/0001-meow-transport-crate.md)
+Architecture source of truth: [ADR-0001](../adr/0001-meowz-transport-crate.md)
 
 > **Read ADR-0001 first.** This spec deliberately does not restate the
 > architectural decisions. It fills in the implementation details the ADR
@@ -88,8 +88,8 @@ proxies:
     alpn: ["h2", "http/1.1"]
     client-fingerprint: chrome    # accepted-but-stub, warns at startup
     # (optional) client cert
-    # cert: /etc/meow/client.crt
-    # key:  /etc/meow/client.key
+    # cert: /etc/meowz/client.crt
+    # key:  /etc/meowz/client.key
 ```
 
 Rust struct (lives in `meowz-transport::tls`):
@@ -323,12 +323,12 @@ pub enum TransportError {
 ```
 
 Adapters (VMess, VLESS, Trojan) convert `TransportError` into
-`MeowError` at the crate boundary. The conversion lives
+`MeowZError` at the crate boundary. The conversion lives
 in `meowz-proxy` (not in `meowz-common` or `meowz-transport`),
 preserving ADR-0001 §1's leaf-crate rule.
 
 **Form: free function, not `From` impl.** The orphan rule blocks
-`impl From<TransportError> for MeowError` in `meowz-proxy` because
+`impl From<TransportError> for MeowZError` in `meowz-proxy` because
 both types are foreign to that crate. The canonical shape preserves
 `Io` verbatim — its `raw_os_error` feeds `DialFailureTracker`'s
 local-resource classification (issues #663/#668/#680), so only
@@ -336,10 +336,10 @@ genuinely context-only variants stringify:
 
 ```rust
 // crates/meowz-proxy/src/lib.rs
-pub(crate) fn transport_to_proxy_err(e: TransportError) -> MeowError {
+pub(crate) fn transport_to_proxy_err(e: TransportError) -> MeowZError {
     match e {
-        TransportError::Io(e) => MeowError::Io(e),
-        other => MeowError::Proxy(other.to_string()),
+        TransportError::Io(e) => MeowZError::Io(e),
+        other => MeowZError::Proxy(other.to_string()),
     }
 }
 ```
@@ -362,7 +362,7 @@ the `meowz-transport` boundary**. The crate-invariants test suite
 (`tests/crate_invariants_test.rs`) enforces the second one
 mechanically via a grep over `src/`.
 
-The transport crate itself never constructs `MeowError`.
+The transport crate itself never constructs `MeowZError`.
 
 ### Cargo features
 

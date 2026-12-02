@@ -14,7 +14,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use meowz_common::error::{MeowError, Result};
+use meowz_common::error::{MeowZError, Result};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// `uot.AddrParser` address-family bytes — every **per-packet** header.
@@ -73,14 +73,14 @@ pub(crate) fn encode_uot_addr_domain(buf: &mut Vec<u8>, host: &str, port: u16) {
 /// form here — the FQDN branch exists because the serializer allows it.
 pub(crate) async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SocketAddr> {
     let mut atyp = [0u8; 1];
-    reader.read_exact(&mut atyp).await.map_err(MeowError::Io)?;
+    reader.read_exact(&mut atyp).await.map_err(MeowZError::Io)?;
     let ip = match atyp[0] {
         UOT_ATYP_IPV4 => {
             let mut octets = [0u8; 4];
             reader
                 .read_exact(&mut octets)
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             IpAddr::V4(Ipv4Addr::from(octets))
         }
         UOT_ATYP_IPV6 => {
@@ -88,30 +88,30 @@ pub(crate) async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
             reader
                 .read_exact(&mut octets)
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             IpAddr::V6(Ipv6Addr::from(octets))
         }
         UOT_ATYP_DOMAIN => {
             let mut len = [0u8; 1];
-            reader.read_exact(&mut len).await.map_err(MeowError::Io)?;
+            reader.read_exact(&mut len).await.map_err(MeowZError::Io)?;
             let mut domain = vec![0u8; len[0] as usize];
             reader
                 .read_exact(&mut domain)
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             std::str::from_utf8(&domain)
                 .ok()
                 .and_then(|d| d.parse::<IpAddr>().ok())
                 .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         }
         other => {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "uot: unknown address type {other:#x}"
             )));
         }
     };
     let mut port = [0u8; 2];
-    reader.read_exact(&mut port).await.map_err(MeowError::Io)?;
+    reader.read_exact(&mut port).await.map_err(MeowZError::Io)?;
     Ok(SocketAddr::new(ip, u16::from_be_bytes(port)))
 }
 

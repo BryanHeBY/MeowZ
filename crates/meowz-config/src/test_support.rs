@@ -256,7 +256,7 @@ impl meowz_common::ProxyAdapter for ScriptedProxy {
     ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
         self.dials.fetch_add(1, Ordering::SeqCst);
         match self.dial {
-            Dial::Fail => Err(meowz_common::MeowError::NotSupported(format!(
+            Dial::Fail => Err(meowz_common::MeowZError::NotSupported(format!(
                 "{}: connect refused",
                 self.name
             ))),
@@ -272,7 +272,7 @@ impl meowz_common::ProxyAdapter for ScriptedProxy {
         &self,
         _m: &Metadata,
     ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
-        Err(meowz_common::MeowError::NotSupported(format!(
+        Err(meowz_common::MeowZError::NotSupported(format!(
             "{}: dial_udp",
             self.name
         )))

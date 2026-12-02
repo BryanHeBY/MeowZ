@@ -1380,7 +1380,7 @@ mod cleanup_tests {
             &self,
             _: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("no tcp".into()))
+            Err(meowz_common::MeowZError::NotSupported("no tcp".into()))
         }
         async fn dial_udp(&self, _: &Metadata) -> meowz_common::Result<Box<dyn ProxyPacketConn>> {
             if self.probe.stall_dial.load(Ordering::SeqCst) {

@@ -7,7 +7,7 @@
 //! on PATH). The `ss+mws` listener is exactly what mihomo's built-in
 //! gost-plugin client targets: WebSocket transport with a single-stream
 //! smux v1 session — so a green run proves third-party wire interop, not
-//! just self-consistency of meow's own codec.
+//! just self-consistency of meowz's own codec.
 //!
 //! When the binary is missing the test emits a loud `SKIP:` line and
 //! passes, matching `v2ray_plugin_integration.rs`.

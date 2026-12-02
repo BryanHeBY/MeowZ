@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 use std::net::SocketAddr;
 
@@ -90,7 +91,7 @@ struct RejectPacketConn;
 #[async_trait]
 impl ProxyPacketConn for RejectPacketConn {
     async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        Err(MeowError::Proxy("rejected".into()))
+        Err(MeowZError::Proxy("rejected".into()))
     }
 
     async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
@@ -98,7 +99,7 @@ impl ProxyPacketConn for RejectPacketConn {
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        Err(MeowError::Proxy("rejected".into()))
+        Err(MeowZError::Proxy("rejected".into()))
     }
 
     fn close(&self) -> Result<()> {
@@ -151,7 +152,7 @@ impl ProxyAdapter for RejectAdapter {
         _stream: Box<dyn ProxyConn>,
         _metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
-        Err(MeowError::Proxy("rejected".into()))
+        Err(MeowZError::Proxy("rejected".into()))
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -283,11 +284,11 @@ mod tests {
             .err()
             .expect("relay through REJECT must be a hard error");
         match err {
-            MeowError::Proxy(msg) => assert!(
+            MeowZError::Proxy(msg) => assert!(
                 msg.to_lowercase().contains("reject"),
                 "error message should name 'reject': {msg}"
             ),
-            other => panic!("expected MeowError::Proxy, got {other:?}"),
+            other => panic!("expected MeowZError::Proxy, got {other:?}"),
         }
     }
 }

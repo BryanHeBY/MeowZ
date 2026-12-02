@@ -225,7 +225,7 @@ async fn config_test_find_process_mode_spellings() {
     }
 }
 
-/// A `meow -t` command hardened the way this suite requires: kills the
+/// A `meowz -t` command hardened the way this suite requires: kills the
 /// child on drop, strips inherited proxy env vars, and is meant to run
 /// under a timeout — offline validation must never hang on network I/O.
 fn offline_command() -> tokio::process::Command {
@@ -436,7 +436,7 @@ async fn config_test_does_not_run_dns_bootstrap() {
     );
 }
 
-/// Regression for issue #717: `meow install --config-string …` used to
+/// Regression for issue #717: `meowz install --config-string …` used to
 /// silently install a service unit pointing at the default `-f` path —
 /// resurrecting whatever `config.yaml` happened to sit in the launch
 /// directory. The combination must now fail fast and tell the user to
@@ -497,7 +497,7 @@ async fn config_string_run_never_writes_phantom_config() {
     let workdir = tempfile::tempdir().unwrap();
     let api_port = free_port();
     let b64 = base64::engine::general_purpose::STANDARD.encode(yaml_for(api_port));
-    let mut child = spawn_meow(&["--config-string".to_string(), b64], workdir.path());
+    let mut child = spawn_meowz(&["--config-string".to_string(), b64], workdir.path());
     wait_api(api_port, &mut child).await;
 
     let response =
@@ -520,7 +520,7 @@ async fn config_string_run_never_writes_phantom_config() {
     let api_port = free_port();
     let config_file = filedir.path().join("real.yaml");
     std::fs::write(&config_file, yaml_for(api_port)).unwrap();
-    let mut child = spawn_meow(
+    let mut child = spawn_meowz(
         &["-f".to_string(), config_file.to_string_lossy().into_owned()],
         filedir.path(),
     );
@@ -549,7 +549,7 @@ fn free_port() -> u16 {
     port
 }
 
-fn spawn_meow(args: &[String], cwd: &std::path::Path) -> tokio::process::Child {
+fn spawn_meowz(args: &[String], cwd: &std::path::Path) -> tokio::process::Child {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_meowz"));
     child
         .args(args)
@@ -573,7 +573,7 @@ fn spawn_meow(args: &[String], cwd: &std::path::Path) -> tokio::process::Child {
     ] {
         child.env_remove(variable);
     }
-    child.spawn().expect("spawn meow")
+    child.spawn().expect("spawn meowz")
 }
 
 /// Wait for the API port to accept a connection; on timeout, kill the
@@ -659,7 +659,7 @@ async fn deferred_trusttunnel_provider_does_not_block_startup_or_listeners() {
     std::fs::write(&config, format!(
         "mixed-port: {port}\nallow-lan: false\ndns: {{enable: false}}\nproxies: [{{name: front, type: direct}}]\nproxy-providers:\n  p:\n    type: http\n    url: http://{address}/proxies.yaml\n    proxy: front\nproxy-groups: [{{name: G, type: select, use: [p]}}]\nrules: ['MATCH,G']\n"
     )).unwrap();
-    let mut child = spawn_meow(
+    let mut child = spawn_meowz(
         &["-f".into(), config.to_string_lossy().into_owned()],
         directory.path(),
     );
@@ -723,7 +723,7 @@ async fn strict_remote_provider_payload_degrades_at_boot() {
     std::fs::write(&config, format!(
         "strict: true\nmixed-port: {port}\nallow-lan: false\ndns: {{enable: false}}\nproxy-providers:\n  p:\n    type: http\n    url: http://{address}/proxies.yaml\n    path: ./provider_p.yaml\nproxy-groups: [{{name: G, type: select, use: [p]}}]\nrules: ['MATCH,G']\n"
     )).unwrap();
-    let mut child = spawn_meow(
+    let mut child = spawn_meowz(
         &["-f".into(), config.to_string_lossy().into_owned()],
         directory.path(),
     );

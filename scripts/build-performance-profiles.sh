@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the same meow entry point/features at z, 2 and 3, sequentially.
+# Build the same meowz entry point/features at z, 2 and 3, sequentially.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)

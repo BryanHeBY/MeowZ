@@ -4,12 +4,23 @@ set -euo pipefail
 
 input=${1:?usage: stage-assets.sh INPUT_DIR OUTPUT_DIR}
 output=${2:?usage: stage-assets.sh INPUT_DIR OUTPUT_DIR}
+# The explicit tag is needed when rebuilding the original 1.0.0 packages.
+package_prefix=meowz
+if [[ ${3:-} == v1.0.0 ]]; then
+  package_prefix=meow
+fi
 
 mkdir -- "$output"
 while IFS= read -r -d '' file; do
   name=${file##*/}
   case "$name" in
-    *.tar.gz|*.zip|*.ipk|*.apk|*.sha256) ;;
+    *.ipk|*.apk)
+      if [[ $name != "${package_prefix}_"* && $name != "luci-app-${package_prefix}_"* ]]; then
+        echo "Unexpected OpenWrt package name: $name" >&2
+        exit 1
+      fi
+      ;;
+    *.tar.gz|*.zip|*.sha256) ;;
     *) echo "Unexpected release asset: $file" >&2; exit 1 ;;
   esac
   if [[ -e "$output/$name" ]]; then

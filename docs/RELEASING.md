@@ -92,7 +92,7 @@ part of cutting a stable release; it needs no manual steps.
   assets, then deletes stale ones. The release is `prerelease` and never
   `latest`; notes list the commit, build time and commits since the last `v*` tag.
 - **Version.** `meowz -v` prints `<version>-alpha+<sha7>`
-  (`MEOW_VERSION_SUFFIX`, read by `crates/meowz/build.rs`). `.ipk` versions are
+  (`MEOWZ_VERSION_SUFFIX`, read by `crates/meowz/build.rs`). `.ipk` versions are
   `<workspace version>-alpha.<YYYYMMDDHHMM>.<sha7>-1`: because `main` stays at the last
   released version between releases, this sorts above `<ver>-1` and below the next
   release under opkg's Debian-style ordering.

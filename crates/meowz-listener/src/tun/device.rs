@@ -37,7 +37,7 @@ const PACKET_BUF: usize = 65535;
 /// the half that lets `core_done` fire. The other way round the old device
 /// outlived `core_done` for as long as its route deletes took and the
 /// successor's device create raced it: `EBUSY` on the configured name, a
-/// 500 ms retry and a device renamed `meow-tun-1` (6 of 10 global-scope
+/// 500 ms retry and a device renamed `meowz-tun-1` (6 of 10 global-scope
 /// restarts with four `/1` routes to delete, #375).
 struct PumpEnd<D, H> {
     device: D,

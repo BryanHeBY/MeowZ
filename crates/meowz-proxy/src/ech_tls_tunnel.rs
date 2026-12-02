@@ -21,7 +21,7 @@
 //! run upstream `ech-tls-tunnel` as the ssserver-side plugin.
 
 use base64::Engine;
-use meowz_common::{MeowError, Result};
+use meowz_common::{MeowZError, Result};
 
 use crate::plugin_util::{parse_bool, sip003_opts};
 use meowz_transport::{
@@ -90,35 +90,35 @@ pub fn parse_opts(s: &str) -> Result<EchTlsTunnelConfig> {
     }
 
     let mode = mode
-        .ok_or_else(|| MeowError::Config("ech-tls-tunnel: missing required 'mode' opt".into()))?;
+        .ok_or_else(|| MeowZError::Config("ech-tls-tunnel: missing required 'mode' opt".into()))?;
     if !mode.eq_ignore_ascii_case("client") {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "ech-tls-tunnel: unsupported mode '{mode}' — only 'client' is implemented"
         )));
     }
     let sni = sni
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| MeowError::Config("ech-tls-tunnel: missing 'sni' opt".into()))?;
+        .ok_or_else(|| MeowZError::Config("ech-tls-tunnel: missing 'sni' opt".into()))?;
     let path = path
         .filter(|p| !p.is_empty())
-        .ok_or_else(|| MeowError::Config("ech-tls-tunnel: missing 'path' opt".into()))?;
+        .ok_or_else(|| MeowZError::Config("ech-tls-tunnel: missing 'path' opt".into()))?;
     if !path.starts_with('/') {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "ech-tls-tunnel: 'path' must start with '/' (got '{path}')"
         )));
     }
     let ech_b64 = ech_b64
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| MeowError::Config("ech-tls-tunnel: missing 'ech_config' opt".into()))?;
+        .ok_or_else(|| MeowZError::Config("ech-tls-tunnel: missing 'ech_config' opt".into()))?;
     let ech_config = base64::engine::general_purpose::STANDARD
         .decode(ech_b64.as_bytes())
         .map_err(|e| {
-            MeowError::Config(format!(
+            MeowZError::Config(format!(
                 "ech-tls-tunnel: 'ech_config' not valid base64: {e}"
             ))
         })?;
     if ech_config.is_empty() {
-        return Err(MeowError::Config(
+        return Err(MeowZError::Config(
             "ech-tls-tunnel: 'ech_config' decoded to zero bytes".into(),
         ));
     }
@@ -161,7 +161,7 @@ pub async fn dial(
     let tcp = dialer
         .dial(server_host, server_port, internal)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
 
     handshake_over(cfg, tls_layer, server_host, server_port, tcp).await
 }
@@ -228,7 +228,7 @@ mod tests {
             "mode=server;sni=tunnel.example.com;path=/ws;ech_config={FAKE_ECH_B64}"
         ))
         .unwrap_err();
-        let MeowError::Config(msg) = err else {
+        let MeowZError::Config(msg) = err else {
             panic!("expected Config error");
         };
         assert!(msg.contains("only 'client' is implemented"));

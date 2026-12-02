@@ -116,7 +116,7 @@ Runs on Ubuntu after `lint`:
 | Transport layers | `meowz-transport` TLS/WS/gRPC/H2/HTTPUpgrade tests | Yes |
 | Feature powersets | `cargo hack check` for transport/proxy/listener crates | Yes |
 | OpenWrt packaging/gateway | `tests/test_openwrt_docker.sh` | Yes (Ubuntu Docker) |
-| LuCI | `tests/test_luci_meow.sh` | Yes |
+| LuCI | `tests/test_luci_meowz.sh` | Yes |
 | Offline validation | `offline_config_test` | Yes (Ubuntu nextest) |
 | TProxy e2e | `tests/test_tproxy_docker.sh` | Yes (Ubuntu Docker) |
 | MSRV | Workspace `rust-version` | Yes |

@@ -1,16 +1,16 @@
-//! The controller file: how `meowz-cli` finds a running meow without being
+//! The controller file: how `meowz-cli` finds a running meowz without being
 //! told where its API is.
 //!
-//! Once its `external-controller` is bound, meow writes `<pid>.json` into
+//! Once its `external-controller` is bound, meowz writes `<pid>.json` into
 //! [`dir`]: the address a client on this host dials, the API secret and the
-//! config path. Only the user meow runs as can read it: the file is 0600 in
+//! config path. Only the user meowz runs as can read it: the file is 0600 in
 //! a 0700 directory on unix, and lives under the per-user `%LOCALAPPDATA%`
-//! on Windows. A meow running as root writes to `/var/run/meow`, for root.
+//! on Windows. A meowz running as root writes to `/var/run/meowz`, for root.
 //!
-//! meow holds a shared lock on its file for as long as it runs and removes
-//! the file on the way out. A file nobody holds a lock on belongs to a meow
+//! meowz holds a shared lock on its file for as long as it runs and removes
+//! the file on the way out. A file nobody holds a lock on belongs to a meowz
 //! that died; whoever lists the directory next removes it. The lock, not the
-//! pid, is the liveness test, so a reused pid cannot pass for a live meow.
+//! pid, is the liveness test, so a reused pid cannot pass for a live meowz.
 
 use std::fs::{self, DirEntry, File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Write as _};
@@ -21,13 +21,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// Environment variable that overrides [`dir`].
-pub const DIR_ENV: &str = "MEOW_RUNTIME_DIR";
+pub const DIR_ENV: &str = "MEOWZ_RUNTIME_DIR";
 
 /// How long a scratch file may sit before it counts as a dead writer's: a
 /// live one renames it within milliseconds.
 const SCRATCH_STALE_AGE: Duration = Duration::from_secs(60);
 
-/// One running meow, as its controller file describes it.
+/// One running meowz, as its controller file describes it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub pid: u32,
@@ -36,7 +36,7 @@ pub struct Entry {
     pub controller: SocketAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
-    /// The config file meow loaded; absent for `--config-string`.
+    /// The config file meowz loaded; absent for `--config-string`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<PathBuf>,
 }
@@ -66,9 +66,9 @@ impl Drop for Published {
 }
 
 /// The directory controller files live in: [`DIR_ENV`] when set, else
-/// `/var/run/meow/controllers` for root, `~/Library/Caches/meow/controllers`
-/// on macOS, `~/.cache/meow/controllers` on other unix systems and
-/// `%LOCALAPPDATA%\meow\controllers` on Windows. `None` on mobile systems
+/// `/var/run/meowz/controllers` for root, `~/Library/Caches/meowz/controllers`
+/// on macOS, `~/.cache/meowz/controllers` on other unix systems and
+/// `%LOCALAPPDATA%\meowz\controllers` on Windows. `None` on mobile systems
 /// and without a home directory.
 pub fn dir() -> Option<PathBuf> {
     match std::env::var_os(DIR_ENV) {
@@ -83,7 +83,7 @@ pub fn dir() -> Option<PathBuf> {
 ))]
 fn platform_dir() -> Option<PathBuf> {
     if euid() == 0 {
-        return Some(PathBuf::from("/var/run/meow/controllers"));
+        return Some(PathBuf::from("/var/run/meowz/controllers"));
     }
     let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty())?);
     let cache = if cfg!(target_os = "macos") {
@@ -91,13 +91,13 @@ fn platform_dir() -> Option<PathBuf> {
     } else {
         home.join(".cache")
     };
-    Some(cache.join("meow/controllers"))
+    Some(cache.join("meowz/controllers"))
 }
 
 #[cfg(windows)]
 fn platform_dir() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty())?;
-    Some(PathBuf::from(local).join("meow").join("controllers"))
+    Some(PathBuf::from(local).join("meowz").join("controllers"))
 }
 
 #[cfg(not(any(
@@ -144,7 +144,7 @@ pub fn publish_in(
     let in_dir =
         |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", dir.display()));
     create_private_dir(dir).map_err(in_dir)?;
-    // Clear out what meows that died left behind.
+    // Clear out controller files left by dead processes.
     running_in(dir);
 
     // Written under another name and renamed into place already locked, so
@@ -169,7 +169,7 @@ pub fn publish_in(
     }
 }
 
-/// The meows running as this user, by pid; removes the files of those
+/// The MeowZ instances running as this user, by pid; removes the files of those
 /// that died.
 pub fn running() -> Vec<Entry> {
     dir().map(|dir| running_in(&dir)).unwrap_or_default()
@@ -207,7 +207,7 @@ pub fn running_in(dir: &Path) -> Vec<Entry> {
             continue;
         }
         match file.try_lock() {
-            // Nobody holds it: its meow is gone. Unless a meow that reused
+            // Nobody holds it: its meowz is gone. Unless a meowz that reused
             // the pid has just renamed its own file into place.
             Ok(()) => {
                 if still_at(&file, &path) {
@@ -222,7 +222,7 @@ pub fn running_in(dir: &Path) -> Vec<Entry> {
                     }
                 }
             }
-            // No locks on this filesystem, so no telling: meow publishes
+            // No locks on this filesystem, so no telling: meowz publishes
             // only under a lock, so this file is not one of its own.
             Err(TryLockError::Error(_)) => {}
         }
@@ -396,13 +396,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_meows_file_is_swept() {
+    fn a_dead_instances_file_is_swept() {
         let dir = tempfile::tempdir().unwrap();
-        // What a meow killed with SIGKILL leaves: a file nobody locks.
+        // What a meowz killed with SIGKILL leaves: a file nobody locks.
         let stale = dir.path().join("4242.json");
         fs::write(&stale, r#"{"pid":4242,"controller":"127.0.0.1:9091"}"#).unwrap();
         let other = dir.path().join("gateway.nft");
-        fs::write(&other, "table inet meow {}").unwrap();
+        fs::write(&other, "table inet meowz {}").unwrap();
 
         // A scratch file its writer died before renaming, and one that a
         // live writer may still rename.

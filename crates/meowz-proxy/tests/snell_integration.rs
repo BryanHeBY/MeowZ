@@ -5,7 +5,7 @@
 //! direction sends its own salt and derives its own key), so wrapping an
 //! accepted `TcpStream` speaks the server side. No external binaries required.
 
-use meowz_common::{MeowError, Metadata, Network, ProxyAdapter};
+use meowz_common::{MeowZError, Metadata, Network, ProxyAdapter};
 use meowz_proxy::dialer::DirectDialer;
 use meowz_proxy::snell::protocol::{
     write_header, AppError, Snell, COMMAND_CONNECT, COMMAND_CONNECT_V2, COMMAND_UDP,
@@ -1012,7 +1012,7 @@ async fn udp_disabled_is_rejected() {
     };
     match adapter.dial_udp(&metadata).await {
         Ok(_) => panic!("dial_udp must fail when udp is disabled"),
-        Err(MeowError::NotSupported(msg)) => {
+        Err(MeowZError::NotSupported(msg)) => {
             assert!(
                 msg.to_lowercase().contains("udp"),
                 "error should mention udp: {msg}"

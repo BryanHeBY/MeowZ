@@ -21,7 +21,7 @@ production tproxy gateway against its **live 7,528-rule subscription config**
 | RAM | 8 GB |
 | OS / kernel | Debian 13 (trixie), Linux 6.12.47+rpt-rpi-v8 |
 | CPU governor | ondemand |
-| Load context | live `meow` + `meow-gateway` services running (mostly idle LAN) |
+| Load context | live `meowz` + `meowz-gateway` services running (mostly idle LAN) |
 
 ## Method
 
@@ -32,7 +32,7 @@ same entry points `Tunnel` uses at each version) was compiled as a
 `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31`, so each
 binary carries its own version's release codegen. Source is in the appendix.
 
-- Config: the gateway's `/etc/meow/config.yaml` (7,528 rules, 166 proxies;
+- Config: the gateway's `/etc/meowz/config.yaml` (7,528 rules, 166 proxies;
   GEOIP/GEOSITE providers resolved from the Pi's local geodata files).
 - Timing: best of 7 repetitions × 20,000 iterations per case, single
   thread, strict (fully-enriched-metadata) match path.

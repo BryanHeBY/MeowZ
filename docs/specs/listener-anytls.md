@@ -143,9 +143,9 @@ dead port.
 - **`udp: false` and `enable: false` hard-error** where upstream might
   warn: there is no code path that could honour them, and a silent
   dead inbound is worse than a config error.
-- **`port: 0` and multi-address `listen`** follow meow's listener
+- **`port: 0` and multi-address `listen`** follow meowz's listener
   contract (per-segment `host:port` merge, duplicate-port registry),
   not upstream's single `(listen, port)` pair.
 - Unsupported mTLS/ECH/front-layer keys are **errors**, matching
-  meow's "declared but unservable" policy rather than upstream's
+  meowz's "declared but unservable" policy rather than upstream's
   ignore.

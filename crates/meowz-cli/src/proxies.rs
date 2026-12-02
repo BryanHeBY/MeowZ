@@ -44,7 +44,7 @@ struct ProxyMap {
     proxies: HashMap<String, ProxyInfo>,
 }
 
-/// `/proxies` with each entry as meow wrote it, by name.
+/// `/proxies` with each entry as meowz wrote it, by name.
 #[derive(Deserialize)]
 struct RawProxyMap {
     proxies: BTreeMap<String, Value>,
@@ -345,7 +345,7 @@ struct ChainMember {
     reason: String,
 }
 
-/// Members meow probes at once in a chain-health check.
+/// Members meowz probes at once in a chain-health check.
 const CHAIN_MEMBERS_AT_ONCE: usize = 16;
 
 pub async fn chain_health(

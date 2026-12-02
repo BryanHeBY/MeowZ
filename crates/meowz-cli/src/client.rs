@@ -168,7 +168,7 @@ impl Client {
     }
 }
 
-/// A request meow answered with an error status.
+/// A request meowz answered with an error status.
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -180,8 +180,8 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.status == StatusCode::UNAUTHORIZED {
             return f.write_str(
-                "MeowZ wants the API secret (401): set MEOW_SECRET, pass --secret-stdin, or \
-                 point --config at its config; a meow running as another user, root \
+                "MeowZ wants the API secret (401): set MEOWZ_SECRET, pass --secret-stdin, or \
+                 point --config at its config; a meowz running as another user, root \
                  included, publishes it for that user only",
             );
         }
@@ -203,7 +203,7 @@ fn api_error(status: StatusCode, body: &[u8]) -> anyhow::Error {
     ApiError { status, message }.into()
 }
 
-/// The status of a request meow refused, if `error` is one.
+/// The status of a request meowz refused, if `error` is one.
 pub fn refused_with(error: &anyhow::Error) -> Option<StatusCode> {
     error.downcast_ref::<ApiError>().map(|e| e.status)
 }

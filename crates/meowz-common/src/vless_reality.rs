@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::MeowError;
+use crate::MeowZError;
 
 pub const MIMIC_DEFAULT_PROBE_TIMEOUT_MS: u64 = 3_000;
 pub const MIMIC_PROBE_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<u64> = 500..=15_000;
@@ -97,8 +97,8 @@ impl VlessRealityMimicSpec {
         std::time::Duration::from_millis(self.probe_timeout_ms)
     }
 
-    pub fn validate(&self) -> Result<(), MeowError> {
-        let invalid = |message: &str| MeowError::Config(format!("vless REALITY mimic: {message}"));
+    pub fn validate(&self) -> Result<(), MeowZError> {
+        let invalid = |message: &str| MeowZError::Config(format!("vless REALITY mimic: {message}"));
         if !MIMIC_PROBE_TIMEOUT_MS_RANGE.contains(&self.probe_timeout_ms) {
             return Err(invalid("probe-timeout-ms outside [500,15000]"));
         }

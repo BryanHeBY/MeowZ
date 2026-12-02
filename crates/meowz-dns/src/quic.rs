@@ -220,7 +220,7 @@ impl Io {
                 .write_packet(buf, &self.peer)
                 .await
                 .map(|_| ())
-                // An adapter's `MeowError` carries the transport detail; the
+                // An adapter's `MeowZError` carries the transport detail; the
                 // QUIC driver only needs an io error to report the exchange.
                 .map_err(|e| io::Error::other(e.to_string())),
         }
@@ -1321,7 +1321,7 @@ fn send_h3_request(
         h3::Header::new(b":path", path.as_bytes()),
         h3::Header::new(b"accept", b"application/dns-message"),
         h3::Header::new(b"content-type", b"application/dns-message"),
-        h3::Header::new(b"user-agent", b"meow-rs"),
+        h3::Header::new(b"user-agent", b"meowz"),
     ];
     let id = match h3_conn.send_request(conn, &headers, false) {
         Ok(id) => id,

@@ -26,17 +26,17 @@ passed the secret on MeowZ's command line.
 
 meowz-cli finds the controller in this order:
 
-1. `--controller host:port` or `MEOW_CONTROLLER`
-2. `external-controller` in the config given with `--config FILE` or `MEOW_CONFIG`
+1. `--controller host:port` or `MEOWZ_CONTROLLER`
+2. `external-controller` in the config given with `--config FILE` or `MEOWZ_CONFIG`
 3. the MeowZ running as this user, from its file
 4. `127.0.0.1:9090`
 
-The API secret comes from `--secret-stdin`, else `MEOW_SECRET`, else the file
+The API secret comes from `--secret-stdin`, else `MEOWZ_SECRET`, else the file
 of the MeowZ at that address, else `secret` in the `--config` file.
 
 ```bash
 meowz-cli status                                 # the MeowZ running as this user
-meowz-cli --config /etc/meow/config.yaml status
+meowz-cli --config /etc/meowz/config.yaml status
 meowz-cli --controller 192.168.1.1:9090 status   # a MeowZ instance on another host
 printf '%s\n' "$SECRET_FROM_A_VAULT" | meowz-cli --secret-stdin status
 ```
@@ -179,7 +179,7 @@ meowz-cli provider update reject-list --kind rule
 meowz-cli provider check airport      # health-check a provider's nodes
 meowz-cli subscription update airport
 meowz-cli reload                      # the --config file, else the one MeowZ loaded
-meowz-cli reload /etc/meow/config.yaml
+meowz-cli reload /etc/meowz/config.yaml
 meowz-cli reload --force              # only when the user asks for it, see below
 meowz-cli log-level debug
 meowz-cli tun on

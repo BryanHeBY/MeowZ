@@ -4,7 +4,7 @@
 //! Uses an embedded mock Trojan server with a self-signed certificate.
 //! No external binaries required.
 
-use meowz_common::{MeowError, Metadata, Network, ProxyAdapter};
+use meowz_common::{MeowZError, Metadata, Network, ProxyAdapter};
 use meowz_proxy::TrojanAdapter;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -580,7 +580,7 @@ async fn test_trojan_udp_disabled_returns_not_supported() {
 
     match adapter.dial_udp(&metadata).await {
         Ok(_) => panic!("dial_udp should fail when udp is disabled"),
-        Err(MeowError::NotSupported(_)) => {}
+        Err(MeowZError::NotSupported(_)) => {}
         Err(other) => panic!("expected NotSupported, got {other:?}"),
     }
 }

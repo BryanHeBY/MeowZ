@@ -156,7 +156,7 @@ fn parse_rule_depth(
     };
     // Upstream dispatches the type field through `strings.ToUpper`, so
     // `rematch-name` parses too (issue #974). Folding every token would
-    // widen the grammar past upstream's for types meow has always matched
+    // widen the grammar past upstream's for types meowz has always matched
     // exactly — keep the fold to the one token upstream guarantees.
     let rule_type: &str = if rule_type.eq_ignore_ascii_case("REMATCH-NAME") {
         "REMATCH-NAME"
@@ -335,8 +335,8 @@ fn parse_rule_depth(
         "IP-ASN" => {
             let index = ctx.asn.clone().ok_or_else(|| {
                 "IP-ASN rule requires an ASN database (GeoLite2-ASN.mmdb or ASN.mmdb); \
-                 drop the file at $XDG_CONFIG_HOME/meow/GeoLite2-ASN.mmdb, \
-                 $HOME/.config/meow/GeoLite2-ASN.mmdb, or ./meow/GeoLite2-ASN.mmdb"
+                 drop the file at $XDG_CONFIG_HOME/meowz/GeoLite2-ASN.mmdb, \
+                 $HOME/.config/meowz/GeoLite2-ASN.mmdb, or ./meowz/GeoLite2-ASN.mmdb"
                     .to_string()
             })?;
             let asn = parse_asn_payload(payload)?;
@@ -354,8 +354,8 @@ fn parse_rule_depth(
         "SRC-IP-ASN" => {
             let index = ctx.asn.clone().ok_or_else(|| {
                 "SRC-IP-ASN rule requires an ASN database (GeoLite2-ASN.mmdb or ASN.mmdb); \
-                 drop the file at $XDG_CONFIG_HOME/meow/GeoLite2-ASN.mmdb, \
-                 $HOME/.config/meow/GeoLite2-ASN.mmdb, or ./meow/GeoLite2-ASN.mmdb"
+                 drop the file at $XDG_CONFIG_HOME/meowz/GeoLite2-ASN.mmdb, \
+                 $HOME/.config/meowz/GeoLite2-ASN.mmdb, or ./meowz/GeoLite2-ASN.mmdb"
                     .to_string()
             })?;
             let asn = parse_asn_payload(payload)?;

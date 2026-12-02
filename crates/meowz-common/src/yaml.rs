@@ -6,7 +6,7 @@
 //! per level in a debug build (≈6-8 KiB in release). The in-parser depth
 //! budget [`MAX_DEPTH`] exists to trip long before that recursion can
 //! overflow — but it can only do so while the parser's frames still fit on
-//! the *caller's* stack. The shipped `meow`/`meowz-cli` binaries parse on a
+//! the *caller's* stack. The shipped `meowz`/`meowz-cli` binaries parse on a
 //! 1 MiB main thread that is already ~350-400 KiB deep in async-poll
 //! frames, where the fatal depth measures ≈25 — *below* the 32-level
 //! budget, so a deep document turned "config too deep" into a raw

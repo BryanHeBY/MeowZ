@@ -19,8 +19,8 @@ cargo build --release
 # Test config validity
 ./target/release/meowz -f config.yaml -t
 
-# Control the running meow over its REST API (`meowz-cli --help`); it finds
-# the meow running as this user through the file meow publishes at startup
+# Control the running meowz over its REST API (`meowz-cli --help`); it finds
+# the meowz running as this user through the file meowz publishes at startup
 ./target/release/meowz-cli status
 
 # Run all unit tests
@@ -74,7 +74,7 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 | `meowz-lwip` | Vendored fork of `lwip` (madeye/lwip); MIT/Apache-2.0 bindings over BSD-3 lwIP C sources, in-tree because crates.io forbids `git` deps. Lib name `lwip`; pulled in only by `meowz-listener`'s `listener-tun` feature |
 | `meowz-wireguard` | Vendored fork of `boringtun` 0.7.1 (BSD-3, Cloudflare): `noise/` + serialization only, `ring` patched onto workspace RustCrypto crates — see `PATCHES.md` for the replay list. Pulled in by `meowz-proxy`'s opt-in `wireguard` feature and `meowz-listener`'s `listener-wireguard` |
 | `meowz-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard adapters/listeners (channel-backed smoltcp `Device`, per-conn `WgStream` AsyncRead/AsyncWrite shim, queue/buffer constants, endpoint `SO_RCVBUF` enlarger); consumed by `meowz-proxy`'s opt-in `wireguard` feature and the WG inbound listener |
-| `meowz-transport` | Composable stream-transport layers (TLS, WebSocket, gRPC, HTTP/2, HTTP Upgrade) — protocol-agnostic, no dep on other MeowZ crates (see [ADR-0001](docs/adr/0001-meow-transport-crate.md)) |
+| `meowz-transport` | Composable stream-transport layers (TLS, WebSocket, gRPC, HTTP/2, HTTP Upgrade) — protocol-agnostic, no dep on other MeowZ crates (see [ADR-0001](docs/adr/0001-meowz-transport-crate.md)) |
 | `meowz-proxy` | Proxy protocol implementations (SS, Trojan, VLESS, Direct, Reject), groups (Selector, URLTest, Fallback, LoadBalance, Relay), and health probing |
 | `meowz-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, process, logic composition) |
 | `meowz-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), UDP server |
@@ -83,7 +83,7 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 | `meowz-config` | YAML configuration parsing into typed structs |
 | `meowz-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query |
 | `meowz` | CLI entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API → health checks → subscription refresh |
-| `meowz-cli` | `meowz-cli` binary: controls a running meow over its REST API (plain HTTP client; of the engine crates it links only `meowz-common`, for `controller_file`, the 0600 file meow writes once its `external-controller` is bound and meowz-cli reads to find it with no options); ships its agent skill at `skills/meowz-cli/SKILL.md`, which the desktop release archives carry as `skills/meowz-cli/` (`desktop: true` in `build.yml`). Unpublished: the crates.io name belongs to an unrelated crate |
+| `meowz-cli` | `meowz-cli` binary: controls a running meowz over its REST API (plain HTTP client; of the engine crates it links only `meowz-common`, for `controller_file`, the 0600 file meowz writes once its `external-controller` is bound and meowz-cli reads to find it with no options); ships its agent skill at `skills/meowz-cli/SKILL.md`, which the desktop release archives carry as `skills/meowz-cli/` (`desktop: true` in `build.yml`). Unpublished: the crates.io name belongs to an unrelated crate |
 | `meowz-bench` | Standalone benchmark binary (throughput, latency, connection-rate, DNS, memory, binary-size, config-reload, idle/steady footprint, proxied-outbound via sing-box) |
 
 ### Startup Flow
@@ -94,15 +94,15 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 
 The built-in TProxy listener firewall (`meowz-listener/src/tproxy/firewall.rs`) is `output`-chain/REDIRECT-based and only covers the **host's own** traffic — it is *not* a forwarding LAN gateway. To proxy *other* devices' traffic you add prerouting rules + a DNS hijack yourself. Helper scripts automate this: `scripts/tproxy-gateway-linux.sh` (nftables) and `scripts/tproxy-gateway-macos.sh` (pf, experimental). Full setup, DNS-mode (fake-ip vs redir-host) trade-offs, and systemd wiring are in [docs/tproxy-gateway.md](docs/tproxy-gateway.md). macOS *local* tproxy (managed pf anchor + manual `route-to lo0` for real outbound traffic, IPv4 TCP only) is documented in [docs/tproxy-macos.md](docs/tproxy-macos.md). Note: the top-level `tproxy-port` hard-binds `127.0.0.1`; a gateway must declare the listener via `listeners:` with a non-loopback `listen`.
 
-A `tproxy` listener can opt into **UDP TPROXY** (`udp: true`, Linux only, requires `firewall: false` since the deployer owns the per-family `prerouting` TPROXY rules + policy routing): `meowz-listener/src/tproxy/udp.rs` recovers the original destination via the per-family `IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR` cmsg, keys flows on `(client, orig_dst)` — so fake-IP replies keep the fake-IP source identity — and replies from per-destination transparent sockets in the matching family. IPv4 and unscoped, non-link-local IPv6 listens are supported; `listen: "::"` binds one UDP socket per family. `udp-timeout` bounds idle flows; `max-connections` bounds flow count (`0` = unlimited). A `listeners:` tproxy entry also accepts `firewall: false` (issue #563) to delegate all rule management to an external system — meow installs/probes/removes nothing and only accepts the REDIRECT'd TCP.
+A `tproxy` listener can opt into **UDP TPROXY** (`udp: true`, Linux only, requires `firewall: false` since the deployer owns the per-family `prerouting` TPROXY rules + policy routing): `meowz-listener/src/tproxy/udp.rs` recovers the original destination via the per-family `IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR` cmsg, keys flows on `(client, orig_dst)` — so fake-IP replies keep the fake-IP source identity — and replies from per-destination transparent sockets in the matching family. IPv4 and unscoped, non-link-local IPv6 listens are supported; `listen: "::"` binds one UDP socket per family. `udp-timeout` bounds idle flows; `max-connections` bounds flow count (`0` = unlimited). A `listeners:` tproxy entry also accepts `firewall: false` (issue #563) to delegate all rule management to an external system — meowz installs/probes/removes nothing and only accepts the REDIRECT'd TCP.
 
 ### TUN inbound (Windows transparent proxy)
 
-The `tun:` config section (issue #326, feature `listener-tun`, in the `full` bundle) provides transparent proxying via an L3 device — the only transparent option on Windows, also usable on Linux/macOS. Implementation: `meowz-listener/src/tun/` (tun-rs device + lwIP userspace stack + route_manager auto-route). On Windows the device is Wintun (`wintun.dll` sidecar or the official DLL embedded in the binary). `auto-route: true` (the default; `global` is an alias) captures everything the host sends on Linux/macOS/Windows, with meow's own sockets bound to the physical interface against loops (`OutboundBinding`); on Linux the device's default routes sit in a table of their own behind policy rules that only take the host's own unsourced flows (`tun/policy_route.rs`, priorities 9200-9205), so replies to accepted connections and forwarded traffic keep the main table, elsewhere (and on a kernel without policy routing) split `/1` routes go in the main table. `auto-route: fake-ip` routes only the fake-ip range, loop-free by construction but blind to IP literals. `dns-hijack` defaults on (`[]` turns it off). TCP accept is post-handshake; a flow then gets a 200 ms sniff window for the client's first bytes (the relay prefix) — silence dials with an empty prefix (server-first protocols, #695), while EOF/RST inside the window drops the flow before `handle_tcp`; UDP is one packet-level netstack socket demuxed by a listener-owned flow table (per-flow tasks mirroring the SOCKS5-UDP routing, idle-evicted after `udp-timeout`); `dns-hijack` answers UDP :53 via `DnsServer::handle_query`. Setup guide: [docs/tun.md](docs/tun.md).
+The `tun:` config section (issue #326, feature `listener-tun`, in the `full` bundle) provides transparent proxying via an L3 device — the only transparent option on Windows, also usable on Linux/macOS. Implementation: `meowz-listener/src/tun/` (tun-rs device + lwIP userspace stack + route_manager auto-route). On Windows the device is Wintun (`wintun.dll` sidecar or the official DLL embedded in the binary). `auto-route: true` (the default; `global` is an alias) captures everything the host sends on Linux/macOS/Windows, with meowz's own sockets bound to the physical interface against loops (`OutboundBinding`); on Linux the device's default routes sit in a table of their own behind policy rules that only take the host's own unsourced flows (`tun/policy_route.rs`, priorities 9200-9205), so replies to accepted connections and forwarded traffic keep the main table, elsewhere (and on a kernel without policy routing) split `/1` routes go in the main table. `auto-route: fake-ip` routes only the fake-ip range, loop-free by construction but blind to IP literals. `dns-hijack` defaults on (`[]` turns it off). TCP accept is post-handshake; a flow then gets a 200 ms sniff window for the client's first bytes (the relay prefix) — silence dials with an empty prefix (server-first protocols, #695), while EOF/RST inside the window drops the flow before `handle_tcp`; UDP is one packet-level netstack socket demuxed by a listener-owned flow table (per-flow tasks mirroring the SOCKS5-UDP routing, idle-evicted after `udp-timeout`); `dns-hijack` answers UDP :53 via `DnsServer::handle_query`. Setup guide: [docs/tun.md](docs/tun.md).
 
 ### WireGuard inbound (responder listener)
 
-`listeners: - type: wireguard` (feature `listener-wireguard`, in `full`, never `minimal`) makes meow a static multi-peer WireGuard *server* — "a TUN carried over WireGuard". Implementation: `meowz-listener/src/wireguard/` (`mod.rs` socket + spec, `peer.rs`/`demux.rs` peer table + dispatch, `actor.rs` the single-threaded wire loop + smoltcp AnyIP stack + listen pool, `inner_udp.rs` the per-flow UDP path). One UDP socket per listener; handshake-init datagrams dispatch on the anonymous-decrypted static pubkey, everything else on `receiver_idx >> 8` (each peer's `Tunn` owns a disjoint index namespace). The listener-level `RateLimiter` verifies mac1/cookies before any per-peer work; peers roam only on ACL-admitted inner packets; `allowed-ips` is the inner-source ACL. Inner TCP terminates in a lazy 64-entry smoltcp listen pool and routes through `route_inbound_tcp` (with the shared `stream_sniff` window); inner UDP goes through `TunnelInner::dial_udp` keyed on `(peer, inner src, inner dst)`. `metadata.type` reports `"wireguard"`. Docs: [docs/wireguard.md](docs/wireguard.md), spec [docs/specs/proxy-wireguard-server.md](docs/specs/proxy-wireguard-server.md).
+`listeners: - type: wireguard` (feature `listener-wireguard`, in `full`, never `minimal`) makes meowz a static multi-peer WireGuard *server* — "a TUN carried over WireGuard". Implementation: `meowz-listener/src/wireguard/` (`mod.rs` socket + spec, `peer.rs`/`demux.rs` peer table + dispatch, `actor.rs` the single-threaded wire loop + smoltcp AnyIP stack + listen pool, `inner_udp.rs` the per-flow UDP path). One UDP socket per listener; handshake-init datagrams dispatch on the anonymous-decrypted static pubkey, everything else on `receiver_idx >> 8` (each peer's `Tunn` owns a disjoint index namespace). The listener-level `RateLimiter` verifies mac1/cookies before any per-peer work; peers roam only on ACL-admitted inner packets; `allowed-ips` is the inner-source ACL. Inner TCP terminates in a lazy 64-entry smoltcp listen pool and routes through `route_inbound_tcp` (with the shared `stream_sniff` window); inner UDP goes through `TunnelInner::dial_udp` keyed on `(peer, inner src, inner dst)`. `metadata.type` reports `"wireguard"`. Docs: [docs/wireguard.md](docs/wireguard.md), spec [docs/specs/proxy-wireguard-server.md](docs/specs/proxy-wireguard-server.md).
 
 ### VLESS Vision inbound (TLS/REALITY server listener)
 
@@ -223,9 +223,9 @@ cargo test -p meowz-config --features wireguard --test wireguard_listener_config
 cargo test -p meowz-config --no-default-features --test wireguard_listener_config_test
 
 # The official TrustTunnel test peer is required for the e2e target.
-# Fetch with `bash scripts/fetch-trusttunnel-endpoint.sh /tmp/meow-tt-peer`,
-# then export TRUSTTUNNEL_SERVER_BIN=/tmp/meow-tt-peer/trusttunnel_endpoint.
-# MEOW_TRUSTTUNNEL_E2E_ALLOW_SKIP=1 prints a loud local-only skip; CI rejects it.
+# Fetch with `bash scripts/fetch-trusttunnel-endpoint.sh /tmp/meowz-tt-peer`,
+# then export TRUSTTUNNEL_SERVER_BIN=/tmp/meowz-tt-peer/trusttunnel_endpoint.
+# MEOWZ_TRUSTTUNNEL_E2E_ALLOW_SKIP=1 prints a loud local-only skip; CI rejects it.
 
 # `ss`-only meowz-config: locks the "reserved plugin names never fall back
 # to the external spawn path" contract and the compiled-out-name dead-
@@ -245,7 +245,7 @@ cargo test --lib --bin meowz --bin meowz-bench --bin meowz-cli \
   --test common_test --test dns_cache_test --test dns_response_rules --test config_test \
   --test tun_config_test --test sniffer_config_test --test dialer_proxy_group \
   --test statistics_test --test rules_test \
-  --test api_test --test api_endpoint_test --test api_logs_ws_test --test meow_cli_test \
+  --test api_test --test api_endpoint_test --test api_logs_ws_test --test meowz_cli_test \
   --test raii_guard_test --test http_connection_close \
   --test config_persistence_test --test systemd_config_test \
   --test launchd_config_test \
@@ -268,8 +268,8 @@ cargo test -p meowz-api --test api_test
 ```
 
 `direct_udp_binding` installs the TUN outbound-interface binding only when
-`MEOW_TEST_OUTBOUND_INTERFACE` names the default-route interface (CI sets
-it; locally e.g. `MEOW_TEST_OUTBOUND_INTERFACE=$(route -n get default |
+`MEOWZ_TEST_OUTBOUND_INTERFACE` names the default-route interface (CI sets
+it; locally e.g. `MEOWZ_TEST_OUTBOUND_INTERFACE=$(route -n get default |
 awk '/interface:/ {print $2}')` on macOS) — unset, it passes without
 exercising the regression and says so on stderr.
 
@@ -277,7 +277,7 @@ exercising the regression and says so on stderr.
 tunnel → VLESS adapter + smux) against a real sing-box server and **fails**
 (never silently skips) when the binary is missing: install the pinned
 version from https://github.com/SagerNet/sing-box/releases or point
-`SINGBOX_BIN` at it. `MEOW_SMUX_E2E_ALLOW_SKIP=1` prints a loud explicit
+`SINGBOX_BIN` at it. `MEOWZ_SMUX_E2E_ALLOW_SKIP=1` prints a loud explicit
 skip for local runs only — CI must never set it.
 
 `restls_e2e`'s upstream-interop leg drives the tagged-record wire protocol
@@ -285,7 +285,7 @@ against a real upstream peer (`metacubex/restls-client-go`'s
 `RestlsServer`) and likewise **fails** when `RESTLS_SERVER_BIN` is unset —
 build the harness from
 `crates/meowz-transport/tests/support/restls-server` (`go build -o
-restls-server .`); `MEOW_RESTLS_E2E_ALLOW_SKIP=1` prints a loud explicit
+restls-server .`); `MEOWZ_RESTLS_E2E_ALLOW_SKIP=1` prints a loud explicit
 skip for local runs only — CI builds the harness via `actions/setup-go`
 and never sets it.
 
@@ -294,7 +294,7 @@ handshake and data path against a real upstream peer
 (`metacubex/jls-tls`'s `JlsServer`) and likewise **fails** when
 `JLS_SERVER_BIN` is unset — build the harness from
 `crates/meowz-transport/tests/support/jls-server` (`go build -o
-jls-server .`); `MEOW_JLS_E2E_ALLOW_SKIP=1` prints a loud explicit
+jls-server .`); `MEOWZ_JLS_E2E_ALLOW_SKIP=1` prints a loud explicit
 skip for local runs only — CI builds the harness via `actions/setup-go`
 and never sets it.
 
@@ -303,15 +303,15 @@ against a real upstream Go peer (kcp-go + xtaci/smux + go-shadowsocks2).
 Every leg is real-peer, so the suite **fails** when `KCPTUN_SERVER_BIN`
 is unset — build the harness from
 `crates/meowz-proxy/tests/support/kcptun-server` (`go build -o kcptun-server .`);
-`MEOW_KCPTUN_E2E_ALLOW_SKIP=1` prints a loud explicit skip for local runs
+`MEOWZ_KCPTUN_E2E_ALLOW_SKIP=1` prints a loud explicit skip for local runs
 only — CI builds the harness via `actions/setup-go` and never sets it.
 
 `v2ray_plugin_integration` runs `ssserver` with an official v2ray-plugin
 release as its server plugin (default options, so Mux.Cool, plus `mux=0`
 legs) and **fails** when `V2RAY_PLUGIN_BIN` is unset — fetch the pinned
-release with `bash scripts/fetch-v2ray-plugin.sh /tmp/meow-v2rp` and export
-`V2RAY_PLUGIN_BIN=/tmp/meow-v2rp/v2ray-plugin` (`ssserver` must be on
-`PATH`); `MEOW_V2RAY_PLUGIN_E2E_ALLOW_SKIP=1` prints a loud explicit skip
+release with `bash scripts/fetch-v2ray-plugin.sh /tmp/meowz-v2rp` and export
+`V2RAY_PLUGIN_BIN=/tmp/meowz-v2rp/v2ray-plugin` (`ssserver` must be on
+`PATH`); `MEOWZ_V2RAY_PLUGIN_E2E_ALLOW_SKIP=1` prints a loud explicit skip
 for local runs only — CI fetches it the same way and never sets it.
 
 Keep the target list in sync with `.github/workflows/test.yml`; a new `tests/`

@@ -1,0 +1,67 @@
+{
+	"admin/services/meowz": {
+		"title": "MeowZ",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-meowz" ],
+			"uci": { "meowz": true }
+		}
+	},
+
+	"admin/services/meowz/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "meowz/overview"
+		}
+	},
+
+	"admin/services/meowz/panel": {
+		"title": "Panel",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "meowz/panel"
+		}
+	},
+
+	"admin/services/meowz/config": {
+		"title": "Configuration",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "meowz/config"
+		}
+	},
+
+	"admin/services/meowz/clients": {
+		"title": "Clients",
+		"order": 35,
+		"action": {
+			"type": "view",
+			"path": "meowz/clients"
+		}
+	},
+
+	"admin/services/meowz/settings": {
+		"title": "Settings",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "meowz/settings"
+		}
+	},
+
+	"admin/services/meowz/log": {
+		"title": "Log",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "meowz/log"
+		}
+	}
+}

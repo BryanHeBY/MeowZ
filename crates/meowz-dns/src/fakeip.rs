@@ -1269,7 +1269,7 @@ mod tests {
     fn tempdir() -> PathBuf {
         let mut d = std::env::temp_dir();
         let nonce = format!(
-            "meow-fakeip-{}-{}",
+            "meowz-fakeip-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -825,7 +825,7 @@ mod tests {
             buf[0] = b'a';
             self.0.reading.notify_one();
             tokio::select! {
-                () = self.0.reader_exit.notified() => Err(meowz_common::MeowError::Proxy("reader stopped".into())),
+                () = self.0.reader_exit.notified() => Err(meowz_common::MeowZError::Proxy("reader stopped".into())),
                 () = self.0.complete_reply.notified() => {
                     buf[1] = b'b';
                     Ok((2, "127.0.0.1:81".parse().unwrap()))
@@ -877,7 +877,7 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("no tcp".into()))
+            Err(meowz_common::MeowZError::NotSupported("no tcp".into()))
         }
         async fn dial_udp(
             &self,
@@ -912,7 +912,7 @@ mod tests {
     #[async_trait::async_trait]
     impl meowz_common::ProxyPacketConn for DeadReadConn {
         async fn read_packet(&self, _buf: &mut [u8]) -> meowz_common::Result<(usize, SocketAddr)> {
-            Err(meowz_common::MeowError::Proxy("upstream closed".into()))
+            Err(meowz_common::MeowZError::Proxy("upstream closed".into()))
         }
         async fn write_packet(
             &self,
@@ -947,7 +947,7 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("no tcp".into()))
+            Err(meowz_common::MeowZError::NotSupported("no tcp".into()))
         }
         async fn dial_udp(
             &self,
@@ -1098,7 +1098,7 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("no tcp".into()))
+            Err(meowz_common::MeowZError::NotSupported("no tcp".into()))
         }
         async fn dial_udp(
             &self,
@@ -1628,7 +1628,7 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("no tcp".into()))
+            Err(meowz_common::MeowZError::NotSupported("no tcp".into()))
         }
         async fn dial_udp(
             &self,

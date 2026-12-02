@@ -1,4 +1,4 @@
-//! `GET /traffic/ledger` and `DELETE /traffic/ledger` (meow extension, no
+//! `GET /traffic/ledger` and `DELETE /traffic/ledger` (meowz extension, no
 //! mihomo equivalent): the per-day traffic by host, app, policy and
 //! interface kept by [`meowz_common::traffic_ledger`].
 

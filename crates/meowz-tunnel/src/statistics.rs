@@ -1166,7 +1166,7 @@ mod ledger_tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported("tcp".into()))
+            Err(meowz_common::MeowZError::NotSupported("tcp".into()))
         }
         async fn dial_udp(
             &self,

@@ -54,7 +54,7 @@ use super::dialer_proxy::DialerProxyAdapter;
 use async_trait::async_trait;
 use meowz_common::traffic::ProxyTraffic;
 use meowz_common::{
-    AdapterType, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, GroupDisplay, MeowZError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use smol_str::SmolStr;
@@ -191,11 +191,11 @@ const MAX_FLATTEN_DEPTH: usize = 16;
 
 /// `RelayHopFailed` for a hop that can never act as a dial target, raised
 /// during flattening — before any hop performs network I/O.
-fn undialable_hop_error(hop: usize, proxy: &Arc<dyn Proxy>) -> MeowError {
+fn undialable_hop_error(hop: usize, proxy: &Arc<dyn Proxy>) -> MeowZError {
     let name = proxy.name();
-    MeowError::RelayHopFailed {
+    MeowZError::RelayHopFailed {
         hop,
-        source: Box::new(MeowError::Proxy(format!(
+        source: Box::new(MeowZError::Proxy(format!(
             "relay: {name} has no dialable address"
         ))),
     }
@@ -237,7 +237,7 @@ fn flatten_hops_at(
             .and_then(|a| a.downcast_ref::<RelayGroup>())
         {
             if depth >= MAX_FLATTEN_DEPTH {
-                return Err(MeowError::Proxy(format!(
+                return Err(MeowZError::Proxy(format!(
                     "relay: group expansion exceeds depth {MAX_FLATTEN_DEPTH}"
                 )));
             }
@@ -279,7 +279,7 @@ fn flatten_hops_at(
         }
         if let Some(relay) = peeled.as_any().and_then(|a| a.downcast_ref::<RelayGroup>()) {
             if depth >= MAX_FLATTEN_DEPTH {
-                return Err(MeowError::Proxy(format!(
+                return Err(MeowZError::Proxy(format!(
                     "relay: group expansion exceeds depth {MAX_FLATTEN_DEPTH}"
                 )));
             }
@@ -342,7 +342,7 @@ pub(crate) async fn relay_tcp(
 
     let proxies = flatten_hops(proxies, final_target, true)?;
     if proxies.len() < 2 {
-        return Err(MeowError::Proxy(format!(
+        return Err(MeowZError::Proxy(format!(
             "relay: chain resolved to fewer than 2 hops ({})",
             proxies.len()
         )));
@@ -361,7 +361,7 @@ pub(crate) async fn relay_tcp(
         proxies[0]
             .dial_tcp(&meta)
             .await
-            .map_err(|e| MeowError::RelayHopFailed {
+            .map_err(|e| MeowZError::RelayHopFailed {
                 hop: 0,
                 source: Box::new(e),
             })?;
@@ -380,7 +380,7 @@ pub(crate) async fn relay_tcp(
             proxies[i]
                 .connect_over(conn, &meta)
                 .await
-                .map_err(|e| MeowError::RelayHopFailed {
+                .map_err(|e| MeowZError::RelayHopFailed {
                     hop: i,
                     source: Box::new(e),
                 })?;
@@ -397,7 +397,7 @@ pub(crate) async fn relay_tcp(
     conn = proxies[last]
         .connect_over(conn, final_target)
         .await
-        .map_err(|e| MeowError::RelayHopFailed {
+        .map_err(|e| MeowZError::RelayHopFailed {
             hop: last,
             source: Box::new(e),
         })?;
@@ -462,10 +462,10 @@ async fn relay_udp(
             relay.hops = hops.len(),
             "relay: UDP across more than one proxy hop is not supported"
         );
-        return Err(MeowError::UdpNotSupported);
+        return Err(MeowZError::UdpNotSupported);
     };
     if !exit.support_udp() {
-        return Err(MeowError::UdpNotSupported);
+        return Err(MeowZError::UdpNotSupported);
     }
     debug!(
         relay.proxy = exit.name(),
@@ -540,7 +540,7 @@ impl ProxyAdapter for RelayGroup {
     /// from the one a dial makes. `dial_udp` checks again and fails closed.
     ///
     /// upstream: relay.go — `SupportUDP`, minus the dialer-chained branch
-    /// meow cannot take yet.
+    /// meowz cannot take yet.
     fn support_udp(&self) -> bool {
         let peek = Metadata {
             network: meowz_common::Network::Udp,
@@ -768,7 +768,7 @@ mod tests {
     use super::*;
     use crate::{LbStrategy, LoadBalanceGroup, SelectorGroup};
     use meowz_common::{
-        DelayHistory, MeowError, ProxyConn, ProxyHealth, ProxyPacketConn, RematchAction,
+        DelayHistory, MeowZError, ProxyConn, ProxyHealth, ProxyPacketConn, RematchAction,
     };
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -795,9 +795,9 @@ mod tests {
         /// Each dial call (dial_tcp or connect_over) records the target host.
         last_dial_host: Arc<parking_lot::Mutex<Option<String>>>,
         /// If `Some`, `connect_over` returns this error.
-        fail_with: Arc<parking_lot::Mutex<Option<MeowError>>>,
+        fail_with: Arc<parking_lot::Mutex<Option<MeowZError>>>,
         /// If `Some`, `dial_tcp` returns this error.
-        dial_fail_with: Arc<parking_lot::Mutex<Option<MeowError>>>,
+        dial_fail_with: Arc<parking_lot::Mutex<Option<MeowZError>>>,
         /// Each `dial_udp` call records its target host here.
         udp_dials: Arc<parking_lot::Mutex<Vec<String>>>,
         /// `target-rematch-name` — set turns the mock into a rematch
@@ -887,13 +887,13 @@ mod tests {
             })
         }
 
-        fn failing(name: &str, server: &str, port: u16, err: MeowError) -> Arc<Self> {
+        fn failing(name: &str, server: &str, port: u16, err: MeowZError) -> Arc<Self> {
             let m = Self::new(name, server, port, 0);
             *m.fail_with.lock() = Some(err);
             m
         }
 
-        fn dial_failing(name: &str, server: &str, port: u16, err: MeowError) -> Arc<Self> {
+        fn dial_failing(name: &str, server: &str, port: u16, err: MeowZError) -> Arc<Self> {
             let m = Self::new(name, server, port, 0);
             *m.dial_fail_with.lock() = Some(err);
             m
@@ -949,7 +949,7 @@ mod tests {
     #[async_trait]
     impl ProxyPacketConn for NopPacketConn {
         async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-            Err(MeowError::NotSupported("nop".into()))
+            Err(MeowZError::NotSupported("nop".into()))
         }
         async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
             Ok(buf.len())
@@ -992,7 +992,7 @@ mod tests {
             if self.udp {
                 Ok(Box::new(NopPacketConn))
             } else {
-                Err(MeowError::NotSupported("mock: no UDP".into()))
+                Err(MeowZError::NotSupported("mock: no UDP".into()))
             }
         }
 
@@ -1585,7 +1585,7 @@ mod tests {
             .err()
             .expect("must fail closed");
         assert!(
-            matches!(err, MeowError::UdpNotSupported),
+            matches!(err, MeowZError::UdpNotSupported),
             "must be UdpNotSupported; got {err:?}"
         );
         assert!(a_udp.lock().is_empty(), "A.dial_udp must not run");
@@ -1626,7 +1626,7 @@ mod tests {
                 .err()
                 .expect("must fail closed");
             assert!(
-                matches!(err, MeowError::UdpNotSupported),
+                matches!(err, MeowZError::UdpNotSupported),
                 "{shape:?}: got {err:?}"
             );
             for m in &mocks {
@@ -1679,7 +1679,7 @@ mod tests {
                 .err()
                 .expect("must fail closed");
             assert!(
-                matches!(err, MeowError::UdpNotSupported),
+                matches!(err, MeowZError::UdpNotSupported),
                 "exit_first={exit_first}: got {err:?}"
             );
             assert!(a_udp.lock().is_empty(), "exit_first={exit_first}");
@@ -1746,7 +1746,7 @@ mod tests {
         let group = RelayGroup::new("udp-sel-no-udp", vec![MockProxy::direct(), sel]);
         assert!(!group.support_udp());
         let err = group.dial_udp(&udp_target()).await.err().expect("no UDP");
-        assert!(matches!(err, MeowError::UdpNotSupported), "got {err:?}");
+        assert!(matches!(err, MeowZError::UdpNotSupported), "got {err:?}");
         assert!(a_udp.lock().is_empty());
 
         // Nested relay: `[DIRECT, inner[DIRECT, C]]` flattens to one proxy
@@ -1773,7 +1773,7 @@ mod tests {
         let group = RelayGroup::new("udp-nested-two", vec![d, inner]);
         assert!(!group.support_udp());
         let err = group.dial_udp(&udp_target()).await.err().expect("two hops");
-        assert!(matches!(err, MeowError::UdpNotSupported), "got {err:?}");
+        assert!(matches!(err, MeowZError::UdpNotSupported), "got {err:?}");
         assert!(d_udp.lock().is_empty() && e_udp.lock().is_empty());
     }
 
@@ -1838,7 +1838,7 @@ mod tests {
             .err()
             .expect("must fail closed");
         assert!(
-            matches!(err, MeowError::UdpNotSupported),
+            matches!(err, MeowZError::UdpNotSupported),
             "must be UdpNotSupported; got {err:?}"
         );
         assert!(
@@ -2014,7 +2014,7 @@ mod tests {
             .err()
             .expect("must fail closed");
         assert!(
-            matches!(err, MeowError::UdpNotSupported),
+            matches!(err, MeowZError::UdpNotSupported),
             "must be UdpNotSupported; got {err:?}"
         );
         assert!(exit_udp.lock().is_empty(), "no hop may send the UDP");
@@ -2085,7 +2085,7 @@ mod tests {
             .err()
             .expect("must fail closed");
         assert!(
-            matches!(err, MeowError::UdpNotSupported),
+            matches!(err, MeowZError::UdpNotSupported),
             "must be UdpNotSupported; got {err:?}"
         );
         assert!(exit_udp.lock().is_empty(), "no hop may send the UDP");
@@ -2137,7 +2137,7 @@ mod tests {
     #[tokio::test]
     async fn relay_hop_failure_includes_hop_index() {
         let a = MockProxy::new("A", "10.0.0.1", 1080, 1);
-        let b = MockProxy::failing("B", "10.0.0.2", 1080, MeowError::Proxy("inner".into()));
+        let b = MockProxy::failing("B", "10.0.0.2", 1080, MeowZError::Proxy("inner".into()));
 
         let proxies: Vec<Arc<dyn Proxy>> = vec![a, b];
         let group = RelayGroup::new("hop1-fail", proxies);
@@ -2149,7 +2149,7 @@ mod tests {
 
         let err = group.dial_tcp(&meta).await.err().expect("must error");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 1, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 1, .. }),
             "error must be RelayHopFailed at hop 1; got {err:?}"
         );
     }
@@ -2161,7 +2161,7 @@ mod tests {
             "A",
             "10.0.0.1",
             1080,
-            MeowError::Proxy("conn refused".into()),
+            MeowZError::Proxy("conn refused".into()),
         );
         let b = MockProxy::new("B", "10.0.0.2", 1080, 2);
 
@@ -2175,7 +2175,7 @@ mod tests {
 
         let err = group.dial_tcp(&meta).await.err().expect("must error");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 0, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 0, .. }),
             "error must be RelayHopFailed at hop 0; got {err:?}"
         );
     }
@@ -2185,7 +2185,7 @@ mod tests {
     async fn relay_last_hop_failure_includes_correct_index() {
         let a = MockProxy::new("A", "10.0.0.1", 1080, 1);
         let b = MockProxy::new("B", "10.0.0.2", 1080, 2);
-        let c = MockProxy::failing("C", "10.0.0.3", 1080, MeowError::Proxy("timeout".into()));
+        let c = MockProxy::failing("C", "10.0.0.3", 1080, MeowZError::Proxy("timeout".into()));
 
         let proxies: Vec<Arc<dyn Proxy>> = vec![a, b, c];
         let group = RelayGroup::new("hop2-fail", proxies);
@@ -2197,7 +2197,7 @@ mod tests {
 
         let err = group.dial_tcp(&meta).await.err().expect("must error");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 2, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 2, .. }),
             "error must be RelayHopFailed at hop 2; got {err:?}"
         );
     }
@@ -2206,7 +2206,7 @@ mod tests {
     #[tokio::test]
     async fn relay_hop_failure_source_is_inner_error() {
         let a = MockProxy::new("A", "10.0.0.1", 1080, 1);
-        let b = MockProxy::failing("B", "10.0.0.2", 1080, MeowError::Proxy("inner-msg".into()));
+        let b = MockProxy::failing("B", "10.0.0.2", 1080, MeowZError::Proxy("inner-msg".into()));
 
         let proxies: Vec<Arc<dyn Proxy>> = vec![a, b];
         let group = RelayGroup::new("source-check", proxies);
@@ -2218,9 +2218,9 @@ mod tests {
 
         let err = group.dial_tcp(&meta).await.err().expect("must error");
         match err {
-            MeowError::RelayHopFailed { hop: 1, source } => {
+            MeowZError::RelayHopFailed { hop: 1, source } => {
                 assert!(
-                    matches!(*source, MeowError::Proxy(_)),
+                    matches!(*source, MeowZError::Proxy(_)),
                     "source must be inner Proxy error; got {source:?}"
                 );
                 let msg = source.to_string();
@@ -2297,7 +2297,7 @@ mod tests {
 
         let err = group.dial_tcp(&target).await.err().expect("must fail");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 1, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 1, .. }),
             "failure must be attributed to the REJECT hop; got {err:?}"
         );
         assert!(
@@ -2329,7 +2329,7 @@ mod tests {
 
         let err = group.dial_tcp(&target).await.err().expect("must fail");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 1, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 1, .. }),
             "failure must be attributed to the REJECT hop; got {err:?}"
         );
         assert!(entry_host.lock().is_none(), "no hop may perform I/O");
@@ -2353,7 +2353,7 @@ mod tests {
 
         let err = group.dial_tcp(&target).await.err().expect("must fail");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 0, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 0, .. }),
             "failure must be attributed to hop 0; got {err:?}"
         );
         assert!(exit_visits.lock().is_empty());
@@ -2377,7 +2377,7 @@ mod tests {
 
         let err = group.dial_tcp(&target).await.err().expect("must fail");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 1, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 1, .. }),
             "failure must be attributed to the REJECT hop; got {err:?}"
         );
         assert!(direct_host.lock().is_none(), "DIRECT must not dial");
@@ -2402,7 +2402,7 @@ mod tests {
 
         let err = group.dial_tcp(&target).await.err().expect("must fail");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 1, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 1, .. }),
             "failure must be attributed to the group hop; got {err:?}"
         );
         assert!(
@@ -2431,7 +2431,7 @@ mod tests {
 
         let err = outer.dial_tcp(&target).await.err().expect("must fail");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 1, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 1, .. }),
             "REJECT sits at flattened index 1 ([a, REJECT, b]); got {err:?}"
         );
         assert!(a_host.lock().is_none(), "no hop may perform I/O");
@@ -2475,7 +2475,7 @@ mod tests {
             .err()
             .expect("global hop 0 must run the DPA's dial_tcp and fail on the missing dialer");
         assert!(
-            matches!(err, MeowError::RelayHopFailed { hop: 0, .. }),
+            matches!(err, MeowZError::RelayHopFailed { hop: 0, .. }),
             "failure must be attributed to hop 0; got {err:?}"
         );
         assert!(

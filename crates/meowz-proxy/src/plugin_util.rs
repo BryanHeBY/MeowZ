@@ -2,7 +2,7 @@
 //! `v2ray_plugin`, `gost_plugin`, `shadow_tls_plugin`, `restls_plugin`,
 //! `jls_plugin`, `kcptun_plugin`, `ech_tls_tunnel`.
 
-// `MeowError`/`Result` are only needed by the helpers whose consumers sit
+// `MeowZError`/`Result` are only needed by the helpers whose consumers sit
 // behind the per-plugin features — under an `ss`-only build nothing here
 // returns `Result`.
 #[cfg(any(
@@ -11,7 +11,7 @@
     feature = "restls",
     feature = "kcptun"
 ))]
-use meowz_common::error::{MeowError, Result};
+use meowz_common::error::{MeowZError, Result};
 #[cfg(any(
     feature = "ss-v2ray-plugin",
     feature = "kcptun",
@@ -68,7 +68,7 @@ pub(crate) fn parse_bool_strict(s: &str, plugin: &str, key: &str) -> Result<bool
     match s.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(MeowError::Config(format!(
+        _ => Err(MeowZError::Config(format!(
             "{plugin}: '{key}' expects a boolean, got '{s}'"
         ))),
     }
@@ -84,7 +84,7 @@ pub(crate) use crate::certificate_pin::parse_cert_pin;
 /// `any(feature = "gost-plugin", feature = "shadow-tls")`.
 #[cfg(any(feature = "gost-plugin", feature = "shadow-tls"))]
 mod pem {
-    use meowz_common::error::{MeowError, Result};
+    use meowz_common::error::{MeowZError, Result};
 
     /// Upstream `NewTLSKeyPairLoader` accepts PEM content or a file path for
     /// `certificate`/`private-key`.  A `-----BEGIN` marker means inline PEM;
@@ -100,7 +100,7 @@ mod pem {
     /// deployment accepting untrusted providers should treat these two opts
     /// accordingly.  Only the certificate is ever transmitted — private key
     /// bytes never leave the host — and the value must still parse as PEM.
-    /// Relative paths resolve against the meow home dir (upstream `C.Path`),
+    /// Relative paths resolve against the meowz home dir (upstream `C.Path`),
     /// not the process CWD — `resolved_home_dir` carries the `-d` override or
     /// the shared XDG config-dir default when no home is set.
     pub(crate) fn load_pem_or_path(value: &str, opt: &str, plugin: &str) -> Result<Vec<u8>> {
@@ -111,13 +111,13 @@ mod pem {
                 // block the read indefinitely, and a subscription-supplied
                 // opt reaches this path (issue #621 review).
                 if !resolved.is_file() {
-                    return Err(MeowError::Config(format!(
+                    return Err(MeowZError::Config(format!(
                         "{plugin}: '{opt}' is neither inline PEM nor a readable file: \
                          not a regular file"
                     )));
                 }
                 read_cert_file(&resolved).map_err(|e| {
-                    MeowError::Config(format!(
+                    MeowZError::Config(format!(
                         "{plugin}: '{opt}' is neither inline PEM nor a readable file: {e}"
                     ))
                 })
@@ -165,7 +165,7 @@ mod pem {
     pub(crate) enum PemSource {
         /// PEM content inline in the opt value — immutable.
         Inline,
-        /// Filesystem path, already resolved against the meow home dir.
+        /// Filesystem path, already resolved against the meowz home dir.
         File(std::path::PathBuf),
     }
 
@@ -205,7 +205,7 @@ mod pem {
             // read — a swapped-in huge regular file must not exhaust memory
             // (issue #648).
             let dir =
-                std::env::temp_dir().join(format!("meow-pem-cap-test-{}", std::process::id()));
+                std::env::temp_dir().join(format!("meowz-pem-cap-test-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let big = dir.join("big.pem");
             std::fs::write(&big, vec![b'x'; (MAX_PEM_FILE_BYTES + 1) as usize]).unwrap();

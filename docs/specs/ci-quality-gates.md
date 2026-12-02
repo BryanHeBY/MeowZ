@@ -133,7 +133,7 @@ No functional validation (no QEMU runner) for mipsel regardless of budget pass/f
    `meowz-proxy`.
 3. `coverage.yml` runs on schedule, produces `lcov.info`, and uploads to
    Codecov successfully (or exits cleanly with `fail_ci_if_error: false`).
-4. `release.yml` produces a `meow-*-mipsel-unknown-linux-musl.tar.gz` artifact
+4. `release.yml` produces a `meowz-*-mipsel-unknown-linux-musl.tar.gz` artifact
    on `v*` tag push; mipsel size overrun emits `::warning::` but does NOT fail
    the release job (soft gate, ADR-0007 §1).
 5. `cargo test --lib` is not changed or broken.

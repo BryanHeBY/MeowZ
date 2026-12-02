@@ -89,7 +89,7 @@ pub const OUTBOUND_KEEPALIVE_PROBES: u32 = 9;
 /// [`crate::socket_protect::connect_tcp`] dials — mihomo's
 /// `keep-alive-idle`/`keep-alive-interval`/`disable-keep-alive`, scoped
 /// to outbound only: upstream's same keys also cover accepted sockets,
-/// but meow models the inbound side separately (`tcp-keepalive*` →
+/// but meowz models the inbound side separately (`tcp-keepalive*` →
 /// [`TcpKeepaliveConfig`]). Kept independent of `TcpKeepaliveConfig` so
 /// the two policies can never alias each other's knobs or defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

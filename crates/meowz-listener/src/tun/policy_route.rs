@@ -3,7 +3,7 @@
 //! Split default routes in the main table (`0.0.0.0/1` + `128.0.0.0/1`)
 //! send every packet the host routes into the device — including the
 //! replies on connections the host *accepted* from another network, which
-//! then never reach the peer: an SSH session, a server on the host, meow's
+//! then never reach the peer: an SSH session, a server on the host, meowz's
 //! own `external-controller`. On Linux the device's default routes live in
 //! a table of their own ([`TABLE`]) instead, and rules send to it only the
 //! flows this host originates before it has chosen a source address:
@@ -39,7 +39,7 @@
 //!   the device would break every DNAT'd service — a published Docker port
 //!   — for remote clients.
 //!
-//! meow's own sockets are bound to the physical interface
+//! meowz's own sockets are bound to the physical interface
 //! (`outbound_binding`): their lookup in [`TABLE`] finds no route through
 //! that interface and falls through to the main table.
 //!
@@ -67,7 +67,7 @@ use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr};
 use tracing::{debug, warn};
 
-/// The routing table holding the device's default routes ("meow" in
+/// The routing table holding the device's default routes ("meowz" in
 /// ASCII; any id above 255 is free of the reserved tables).
 pub(super) const TABLE: u32 = 0x6d65_6f77;
 /// Priority of the first rule. The rules take `PRIORITY..=NOP`, clear of

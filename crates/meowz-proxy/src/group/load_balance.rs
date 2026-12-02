@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowError, Metadata,
+    AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowZError, Metadata,
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
 use smol_str::SmolStr;
@@ -381,7 +381,7 @@ impl ProxyAdapter for LoadBalanceGroup {
         self.usage.touch_user_traffic(metadata);
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
-            .ok_or(MeowError::NoProxyAvailable)?;
+            .ok_or(MeowZError::NoProxyAvailable)?;
         if let Some(target) = &front_hop {
             super::note_front_hop_member(&self.chain_health, target, &proxy);
         }
@@ -402,12 +402,12 @@ impl ProxyAdapter for LoadBalanceGroup {
         // keep the class exempt from dead-marking like a leaf's refusal.
         let proxy = self.select_udp(metadata).ok_or_else(|| {
             if self.any_member(|p| self.eligible(p, false)) {
-                MeowError::NotSupported(format!(
+                MeowZError::NotSupported(format!(
                     "load-balance {}: no alive member can carry UDP",
                     self.name
                 ))
             } else {
-                MeowError::NoProxyAvailable
+                MeowZError::NoProxyAvailable
             }
         })?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
@@ -1111,7 +1111,7 @@ mod tests {
         let group = make_rr(proxies);
         let result = group.dial_udp(&meta_no_src()).await;
         assert!(
-            matches!(result, Err(MeowError::NotSupported(_))),
+            matches!(result, Err(MeowZError::NotSupported(_))),
             "expected NotSupported, got: {:?}",
             result.err()
         );
@@ -1120,7 +1120,7 @@ mod tests {
         b_ref.set_alive(false);
         let result = group.dial_udp(&meta_no_src()).await;
         assert!(
-            matches!(result, Err(MeowError::NoProxyAvailable)),
+            matches!(result, Err(MeowZError::NoProxyAvailable)),
             "expected NoProxyAvailable, got: {:?}",
             result.err()
         );

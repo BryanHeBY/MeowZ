@@ -11,7 +11,7 @@
 //! 1. Next to the running executable (official Windows zips ship it here).
 //! 2. The process working directory (handy for `cargo run` from the repo).
 //! 3. Extract the official signed DLL embedded in this binary (next to the
-//!    exe if writable, otherwise `%LOCALAPPDATA%\meow\`, then the temp dir).
+//!    exe if writable, otherwise `%LOCALAPPDATA%\meowz\`, then the temp dir).
 //!
 //! The DLL search path / `PATH` is **not** consulted — a random `wintun.dll`
 //! elsewhere is both a version-skew source and a LoadLibrary hijack risk.
@@ -116,9 +116,9 @@ pub(super) fn extract_destinations(
         out.push(dir.join(WINTUN_DLL));
     }
     if let Some(base) = local_app_data {
-        out.push(base.join("meow").join(WINTUN_DLL));
+        out.push(base.join("meowz").join(WINTUN_DLL));
     }
-    out.push(temp_dir.join("meow").join(WINTUN_DLL));
+    out.push(temp_dir.join("meowz").join(WINTUN_DLL));
     out
 }
 
@@ -186,7 +186,7 @@ mod tests {
 
     fn testdir() -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "meow-wintun-{}-{}",
+            "meowz-wintun-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -211,9 +211,9 @@ mod tests {
         let cases = [
             Case {
                 name: "prefers the dll next to the executable",
-                exe: "/opt/meow/meowz.exe",
+                exe: "/opt/meowz/meowz.exe",
                 cwd: "/home/me",
-                present_dir: "/opt/meow",
+                present_dir: "/opt/meowz",
             },
             Case {
                 name: "falls back to the working directory",
@@ -244,8 +244,8 @@ mod tests {
 
     #[test]
     fn missing_dll_is_a_not_found_error_with_download_hint() {
-        let exe = PathBuf::from("/meow/meowz.exe");
-        let cwd = PathBuf::from("/meow");
+        let exe = PathBuf::from("/meowz/meowz.exe");
+        let cwd = PathBuf::from("/meowz");
         let err = resolve_from(Some(&exe), Some(&cwd), |_| false).expect_err("no candidate exists");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         let msg = err.to_string();
@@ -253,7 +253,7 @@ mod tests {
         assert!(msg.contains("wintun.net"), "{msg}");
         assert!(
             msg.contains(
-                Path::new("/meow")
+                Path::new("/meowz")
                     .join(WINTUN_DLL)
                     .to_string_lossy()
                     .as_ref()
@@ -272,16 +272,16 @@ mod tests {
     #[test]
     fn extract_destinations_prefer_exe_then_appdata_then_temp() {
         let dests = extract_destinations(
-            Some(Path::new("/opt/meow")),
+            Some(Path::new("/opt/meowz")),
             Some(Path::new("/Users/me/AppData/Local")),
             Path::new("/tmp"),
         );
         assert_eq!(
             dests,
             vec![
-                PathBuf::from("/opt/meow").join(WINTUN_DLL),
-                PathBuf::from("/Users/me/AppData/Local/meow").join(WINTUN_DLL),
-                PathBuf::from("/tmp/meow").join(WINTUN_DLL),
+                PathBuf::from("/opt/meowz").join(WINTUN_DLL),
+                PathBuf::from("/Users/me/AppData/Local/meowz").join(WINTUN_DLL),
+                PathBuf::from("/tmp/meowz").join(WINTUN_DLL),
             ]
         );
     }

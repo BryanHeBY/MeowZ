@@ -11,7 +11,7 @@
 //! The REALITY leg pins the browser-shaped ClientHello of every
 //! `client-fingerprint` profile to a real REALITY server (issue #708).
 //!
-//! Without Docker the tests skip; `MEOW_REQUIRE_DOCKER=1` (set in CI) turns
+//! Without Docker the tests skip; `MEOWZ_REQUIRE_DOCKER=1` (set in CI) turns
 //! a skip into a failure.  `XRAY_BIN` points the suite at a native Xray
 //! binary instead, which is the only way to run it off Linux.
 
@@ -45,7 +45,7 @@ const UUID: &str = "3971e1b2-18a3-4f83-8fa6-bf9b142ee258";
 const T: Duration = Duration::from_secs(30);
 
 fn docker_required() -> bool {
-    std::env::var_os("MEOW_REQUIRE_DOCKER").is_some()
+    std::env::var_os("MEOWZ_REQUIRE_DOCKER").is_some()
         || std::env::var_os("MIHOMO_REQUIRE_INTEGRATION_BINS").is_some()
 }
 
@@ -120,7 +120,7 @@ fn extract_xray_binary(dir: &Path) -> Option<PathBuf> {
     }
 
     let name = format!(
-        "meow-xray-extract-{}-{}",
+        "meowz-xray-extract-{}-{}",
         std::process::id(),
         EXTRACTIONS.fetch_add(1, Ordering::Relaxed)
     );

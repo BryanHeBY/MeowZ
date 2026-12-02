@@ -16,7 +16,7 @@ use super::stream::MuxStreamConn;
 use super::yamux;
 use super::{address, Protocol};
 use meowz_common::atomic::{AtomicU, Uint};
-use meowz_common::{MeowError, Metadata, ProxyConn, ProxyPacketConn, Result};
+use meowz_common::{MeowZError, Metadata, ProxyConn, ProxyPacketConn, Result};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
@@ -422,7 +422,7 @@ impl MuxClient {
         } else if let Some(ip) = metadata.dst_ip {
             Ok(ip.to_string())
         } else {
-            Err(MeowError::Proxy(format!(
+            Err(MeowZError::Proxy(format!(
                 "{adapter} mux: metadata has no destination host"
             )))
         }
@@ -463,7 +463,7 @@ impl MuxClient {
             // would lose the capability class. Refuse as `NotSupported` so
             // the chained caller falls back to `UdpTarget::Addr`.
             if host.len() > u8::MAX as usize {
-                return Err(MeowError::NotSupported(format!(
+                return Err(MeowZError::NotSupported(format!(
                     "{adapter} mux: domain UDP target exceeds 255 bytes"
                 )));
             }
@@ -533,7 +533,7 @@ impl MuxClient {
                 // Prefer an earlier errno-backed open_stream failure
                 // over this context-only offer error (issue #668).
                 Err(e) => {
-                    return Err(MeowError::prefer_errno(last_err, e)
+                    return Err(MeowZError::prefer_errno(last_err, e)
                         .expect("prefer_errno returns Some for a provided next"));
                 }
             };
@@ -562,14 +562,14 @@ impl MuxClient {
                     // refusal, not member health (same `Unsupported` arm
                     // as the SS/kcptun/socks5 dial sites, issue #663).
                     if e.kind() == std::io::ErrorKind::Unsupported {
-                        return Err(MeowError::NotSupported(format!("mux stream open: {e}")));
+                        return Err(MeowZError::NotSupported(format!("mux stream open: {e}")));
                     }
-                    last_err = MeowError::prefer_errno(last_err, MeowError::Io(e));
+                    last_err = MeowZError::prefer_errno(last_err, MeowZError::Io(e));
                     continue;
                 }
             }
         }
-        Err(last_err.unwrap_or(MeowError::Proxy("mux: failed to open stream".into())))
+        Err(last_err.unwrap_or(MeowZError::Proxy("mux: failed to open stream".into())))
     }
 
     /// Pick an existing session that can take a new request, or dial a new
@@ -630,7 +630,7 @@ impl MuxClient {
                 } else if options.max_connections > 0 {
                     sessions.len() >= options.max_connections || load < options.min_streams
                 } else {
-                    // max-connections=0: meow honors min-streams first,
+                    // max-connections=0: meowz honors min-streams first,
                     // then falls back to max-streams (upstream sing-mux
                     // does not consult minStreams in this branch at all).
                     // All three at zero still reuses an idle session (the
@@ -677,7 +677,7 @@ impl MuxClient {
             let kind = tokio::time::timeout(SESSION_SETUP_TIMEOUT, self.create_session())
                 .await
                 .map_err(|_| {
-                    MeowError::Io(io::Error::new(
+                    MeowZError::Io(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "mux: session setup timed out",
                     ))
@@ -698,7 +698,7 @@ impl MuxClient {
             sessions.push_back(Arc::clone(&session));
             return Ok(session);
         }
-        Err(MeowError::Io(io::Error::new(
+        Err(MeowZError::Io(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "mux: session pool reset during setup",
         )))
@@ -711,7 +711,7 @@ impl MuxClient {
             // setup rather than a silently dead option (Mux.Cool is Xray
             // frame mux — the `_BrutalBwExchange` control stream would
             // only reach a server that does not speak it).
-            return Err(MeowError::Proxy(
+            return Err(MeowZError::Proxy(
                 "mux: brutal-opts is sing-mux only (smux/yamux/h2mux); \
                  `protocol: muxcool` has no bandwidth exchange"
                     .into(),
@@ -740,8 +740,8 @@ impl MuxClient {
                     self.options.padding,
                 )
                 .encode();
-                conn.write_all(&header).await.map_err(MeowError::Io)?;
-                conn.flush().await.map_err(MeowError::Io)?;
+                conn.write_all(&header).await.map_err(MeowZError::Io)?;
+                conn.flush().await.map_err(MeowZError::Io)?;
                 // sing-mux pads the session, not the request header: the
                 // server wraps its end once it has read the padding flag
                 // (and a `padding: true` server rejects unpadded clients).
@@ -752,13 +752,13 @@ impl MuxClient {
                 };
                 let kind = match self.options.protocol {
                     Protocol::Smux => SessionKind::Smux(Arc::new(
-                        smux::Session::client(conn).map_err(MeowError::Io)?,
+                        smux::Session::client(conn).map_err(MeowZError::Io)?,
                     )),
                     Protocol::Yamux => SessionKind::Yamux(Arc::new(
-                        yamux::Session::client(conn).map_err(MeowError::Io)?,
+                        yamux::Session::client(conn).map_err(MeowZError::Io)?,
                     )),
                     Protocol::H2Mux => SessionKind::H2Mux(Arc::new(
-                        h2mux::Session::client(conn).await.map_err(MeowError::Io)?,
+                        h2mux::Session::client(conn).await.map_err(MeowZError::Io)?,
                     )),
                     Protocol::MuxCool => unreachable!("handled above"),
                 };
@@ -773,7 +773,7 @@ impl MuxClient {
             Protocol::MuxCool => Ok(SessionKind::MuxCool(
                 muxcool::MuxCoolSession::client(conn)
                     .await
-                    .map_err(MeowError::Io)?,
+                    .map_err(MeowZError::Io)?,
             )),
         }
     }
@@ -796,33 +796,33 @@ impl MuxClient {
         let mut stream = kind
             .open_stream(brutal::BRUTAL_EXCHANGE_DOMAIN, 0, false)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         // The stream's drop below is its close — upstream `conn.Close()`.
         let server_recv = async {
             stream
                 .write_all(&brutal.receive_bps.to_be_bytes())
                 .await
-                .map_err(MeowError::Io)?;
-            stream.flush().await.map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
+            stream.flush().await.map_err(MeowZError::Io)?;
             let mut ok = [0u8; 1];
             // The first read consumes the sing-mux status byte via
             // `poll_response`; `ok` here is the brutal-level bool
             // (`binary.Write(bool)` — nonzero means success).
-            stream.read_exact(&mut ok).await.map_err(MeowError::Io)?;
+            stream.read_exact(&mut ok).await.map_err(MeowZError::Io)?;
             if ok[0] == 0 {
                 let message = brutal::read_vstring(&mut stream)
                     .await
-                    .map_err(MeowError::Io)?;
-                return Err(MeowError::Proxy(format!("remote error: {message}")));
+                    .map_err(MeowZError::Io)?;
+                return Err(MeowZError::Proxy(format!("remote error: {message}")));
             }
             let mut bps = [0u8; 8];
-            stream.read_exact(&mut bps).await.map_err(MeowError::Io)?;
+            stream.read_exact(&mut bps).await.map_err(MeowZError::Io)?;
             Ok(u64::from_be_bytes(bps))
         }
         .await;
         drop(stream);
         let server_recv =
-            server_recv.map_err(|e| MeowError::Proxy(format!("mux: brutal exchange: {e}")))?;
+            server_recv.map_err(|e| MeowZError::Proxy(format!("mux: brutal exchange: {e}")))?;
         let rate = brutal.send_bps.min(server_recv);
         carrier.apply_rate(rate);
         Ok(rate)
@@ -1326,7 +1326,7 @@ mod tests {
         );
         let meta = host_only_udp_meta(&"a".repeat(256));
         match client.open_packet_stream_for(&meta, "test").await {
-            Err(MeowError::NotSupported(_)) => {}
+            Err(MeowZError::NotSupported(_)) => {}
             Err(other) => panic!("expected NotSupported, got {other:?}"),
             Ok(_) => panic!("oversized domain target must error"),
         }

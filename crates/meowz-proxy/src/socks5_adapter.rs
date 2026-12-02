@@ -20,7 +20,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, Network, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, MeowZError, Metadata, Network, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use smallvec::SmallVec;
@@ -125,7 +125,7 @@ impl Socks5Adapter {
             .dialer
             .dial(&self.server, self.port, internal)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         self.wrap_tls(tcp).await
     }
 
@@ -143,8 +143,8 @@ impl Socks5Adapter {
                 .connect(Box::new(stream))
                 .await
                 .map_err(|e| match e {
-                    meowz_transport::TransportError::Io(e) => MeowError::Io(e),
-                    other => MeowError::Proxy(other.to_string()),
+                    meowz_transport::TransportError::Io(e) => MeowZError::Io(e),
+                    other => MeowZError::Proxy(other.to_string()),
                 })
         } else {
             Ok(stream)
@@ -171,7 +171,7 @@ impl Socks5Adapter {
         // malformed frame; we reject early instead.
         // ADR-0002 Class A divergence: upstream socks5.go does not guard these.
         if !target_host.is_empty() && target_host.len() > 255 {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "socks5: hostname too long ({} bytes, max 255 per protocol)",
                 target_host.len()
             )));
@@ -205,7 +205,7 @@ impl Socks5Adapter {
                     pos += 16;
                 }
                 None => {
-                    return Err(MeowError::Proxy(
+                    return Err(MeowZError::Proxy(
                         "socks5: no destination address in metadata".into(),
                     ));
                 }
@@ -226,7 +226,7 @@ impl Socks5Adapter {
         stream
             .write_all(&req_buf[..pos])
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
 
         // ── Step 4: CONNECT response ──────────────────────────────────────────
         // [0x05, rep, 0x00, atyp, bnd_addr..., bnd_port_hi, bnd_port_lo]
@@ -234,10 +234,10 @@ impl Socks5Adapter {
         stream
             .read_exact(&mut resp_hdr)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
 
         if resp_hdr[1] != REPLY_SUCCESS {
-            return Err(MeowError::Socks5ConnectFailed(resp_hdr[1]));
+            return Err(MeowZError::Socks5ConnectFailed(resp_hdr[1]));
         }
 
         // Drain the bound address (we don't use it for TCP relay).
@@ -256,13 +256,13 @@ impl Socks5Adapter {
         // RFC 1929 §2 encodes username/password lengths as single bytes.
         if let Some((user, pass)) = &self.auth {
             if user.len() > 255 {
-                return Err(MeowError::Proxy(format!(
+                return Err(MeowZError::Proxy(format!(
                     "socks5: username too long ({} bytes, max 255 per RFC 1929)",
                     user.len()
                 )));
             }
             if pass.len() > 255 {
-                return Err(MeowError::Proxy(format!(
+                return Err(MeowZError::Proxy(format!(
                     "socks5: password too long ({} bytes, max 255 per RFC 1929)",
                     pass.len()
                 )));
@@ -284,16 +284,16 @@ impl Socks5Adapter {
         stream
             .write_all(&greeting[..greeting_len])
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
 
         let mut server_choice = [0u8; 2];
         stream
             .read_exact(&mut server_choice)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
 
         if server_choice[0] != VERSION {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "socks5: unexpected version byte {:#04x} in method selection",
                 server_choice[0]
             )));
@@ -301,7 +301,7 @@ impl Socks5Adapter {
 
         let chosen = server_choice[1];
         if chosen == METHOD_NO_ACCEPTABLE {
-            return Err(MeowError::NoAcceptableMethod);
+            return Err(MeowZError::NoAcceptableMethod);
         }
 
         // ── Step 2: Username/password sub-negotiation (if server chose 0x02) ──
@@ -324,16 +324,16 @@ impl Socks5Adapter {
             stream
                 .write_all(&auth_buf[..auth_len])
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
 
             let mut auth_resp = [0u8; 2];
             stream
                 .read_exact(&mut auth_resp)
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
 
             if auth_resp[1] != AUTH_SUCCESS {
-                return Err(MeowError::ProxyAuthFailed);
+                return Err(MeowZError::ProxyAuthFailed);
             }
         }
 
@@ -373,16 +373,16 @@ impl Socks5Adapter {
             0,
             0, // DST.PORT 0
         ];
-        stream.write_all(&req).await.map_err(MeowError::Io)?;
+        stream.write_all(&req).await.map_err(MeowZError::Io)?;
 
         // Response header: VER REP RSV ATYP
         let mut resp_hdr = [0u8; 4];
         stream
             .read_exact(&mut resp_hdr)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         if resp_hdr[1] != REPLY_SUCCESS {
-            return Err(MeowError::Socks5ConnectFailed(resp_hdr[1]));
+            return Err(MeowZError::Socks5ConnectFailed(resp_hdr[1]));
         }
 
         let relay = read_relay_addr(stream, resp_hdr[3]).await?;
@@ -393,7 +393,7 @@ impl Socks5Adapter {
             RelayAddr::Server { port, .. } | RelayAddr::Domain { port, .. } => *port,
         };
         if port == 0 {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "socks5: server advertised unusable relay {relay:?}"
             )));
         }
@@ -414,14 +414,14 @@ impl Socks5Adapter {
             RelayAddr::Server { port, v6 } => {
                 let candidates = meowz_common::resolve_host_all(&self.server, *port)
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 candidates
                     .iter()
                     .find(|c| c.is_ipv6() == *v6)
                     .or_else(|| candidates.first())
                     .copied()
                     .ok_or_else(|| {
-                        MeowError::Proxy(format!(
+                        MeowZError::Proxy(format!(
                             "socks5: cannot resolve relay host {}",
                             self.server
                         ))
@@ -429,10 +429,10 @@ impl Socks5Adapter {
             }
             RelayAddr::Domain { host, port } => meowz_common::resolve_host_all(host, *port)
                 .await
-                .map_err(MeowError::Io)?
+                .map_err(MeowZError::Io)?
                 .into_iter()
                 .next()
-                .ok_or_else(|| MeowError::Proxy(format!("socks5: cannot resolve bound {host}"))),
+                .ok_or_else(|| MeowZError::Proxy(format!("socks5: cannot resolve bound {host}"))),
         }
     }
 }
@@ -448,12 +448,12 @@ async fn drain_socks5_addr<S: tokio::io::AsyncRead + Unpin>(
         ATYP_IPV4 => 4,
         ATYP_DOMAIN => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await.map_err(MeowError::Io)?;
+            stream.read_exact(&mut len).await.map_err(MeowZError::Io)?;
             len[0] as usize
         }
         ATYP_IPV6 => 16,
         other => {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "socks5: unknown atyp {other:#04x} in response"
             )));
         }
@@ -463,7 +463,7 @@ async fn drain_socks5_addr<S: tokio::io::AsyncRead + Unpin>(
     stream
         .read_exact(&mut discard)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
     Ok(())
 }
 
@@ -516,7 +516,7 @@ async fn read_relay_addr<S: tokio::io::AsyncRead + Unpin>(
     match atyp {
         ATYP_IPV4 => {
             let mut b = [0u8; 6];
-            stream.read_exact(&mut b).await.map_err(MeowError::Io)?;
+            stream.read_exact(&mut b).await.map_err(MeowZError::Io)?;
             let ip = IpAddr::from([b[0], b[1], b[2], b[3]]);
             let port = u16::from_be_bytes([b[4], b[5]]);
             if ip.is_unspecified() {
@@ -526,7 +526,7 @@ async fn read_relay_addr<S: tokio::io::AsyncRead + Unpin>(
         }
         ATYP_IPV6 => {
             let mut b = [0u8; 18];
-            stream.read_exact(&mut b).await.map_err(MeowError::Io)?;
+            stream.read_exact(&mut b).await.map_err(MeowZError::Io)?;
             let mut o = [0u8; 16];
             o.copy_from_slice(&b[..16]);
             let ip = IpAddr::from(o);
@@ -538,25 +538,25 @@ async fn read_relay_addr<S: tokio::io::AsyncRead + Unpin>(
         }
         ATYP_DOMAIN => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await.map_err(MeowError::Io)?;
+            stream.read_exact(&mut len).await.map_err(MeowZError::Io)?;
             // A zero-length name cannot name a relay — treat it as a
             // malformed reply rather than binding a degenerate association.
             if len[0] == 0 {
-                return Err(MeowError::Proxy(
+                return Err(MeowZError::Proxy(
                     "socks5: empty domain in UDP associate reply".into(),
                 ));
             }
             let mut dbuf = vec![0u8; len[0] as usize + 2];
-            stream.read_exact(&mut dbuf).await.map_err(MeowError::Io)?;
+            stream.read_exact(&mut dbuf).await.map_err(MeowZError::Io)?;
             let host = std::str::from_utf8(&dbuf[..len[0] as usize])
-                .map_err(|_| MeowError::Proxy("socks5: non-utf8 bound domain".into()))?;
+                .map_err(|_| MeowZError::Proxy("socks5: non-utf8 bound domain".into()))?;
             let port = u16::from_be_bytes([dbuf[len[0] as usize], dbuf[len[0] as usize + 1]]);
             Ok(RelayAddr::Domain {
                 host: smol_str::SmolStr::new(host),
                 port,
             })
         }
-        other => Err(MeowError::Proxy(format!(
+        other => Err(MeowZError::Proxy(format!(
             "socks5: unknown atyp {other:#04x} in response"
         ))),
     }
@@ -597,18 +597,18 @@ fn encode_udp_header_domain(out: &mut SmallVec<[u8; 1500]>, host: &str, port: u1
 /// Returns `(data_len, src)`.
 fn decode_udp_datagram(buf: &mut [u8], n: usize) -> Result<(usize, SocketAddr)> {
     if n < 4 {
-        return Err(MeowError::Proxy("socks5: short UDP datagram".into()));
+        return Err(MeowZError::Proxy("socks5: short UDP datagram".into()));
     }
     // RSV(2) ignored. FRAG must be 0 — we don't reassemble fragments.
     if buf[2] != 0 {
-        return Err(MeowError::Proxy(
+        return Err(MeowZError::Proxy(
             "socks5: fragmented UDP datagram not supported".into(),
         ));
     }
     let (src, header_len) = match buf[3] {
         ATYP_IPV4 => {
             if n < 10 {
-                return Err(MeowError::Proxy("socks5: truncated v4 UDP header".into()));
+                return Err(MeowZError::Proxy("socks5: truncated v4 UDP header".into()));
             }
             let ip = IpAddr::from([buf[4], buf[5], buf[6], buf[7]]);
             (
@@ -618,7 +618,7 @@ fn decode_udp_datagram(buf: &mut [u8], n: usize) -> Result<(usize, SocketAddr)> 
         }
         ATYP_IPV6 => {
             if n < 22 {
-                return Err(MeowError::Proxy("socks5: truncated v6 UDP header".into()));
+                return Err(MeowZError::Proxy("socks5: truncated v6 UDP header".into()));
             }
             let mut o = [0u8; 16];
             o.copy_from_slice(&buf[4..20]);
@@ -629,7 +629,7 @@ fn decode_udp_datagram(buf: &mut [u8], n: usize) -> Result<(usize, SocketAddr)> 
         }
         // Domain-form source in a reply is degenerate (servers echo the IP).
         other => {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "socks5: unsupported UDP reply atyp {other:#04x}"
             )));
         }
@@ -696,7 +696,7 @@ impl ProxyAdapter for Socks5Adapter {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         if !self.udp {
-            return Err(MeowError::NotSupported(
+            return Err(MeowZError::NotSupported(
                 "socks5: UDP ASSOCIATE not enabled (set `udp: true`)".into(),
             ));
         }
@@ -709,7 +709,7 @@ impl ProxyAdapter for Socks5Adapter {
         // because the tunnel's UDP dispatch calls `dial_udp` without
         // consulting `support_udp`.
         if self.dialer.is_proxy() && !self.dialer.supports_udp() {
-            return Err(MeowError::NotSupported(format!(
+            return Err(MeowZError::NotSupported(format!(
                 "socks5: `dialer-proxy` front cannot carry UDP (unsupported \
                  or unresolvable); refusing to leak the real source path ({})",
                 self.addr_str
@@ -724,7 +724,7 @@ impl ProxyAdapter for Socks5Adapter {
         let write_target = match metadata.domain_udp_target() {
             Some((host, port)) if host.len() <= MAX_DOMAIN_LEN => Some((host.clone(), port)),
             Some(_) => {
-                return Err(MeowError::NotSupported(
+                return Err(MeowZError::NotSupported(
                     "socks5: domain UDP target exceeds ATYP_DOMAIN length".into(),
                 ))
             }
@@ -758,9 +758,9 @@ impl ProxyAdapter for Socks5Adapter {
             // dead-marked over a UDP-less front.
             let map_err = |target: &UdpTarget, e: std::io::Error| {
                 if e.kind() == std::io::ErrorKind::Unsupported {
-                    MeowError::NotSupported(format!("socks5 udp via dialer-proxy {target}: {e}"))
+                    MeowZError::NotSupported(format!("socks5 udp via dialer-proxy {target}: {e}"))
                 } else {
-                    MeowError::Io(e)
+                    MeowZError::Io(e)
                 }
             };
             let (conn, bound) = match self.dialer.dial_udp_conn(target.clone(), internal).await {
@@ -796,8 +796,8 @@ impl ProxyAdapter for Socks5Adapter {
         let relay_addr = meowz_common::canonical_socket_addr(self.resolve_relay(&relay).await?);
         let socket = meowz_common::bind_udp_for_peer(relay_addr.ip())
             .await
-            .map_err(MeowError::Io)?;
-        socket.connect(relay_addr).await.map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
+        socket.connect(relay_addr).await.map_err(MeowZError::Io)?;
         // A chained QUIC transport can ride this association — same
         // receive-buffer headroom as the QUIC raw path (see
         // `enlarge_udp_recv_buffer`).
@@ -909,7 +909,9 @@ impl ProxyPacketConn for Socks5UdpConn {
         // more resilient and matches this crate's SS arm).
         loop {
             let n = match &self.transport {
-                Socks5UdpTransport::Raw(socket) => socket.recv(buf).await.map_err(MeowError::Io)?,
+                Socks5UdpTransport::Raw(socket) => {
+                    socket.recv(buf).await.map_err(MeowZError::Io)?
+                }
                 Socks5UdpTransport::Chained(conn) => {
                     let (rn, outer_src) = conn.read_packet(buf).await?;
                     // Per-packet fronts report the real wire source and can
@@ -949,7 +951,7 @@ impl ProxyPacketConn for Socks5UdpConn {
         pkt.extend_from_slice(data);
         match &self.transport {
             Socks5UdpTransport::Raw(socket) => {
-                socket.send(&pkt).await.map_err(MeowError::Io)?;
+                socket.send(&pkt).await.map_err(MeowZError::Io)?;
             }
             Socks5UdpTransport::Chained(conn) => {
                 // The wire destination is always the relay endpoint — the
@@ -959,14 +961,14 @@ impl ProxyPacketConn for Socks5UdpConn {
                 // Reject frames a stream-framed front could not carry
                 // (u16 length prefix) and verify datagram atomicity.
                 if pkt.len() > u16::MAX as usize {
-                    return Err(MeowError::Proxy(format!(
+                    return Err(MeowZError::Proxy(format!(
                         "socks5 udp: {}B datagram exceeds the u16 frame limit",
                         pkt.len()
                     )));
                 }
                 let n = conn.write_packet(&pkt, &self.relay.write_dst()).await?;
                 if n != pkt.len() {
-                    return Err(MeowError::Proxy(format!(
+                    return Err(MeowZError::Proxy(format!(
                         "socks5 udp: short write on chained conn ({n} < {})",
                         pkt.len()
                     )));
@@ -978,7 +980,7 @@ impl ProxyPacketConn for Socks5UdpConn {
 
     fn local_addr(&self) -> Result<SocketAddr> {
         match &self.transport {
-            Socks5UdpTransport::Raw(socket) => socket.local_addr().map_err(MeowError::Io),
+            Socks5UdpTransport::Raw(socket) => socket.local_addr().map_err(MeowZError::Io),
             Socks5UdpTransport::Chained(conn) => conn.local_addr(),
         }
     }
@@ -1004,7 +1006,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
-    use meowz_common::MeowError;
+    use meowz_common::MeowZError;
 
     /// "command not supported" — only the refusal test needs it.
     const REPLY_COMMAND_NOT_SUPPORTED: u8 = 0x07;
@@ -1218,7 +1220,7 @@ mod tests {
 
         // `ProxyPacketConn` is not `Debug`, so match rather than `expect_err`.
         match adapter.dial_udp(&meta_with_host("example.com", 443)).await {
-            Err(MeowError::NotSupported(m)) => assert!(
+            Err(MeowZError::NotSupported(m)) => assert!(
                 m.contains("dialer-proxy"),
                 "refusal should name dialer-proxy, got: {m}"
             ),
@@ -1399,7 +1401,7 @@ mod tests {
                 .await
                 .recv()
                 .await
-                .ok_or_else(|| MeowError::Proxy("scripted front closed".into()))?;
+                .ok_or_else(|| MeowZError::Proxy("scripted front closed".into()))?;
             let n = data.len().min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
             Ok((n, src))
@@ -1617,7 +1619,7 @@ mod tests {
         .with_udp(true);
 
         match adapter.dial_udp(&meta_with_host("example.com", 443)).await {
-            Err(MeowError::Socks5ConnectFailed(REPLY_COMMAND_NOT_SUPPORTED)) => {}
+            Err(MeowZError::Socks5ConnectFailed(REPLY_COMMAND_NOT_SUPPORTED)) => {}
             Err(e) => panic!("expected Socks5ConnectFailed, got: {e:?}"),
             Ok(_) => panic!("a refused ASSOCIATE must not produce a conn"),
         }
@@ -1753,7 +1755,7 @@ mod tests {
     /// Stale capability snapshot: `supports_udp()` passed, but the front
     /// refuses at dial time (e.g. a group rotated to a UDP-less member).
     /// The dialer's `ErrorKind::Unsupported` must reconstitute
-    /// `MeowError::NotSupported` — the exact variant that stays exempt from
+    /// `MeowZError::NotSupported` — the exact variant that stays exempt from
     /// group dead-marking.
     #[tokio::test]
     async fn chained_udp_maps_unsupported_to_notsupported() {
@@ -1788,7 +1790,7 @@ mod tests {
         .with_udp(true);
 
         match adapter.dial_udp(&meta_with_host("example.com", 443)).await {
-            Err(MeowError::NotSupported(_)) => {}
+            Err(MeowZError::NotSupported(_)) => {}
             Err(e) => panic!("expected NotSupported, got: {e:?}"),
             Ok(_) => panic!("a front refusal must not produce a live conn"),
         }
@@ -2170,7 +2172,7 @@ mod tests {
             ..Default::default()
         };
         match adapter.dial_udp(&meta).await {
-            Err(MeowError::NotSupported(_)) => {}
+            Err(MeowZError::NotSupported(_)) => {}
             Err(e) => panic!("overlong domain must refuse NotSupported, got {e}"),
             Ok(_) => panic!("overlong domain must refuse NotSupported"),
         }
@@ -2233,7 +2235,7 @@ mod tests {
         let meta = meta_with_host("example.com", 443);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::NoAcceptableMethod),
+            matches!(err, MeowZError::NoAcceptableMethod),
             "0xFF must map to NoAcceptableMethod; got {err:?}"
         );
     }
@@ -2275,7 +2277,7 @@ mod tests {
         let meta = meta_with_host("example.com", 443);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::ProxyAuthFailed),
+            matches!(err, MeowZError::ProxyAuthFailed),
             "auth failure must map to ProxyAuthFailed; got {err:?}"
         );
     }
@@ -2293,7 +2295,7 @@ mod tests {
         let meta = meta_with_host("example.com", 443);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::Socks5ConnectFailed(0x02)),
+            matches!(err, MeowZError::Socks5ConnectFailed(0x02)),
             "rep=0x02 must map to Socks5ConnectFailed(0x02); got {err:?}"
         );
     }
@@ -2363,7 +2365,7 @@ mod tests {
         let meta = meta_with_host(&long_host, 80);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::Proxy(ref msg) if msg.contains("hostname too long")),
+            matches!(err, MeowZError::Proxy(ref msg) if msg.contains("hostname too long")),
             "hostname > 255 bytes must return Proxy error; got {err:?}"
         );
     }
@@ -2382,7 +2384,7 @@ mod tests {
         let meta = meta_with_host("example.com", 443);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::Proxy(ref msg) if msg.contains("username too long")),
+            matches!(err, MeowZError::Proxy(ref msg) if msg.contains("username too long")),
             "username > 255 bytes must return Proxy error; got {err:?}"
         );
     }
@@ -2401,7 +2403,7 @@ mod tests {
         let meta = meta_with_host("example.com", 443);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::Proxy(ref msg) if msg.contains("password too long")),
+            matches!(err, MeowZError::Proxy(ref msg) if msg.contains("password too long")),
             "password > 255 bytes must return Proxy error; got {err:?}"
         );
     }
@@ -2422,7 +2424,7 @@ mod tests {
             .err()
             .expect("dial_udp should return Err when udp disabled");
         assert!(
-            matches!(err, MeowError::NotSupported(_)),
+            matches!(err, MeowZError::NotSupported(_)),
             "dial_udp must return NotSupported when disabled; got {err:?}"
         );
     }

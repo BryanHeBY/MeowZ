@@ -1,6 +1,6 @@
 //! DNS must dial the published route generation, not startup's draft adapters.
 use meowz_common::{
-    AdapterType, DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, DelayHistory, MeowZError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use meowz_proxy::dialer::{DialerTarget, ProxyRegistry};
@@ -48,7 +48,7 @@ impl DnsProxy {
     fn resolve(&self) -> Result<Arc<dyn Proxy>> {
         self.target
             .resolve()
-            .ok_or_else(|| MeowError::Proxy(self.target.missing_error()))
+            .ok_or_else(|| MeowZError::Proxy(self.target.missing_error()))
     }
 }
 

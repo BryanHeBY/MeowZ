@@ -1538,7 +1538,7 @@ impl std::fmt::Display for MatchedRule<'_> {
 /// `Chain.String()`, nested groups print only the outer group and the
 /// final member.
 ///
-/// meow logs this line before the dial (upstream logs it after), so the
+/// meowz logs this line before the dial (upstream logs it after), so the
 /// member is the one the dial will take, peeked with
 /// `unwrap_proxy(metadata, false)` the way the `/connections` `chains`
 /// entry is. The peek runs only when the line is formatted, so it costs
@@ -4274,7 +4274,7 @@ mod tests {
             metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
             self.seen.lock().unwrap().push(metadata.clone());
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "recording front refuses connections".to_string(),
             ))
         }
@@ -4547,7 +4547,7 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "reset-counting".into(),
             ))
         }
@@ -4556,7 +4556,7 @@ mod tests {
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
             let Some(requests) = self.dns_requests.clone() else {
-                return Err(meowz_common::MeowError::NotSupported(
+                return Err(meowz_common::MeowZError::NotSupported(
                     "reset-counting".into(),
                 ));
             };

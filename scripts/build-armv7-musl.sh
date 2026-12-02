@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build meow for armv7-unknown-linux-musleabihf (32-bit ARM, static musl).
+# Build meowz for armv7-unknown-linux-musleabihf (32-bit ARM, static musl).
 #
 # Why this target cannot use the cargo-zigbuild path the rest of the Linux
 # matrix uses. The blocker is not the 32-bit width itself: musl 1.2.x headers

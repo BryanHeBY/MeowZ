@@ -1,4 +1,4 @@
-# Memory-leak test config for meow-bench --only memleak
+# Memory-leak test config for meowz-bench --only memleak
 #
 # Copy this file to config-memleak-ech.yaml (gitignored) and fill in your
 # ECH-TLS-tunnel server details. Then run:

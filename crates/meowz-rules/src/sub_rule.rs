@@ -6,12 +6,12 @@
 //! (fall-through). There is no default-target field.
 //!
 //! The conditional form (issue #974) adds a read-only predicate tree and an
-//! optional MEOW-only fourth-field fallback:
+//! optional MEOWZ-only fourth-field fallback:
 //!
 //! ```text
 //! SUB-RULE,<name>                    // plain reference
 //! SUB-RULE,(<cond>),<name>           // mihomo's conditional form
-//! SUB-RULE,(<cond>),<name>,<target>  // MEOW extension: exhaust fallback
+//! SUB-RULE,(<cond>),<name>,<target>  // MEOWZ extension: exhaust fallback
 //! ```
 //!
 //! A true condition enters the block scan; a false one skips it entirely —
@@ -105,7 +105,7 @@ pub struct SubRuleRule {
     /// plus the logic composites; its adapters are placeholders and
     /// never route, validate or account.
     cond: Option<Box<dyn Rule>>,
-    /// MEOW's fourth field (issue #974): yielded when a true condition's
+    /// MEOWZ's fourth field (issue #974): yielded when a true condition's
     /// block exhausts without a candidate.
     fallback: Option<Adapter>,
     /// `/rules` payload: `<name>` for the plain form, `(cond),<name>` or

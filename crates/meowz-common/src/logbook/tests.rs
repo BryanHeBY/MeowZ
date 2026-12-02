@@ -331,7 +331,7 @@ fn an_unreadable_database_is_set_aside_and_the_logbook_starts_over() {
 }
 
 #[test]
-fn a_database_from_a_newer_meow_is_left_alone() {
+fn a_database_from_a_newer_meowz_is_left_alone() {
     let newer = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let files = ["logbook.db", "logbook.db-wal"];
@@ -344,7 +344,7 @@ fn a_database_from_a_newer_meow_is_left_alone() {
              PRAGMA user_version = 99;",
         )
         .unwrap();
-        // What a newer meow that was killed leaves behind: its writes
+        // What a newer meowz that was killed leaves behind: its writes
         // still in the write-ahead log.
         for name in files {
             fs::copy(newer.path().join(name), dir.path().join(name)).unwrap();
@@ -364,7 +364,7 @@ fn a_database_from_a_newer_meow_is_left_alone() {
 }
 
 #[test]
-fn a_row_meow_cannot_read_sets_the_database_aside() {
+fn a_row_meowz_cannot_read_sets_the_database_aside() {
     let dir = tempfile::tempdir().unwrap();
     drop(open(dir.path(), t0()).record_at(info("one"), at(1)));
     {
@@ -490,12 +490,12 @@ fn a_run_that_never_stopped_is_reported_at_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
     {
         let book = open(dir.path(), t0());
-        book.engine_started("/etc/meow/config.yaml", at(0));
+        book.engine_started("/etc/meowz/config.yaml", at(0));
         book.record_at(info("last sign of life"), at(50));
         // Killed: no engine_stopped.
     }
     let book = open(dir.path(), at(100));
-    book.engine_started("/etc/meow/config.yaml", at(100));
+    book.engine_started("/etc/meowz/config.yaml", at(100));
     let entries = all(&book, at(100));
     assert_eq!(entries[0].kind, kind::ENGINE_START);
     let unclean = &entries[1];
@@ -503,7 +503,7 @@ fn a_run_that_never_stopped_is_reported_at_the_next_start() {
     assert_eq!(unclean.level, Level::Warning);
     assert_eq!(unclean.fields["started"], "2100-01-01T00:00:00Z");
     assert_eq!(unclean.fields["lastSeen"], "2100-01-01T00:00:50Z");
-    assert_eq!(entries[0].fields["config"], "/etc/meow/config.yaml");
+    assert_eq!(entries[0].fields["config"], "/etc/meowz/config.yaml");
 }
 
 #[test]

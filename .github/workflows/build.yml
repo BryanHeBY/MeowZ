@@ -51,7 +51,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       # Read by crates/meowz/build.rs; empty for tagged releases.
-      MEOW_VERSION_SUFFIX: ${{ inputs.version_suffix }}
+      MEOWZ_VERSION_SUFFIX: ${{ inputs.version_suffix }}
     strategy:
       fail-fast: false
       matrix:
@@ -255,10 +255,10 @@ jobs:
             echo "::error::matrix leg ${{ matrix.target }} sets toolchain: but no toolchain_script:"
             exit 1
           fi
-          # -e forwards the job env: without it MEOW_VERSION_SUFFIX is empty
+          # -e forwards the job env: without it MEOWZ_VERSION_SUFFIX is empty
           # inside the container and alpha builds would report a bare
           # version (CI stays green, nobody notices).
-          docker run --rm -e MEOW_VERSION_SUFFIX -v "$PWD:/src" -w /src \
+          docker run --rm -e MEOWZ_VERSION_SUFFIX -v "$PWD:/src" -w /src \
             "$TOOLCHAIN_IMAGE" bash "$BUILD_SCRIPT"
 
       - name: Build release binary
@@ -277,7 +277,7 @@ jobs:
         shell: bash
         run: |
           # A build of its own: meowz-cli links none of the engine, and
-          # building it beside `--bin meowz` would unify meow's features
+          # building it beside `--bin meowz` would unify meowz's features
           # into its dependencies.
           if [ "${{ runner.os }}" = "Linux" ]; then
             cargo zigbuild --release --locked --target ${{ matrix.target }} -p meowz-cli
@@ -430,7 +430,7 @@ jobs:
             version="${version//\//-}"
           fi
           for arch in ${{ matrix.openwrt_archs }}; do
-            bash openwrt/build-ipk.sh meow \
+            bash openwrt/build-ipk.sh meowz \
               --binary "target/${{ matrix.target }}/release/meowz" \
               --version "${version}-1" --arch "${arch}" --outdir dist-ipk
           done
@@ -471,7 +471,7 @@ jobs:
           fi
           for arch in ${{ matrix.openwrt_archs }}; do
             # root so the payload is owned by root:root inside the apk
-            sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh meow \
+            sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh meowz \
               --binary "target/${{ matrix.target }}/release/meowz" \
               --version "${version}-r1" --arch "${arch}" --outdir dist-apk
           done

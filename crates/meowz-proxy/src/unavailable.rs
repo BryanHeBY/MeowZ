@@ -30,7 +30,8 @@
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +77,7 @@ impl UnavailableAdapter {
         }
     }
 
-    fn error(&self) -> MeowError {
+    fn error(&self) -> MeowZError {
         let message = match self.cause {
             UnavailableCause::BuildGap => format!(
                 "proxy '{}' is unavailable in this build: {}",
@@ -87,7 +88,7 @@ impl UnavailableAdapter {
                 self.name, self.reason
             ),
         };
-        MeowError::Proxy(message)
+        MeowZError::Proxy(message)
     }
 }
 

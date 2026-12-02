@@ -11,7 +11,7 @@ description = "Reusable composable stream-transport layers (TLS, WS, gRPC, H2, H
 
 # ADR-0001 + ADR-0009: this crate is a leaf — no dep on any other workspace crate
 # (meowz-common, meowz-proxy, meowz-dns, meowz-config).
-# `cargo tree -p meowz-transport` must show no meow-* crates.
+# `cargo tree -p meowz-transport` must show no meowz-* crates.
 
 [features]
 default = ["tls", "ws"]

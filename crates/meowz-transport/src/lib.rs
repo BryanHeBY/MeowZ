@@ -10,7 +10,7 @@
 //! // `s` is handed to the VMess/VLESS protocol codec
 //! ```
 //!
-//! Architecture: [ADR-0001](../../docs/adr/0001-meow-transport-crate.md).
+//! Architecture: [ADR-0001](../../docs/adr/0001-meowz-transport-crate.md).
 //!
 //! # Crate boundary invariants (enforced by CI)
 //!

@@ -11,7 +11,8 @@
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 use meowz_transport::{
     tls::{TlsConfig, TlsLayer},
@@ -157,12 +158,12 @@ impl TrojanAdapter {
                 let tcp = dialer
                     .dial(&server, port, false)
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 let mut stream = tls_layer
                     .connect(tcp)
                     .await
                     .map_err(transport_to_proxy_err)?;
-                stream.write_all(header).await.map_err(MeowError::Io)?;
+                stream.write_all(header).await.map_err(MeowZError::Io)?;
                 Ok(Box::new(StreamConn(stream)) as Box<dyn ProxyConn>)
             })
         });
@@ -200,7 +201,7 @@ impl TrojanAdapter {
             .dialer
             .dial(&self.server, self.port, metadata.is_internal())
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         self.tls_header_over(tcp, metadata, cmd).await
     }
 
@@ -223,7 +224,7 @@ impl TrojanAdapter {
             .await
             .map_err(transport_to_proxy_err)?;
 
-        stream.write_all(header).await.map_err(MeowError::Io)?;
+        stream.write_all(header).await.map_err(MeowZError::Io)?;
         Ok(stream)
     }
 }
@@ -236,7 +237,7 @@ fn encode_socks5_addr_from_metadata_buf(
     if !metadata.host.is_empty() {
         let host_bytes = metadata.host.as_bytes();
         if host_bytes.len() > MAX_DOMAIN_LEN {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "trojan: domain name too long ({} > {})",
                 host_bytes.len(),
                 MAX_DOMAIN_LEN
@@ -340,35 +341,35 @@ fn encode_socks5_addr_socket(buf: &mut Vec<u8>, addr: &SocketAddr) {
 /// almost always echo the IP form anyway.
 async fn read_socks5_addr<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<SocketAddr> {
     let mut atyp = [0u8; 1];
-    reader.read_exact(&mut atyp).await.map_err(MeowError::Io)?;
+    reader.read_exact(&mut atyp).await.map_err(MeowZError::Io)?;
     Ok(match atyp[0] {
         ATYP_IPV4 => {
             let mut ip = [0u8; 4];
-            reader.read_exact(&mut ip).await.map_err(MeowError::Io)?;
+            reader.read_exact(&mut ip).await.map_err(MeowZError::Io)?;
             let mut port = [0u8; 2];
-            reader.read_exact(&mut port).await.map_err(MeowError::Io)?;
+            reader.read_exact(&mut port).await.map_err(MeowZError::Io)?;
             SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), u16::from_be_bytes(port))
         }
         ATYP_IPV6 => {
             let mut ip = [0u8; 16];
-            reader.read_exact(&mut ip).await.map_err(MeowError::Io)?;
+            reader.read_exact(&mut ip).await.map_err(MeowZError::Io)?;
             let mut port = [0u8; 2];
-            reader.read_exact(&mut port).await.map_err(MeowError::Io)?;
+            reader.read_exact(&mut port).await.map_err(MeowZError::Io)?;
             SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes(port))
         }
         ATYP_DOMAIN => {
             let mut len = [0u8; 1];
-            reader.read_exact(&mut len).await.map_err(MeowError::Io)?;
+            reader.read_exact(&mut len).await.map_err(MeowZError::Io)?;
             let mut domain = vec![0u8; len[0] as usize];
             reader
                 .read_exact(&mut domain)
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             let mut port = [0u8; 2];
-            reader.read_exact(&mut port).await.map_err(MeowError::Io)?;
+            reader.read_exact(&mut port).await.map_err(MeowZError::Io)?;
             let port = u16::from_be_bytes(port);
             let domain_str = std::str::from_utf8(&domain)
-                .map_err(|e| MeowError::Proxy(format!("trojan udp: bad domain utf8: {e}")))?;
+                .map_err(|e| MeowZError::Proxy(format!("trojan udp: bad domain utf8: {e}")))?;
             // Try IP-literal first; otherwise fall back to UNSPECIFIED so the
             // tunnel still has a usable SocketAddr without a DNS round-trip.
             if let Ok(ip) = domain_str.parse::<IpAddr>() {
@@ -378,7 +379,7 @@ async fn read_socks5_addr<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Soc
             }
         }
         other => {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "trojan udp: unknown ATYP {other:#x}"
             )))
         }
@@ -443,13 +444,13 @@ impl ProxyPacketConn for TrojanPacketConn {
         reader
             .read_exact(&mut len_bytes)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let length = u16::from_be_bytes(len_bytes) as usize;
 
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).await.map_err(MeowError::Io)?;
+        reader.read_exact(&mut crlf).await.map_err(MeowZError::Io)?;
         if &crlf != b"\r\n" {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "trojan udp: expected CRLF, got {crlf:?}"
             )));
         }
@@ -461,11 +462,11 @@ impl ProxyPacketConn for TrojanPacketConn {
             reader
                 .read_exact(&mut buf[..to_copy])
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
         }
         if length > to_copy {
             let mut sink = vec![0u8; length - to_copy];
-            reader.read_exact(&mut sink).await.map_err(MeowError::Io)?;
+            reader.read_exact(&mut sink).await.map_err(MeowZError::Io)?;
         }
         guard.complete = true;
         Ok((to_copy, addr))
@@ -474,7 +475,7 @@ impl ProxyPacketConn for TrojanPacketConn {
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         crate::check_not_desynced(&self.poisoned)?;
         if buf.len() > u16::MAX as usize {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "trojan udp: packet too large ({} > {})",
                 buf.len(),
                 u16::MAX
@@ -496,11 +497,11 @@ impl ProxyPacketConn for TrojanPacketConn {
         // one cancelled mid-frame must not append after a torn frame.
         crate::check_not_desynced(&self.poisoned)?;
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
-        writer.write_all(&frame).await.map_err(MeowError::Io)?;
+        writer.write_all(&frame).await.map_err(MeowZError::Io)?;
         // The frame is fully buffered once `write_all` returns; a cancelled
         // `flush` cannot tear framing, so it runs unguarded.
         guard.complete = true;
-        writer.flush().await.map_err(MeowError::Io)?;
+        writer.flush().await.map_err(MeowZError::Io)?;
         Ok(buf.len())
     }
 
@@ -595,7 +596,7 @@ impl ProxyAdapter for TrojanAdapter {
             }
         }
         if !self.support_udp {
-            return Err(MeowError::NotSupported(
+            return Err(MeowZError::NotSupported(
                 "Trojan UDP is disabled for this proxy (set `udp: true`)".into(),
             ));
         }
@@ -611,7 +612,7 @@ impl ProxyAdapter for TrojanAdapter {
         let write_target = match metadata.domain_udp_target() {
             Some((host, port)) if host.len() <= MAX_DOMAIN_LEN => Some((host.clone(), port)),
             Some(_) => {
-                return Err(MeowError::NotSupported(
+                return Err(MeowZError::NotSupported(
                     "trojan: domain UDP target exceeds ATYP_DOMAIN length".into(),
                 ));
             }
@@ -645,7 +646,7 @@ mod tests {
     async fn read_packet_handles_coalesced_frames() {
         use tokio::io::AsyncWriteExt;
         // QUIC first flight: server sends ~3 datagrams that coalesce into one
-        // TLS record → meow must yield all three, not just the first.
+        // TLS record → meowz must yield all three, not just the first.
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let conn = TrojanPacketConn::new(Box::new(client), None);
 
@@ -891,7 +892,7 @@ mod tests {
             .expect_err("256-byte domain must error");
 
         assert!(
-            matches!(err, MeowError::Proxy(ref msg) if msg.contains("domain name too long")),
+            matches!(err, MeowZError::Proxy(ref msg) if msg.contains("domain name too long")),
             "expected domain length proxy error, got {err:?}"
         );
     }

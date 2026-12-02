@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
+    AdapterType, DelayHistory, MeowZError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -91,7 +91,7 @@ impl MockProxy {
     }
 
     /// Mock whose `dial_udp` returns the structural
-    /// [`MeowError::UdpNotSupported`] that relay chains and dialer-proxy
+    /// [`MeowZError::UdpNotSupported`] that relay chains and dialer-proxy
     /// members produce when they cannot carry UDP. Such errors describe a
     /// capability, not health, and must never mark the member dead.
     pub fn new_udp_unsupported(name: &str, adapter_type: AdapterType) -> Arc<Self> {
@@ -145,18 +145,18 @@ impl ProxyAdapter for MockProxy {
     async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
         self.dial_count.fetch_add(1, Ordering::Relaxed);
         match &self.dial_error {
-            Some(err) => Err(MeowError::Proxy(err.clone())),
-            None => Err(MeowError::Proxy(format!("mock {} dial_tcp", self.name))),
+            Some(err) => Err(MeowZError::Proxy(err.clone())),
+            None => Err(MeowZError::Proxy(format!("mock {} dial_tcp", self.name))),
         }
     }
     async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         self.dial_count.fetch_add(1, Ordering::Relaxed);
         if self.udp_unsupported {
-            return Err(MeowError::UdpNotSupported);
+            return Err(MeowZError::UdpNotSupported);
         }
         match &self.dial_error {
-            Some(err) => Err(MeowError::Proxy(err.clone())),
-            None => Err(MeowError::Proxy(format!("mock {} dial_udp", self.name))),
+            Some(err) => Err(MeowZError::Proxy(err.clone())),
+            None => Err(MeowZError::Proxy(format!("mock {} dial_udp", self.name))),
         }
     }
     fn reset_sessions(&self) {
@@ -342,7 +342,7 @@ impl ProxyAdapter for StreamProxy {
         Ok(Box::new(DuplexConn(client)))
     }
     async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        Err(MeowError::UdpNotSupported)
+        Err(MeowZError::UdpNotSupported)
     }
     async fn connect_over(
         &self,
@@ -350,7 +350,7 @@ impl ProxyAdapter for StreamProxy {
         _metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
         if !self.relays {
-            return Err(MeowError::NotSupported(format!(
+            return Err(MeowZError::NotSupported(format!(
                 "{}: connect_over not supported",
                 self.name
             )));
@@ -456,13 +456,13 @@ impl ProxyAdapter for ChainedProxy {
             .dialer
             .dial(host, port.parse().expect("port"), false)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         if self.handshake {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             stream.write_all(b"chained header").await?;
             let mut reply = [0u8; REPLY.len()];
             if stream.read(&mut reply).await? == 0 {
-                return Err(MeowError::Io(std::io::Error::new(
+                return Err(MeowZError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "closed before the reply",
                 )));
@@ -471,7 +471,7 @@ impl ProxyAdapter for ChainedProxy {
         Ok(Box::new(crate::stream_conn::StreamConn(stream)))
     }
     async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        Err(MeowError::UdpNotSupported)
+        Err(MeowZError::UdpNotSupported)
     }
     async fn connect_over(
         &self,

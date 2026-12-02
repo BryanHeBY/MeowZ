@@ -3603,7 +3603,7 @@ header:
     /// could observe inside even the narrowest window.
     #[test]
     fn strict_corrupt_cache_degrades() {
-        if std::env::var_os("MEOW_OFFLINE_VALIDATE_CHILD").is_some() {
+        if std::env::var_os("MEOWZ_OFFLINE_VALIDATE_CHILD").is_some() {
             crate::set_offline_validate(true);
             corrupt_cache_degrades();
             return;
@@ -3614,7 +3614,7 @@ header:
                 "rule_provider::tests::strict_corrupt_cache_degrades",
                 "--exact",
             ])
-            .env("MEOW_OFFLINE_VALIDATE_CHILD", "1")
+            .env("MEOWZ_OFFLINE_VALIDATE_CHILD", "1")
             .status()
             .expect("spawn the -t arm child");
         assert!(

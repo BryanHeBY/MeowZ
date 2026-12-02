@@ -3803,7 +3803,7 @@ mod server_protocol_tests {
         // upstream ordering.
         write_frame(
             &mut peer,
-            &settings_frame(&[("v", "2"), ("client", "meow-test")]),
+            &settings_frame(&[("v", "2"), ("client", "meowz-test")]),
         )
         .await;
         let update = read_frame(&mut peer).await;

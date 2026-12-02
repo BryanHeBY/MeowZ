@@ -164,7 +164,7 @@ For each crate the engineer:
 
 - `cargo machete --with-metadata` output, 2026-05-12
 - `cargo check --workspace --no-default-features --all-targets`, same date
-- [ADR-0001 meow-transport-crate](0001-meow-transport-crate.md) — the
+- [ADR-0001 meowz-transport-crate](0001-meowz-transport-crate.md) — the
   boundary invariant cited above
 - [ADR-0002 upstream-divergence-policy](0002-upstream-divergence-policy.md)
 - CLAUDE.md (note: pending update to list `meowz-transport`/`meowz-bench`)

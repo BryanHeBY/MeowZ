@@ -123,7 +123,7 @@ in the MuxStream layer for all three protocols.
 
 **UDP streams**: a stream whose flags set flagUDP(1) is a UDP stream, bound
 to the destination in the stream request; afterwards both directions are
-[len u16 BE][data] datagram frames (the same framing as meow's VLESS
+[len u16 BE][data] datagram frames (the same framing as meowz's VLESS
 UDP-over-TCP), with no per-packet addresses. The server handles them via
 serverPacketConn. MeowZ's `MuxPacketConn` implements this framing;
 `only-tcp: true` routes UDP over the plain non-mux path instead.
@@ -139,7 +139,7 @@ mihomo's `smux.brutal-opts: {enabled, up, down}` configures sing-mux's
 server over a reserved control stream (sing-mux v0.3.12 `brutal.go`;
 apernet's tcp-brutal kernel module does the pacing). `up`/`down` are
 weak-decoded strings run through `utils.StringToBps` (int/float coerce
-to text, `50 Mbps`→bytes/s, garbage→0, never an error — meow's
+to text, `50 Mbps`→bytes/s, garbage→0, never an error — meowz's
 `string_to_bps` mirrors it exactly, including bare-int = Mbps and the
 wrapping u64 multiply).
 
@@ -158,7 +158,7 @@ upstream); a socket-apply failure is Debug-log-only.
 `TCP_BRUTAL_PARAMS`(23301) `{rate u64, cwnd_gain u32 = 20}` (16-byte
 `repr(C)` payload) on the carrier's *physical* socket — Go unwraps
 TLS/proxy wrappers down to the bottom `syscall.Conn`, which under
-`dialer-proxy` is the front hop's socket. meow achieves the same via a
+`dialer-proxy` is the front hop's socket. meowz achieves the same via a
 task-local `BrutalCarrier` cell in `connect_tcp`: installed around the
 session dial, it survives the front hop's `dialer_opts_scope`
 replacement and stashes `try_clone`s of every candidate socket;
@@ -311,7 +311,7 @@ crates/meowz-proxy/src/mux/
   alive).
 - Config parsing: the canonical `smux:` block (plus legacy `mux:` alias) is
   parsed, default protocol=h2mux matching mihomo; smux/yamux/h2mux all
-  implemented; unknown protocols reject the node with meow's warn+skip
+  implemented; unknown protocols reject the node with meowz's warn+skip
   semantics (mihomo hard-errors on the same input).
 - Build gating: the `mux` Cargo feature (meowz-proxy/meowz-config/meowz,
   on by default, excluded from `minimal`). A no-mux build reading an
@@ -333,12 +333,12 @@ crates/meowz-proxy/src/mux/
 - Both protocol families share one MuxClient pool and the same min/max
   bounds; all protocol differences are contained in the SessionKind arms
   and the with_mux dial closure — zero branching in the adapter layer.
-- **Pool defaults**: meow defaults to `max-connections=4, min-streams=4,
+- **Pool defaults**: meowz defaults to `max-connections=4, min-streams=4,
   max-streams=4` (a single source — `MuxOptions::default` — feeds both the
   runtime and the config parser's omitted-field fallbacks). mihomo's
   `smux:` block defaults to `0/0/0`, which makes sing-mux apply
   `minStreams = 8` upstream; a user relying on implicit defaults gets
-  meow's 4/4/4 pooling rather than mihomo's 0/0/0.
+  meowz's 4/4/4 pooling rather than mihomo's 0/0/0.
 - **Reuse predicate** (`MuxClient::offer`): an idle eligible session always
   takes the next stream first. For a busy session, with positive
   `max-connections` it is reused when its load is under `min-streams` or
@@ -362,21 +362,21 @@ crates/meowz-proxy/src/mux/
    yamux/h2mux concurrent open + echo.
 2. Integration (done; scripts under target/e2e/mux-interop/):
    - sing-mux: local sing-box v1.13.18 VLESS (plaintext) / Trojan (TLS) /
-     Shadowsocks / VMess inbounds with multiplex enabled — meow curls the
+     Shadowsocks / VMess inbounds with multiplex enabled — meowz curls the
      local websrv through h2mux/smux/yamux with 200, gstatic 204 (h2 +
      http/1.1) and UDP echo round trips; 6 concurrent curls share one
      physical connection. live_singbox_vless_probe (#[ignore]) is kept as
      a repeatable interop regression.
    - muxcool: the same sing-box inbounds (CommandMux needs no inbound
      config) — plaintext VLESS (TCP 204/200 + UDP echo), Reality (204),
-     Reality+Vision (204 + UDP echo; configs meow-muxcool.yml /
-     meow-reality-muxcool.yml / meow-rv-muxcool.yml) all pass.
+     Reality+Vision (204 + UDP echo; configs meowz-muxcool.yml /
+     meowz-reality-muxcool.yml / meowz-rv-muxcool.yml) all pass.
    - CI: `crates/meowz/tests/smux_singbox_integration.rs` runs the full
      stack against the pinned sing-box (1.14.0), including `padding: true`
      smux / yamux / h2mux sessions against a VLESS inbound with
      `multiplex.padding: true` (which rejects unpadded clients).
 3. Physical device: a real Xray node (example-xray-node, VLESS
-   Reality+Vision, config meow-real-muxcool.yml) with `protocol: muxcool`
+   Reality+Vision, config meowz-real-muxcool.yml) with `protocol: muxcool`
    passes 204 (h2 + http/1.1), and 4 consecutive connections reuse one
    physical session (the log shows a single VLESS response-header
    consumption); sing-mux against the same node fails (code=000) —

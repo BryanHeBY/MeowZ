@@ -12,14 +12,14 @@ use tokio::net::UdpSocket;
 #[tokio::test]
 async fn direct_udp_loopback_works_with_outbound_interface_binding() {
     // A separate test binary isolates the process-global binding registry.
-    // CI points MEOW_TEST_OUTBOUND_INTERFACE at the runner's default-route
+    // CI points MEOWZ_TEST_OUTBOUND_INTERFACE at the runner's default-route
     // interface; without it the binding is never installed and only the
     // unbound datagram path runs.
-    let _binding = match std::env::var("MEOW_TEST_OUTBOUND_INTERFACE") {
+    let _binding = match std::env::var("MEOWZ_TEST_OUTBOUND_INTERFACE") {
         Ok(interface) => Some(meowz_common::install_outbound_interface(&interface).unwrap()),
         Err(_) => {
             eprintln!(
-                "direct_udp_binding: MEOW_TEST_OUTBOUND_INTERFACE unset — no outbound \
+                "direct_udp_binding: MEOWZ_TEST_OUTBOUND_INTERFACE unset — no outbound \
                  interface binding installed, the regression is NOT exercised"
             );
             None
@@ -53,7 +53,7 @@ async fn direct_udp_loopback_works_with_outbound_interface_binding() {
                 ..Default::default()
             };
             let connection = adapter.dial_udp(&metadata).await.unwrap();
-            connection.write_packet(b"meow", &address).await.unwrap();
+            connection.write_packet(b"meowz", &address).await.unwrap();
             let mut buffer = [0; 16];
             let (length, source) =
                 tokio::time::timeout(Duration::from_secs(2), echo.recv_from(&mut buffer))
@@ -66,7 +66,7 @@ async fn direct_udp_loopback_works_with_outbound_interface_binding() {
                     .await
                     .unwrap()
                     .unwrap();
-            assert_eq!(&buffer[..length], b"meow");
+            assert_eq!(&buffer[..length], b"meowz");
             assert!(source.ip().to_canonical().is_loopback());
         }
     }

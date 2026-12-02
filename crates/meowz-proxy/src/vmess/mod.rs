@@ -6,7 +6,8 @@ mod packet;
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 use smol_str::SmolStr;
 use std::sync::Arc;
@@ -104,7 +105,7 @@ impl VmessAdapter {
                         header::seal_request_header(&cmd_key, security, &metadata, false)
                     }
                 }
-                .map_err(MeowError::Proxy)?;
+                .map_err(MeowZError::Proxy)?;
                 // Mux session dial — `internal: false`: a shared mux conn
                 // exists to serve user streams regardless of which dial
                 // triggered its establishment.
@@ -129,7 +130,7 @@ impl VmessAdapter {
     /// the encrypted duplex.
     async fn dial_to(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let sealed = header::seal_request_header(&self.cmd_key, self.security, metadata, false)
-            .map_err(MeowError::Proxy)?;
+            .map_err(MeowZError::Proxy)?;
         dial_vmess(
             &self.transport,
             &self.server,
@@ -168,7 +169,7 @@ async fn dial_vmess(
     let stream = dialer
         .dial(server, port, internal)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
     vmess_over(transport, stream, sealed, security, shared).await
 }
 
@@ -222,8 +223,8 @@ async fn send_request(
     let stream = connected.map_err(|e| match e {
         // Io/RelayHop chains carry errno + capability classification that
         // dead-marking reads — do not stringify them away (issue #668).
-        e @ (MeowError::Io(_) | MeowError::RelayHopFailed { .. }) => e,
-        e => MeowError::Proxy(format!("vmess transport: {e}")),
+        e @ (MeowZError::Io(_) | MeowZError::RelayHopFailed { .. }) => e,
+        e => MeowZError::Proxy(format!("vmess transport: {e}")),
     })?;
     write_header(stream, sealed).await
 }
@@ -237,7 +238,7 @@ async fn write_header(
     stream
         .write_all(&sealed.bytes)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
     Ok(stream)
 }
 
@@ -299,7 +300,7 @@ impl ProxyAdapter for VmessAdapter {
             debug!("VMess mux bypassed on relay-supplied stream (single-use)");
         }
         let sealed = header::seal_request_header(&self.cmd_key, self.security, metadata, false)
-            .map_err(MeowError::Proxy)?;
+            .map_err(MeowZError::Proxy)?;
         vmess_over(
             &self.transport,
             Box::new(stream),
@@ -325,7 +326,7 @@ impl ProxyAdapter for VmessAdapter {
         }
 
         if !self.udp {
-            return Err(MeowError::NotSupported(
+            return Err(MeowZError::NotSupported(
                 "vmess UDP is disabled for this proxy (set `udp: true`)".into(),
             ));
         }
@@ -335,7 +336,7 @@ impl ProxyAdapter for VmessAdapter {
             self.addr_str
         );
         let sealed = header::seal_request_header(&self.cmd_key, self.security, metadata, true)
-            .map_err(MeowError::Proxy)?;
+            .map_err(MeowZError::Proxy)?;
         let remote = std::net::SocketAddr::new(
             metadata
                 .dst_ip
@@ -362,7 +363,7 @@ impl ProxyAdapter for VmessAdapter {
             .dialer
             .dial(&self.server, self.port, metadata.is_internal())
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         let stream = send_request(&self.transport, stream, &sealed, shared).await?;
         Ok(Box::new(packet::VmessPacketConn::new(
             stream,
@@ -632,7 +633,7 @@ mod tests {
             panic!("udp: false must not dial UDP");
         };
         assert!(
-            matches!(e, MeowError::NotSupported(_)),
+            matches!(e, MeowZError::NotSupported(_)),
             "expected NotSupported, got {e:?}"
         );
         assert!(test_adapter(10086, Security::Aes128Gcm, true).support_udp());

@@ -12,7 +12,7 @@ config-*.yaml.tmp
 config-*.yaml.*.tmp
 # default config shipped inside the OpenWrt ipk is tracked source, not a
 # local runtime config
-!openwrt/meow/files/config.yaml
+!openwrt/meowz/files/config.yaml
 Country.mmdb
 Dockerfile.debug
 dhat-heap.json

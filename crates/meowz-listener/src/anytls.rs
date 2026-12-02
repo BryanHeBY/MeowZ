@@ -39,7 +39,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
 /// Bound on the whole per-connection preamble — TLS handshake plus the
 /// AnyTLS auth preface. mihomo leaves an unauthenticated connection
-/// open-ended; meow bounds it like every other listener handshake so a
+/// open-ended; meowz bounds it like every other listener handshake so a
 /// silent peer cannot hold a concurrency slot.
 const AUTH_PREFACE_TIMEOUT: Duration = DEFAULT_HANDSHAKE_TIMEOUT;
 
@@ -112,7 +112,7 @@ fn padding_factory_from_spec(spec: &AnytlsListenerSpec) -> AnytlsBuildResult<Arc
     Ok(match spec.padding_scheme.as_deref() {
         Some(scheme) if !scheme.is_empty() => {
             Arc::new(PaddingFactory::new(scheme.as_bytes()).map_err(|e| {
-                meowz_common::MeowError::Config(format!("anytls listener: padding-scheme: {e}"))
+                meowz_common::MeowZError::Config(format!("anytls listener: padding-scheme: {e}"))
             })?)
         }
         _ => PaddingFactory::default(),
@@ -125,13 +125,13 @@ fn acceptor_from_spec(
     match (&spec.certificate, &spec.private_key) {
         (Some(cert), Some(key)) => {
             let (cert_pem, key_pem) = crate::pem::load_identity_pair(cert, key, "anytls")
-                .map_err(|e| meowz_common::MeowError::Config(e.to_string()))?;
+                .map_err(|e| meowz_common::MeowZError::Config(e.to_string()))?;
             Ok(Some(build_tls_acceptor(&cert_pem, &key_pem).map_err(
-                |e| meowz_common::MeowError::Config(e.to_string()),
+                |e| meowz_common::MeowZError::Config(e.to_string()),
             )?))
         }
         (None, None) if spec.allow_insecure => Ok(None),
-        _ => Err(Box::new(meowz_common::MeowError::Config(
+        _ => Err(Box::new(meowz_common::MeowZError::Config(
             concat!(
                 "anytls listener: certificate + private-key must be provided together, ",
                 "or allow-insecure: true set"
@@ -742,7 +742,7 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
-            Err(meowz_common::MeowError::NotSupported("no udp".into()))
+            Err(meowz_common::MeowZError::NotSupported("no udp".into()))
         }
         fn health(&self) -> &meowz_common::ProxyHealth {
             &self.health

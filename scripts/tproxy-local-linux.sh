@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# tproxy-local-linux.sh — run meow as a LOCAL transparent proxy for THIS host's
+# tproxy-local-linux.sh — run meowz as a LOCAL transparent proxy for THIS host's
 # own outbound traffic (Linux / nftables).
 #
-# Unlike a gateway, you do NOT install firewall rules yourself: meow's built-in
+# Unlike a gateway, you do NOT install firewall rules yourself: meowz's built-in
 # firewall creates an `output`-chain nft REDIRECT (per-instance table
-# `inet meow_tproxy_<pid>_<seq>`) when a tproxy listener is configured, and
-# removes it on exit. This wrapper just runs meow with such a config and
+# `inet meowz_tproxy_<pid>_<seq>`) when a tproxy listener is configured, and
+# removes it on exit. This wrapper just runs meowz with such a config and
 # confirms the firewall came up. To forward OTHER devices' traffic, use
 # tproxy-gateway-linux.sh instead.
 #
 # Usage:
-#   sudo ./tproxy-local-linux.sh up [--config FILE] [--meow PATH]
+#   sudo ./tproxy-local-linux.sh up [--config FILE] [--meowz PATH]
 #   sudo ./tproxy-local-linux.sh down
 #   sudo ./tproxy-local-linux.sh status
 #
@@ -19,13 +19,13 @@
 # config (with proxies + rules + a tproxy listener) for real use.
 set -uo pipefail
 
-STATE_DIR="/run/meow-tproxy-local"
-[ -w /run ] 2>/dev/null || STATE_DIR="${TMPDIR:-/tmp}/meow-tproxy-local"
-PIDF="$STATE_DIR/meow.pid"
-LOG="$STATE_DIR/meow.log"
-GENCFG="$STATE_DIR/meow.yaml"
-# meow auto-creates one table per listener instance: meow_tproxy_<pid>_<seq>.
-MEOW="${MEOW:-meow}"
+STATE_DIR="/run/meowz-tproxy-local"
+[ -w /run ] 2>/dev/null || STATE_DIR="${TMPDIR:-/tmp}/meowz-tproxy-local"
+PIDF="$STATE_DIR/meowz.pid"
+LOG="$STATE_DIR/meowz.log"
+GENCFG="$STATE_DIR/meowz.yaml"
+# meowz auto-creates one table per listener instance: meowz_tproxy_<pid>_<seq>.
+MEOWZ="${MEOWZ:-meowz}"
 CONFIG=""
 
 die() { echo "error: $*" >&2; exit 2; }
@@ -33,24 +33,24 @@ die() { echo "error: $*" >&2; exit 2; }
 cmd="${1:-}"; shift || true
 while [ $# -gt 0 ]; do case "$1" in
   --config) CONFIG="$2"; shift 2;;
-  --meow)   MEOW="$2"; shift 2;;
+  --meowz)   MEOWZ="$2"; shift 2;;
   -h|--help) sed -n '2,21p' "$0"; exit 0;;
   *) die "unknown option: $1";;
 esac; done
 
-fw_tables() { nft list tables 2>/dev/null | awk '$2=="inet" && $3 ~ /^meow_tproxy/ {print $3}'; }
+fw_tables() { nft list tables 2>/dev/null | awk '$2=="inet" && $3 ~ /^meowz_tproxy/ {print $3}'; }
 fw_present() { [ -n "$(fw_tables)" ]; }
 
 case "$cmd" in
   down)
     [ -f "$PIDF" ] && kill "$(cat "$PIDF")" 2>/dev/null || true
     sleep 1
-    if fw_present; then echo "warning: meow_tproxy* tables still present: $(fw_tables | tr '\n' ' ')"; else echo "stopped; firewall removed"; fi
+    if fw_present; then echo "warning: meowz_tproxy* tables still present: $(fw_tables | tr '\n' ' ')"; else echo "stopped; firewall removed"; fi
     rm -rf "$STATE_DIR"; exit 0;;
   status)
-    if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then echo "meow: running (pid $(cat "$PIDF"))"; else echo "meow: not running"; fi
+    if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then echo "meowz: running (pid $(cat "$PIDF"))"; else echo "meowz: not running"; fi
     if fw_present; then
-      echo "firewall: meow-managed tables: $(fw_tables | tr '\n' ' ')"
+      echo "firewall: meowz-managed tables: $(fw_tables | tr '\n' ' ')"
       for t in $(fw_tables); do nft list table inet "$t" 2>/dev/null | sed 's/^/  /'; done
     else echo "firewall: absent"; fi
     exit 0;;
@@ -61,7 +61,7 @@ esac
 
 [ "$(id -u)" = 0 ] || die "must run as root (nftables)"
 command -v nft >/dev/null || die "nft (nftables) not found"
-command -v "$MEOW" >/dev/null 2>&1 || die "meow binary not found ($MEOW); pass --meow PATH"
+command -v "$MEOWZ" >/dev/null 2>&1 || die "meowz binary not found ($MEOWZ); pass --meowz PATH"
 mkdir -p "$STATE_DIR"
 
 if [ -n "$CONFIG" ]; then
@@ -84,28 +84,28 @@ EOF
   echo "using generated demo config: $CFG (MATCH,DIRECT — no real proxy)"
 fi
 
-"$MEOW" -f "$CFG" -t >/dev/null 2>&1 || die "config failed validation ($MEOW -f $CFG -t)"
-grep -qE "^tproxy-port:|type: *tproxy" "$CFG" || echo "warning: config has no tproxy listener; meow will not set up a redirect"
+"$MEOWZ" -f "$CFG" -t >/dev/null 2>&1 || die "config failed validation ($MEOWZ -f $CFG -t)"
+grep -qE "^tproxy-port:|type: *tproxy" "$CFG" || echo "warning: config has no tproxy listener; meowz will not set up a redirect"
 
 echo "note: the output-chain redirect captures this host's own new outbound TCP;"
 echo "      existing connections (including a remote SSH session managing this)"
 echo "      may reset as it activates."
 
-nohup "$MEOW" -f "$CFG" >"$LOG" 2>&1 &
+nohup "$MEOWZ" -f "$CFG" >"$LOG" 2>&1 &
 echo $! > "$PIDF"
 
 # Wait for the listener (first start may download geodata DBs).
 for _ in $(seq 1 180); do
   grep -qE "TProxy listener.*started" "$LOG" 2>/dev/null && break
-  kill -0 "$(cat "$PIDF")" 2>/dev/null || { echo "meow exited early:"; tail -5 "$LOG"; exit 1; }
+  kill -0 "$(cat "$PIDF")" 2>/dev/null || { echo "meowz exited early:"; tail -5 "$LOG"; exit 1; }
   sleep 0.5
 done
 
 if fw_present; then
   echo "local transparent proxy active — this host's own outbound TCP is intercepted."
-  echo "meow pid $(cat "$PIDF"); firewall: table(s) inet $(fw_tables | tr '\n' ' ')"
+  echo "meowz pid $(cat "$PIDF"); firewall: table(s) inet $(fw_tables | tr '\n' ' ')"
   echo "stop with: sudo $0 down"
 else
-  echo "warning: meow started but no meow_tproxy* table is present; check $LOG"
+  echo "warning: meowz started but no meowz_tproxy* table is present; check $LOG"
   exit 1
 fi

@@ -168,13 +168,13 @@ field (`SUB-RULE,my-block,Proxy`) is rejected: it was silently ignored before,
 which read like a fallback target that never existed.
 
 The **conditional form** inserts a predicate in balanced parentheses before the
-block name (mihomo's form), plus a MEOW-only optional fourth field:
+block name (mihomo's form), plus a MEOWZ-only optional fourth field:
 
 ```yaml
 rules:
   # Mihomo form — enter my-block only when the condition holds:
   - SUB-RULE,(GEOIP,CN),my-block
-  # MEOW extension — if the condition held but no inner rule matched,
+  # MEOWZ extension — if the condition held but no inner rule matched,
   # route to Fallback instead of falling through:
   - SUB-RULE,(GEOIP,CN),my-block,Fallback
 ```
@@ -191,7 +191,7 @@ exclusion mihomo applies inside logic rules — so `(IP-CIDR,10.0.0.0/8)`,
 legal predicates. Flag fields keep their usual meaning (`GEOIP` takes
 `no-resolve`/`src`, a process leaf's glob/regex payload matches like the
 top-level rule of the same name). Leaves compose with mihomo's prefix
-operators — `(AND,((A),(B)))`, `(OR,((A),(B)))`, `(NOT,((A)))` — or with MEOW's
+operators — `(AND,((A),(B)))`, `(OR,((A),(B)))`, `(NOT,((A)))` — or with MEOWZ's
 infix `&`, `|` and `!` extension (`!` binds tightest, `&` before `|`,
 parentheses override; upstream parses only the prefix forms), e.g.
 `SUB-RULE,((DOMAIN-SUFFIX,example.com)|!(GEOIP,CN)),my-block`.

@@ -1,7 +1,7 @@
 # Opt-in performance profile experiment
 
 This compares the same revision, feature bundle, application entry point and
-profile settings at optimization levels `z`, `2` and `3`. It uses fresh Meow
+profile settings at optimization levels `z`, `2` and `3`. It uses fresh MeowZ
 processes and an in-process TCP echo server, all on IPv4 loopback. It does not
 access external services, subscriptions, real configurations or traffic. The
 comparison says nothing about why an older M4 measurement differed.

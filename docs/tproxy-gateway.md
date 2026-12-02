@@ -1,29 +1,29 @@
-# Setting up meow as a transparent-proxy gateway
+# Setting up meowz as a transparent-proxy gateway
 
-Last updated: 2026-06-25. Tracks `meow` 0.15.x.
+Last updated: 2026-06-25. Tracks `meowz` 0.15.x.
 Owner: ops. Audience: operators turning a Linux box (router, Raspberry Pi,
 mini-PC) into a LAN gateway that transparently proxies other devices' traffic.
 
 This guide builds a **gateway**: a Linux host that other devices on the LAN use
-as their default route, so their traffic is intercepted and routed by meow's
+as their default route, so their traffic is intercepted and routed by meowz's
 rules without any per-device proxy configuration.
 
-If you only want to transparently proxy traffic originating **on the meow host
+If you only want to transparently proxy traffic originating **on the meowz host
 itself** (not forward other devices), most of this is unnecessary — set
-`tproxy-port` and meow's built-in firewall handles it. The
+`tproxy-port` and meowz's built-in firewall handles it. The
 [`scripts/tproxy-local-linux.sh`](../scripts/tproxy-local-linux.sh) /
 [`scripts/tproxy-local-macos.sh`](../scripts/tproxy-local-macos.sh) wrappers run
-meow that way (`up`/`down`/`status`) and confirm the auto-created firewall. Read
-[How meow's transparent proxy works](#how-meows-transparent-proxy-works) and
+meowz that way (`up`/`down`/`status`) and confirm the auto-created firewall. Read
+[How meowz's transparent proxy works](#how-meowzs-transparent-proxy-works) and
 [DNS mode](#dns-mode-fake-ip-vs-redir-host), then stop.
 
 ---
 
-## How meow's transparent proxy works
+## How meowz's transparent proxy works
 
 Understand this before configuring — it explains every step below.
 
-- **It accepts both `REDIRECT` and kernel TPROXY.** For redirected TCP, meow
+- **It accepts both `REDIRECT` and kernel TPROXY.** For redirected TCP, meowz
   recovers the original destination with `getsockopt(SO_ORIGINAL_DST)`; a
   `listeners:` `type: tproxy` entry with `transparent: true` (Linux only,
   `firewall: false` required) instead accepts **real TCP TPROXY** — the
@@ -37,17 +37,17 @@ Understand this before configuring — it explains every step below.
   TPROXY variant: mangle-prerouting `tproxy` rules plus fwmark policy routes
   to `local … dev lo`.
 - **The built-in firewall is `output`-chain only.** When you set a tproxy
-  listener with managed firewall (the default), meow auto-creates an nftables
-  table (`inet meow_tproxy_<pid>_<seq>` — unique per listener instance, swept
+  listener with managed firewall (the default), meowz auto-creates an nftables
+  table (`inet meowz_tproxy_<pid>_<seq>` — unique per listener instance, swept
   at the next startup when its owning pid is dead or was recycled by a
-  non-meow process) with a `nat` hook on `output` that redirects the
+  non-meowz process) with a `nat` hook on `output` that redirects the
   **host's own** outbound TCP to the listener. It is torn down automatically
   on shutdown (RAII guard). It includes loop-avoidance: a `meta mark` bypass
   for `DIRECT`-marked sockets (`routing-mark`), loopback bypass, and per-IP
   bypass for your upstream proxy servers.
 - **It does NOT touch forwarded traffic.** Traffic from *other* LAN devices
-  passes through the `prerouting`/`forward` path, which meow's built-in table
-  never hooks. **You must add those rules yourself** (this guide's `meow_gateway`
+  passes through the `prerouting`/`forward` path, which meowz's built-in table
+  never hooks. **You must add those rules yourself** (this guide's `meowz_gateway`
   table).
 - **UDP is off by default.** QUIC (UDP/443) and other UDP from the LAN are
   not intercepted unless you opt in with `udp: true` (see below). In
@@ -79,7 +79,7 @@ loopback-bound listener on a different port.)
 ### `firewall: false` — fully external rule management
 
 If you want to own **all** the firewall state — including the output chain and
-the loop-prevention bypasses meow normally installs — set `firewall: false` on
+the loop-prevention bypasses meowz normally installs — set `firewall: false` on
 the named listener (issue #563):
 
 ```yaml
@@ -88,27 +88,27 @@ listeners:
     type: tproxy
     listen: '::'
     port: 7893
-    firewall: false   # meow never invokes nft/pfctl for this listener
+    firewall: false   # meowz never invokes nft/pfctl for this listener
 ```
 
-Under external management meow installs nothing, probes nothing, and removes
+Under external management meowz installs nothing, probes nothing, and removes
 nothing on exit — including the `meta mark` bypass and upstream proxy-IP bypass
 list (they are not even collected). You must reproduce every rule the managed
 table carried, or the loop-prevention story breaks:
 
-1. **`meta mark` bypass** — `meta mark <routing-mark> accept` so meow's own
+1. **`meta mark` bypass** — `meta mark <routing-mark> accept` so meowz's own
    outbound (which keeps setting `SO_MARK` via `routing-mark` regardless of
    firewall mode) is not re-captured. Keep `routing-mark` configured; a
    deployer bypass that matches nothing still loops.
 2. **Loopback exemption** — `ip daddr 127.0.0.0/8 accept` (+ `ip6 daddr ::1
    accept`) or the host's own loopback TCP is redirected into the listener.
 3. **Upstream proxy-IP bypasses** — one `ip daddr <proxy-server> accept` per
-   upstream, or meow's connections to your proxies re-enter the listener.
+   upstream, or meowz's connections to your proxies re-enter the listener.
 4. **The catch-all redirect** — `tcp dport 1-65535 redirect to :<port>` last.
 
-`tests/tproxy-docker/meow-tproxy-ext.yaml` + `guest-init.sh` phase 2 contain a
+`tests/tproxy-docker/meowz-tproxy-ext.yaml` + `guest-init.sh` phase 2 contain a
 complete reference table. You also own the boot-ordering/fail-open story:
-rules pointing at the listener port before meow binds will refuse or pass
+rules pointing at the listener port before meowz binds will refuse or pass
 through depending on your ruleset. Use a fixed port — `port: 0` is only
 viable if you read the bound port back via `GET /listeners` (requires
 `external-controller`) or the startup log, and install rules afterwards.
@@ -125,7 +125,7 @@ output-chain behaviour the built-in table doesn't express.
 ### `type: redir` / `redir-port` — REDIRECT-only, deployer-owned rules
 
 mihomo's `redir-port` inbound is a narrower form of the above: REDIRECT for
-TCP, nothing else, and meow owns no rules. The top-level `redir-port:` key is
+TCP, nothing else, and meowz owns no rules. The top-level `redir-port:` key is
 a shorthand for a `listeners:` `type: redir` entry — `firewall`, `udp`,
 `udp-timeout`, `transparent`, and the Shadowsocks keys all warn and are
 ignored on it:
@@ -178,13 +178,13 @@ The named listener can additionally serve **UDP** via TPROXY on the same port
 
 - **Linux only.** A non-Linux build rejects `udp: true` at startup.
 - **External firewall required.** `udp: true` must be combined with
-  `firewall: false`; meow never installs UDP TPROXY rules or policy routing —
+  `firewall: false`; meowz never installs UDP TPROXY rules or policy routing —
   the deployer owns all of it, and nothing is removed on exit.
 - **LAN forwarding only.** UDP TPROXY intercepts on the `prerouting` hook;
   the host's *own* UDP traffic (`output`) is not captured — same restriction
   as every TPROXY deployment.
 - UDP port 53 follows the normal routing rules — there is no implicit DNS
-  hijack. Point your rules at the meow DNS listener explicitly if you want
+  hijack. Point your rules at the meowz DNS listener explicitly if you want
   that.
 
 The `listen` address selects the UDP family coverage:
@@ -198,7 +198,7 @@ The `listen` address selects the UDP family coverage:
 
 The dual-stack pair is atomic: if either family cannot bind, the listener
 fails rather than silently publishing half of it. Use a fixed port in normal
-deployments — external rules need the port before meow starts.
+deployments — external rules need the port before meowz starts.
 
 ```yaml
 listeners:
@@ -235,8 +235,8 @@ ip -6 rule add fwmark 0x1 lookup 100
 ip -6 route add local ::/0 dev lo table 100
 
 nft -f - <<'NFT'
-table ip meow_udp {
-  # Same bypass set as `meow_gateway` below — keep them in sync.
+table ip meowz_udp {
+  # Same bypass set as `meowz_gateway` below — keep them in sync.
   set reserved4 {
     type ipv4_addr; flags interval;
     elements = { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16,
@@ -250,7 +250,7 @@ table ip meow_udp {
     iifname "eth0" meta l4proto udp tproxy ip to 127.0.0.1:7893 meta mark set 0x1 accept
   }
 }
-table ip6 meow_udp6 {
+table ip6 meowz_udp6 {
   set reserved6 {
     type ipv6_addr; flags interval;
     elements = { ::1/128, fc00::/7, fe80::/10, ff00::/8 }
@@ -278,27 +278,27 @@ to the loopback-bound socket.
 **The exemptions matter — a bare `meta l4proto udp` catch-all breaks your own
 gateway.** `prerouting` also sees packets destined to the gateway itself:
 without `fib daddr type local return`, a LAN client's DNS to `LAN_IP:53` gets
-TPROXY'd with `orig_dst = LAN_IP:53` and routed by meow to a destination where
+TPROXY'd with `orig_dst = LAN_IP:53` and routed by meowz to a destination where
 nothing listens. Ordering bites too: this chain runs at `priority mangle`
-(-150), *before* the `nat`/`dstnat` (-100) `meow_gateway` chain, so once a
+(-150), *before* the `nat`/`dstnat` (-100) `meowz_gateway` chain, so once a
 datagram is TPROXY'd the DNS DNAT hijack never sees it — `udp dport 53 return`
 keeps forwarded DNS on the hijack path. Only the v4 hijack is enabled by
 default; v6 DNS is hijacked only when the optional v6 DNAT rule below is
-enabled and meow DNS listens on IPv6. Otherwise clients must use the gateway's
+enabled and meowz DNS listens on IPv6. Otherwise clients must use the gateway's
 DNS address to receive fake-ip/fake-AAAA answers. The reserved bypasses mirror the
-TCP chain's `meow_gateway` behaviour. Keep the fake-ip ranges out of broad
+TCP chain's `meowz_gateway` behaviour. Keep the fake-ip ranges out of broad
 bypasses: when `fake-ip-range6` is inside ULA, its explicit capture rule must
 precede `fc00::/7` as shown, or clients receive fake AAAA answers that never
-reach meow.
+reach meowz.
 
 **Scope the rules to your LAN interface** (`iifname "eth0"` above — substitute
 yours). Keep host-originated packets out of the TPROXY path: do not add a
-matching `output` rule for UDP. If the fwmark you pick collides with meow's
-`routing-mark`, meow's own outbound gets steered into the local table — keep
+matching `output` rule for UDP. If the fwmark you pick collides with meowz's
+`routing-mark`, meowz's own outbound gets steered into the local table — keep
 the two mark values distinct.
 
-For the systemd unit below, persist these same `ip meow_udp` and `ip6
-meow_udp6` table definitions as `/etc/meow/udp.nft` (without the shell heredoc
+For the systemd unit below, persist these same `ip meowz_udp` and `ip6
+meowz_udp6` table definitions as `/etc/meowz/udp.nft` (without the shell heredoc
 wrapper). The one-shot service then loads them together with `gateway.nft`.
 
 Replies are sent with the **original destination** as source address and port
@@ -337,7 +337,7 @@ failure-mode notes:
 
 ## Prerequisites
 
-- A Linux host with `nftables` (`nft`) installed and meow running as **root**
+- A Linux host with `nftables` (`nft`) installed and meowz running as **root**
   (or with `CAP_NET_ADMIN` — needed to manage nftables).
 - IP forwarding enabled:
   ```bash
@@ -351,7 +351,7 @@ failure-mode notes:
 
 ---
 
-## Step 1 — meow config
+## Step 1 — meowz config
 
 ```yaml
 mixed-port: 7890            # optional: keep a normal HTTP/SOCKS port for testing
@@ -398,7 +398,7 @@ rules:      [ ... ]
 Validate without starting anything:
 
 ```bash
-meowz -f /etc/meow/config.yaml -t
+meowz -f /etc/meowz/config.yaml -t
 ```
 
 ---
@@ -406,7 +406,7 @@ meowz -f /etc/meow/config.yaml -t
 ## DNS mode: fake-ip vs redir-host
 
 A transparent gateway recovers only the destination **IP** from the kernel. To
-route by domain (and to let the upstream proxy resolve names), meow needs to map
+route by domain (and to let the upstream proxy resolve names), meowz needs to map
 that IP back to a hostname. The `enhanced-mode` you pick decides how:
 
 | | **fake-ip** | **redir-host** |
@@ -462,20 +462,20 @@ can switch with a one-line `enhanced-mode` change and a restart.
 > [`scripts/tproxy-gateway-macos.sh`](../scripts/tproxy-gateway-macos.sh). The
 > manual rules below are the reference the scripts implement.
 
-meow creates the `output`-chain table for its own traffic (unless the
+meowz creates the `output`-chain table for its own traffic (unless the
 listener runs `firewall: false` — then the host's own traffic is also
 yours to cover). Add this table for **forwarded** LAN traffic. Save as
-`/etc/meow/gateway.nft`:
+`/etc/meowz/gateway.nft`:
 
 ```nft
 #!/usr/sbin/nft -f
-# Intercept traffic FORWARDED from LAN clients and hand it to meow's tproxy
-# listener. meow's own `inet meow_tproxy_*` table only covers the host's own
+# Intercept traffic FORWARDED from LAN clients and hand it to meowz's tproxy
+# listener. meowz's own `inet meowz_tproxy_*` table only covers the host's own
 # (output-chain) traffic.
 
-table inet meow_gateway {
+table inet meowz_gateway {
     # Destinations that must NOT be proxied. The fake-ip range is deliberately
-    # absent — those MUST be redirected so meow can map fake IP -> domain.
+    # absent — those MUST be redirected so meowz can map fake IP -> domain.
     set reserved4 {
         type ipv4_addr; flags interval
         elements = {
@@ -491,14 +491,14 @@ table inet meow_gateway {
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
 
-        # Only forwarded LAN traffic; leave host-local traffic to meow's table.
+        # Only forwarded LAN traffic; leave host-local traffic to meowz's table.
         iifname != "eth0" return
 
-        # 1. DNS hijack: send LAN DNS to meow's resolver. The v4 rule is
+        # 1. DNS hijack: send LAN DNS to meowz's resolver. The v4 rule is
         # required for the fake-ip path. The v6 rule is optional and requires
         # dns.listen to bind an IPv6 address reachable from LAN clients;
         # substitute the gateway's LAN v6 address. Without it, clients using
-        # a hard-coded off-LAN v6 resolver bypass meow DNS and get no fake AAAA.
+        # a hard-coded off-LAN v6 resolver bypass meowz DNS and get no fake AAAA.
         meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 \
             dnat ip to 192.168.1.1:1053
         # meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 \
@@ -514,7 +514,7 @@ table inet meow_gateway {
         ip  daddr @reserved4 return
         ip6 daddr @reserved6 return
 
-        # 4. Everything else (incl. fake-ip range) -> meow's tproxy port.
+        # 4. Everything else (incl. fake-ip range) -> meowz's tproxy port.
         meta l4proto tcp redirect to :7893
     }
 }
@@ -523,7 +523,7 @@ table inet meow_gateway {
 Replace `eth0`, `192.168.1.1`, the optional `[fd77::1]`, `:1053`, and `:7893` with your values. Notes:
 
 - The DNS hijack catches clients that point at any resolver (e.g. `8.8.8.8`),
-  forcing them through meow so fake-ip / snooping works. Clients that talk to a
+  forcing them through meowz so fake-ip / snooping works. Clients that talk to a
   resolver on the **same subnet** reach it directly (L2) and bypass this — point
   such clients' DNS at the gateway, or at an off-subnet address.
 - If you do **not** proxy IPv6, drop the `redirect` for v6 by adding
@@ -535,67 +535,67 @@ Replace `eth0`, `192.168.1.1`, the optional `[fd77::1]`, `:1053`, and `:7893` wi
   `fake-ip-range6`) **out** of the bypass sets — or capture them before a
   broader containing bypass as shown for ULA.
 
-Load it (and tear down with `nft delete table inet meow_gateway`).
+Load it (and tear down with `nft delete table inet meowz_gateway`).
 
 ---
 
 ## Step 3 — systemd wiring
 
-Run meow as a normal service, and load the gateway rules in a companion unit
-tied to meow's lifecycle so they load/unload together.
+Run meowz as a normal service, and load the gateway rules in a companion unit
+tied to meowz's lifecycle so they load/unload together.
 
-`/etc/systemd/system/meow.service` (standard) runs
-`meowz -f /etc/meow/config.yaml` as root.
+`/etc/systemd/system/meowz.service` (standard) runs
+`meowz -f /etc/meowz/config.yaml` as root.
 
-`/etc/systemd/system/meow-gateway.service`:
+`/etc/systemd/system/meowz-gateway.service`:
 
 ```ini
 [Unit]
-Description=meow transparent-gateway nftables rules (forwarded LAN -> tproxy)
-After=meow.service
-Wants=meow.service
-PartOf=meow.service
+Description=meowz transparent-gateway nftables rules (forwarded LAN -> tproxy)
+After=meowz.service
+Wants=meowz.service
+PartOf=meowz.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=/sbin/sysctl -w net.ipv4.ip_forward=1
 ExecStartPre=/sbin/sysctl -w net.ipv6.conf.all.forwarding=1
-ExecStartPre=/etc/meow/wait-tproxy.sh
-ExecStart=/usr/sbin/nft -f /etc/meow/gateway.nft
-ExecStop=/usr/sbin/nft delete table inet meow_gateway
-ExecStop=-/usr/sbin/nft delete table ip meow_udp
-ExecStop=-/usr/sbin/nft delete table ip6 meow_udp6
+ExecStartPre=/etc/meowz/wait-tproxy.sh
+ExecStart=/usr/sbin/nft -f /etc/meowz/gateway.nft
+ExecStop=/usr/sbin/nft delete table inet meowz_gateway
+ExecStop=-/usr/sbin/nft delete table ip meowz_udp
+ExecStop=-/usr/sbin/nft delete table ip6 meowz_udp6
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-The `wait-tproxy.sh` `ExecStartPre` closes a boot-time race: `meow-gateway`
-otherwise loads the prerouting `REDIRECT` a second or two **before** meow has
+The `wait-tproxy.sh` `ExecStartPre` closes a boot-time race: `meowz-gateway`
+otherwise loads the prerouting `REDIRECT` a second or two **before** meowz has
 bound the listener, so freshly-forwarded connections briefly hit a closed port.
 The script blocks until the port is listening (then proceeds regardless, so the
-redirect still loads fail-closed if meow is slow). Save as
-`/etc/meow/wait-tproxy.sh` (`chmod +x`):
+redirect still loads fail-closed if meowz is slow). Save as
+`/etc/meowz/wait-tproxy.sh` (`chmod +x`):
 
 ```sh
 #!/bin/sh
-# Block until meow has bound the tproxy listener (:7893) before the gateway
+# Block until meowz has bound the tproxy listener (:7893) before the gateway
 # redirect rules load. Cap at 30s, then proceed anyway (fail-closed).
 for i in $(seq 1 150); do
     ss -lnt | grep -q ":7893" && exit 0
     sleep 0.2
 done
-echo "meow-gateway: :7893 not listening after 30s; loading rules anyway"
+echo "meowz-gateway: :7893 not listening after 30s; loading rules anyway"
 exit 0
 ```
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now meow meow-gateway
+systemctl enable --now meowz meowz-gateway
 ```
 
-`PartOf=meow.service` makes the gateway rules reload whenever meow restarts, so
+`PartOf=meowz.service` makes the gateway rules reload whenever meowz restarts, so
 the two never drift.
 
 For a `udp: true` listener the same unit must also persist the policy-routing
@@ -603,7 +603,7 @@ half — `nft -f` does not cover `ip rule`/`ip route … table 100`, so UDP woul
 silently die on reboot without them:
 
 ```ini
-ExecStart=/usr/sbin/nft -f /etc/meow/udp.nft
+ExecStart=/usr/sbin/nft -f /etc/meowz/udp.nft
 ExecStart=/sbin/ip rule add fwmark 0x1 lookup 100
 ExecStart=/sbin/ip route add local 0.0.0.0/0 dev lo table 100
 ExecStart=/sbin/ip -6 rule add fwmark 0x1 lookup 100
@@ -634,10 +634,10 @@ On the gateway:
 ```bash
 # Listener is up on a NON-loopback address (::/0.0.0.0, not 127.0.0.1):
 ss -lntp | grep 7893
-# Both tables present (with managed firewall — no `meow_tproxy*` table
+# Both tables present (with managed firewall — no `meowz_tproxy*` table
 # exists under `firewall: false`, where your own table plays its role):
-nft list tables | grep meow_tproxy  # meow-managed, output chain (per-instance name)
-nft list table inet meow_gateway    # this guide, prerouting chain
+nft list tables | grep meowz_tproxy  # meowz-managed, output chain (per-instance name)
+nft list table inet meowz_gateway    # this guide, prerouting chain
 
 # With `udp: true`, readiness is per family. `[::]` should show one UDP
 # socket on each of 0.0.0.0 and ::; a specific-family listen shows only its
@@ -647,8 +647,8 @@ ip rule show | grep 'fwmark 0x1 lookup 100'
 ip -6 rule show | grep 'fwmark 0x1 lookup 100'
 ip route show table 100 | grep '^local'
 ip -6 route show table 100 | grep '^local'
-nft list table ip meow_udp
-nft list table ip6 meow_udp6
+nft list table ip meowz_udp
+nft list table ip6 meowz_udp6
 ```
 
 A UDP rule target must also point at a bound same-family socket (the recipe's
@@ -664,7 +664,7 @@ dig +short example.com
 curl -sS -o /dev/null -w '%{http_code}\n' https://www.google.com
 ```
 
-On the gateway, meow logs each connection with the recovered host and matched
+On the gateway, meowz logs each connection with the recovered host and matched
 rule — confirm the client's source IP appears:
 
 ```
@@ -678,7 +678,7 @@ brackets name the node the `Proxies` group dials through.)
 
 ## Android and boxed deployment notes
 
-The validated surface here is a Linux-target meow binary plus the netfilter
+The validated surface here is a Linux-target meowz binary plus the netfilter
 contract above. It is not evidence for a native `target_os = "android"`/bionic
 build, and this repository has not device-tested BoxProxy/box_for_root's exact
 `ndc` commands, rule ordering, or netfilter backend. Treat those as separate
@@ -691,10 +691,10 @@ original-destination sockopts; the actual `iptables`/`ip6tables` or nftables
 backend; and both families' rules, policy tables, and hit evidence. Check that
 marks and rule priorities do not collide with netd. Capturing host-originated
 application traffic must first re-inject it into the `prerouting` path — do not
-apply the TPROXY target directly in `output` — and must exclude meow's own
+apply the TPROXY target directly in `output` — and must exclude meowz's own
 outbound and transparent replies rather than globally rewriting netd state.
 
-Be careful with UDP `socket transparent` divert shortcuts. meow's reply
+Be careful with UDP `socket transparent` divert shortcuts. meowz's reply
 sockets bind the original destination only to send replies; a socket-divert
 rule can select those sockets and locally swallow later packets, bypassing the
 explicit ingress socket. Whether a given BoxProxy release uses such a rule is
@@ -714,7 +714,7 @@ mark loop.
   `prerouting` only, with per-family IPv4/IPv6 rules).
 - **Connections refused / time out from clients, fine on the host.** The
   listener is bound to `127.0.0.1` — declare it via `listeners:` with a
-  non-loopback `listen` (see [Step 1](#step-1--meow-config)).
+  non-loopback `listen` (see [Step 1](#step-1--meowz-config)).
 - **One site hangs while others work (fake-ip).** A rule is matching the
   fake-ip range and sending it `DIRECT` — see the fake-ip pitfall above.
 - **Unmatched foreign domains fail (redir-host).** Local resolution returned a
@@ -724,7 +724,7 @@ mark loop.
   family-specific chain, not just the socket: the `tproxy` target must select a
   bound same-family socket, the packet must carry the fwmark into that family's
   `local … dev lo` table, and the chain must be mangle/`prerouting` TPROXY.
-  meow drops datagrams whose original-destination control message is missing,
+  meowz drops datagrams whose original-destination control message is missing,
   truncated, in the wrong family, or malformed; there is deliberately no
   fallback. A successful TCP redirect does not prove this UDP control-message
   path.
@@ -734,7 +734,7 @@ mark loop.
   1024 without `CAP_NET_BIND_SERVICE`, or deployer rules that re-capture the
   reply path. Reply sockets have no `SO_REUSEADDR` and no `routing-mark` by
   design.
-- **The gateway proxies its own traffic too.** meow's `output`-chain table
+- **The gateway proxies its own traffic too.** meowz's `output`-chain table
   redirects the host's own outbound TCP (proxy-server IPs and `routing-mark`
   DIRECT sockets are bypassed automatically). This is inherent to enabling a
   tproxy listener.

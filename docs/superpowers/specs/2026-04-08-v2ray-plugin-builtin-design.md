@@ -20,7 +20,7 @@ integration tests that exercise the new transport against the real `ssserver` +
   into SMUX, matching the behavior of the built-in v2ray-plugin transport in
   mihomo (Go). Each SS stream maps to one ws connection. The v2ray-plugin Go
   server with `mux=1` still accepts plain ws clients, so interop holds.
-- Changes to `serialize_plugin_opts` in `meow-config`: the existing YAML →
+- Changes to `serialize_plugin_opts` in `meowz-config`: the existing YAML →
   SIP003 `k=v;k=v` conversion is reused; the built-in plugin re-parses that
   string.
 
@@ -61,13 +61,13 @@ pub struct V2rayPluginConfig {
     pub mux: bool,                // parsed but unused
 }
 
-pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig, MeowError>;
+pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig, MeowZError>;
 
 pub async fn dial(
     cfg: &V2rayPluginConfig,
     server_host: &str,
     server_port: u16,
-) -> Result<Box<dyn AsyncReadWrite>, MeowError>;
+) -> Result<Box<dyn AsyncReadWrite>, MeowZError>;
 ```
 
 - `parse_opts` accepts the SIP003 semicolon format:
@@ -118,7 +118,7 @@ enum PluginKind {
   - Other variants: unchanged.
 - In `dial_udp`:
   - `PluginKind::V2ray(_)`: return
-    `MeowError::Proxy("v2ray-plugin does not support UDP relay")`.
+    `MeowZError::Proxy("v2ray-plugin does not support UDP relay")`.
   - Other variants: unchanged.
 
 ### Dependency additions
@@ -195,11 +195,11 @@ SIP003 local address.
 
 ## Error Handling
 
-- WebSocket handshake failure → `MeowError::Proxy("v2ray-plugin ws handshake: <err>")`.
-- TLS handshake failure → `MeowError::Proxy("v2ray-plugin tls: <err>")`.
+- WebSocket handshake failure → `MeowZError::Proxy("v2ray-plugin ws handshake: <err>")`.
+- TLS handshake failure → `MeowZError::Proxy("v2ray-plugin tls: <err>")`.
 - Unexpected text frame → `io::ErrorKind::InvalidData` propagated through
   `poll_read` as the SS layer will surface it.
-- `dial_udp` with `PluginKind::V2ray` → `MeowError::Proxy("v2ray-plugin does
+- `dial_udp` with `PluginKind::V2ray` → `MeowZError::Proxy("v2ray-plugin does
   not support UDP relay")`.
 
 ## Open Risks
@@ -208,7 +208,7 @@ SIP003 local address.
   flags may force a specific connector construction. We build the `TlsConnector`
   manually (already done for the Trojan adapter) to control verifier behavior
   and reuse webpki-roots.
-- If a future meow-rs release wants to interop with a v2ray-plugin *Go
+- If a future meowz release wants to interop with a v2ray-plugin *Go
   server* using `mux=1` at the SMUX layer (not just mihomo Go's relaxed
   behavior), Option B (real SMUX) becomes necessary. This design leaves the
   `mux: bool` field in place so adding SMUX later is a local change inside

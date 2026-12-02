@@ -2,7 +2,7 @@ use std::io;
 use thiserror::Error;
 
 /// Explicit local admission pressure, distinct from socket EAGAIN. The
-/// marker survives dialer context wrapping without enlarging MeowError.
+/// marker survives dialer context wrapping without enlarging MeowZError.
 #[derive(Debug, Error)]
 #[error("{0}")]
 struct LocalResourceLimit(&'static str);
@@ -19,7 +19,7 @@ fn is_local_limit(e: &io::Error) -> bool {
 }
 
 #[derive(Error, Debug)]
-pub enum MeowError {
+pub enum MeowZError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Config error: {0}")]
@@ -41,7 +41,7 @@ pub enum MeowError {
     #[error("no proxy available")]
     NoProxyAvailable,
     #[error("relay chain failed at hop {hop}: {source}")]
-    RelayHopFailed { hop: usize, source: Box<MeowError> },
+    RelayHopFailed { hop: usize, source: Box<MeowZError> },
     #[error("UDP not supported by this relay chain")]
     UdpNotSupported,
     /// A stream-framed packet conn (VLESS UoT, mux) reassembled a complete
@@ -61,7 +61,7 @@ pub enum MeowError {
     Other(String),
 }
 
-impl MeowError {
+impl MeowZError {
     /// True when the failure describes member *capability*, not member
     /// health: `NotSupported`/`UdpNotSupported` at any [`RelayHopFailed`]
     /// depth, or an `Unsupported` io error a front's refusal was mapped to
@@ -70,7 +70,7 @@ impl MeowError {
     /// property of the member — dead-marking cannot fix it and only
     /// blackholes the group until the next probe.
     ///
-    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    /// [`RelayHopFailed`]: MeowZError::RelayHopFailed
     pub fn is_capability_error(&self) -> bool {
         match self {
             Self::NotSupported(_) | Self::UdpNotSupported => true,
@@ -89,7 +89,7 @@ impl MeowError {
     /// load-balance group it escalates to `NoProxyAvailable` until the
     /// next probe sweep (issue #668).
     ///
-    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    /// [`RelayHopFailed`]: MeowZError::RelayHopFailed
     pub fn is_local_resource_error(&self) -> bool {
         match self {
             Self::Io(e) => is_local_resource_io_error(e),
@@ -113,7 +113,7 @@ impl MeowError {
     /// context-only error — the errno is the classification dead-marking
     /// reads (issue #668).
     ///
-    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    /// [`RelayHopFailed`]: MeowZError::RelayHopFailed
     pub fn is_errno_backed(&self) -> bool {
         match self {
             Self::Io(e) => Self::io_errno_backed(e),
@@ -192,7 +192,7 @@ impl MeowError {
     /// rebuilding the wrapper when the chain bottoms in a non-io leaf so
     /// the caller keeps the full hop context.
     ///
-    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    /// [`RelayHopFailed`]: MeowZError::RelayHopFailed
     fn innermost_io(self) -> std::result::Result<io::Error, Self> {
         match self {
             Self::Io(e) => Ok(e),
@@ -239,7 +239,7 @@ fn is_local_resource_io_error(e: &io::Error) -> bool {
     is_local_limit(e) || e.kind() == io::ErrorKind::OutOfMemory
 }
 
-pub type Result<T> = std::result::Result<T, MeowError>;
+pub type Result<T> = std::result::Result<T, MeowZError>;
 
 #[cfg(test)]
 mod tests {
@@ -247,102 +247,102 @@ mod tests {
 
     #[test]
     fn explicit_admission_limit_survives_context_and_relay_hops() {
-        let error = MeowError::io_with("outer", local_resource_limit("pool full"));
+        let error = MeowZError::io_with("outer", local_resource_limit("pool full"));
         assert!(error.is_local_resource_error());
         assert!(!error.is_errno_backed());
-        let nested = MeowError::RelayHopFailed {
+        let nested = MeowZError::RelayHopFailed {
             hop: 1,
             source: Box::new(error),
         };
         assert!(nested.is_local_resource_error());
         let io = nested.into_io_error("dialer");
-        assert!(MeowError::io_with("adapter", io).is_local_resource_error());
-        assert!(!MeowError::Io(io::ErrorKind::WouldBlock.into()).is_local_resource_error());
+        assert!(MeowZError::io_with("adapter", io).is_local_resource_error());
+        assert!(!MeowZError::Io(io::ErrorKind::WouldBlock.into()).is_local_resource_error());
         #[cfg(unix)]
         assert!(
-            !MeowError::Io(io::Error::from_raw_os_error(libc::EAGAIN)).is_local_resource_error()
+            !MeowZError::Io(io::Error::from_raw_os_error(libc::EAGAIN)).is_local_resource_error()
         );
     }
 
     #[test]
     fn admission_limits_keep_context_error_precedence() {
-        let limit = || MeowError::io_with("front", local_resource_limit("pool full"));
-        let timeout = || MeowError::Io(io::ErrorKind::TimedOut.into());
-        let chosen = MeowError::prefer_errno(Some(limit()), timeout()).unwrap();
-        assert!(matches!(chosen, MeowError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut));
-        let chosen = MeowError::prefer_errno(Some(timeout()), limit()).unwrap();
+        let limit = || MeowZError::io_with("front", local_resource_limit("pool full"));
+        let timeout = || MeowZError::Io(io::ErrorKind::TimedOut.into());
+        let chosen = MeowZError::prefer_errno(Some(limit()), timeout()).unwrap();
+        assert!(matches!(chosen, MeowZError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut));
+        let chosen = MeowZError::prefer_errno(Some(timeout()), limit()).unwrap();
         assert!(chosen.is_local_resource_error());
         assert!(!chosen.is_errno_backed());
 
-        let chosen = MeowError::prefer_errno_io(
+        let chosen = MeowZError::prefer_errno_io(
             Some(local_resource_limit("pool full")),
             io::ErrorKind::TimedOut.into(),
         )
         .unwrap();
         assert_eq!(chosen.kind(), io::ErrorKind::TimedOut);
-        let chosen = MeowError::prefer_errno_io(
+        let chosen = MeowZError::prefer_errno_io(
             Some(io::ErrorKind::TimedOut.into()),
             local_resource_limit("pool full"),
         )
         .unwrap();
         assert!(is_local_limit(&chosen));
-        assert!(!MeowError::io_errno_backed(&chosen));
+        assert!(!MeowZError::io_errno_backed(&chosen));
         #[cfg(unix)]
         {
-            let chosen = MeowError::prefer_errno(
-                Some(MeowError::Io(io::Error::from_raw_os_error(libc::EMFILE))),
+            let chosen = MeowZError::prefer_errno(
+                Some(MeowZError::Io(io::Error::from_raw_os_error(libc::EMFILE))),
                 limit(),
             )
             .unwrap();
             assert!(
-                matches!(chosen, MeowError::Io(ref e) if e.raw_os_error() == Some(libc::EMFILE))
+                matches!(chosen, MeowZError::Io(ref e) if e.raw_os_error() == Some(libc::EMFILE))
             );
         }
     }
 
     #[test]
     fn capability_errors_are_detected_at_any_hop_depth() {
-        assert!(MeowError::NotSupported("udp".into()).is_capability_error());
-        assert!(MeowError::UdpNotSupported.is_capability_error());
-        let nested = MeowError::RelayHopFailed {
+        assert!(MeowZError::NotSupported("udp".into()).is_capability_error());
+        assert!(MeowZError::UdpNotSupported.is_capability_error());
+        let nested = MeowZError::RelayHopFailed {
             hop: 2,
-            source: Box::new(MeowError::NotSupported("udp".into())),
+            source: Box::new(MeowZError::NotSupported("udp".into())),
         };
         assert!(nested.is_capability_error());
         // io-boundary reconstitution: a front's refusal mapped to
-        // `ErrorKind::Unsupported` and re-wrapped as `MeowError::Io`.
-        let io = MeowError::Io(io::Error::new(
+        // `ErrorKind::Unsupported` and re-wrapped as `MeowZError::Io`.
+        let io = MeowZError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
             "dialer-proxy udp: refused",
         ));
         assert!(io.is_capability_error());
-        assert!(!MeowError::Proxy("boom".into()).is_capability_error());
-        assert!(!MeowError::Io(io::Error::other("x")).is_capability_error());
+        assert!(!MeowZError::Proxy("boom".into()).is_capability_error());
+        assert!(!MeowZError::Io(io::Error::other("x")).is_capability_error());
     }
 
     #[cfg(unix)]
     #[test]
     fn local_resource_errnos_are_detected_at_any_hop_depth() {
-        let emfile = MeowError::Io(io::Error::from_raw_os_error(libc::EMFILE));
+        let emfile = MeowZError::Io(io::Error::from_raw_os_error(libc::EMFILE));
         assert!(emfile.is_local_resource_error());
-        let nested = MeowError::RelayHopFailed {
+        let nested = MeowZError::RelayHopFailed {
             hop: 0,
-            source: Box::new(MeowError::Io(io::Error::from_raw_os_error(libc::ENFILE))),
+            source: Box::new(MeowZError::Io(io::Error::from_raw_os_error(libc::ENFILE))),
         };
         assert!(nested.is_local_resource_error());
         // Ordinary dial failures are NOT local resource errors.
-        let refused = MeowError::Io(io::Error::from_raw_os_error(libc::ECONNREFUSED));
+        let refused = MeowZError::Io(io::Error::from_raw_os_error(libc::ECONNREFUSED));
         assert!(!refused.is_local_resource_error());
-        let timeout = MeowError::Io(io::Error::new(io::ErrorKind::TimedOut, "x"));
+        let timeout = MeowZError::Io(io::Error::new(io::ErrorKind::TimedOut, "x"));
         assert!(!timeout.is_local_resource_error());
-        assert!(!MeowError::Proxy("boom".into()).is_local_resource_error());
+        assert!(!MeowZError::Proxy("boom".into()).is_local_resource_error());
     }
 
     #[test]
     fn into_io_error_preserves_the_capability_class() {
-        let e = MeowError::RelayHopFailed {
+        let e = MeowZError::RelayHopFailed {
             hop: 1,
-            source: Box::new(MeowError::UdpNotSupported),
+            source: Box::new(MeowZError::UdpNotSupported),
         };
         let io_err = e.into_io_error("dialer-proxy");
         assert_eq!(io_err.kind(), io::ErrorKind::Unsupported);
@@ -352,9 +352,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn into_io_error_passes_errno_through_hop_wrappers() {
-        let e = MeowError::RelayHopFailed {
+        let e = MeowZError::RelayHopFailed {
             hop: 1,
-            source: Box::new(MeowError::Io(io::Error::from_raw_os_error(libc::EMFILE))),
+            source: Box::new(MeowZError::Io(io::Error::from_raw_os_error(libc::EMFILE))),
         };
         let io_err = e.into_io_error("dialer-proxy");
         assert_eq!(io_err.raw_os_error(), Some(libc::EMFILE));
@@ -362,9 +362,9 @@ mod tests {
 
     #[test]
     fn into_io_error_keeps_context_on_non_io_chains() {
-        let e = MeowError::RelayHopFailed {
+        let e = MeowZError::RelayHopFailed {
             hop: 3,
-            source: Box::new(MeowError::Proxy("down".into())),
+            source: Box::new(MeowZError::Proxy("down".into())),
         };
         let io_err = e.into_io_error("dialer-proxy");
         assert_eq!(io_err.kind(), io::ErrorKind::Other);
@@ -377,7 +377,7 @@ mod tests {
     fn synthesized_out_of_memory_counts_as_local_resource() {
         // `TryReserveError`-style failures arrive errno-less — the kind
         // arm still classifies them as local exhaustion on every platform.
-        let e = MeowError::Io(io::Error::new(io::ErrorKind::OutOfMemory, "reserve"));
+        let e = MeowZError::Io(io::Error::new(io::ErrorKind::OutOfMemory, "reserve"));
         assert!(e.is_local_resource_error());
     }
 
@@ -386,9 +386,9 @@ mod tests {
         // `RelayHopFailed{Io(Unsupported)}` — the io-boundary shape a
         // front's refusal takes when `dial_udp_conn` already mapped it —
         // must re-emit `Unsupported`, not collapse to `Other`.
-        let e = MeowError::RelayHopFailed {
+        let e = MeowZError::RelayHopFailed {
             hop: 2,
-            source: Box::new(MeowError::Io(io::Error::new(
+            source: Box::new(MeowZError::Io(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "front refused udp",
             ))),
@@ -404,9 +404,9 @@ mod tests {
     fn classification_survives_deep_relay_chains() {
         // Bounded in production by MAX_DIALER_CHAIN_DEPTH (16); exercise
         // depth 3 to pin the recursive walk.
-        let mut e = MeowError::Io(io::Error::from_raw_os_error(libc::ENOBUFS));
+        let mut e = MeowZError::Io(io::Error::from_raw_os_error(libc::ENOBUFS));
         for hop in [2, 1, 0] {
-            e = MeowError::RelayHopFailed {
+            e = MeowZError::RelayHopFailed {
                 hop,
                 source: Box::new(e),
             };
@@ -417,9 +417,9 @@ mod tests {
             Some(libc::ENOBUFS)
         );
 
-        let mut e = MeowError::NotSupported("udp".into());
+        let mut e = MeowZError::NotSupported("udp".into());
         for hop in [2, 1, 0] {
-            e = MeowError::RelayHopFailed {
+            e = MeowZError::RelayHopFailed {
                 hop,
                 source: Box::new(e),
             };
@@ -431,9 +431,9 @@ mod tests {
     fn io_with_keeps_errno_backed_errors_as_io() {
         let e = io::Error::from_raw_os_error(1); // EPERM — errno present, not
                                                  // in the local-resource set.
-        let wrapped = MeowError::io_with("ctx", e);
+        let wrapped = MeowZError::io_with("ctx", e);
         match wrapped {
-            MeowError::Io(e) => assert_eq!(e.raw_os_error(), Some(1)),
+            MeowZError::Io(e) => assert_eq!(e.raw_os_error(), Some(1)),
             other => panic!("expected Io, got {other}"),
         }
     }
@@ -443,11 +443,11 @@ mod tests {
         // Synthesized `Unsupported` (no errno) is still a capability
         // refusal — flattening to `Proxy` would let it dead-mark members.
         let e = io::Error::new(io::ErrorKind::Unsupported, "front: no udp");
-        let wrapped = MeowError::io_with("ctx", e);
+        let wrapped = MeowZError::io_with("ctx", e);
         match wrapped {
-            MeowError::Io(e) => {
+            MeowZError::Io(e) => {
                 assert_eq!(e.kind(), io::ErrorKind::Unsupported);
-                assert!(MeowError::Io(e).is_capability_error());
+                assert!(MeowZError::Io(e).is_capability_error());
             }
             other => panic!("expected Io, got {other}"),
         }
@@ -458,32 +458,32 @@ mod tests {
         // Synthesized errors without errno or a capability kind keep the
         // historical `Proxy("{ctx}: {e}")` shape.
         let e = io::Error::other("handshake torn");
-        let wrapped = MeowError::io_with("ctx", e);
+        let wrapped = MeowZError::io_with("ctx", e);
         match wrapped {
-            MeowError::Proxy(msg) => assert_eq!(msg, "ctx: handshake torn"),
+            MeowZError::Proxy(msg) => assert_eq!(msg, "ctx: handshake torn"),
             other => panic!("expected Proxy, got {other}"),
         }
     }
 
     #[test]
     fn prefer_errno_keeps_errno_backed_over_context_only() {
-        let emfile = || MeowError::RelayHopFailed {
+        let emfile = || MeowZError::RelayHopFailed {
             hop: 0,
-            source: Box::new(MeowError::Io(io::Error::from_raw_os_error(1))),
+            source: Box::new(MeowZError::Io(io::Error::from_raw_os_error(1))),
         };
-        let ctx = || MeowError::Proxy("session config".into());
+        let ctx = || MeowZError::Proxy("session config".into());
         // errno prev survives a context-only next…
-        let acc = MeowError::prefer_errno(Some(emfile()), ctx());
-        assert!(acc.as_ref().is_some_and(MeowError::is_errno_backed));
+        let acc = MeowZError::prefer_errno(Some(emfile()), ctx());
+        assert!(acc.as_ref().is_some_and(MeowZError::is_errno_backed));
         // …and errno next replaces a context-only prev.
-        let acc = MeowError::prefer_errno(Some(ctx()), emfile());
-        assert!(acc.as_ref().is_some_and(MeowError::is_errno_backed));
+        let acc = MeowZError::prefer_errno(Some(ctx()), emfile());
+        assert!(acc.as_ref().is_some_and(MeowZError::is_errno_backed));
         // Two context-only errors: last wins.
-        let acc = MeowError::prefer_errno(Some(ctx()), MeowError::Proxy("later".into()));
-        assert!(matches!(acc, Some(MeowError::Proxy(ref s)) if s == "later"));
+        let acc = MeowZError::prefer_errno(Some(ctx()), MeowZError::Proxy("later".into()));
+        assert!(matches!(acc, Some(MeowZError::Proxy(ref s)) if s == "later"));
         // An `Io` without errno does not claim precedence.
-        let acc = MeowError::prefer_errno(Some(MeowError::Io(io::Error::other("synth"))), ctx());
-        assert!(matches!(acc, Some(MeowError::Proxy(_))));
+        let acc = MeowZError::prefer_errno(Some(MeowZError::Io(io::Error::other("synth"))), ctx());
+        assert!(matches!(acc, Some(MeowZError::Proxy(_))));
     }
 
     #[test]
@@ -494,14 +494,14 @@ mod tests {
         // errno prev survives a context-only next; errno next always
         // replaces; errno-less Io claims no precedence; OOM-kind io
         // counts as payload-bearing.
-        let prev = MeowError::prefer_errno_io(Some(errno()), context());
+        let prev = MeowZError::prefer_errno_io(Some(errno()), context());
         assert_eq!(prev.as_ref().and_then(io::Error::raw_os_error), Some(1));
-        let prev = MeowError::prefer_errno_io(Some(context()), errno());
+        let prev = MeowZError::prefer_errno_io(Some(context()), errno());
         assert_eq!(prev.as_ref().and_then(io::Error::raw_os_error), Some(1));
-        let prev = MeowError::prefer_errno_io(None, context());
+        let prev = MeowZError::prefer_errno_io(None, context());
         assert_eq!(prev.as_ref().and_then(io::Error::raw_os_error), None);
         let oom = || io::Error::new(io::ErrorKind::OutOfMemory, "reserve");
-        let prev = MeowError::prefer_errno_io(Some(oom()), context());
+        let prev = MeowZError::prefer_errno_io(Some(oom()), context());
         assert_eq!(
             prev.as_ref().map(io::Error::kind),
             Some(io::ErrorKind::OutOfMemory)
@@ -513,9 +513,9 @@ mod tests {
         // Matches `is_local_resource_io_error`'s kind arm: a synthesized
         // OOM io error must not be flattened to `Proxy` at adapter
         // boundaries — `Io` is what the exemption reads.
-        let e = MeowError::io_with("ctx", io::Error::new(io::ErrorKind::OutOfMemory, "reserve"));
+        let e = MeowZError::io_with("ctx", io::Error::new(io::ErrorKind::OutOfMemory, "reserve"));
         match e {
-            MeowError::Io(ref inner) => assert_eq!(inner.kind(), io::ErrorKind::OutOfMemory),
+            MeowZError::Io(ref inner) => assert_eq!(inner.kind(), io::ErrorKind::OutOfMemory),
             ref other => panic!("expected Io passthrough, got {other:?}"),
         }
         assert!(e.is_local_resource_error());
@@ -528,10 +528,10 @@ mod tests {
         // ERROR_OUTOFMEMORY — socket and allocation failures surface as
         // raw os errors on Windows.
         for code in [10024, 10055, 8, 14] {
-            let e = MeowError::Io(io::Error::from_raw_os_error(code));
+            let e = MeowZError::Io(io::Error::from_raw_os_error(code));
             assert!(e.is_local_resource_error(), "errno {code}");
         }
-        let refused = MeowError::Io(io::Error::from_raw_os_error(10061)); // WSAECONNREFUSED
+        let refused = MeowZError::Io(io::Error::from_raw_os_error(10061)); // WSAECONNREFUSED
         assert!(!refused.is_local_resource_error());
     }
 }

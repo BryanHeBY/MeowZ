@@ -5,12 +5,12 @@ Upstream reference: mihomo `v1.19.34` `C.Dns` (`adapter/outbound/dns.go`),
 `constant/adapters.go` — a leaf outbound that consumes the flow's DNS
 payload through the kernel's own resolver instead of dialing anywhere.
 The binding parity analysis lives in the issue history; this document
-records the contract meow ships.
+records the contract meowz ships.
 
 ## Motivation
 
 A `type: dns` node is an in-process resolver endpoint, not a transport.
-Routing a DNS exchange to it answers the query from meow's internal
+Routing a DNS exchange to it answers the query from meowz's internal
 resolver — the same pipeline the standalone `dns.listen` server and the
 listener/TUN DNS-hijack paths serve — so policy routing can direct DNS
 traffic deliberately (`DST-PORT,53,dns-out`, rule-set exceptions,

@@ -12,8 +12,8 @@
 //! UDP-over-TCP relay (`sp.udp-over-tcp.arpa`) the same way.
 //!
 //! Gated on `$KCPTUN_SERVER_BIN`: the whole suite is real-peer, so an
-//! unset binary fails — `MEOW_KCPTUN_E2E_ALLOW_SKIP=1` prints a loud skip
-//! for local runs (same convention as `MEOW_SMUX_E2E_ALLOW_SKIP`). Build
+//! unset binary fails — `MEOWZ_KCPTUN_E2E_ALLOW_SKIP=1` prints a loud skip
+//! for local runs (same convention as `MEOWZ_SMUX_E2E_ALLOW_SKIP`). Build
 //! with: `(cd tests/support/kcptun-server && go build -o kcptun-server .)`
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -43,11 +43,11 @@ fn harness_binary() -> Option<PathBuf> {
             // Fail-closed: every leg is real-peer, so a green run must
             // mean the wire interop actually ran (sing-box convention).
             assert_eq!(
-                std::env::var("MEOW_KCPTUN_E2E_ALLOW_SKIP").ok().as_deref(),
+                std::env::var("MEOWZ_KCPTUN_E2E_ALLOW_SKIP").ok().as_deref(),
                 Some("1"),
                 "kcptun_e2e requires KCPTUN_SERVER_BIN — build \
                  tests/support/kcptun-server (`go build -o kcptun-server .`) \
-                 or set MEOW_KCPTUN_E2E_ALLOW_SKIP=1 to skip locally"
+                 or set MEOWZ_KCPTUN_E2E_ALLOW_SKIP=1 to skip locally"
             );
             eprintln!("SKIP: kcptun_e2e — KCPTUN_SERVER_BIN unset (allowed)");
             None

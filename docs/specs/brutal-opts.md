@@ -49,7 +49,7 @@ Evidence: mihomo v1.19.34 darwin/arm64 `-t` runs + symbol table (`sing-mux@v0.3.
   carrier pool collapses to one connection; max/min-streams knobs are
   dead weight under brutal.
 
-## meow integration
+## meowz integration
 
 1. `crates/meowz-proxy/src/mux/brutal.rs` (new, feature `mux`):
    `MuxBrutal{send_bps, receive_bps}`; `BRUTAL_EXCHANGE_DOMAIN =

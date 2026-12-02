@@ -107,13 +107,13 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Package luci-app-meow ipk (arch-independent)
+      - name: Package luci-app-meowz ipk (arch-independent)
         if: steps.fresh.outputs.stale != 'true'
         run: |
           set -euo pipefail
           bash openwrt/build-ipk.sh luci --version "${IPK_VERSION}-1" --outdir dist
           cd dist
-          f="luci-app-meow_${IPK_VERSION}-1_all.ipk"
+          f="luci-app-meowz_${IPK_VERSION}-1_all.ipk"
           sha256sum "$f" > "$f.sha256"
 
       - name: Cache apk-tools
@@ -126,7 +126,7 @@ jobs:
           # makes install-apk-tools.sh exit before downloading.
           key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
 
-      - name: Package luci-app-meow apk (arch-independent)
+      - name: Package luci-app-meowz apk (arch-independent)
         if: steps.fresh.outputs.stale != 'true'
         run: |
           set -euo pipefail
@@ -135,7 +135,7 @@ jobs:
             --version "${APK_VERSION}-r1" --outdir dist
           sudo chown -R "$(id -u):$(id -g)" dist
           cd dist
-          f="luci-app-meow_${APK_VERSION}-r1_all.apk"
+          f="luci-app-meowz_${APK_VERSION}-r1_all.apk"
           sha256sum "$f" > "$f.sha256"
 
       - name: Write release notes

@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use meowz_common::{MeowError, Result};
+use meowz_common::{MeowZError, Result};
 use meowz_transport::{
     tls::{TlsConfig, TlsLayer},
     ws::{WsConfig, WsLayer},
@@ -102,7 +102,7 @@ pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig> {
                 if value.eq_ignore_ascii_case("websocket") || value.eq_ignore_ascii_case("ws") {
                     cfg.mode = Mode::Websocket;
                 } else {
-                    return Err(MeowError::Config(format!(
+                    return Err(MeowZError::Config(format!(
                         "v2ray-plugin: unsupported mode '{value}' (only 'websocket' is supported)"
                     )));
                 }
@@ -123,7 +123,7 @@ pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig> {
                     if cfg.headers.len() >= meowz_transport::MAX_EXTRA_HEADERS
                         && !cfg.headers.contains_key(k.trim())
                     {
-                        return Err(MeowError::Config(format!(
+                        return Err(MeowZError::Config(format!(
                             "v2ray-plugin: more than {} header= entries",
                             meowz_transport::MAX_EXTRA_HEADERS
                         )));
@@ -180,7 +180,7 @@ pub async fn dial(
     let tcp = dialer
         .dial(server_host, server_port, internal)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
 
     handshake_over(cfg, tls_layer, server_host, server_port, tcp).await
 }

@@ -20,7 +20,7 @@ const DB_FILE: &str = "traffic.db";
 const CORRUPT_FILE: &str = "traffic.db.corrupt";
 const LOCK_FILE: &str = "traffic.lock";
 
-/// `PRAGMA user_version` of [`SCHEMA`]. A database from a newer meow is
+/// `PRAGMA user_version` of [`SCHEMA`]. A database from a newer meowz is
 /// left alone, neither read nor rewritten. Schema 1, without `app`, was
 /// only written by test builds before the ledger shipped; one is set aside.
 /// Schema 2, without `via`, is moved to this one as the ledger opens it,
@@ -100,7 +100,7 @@ pub struct Ledger {
     dir: PathBuf,
     tx: Option<SyncSender<Op>>,
     writer: Option<JoinHandle<()>>,
-    /// Held while open: keeps a second meow process off the directory.
+    /// Held while open: keeps a second meowz process off the directory.
     _lock: File,
 }
 
@@ -112,7 +112,7 @@ enum Op {
 
 impl Ledger {
     /// Open the ledger in `dir`, creating it if needed. Fails when another
-    /// process holds it, or when a newer meow wrote its database.
+    /// process holds it, or when a newer meowz wrote its database.
     pub fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let lock = OpenOptions::new()
@@ -125,7 +125,7 @@ impl Ledger {
             Err(TryLockError::WouldBlock) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "in use by another meow process",
+                    "in use by another meowz process",
                 ));
             }
             Err(TryLockError::Error(e)) => return Err(e),
@@ -156,7 +156,7 @@ impl Ledger {
         // the time zone.
         let (tx, rx) = mpsc::sync_channel(16);
         let thread = std::thread::Builder::new()
-            .name("meow-traffic".into())
+            .name("meowz-traffic".into())
             .spawn(move || writer.run(&rx))?;
         Ok(Self {
             dir: dir.to_owned(),
@@ -653,7 +653,7 @@ impl Unusable {
 /// Open the database for writing, creating its schema.
 fn connect(path: &Path) -> Result<Connection, Unusable> {
     if path.exists() {
-        // Refuse a newer meow's database before opening it for writing:
+        // Refuse a newer meowz's database before opening it for writing:
         // closing a writer checkpoints its log into the file.
         let probe = Connection::open_with_flags(
             path,
@@ -698,8 +698,8 @@ fn connect(path: &Path) -> Result<Connection, Unusable> {
     Ok(conn)
 }
 
-/// The database's `user_version`; one from a newer meow is an error, and
-/// one no meow writes marks a database that is not the ledger's.
+/// The database's `user_version`; one from a newer meowz is an error, and
+/// one no meowz writes marks a database that is not the ledger's.
 /// A value SQLite moves as other connections commit to the database.
 fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -718,7 +718,7 @@ fn schema_version(conn: &Connection) -> Result<i64, Unusable> {
     if version > SCHEMA_VERSION {
         return Err(Unusable::Failed(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("written by a newer meow (schema {version})"),
+            format!("written by a newer meowz (schema {version})"),
         )));
     }
     Ok(version)
@@ -758,7 +758,7 @@ mod tests {
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "meow-traffic-{name}-{}-{:?}",
+            "meowz-traffic-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

@@ -89,7 +89,7 @@ PUT /configs HTTP/1.1
 Authorization: Bearer <secret>
 Content-Type: application/json
 
-{"path": "/etc/meow/config.yaml"}
+{"path": "/etc/meowz/config.yaml"}
 ```
 
 **Request (load from inline payload):**

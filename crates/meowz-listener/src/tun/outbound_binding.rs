@@ -2,7 +2,7 @@
 //!
 //! Global route scope (`auto-route: true`, or `global`) steers all traffic
 //! into the TUN, so every socket
-//! meow opens must be bound to the physical interface (via
+//! meowz opens must be bound to the physical interface (via
 //! `meowz_common::install_outbound_interface`: `SO_BINDTODEVICE` on Linux,
 //! `IP_BOUND_IF` on macOS, `IP_UNICAST_IF` on Windows) or it loops back
 //! into the device.
@@ -463,7 +463,7 @@ mod tests {
                 max_connections: 0,
                 stack: TunStack::Lwip,
             },
-            "meow-tun-test".into(),
+            "meowz-tun-test".into(),
         )
         .with_outbound_binding(binding)
     }

@@ -40,7 +40,7 @@
 //! 0x02 domain). Sharing one table between them is silently wrong on the wire.
 //!
 //! Bind format is what mihomo's AnyTLS outbound speaks (`uot.NewLazyConn` with
-//! `IsConnect` left false), so it is the format meow's own `AnytlsAdapter`
+//! `IsConnect` left false), so it is the format meowz's own `AnytlsAdapter`
 //! sends; Connect format is kept for clients that ask for it.
 //!
 //! Reference: <https://github.com/SagerNet/sing-box/blob/dev-next/docs/configuration/shared/udp-over-tcp.md>
@@ -161,7 +161,7 @@ pub async fn handle_udp_over_tcp(stream: Arc<Stream>) -> Result<()> {
     //
     // IPv4-only: Bind format lets the client name an arbitrary destination per
     // packet, so an IPv6 target fails at `send_to`. Acceptable here because
-    // this server is a test/fork artifact — meow itself ships no anytls
+    // this server is a test/fork artifact — meowz itself ships no anytls
     // inbound — but it is the first thing to change if that stops being true.
     let udp_socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| {
         tracing::error!("[UDP] Failed to create UDP socket: {}", e);

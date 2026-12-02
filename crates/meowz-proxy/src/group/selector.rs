@@ -1,7 +1,7 @@
 use super::selector_store::SelectorWriter;
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, DelayHistory, GroupDisplay, MeowError, Metadata, ProviderSlot, Proxy,
+    AdapterType, DelayHistory, GroupDisplay, MeowZError, Metadata, ProviderSlot, Proxy,
     ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection, Result,
 };
 use parking_lot::RwLock;
@@ -202,7 +202,7 @@ impl ProxyAdapter for SelectorGroup {
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let proxy = self
             .selected_proxy()
-            .ok_or_else(|| MeowError::Proxy("no proxy selected".into()))?;
+            .ok_or_else(|| MeowZError::Proxy("no proxy selected".into()))?;
         // Report the member the dial goes through *now* — a later
         // re-selection must not rename the flow that already committed
         // (issue #974 review).
@@ -213,7 +213,7 @@ impl ProxyAdapter for SelectorGroup {
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         let proxy = self
             .selected_proxy()
-            .ok_or_else(|| MeowError::Proxy("no proxy selected".into()))?;
+            .ok_or_else(|| MeowZError::Proxy("no proxy selected".into()))?;
         super::note_dial_pick(&proxy);
         proxy.dial_udp(metadata).await
     }
@@ -294,7 +294,7 @@ impl ProxySelection for SelectorGroup {
         if self.select(name) {
             Ok(())
         } else {
-            Err(MeowError::Proxy("proxy not exist".into()))
+            Err(MeowZError::Proxy("proxy not exist".into()))
         }
     }
 

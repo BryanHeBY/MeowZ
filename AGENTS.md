@@ -58,7 +58,7 @@ with the outbound being tested and keep `rules: [MATCH,<name>]` so every curl
 request must use that proxy.
 
 ```bash
-cat >/tmp/meow-one-proxy.yml <<'EOF'
+cat >/tmp/meowz-one-proxy.yml <<'EOF'
 mixed-port: 18080
 mode: rule
 log-level: debug
@@ -91,14 +91,14 @@ below.
 Config validation:
 
 ```bash
-cargo run -p meowz -- -f /tmp/meow-one-proxy.yml -t
+cargo run -p meowz -- -f /tmp/meowz-one-proxy.yml -t
 ```
 
-Start meow:
+Start meowz:
 
 ```bash
 RUST_LOG=meowz=debug,meowz_config=debug,meowz_proxy=debug,meowz_tunnel=debug \
-cargo run -p meowz -- -f /tmp/meow-one-proxy.yml
+cargo run -p meowz -- -f /tmp/meowz-one-proxy.yml
 ```
 
 Default HTTPS curl:
@@ -107,7 +107,7 @@ Default HTTPS curl:
 curl -fsS --max-time 30 \
   --proxy socks5h://127.0.0.1:18080 \
   https://www.gstatic.com/generate_204 \
-  -o /tmp/meow-generate-204.out \
+  -o /tmp/meowz-generate-204.out \
   -w 'http_code=%{http_code} http_version=%{http_version} time_total=%{time_total}\n'
 ```
 
@@ -117,7 +117,7 @@ HTTP/1.1 comparison:
 curl -fsS --http1.1 --max-time 30 \
   --proxy socks5h://127.0.0.1:18080 \
   https://www.gstatic.com/generate_204 \
-  -o /tmp/meow-generate-204-http11.out \
+  -o /tmp/meowz-generate-204-http11.out \
   -w 'http_code=%{http_code} http_version=%{http_version} time_total=%{time_total}\n'
 ```
 

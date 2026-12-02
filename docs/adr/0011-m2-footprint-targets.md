@@ -38,7 +38,7 @@ binary size (0007) or throughput (0006).
 | `meowz-tunnel/src/udp.rs:18` `UdpSession.proxy_name: String` | One String per NAT entry. With ~10k UDP flows, that's ~10k separate heap allocations holding identical proxy names. | Medium — interning to `Arc<str>` collapses to one allocation per distinct proxy. |
 | `meowz-tunnel/src/statistics.rs:38` `ConnectionInfo` | `id: String` (UUID-4 = 36 chars = 36 B heap), `chains: Vec<String>`, `rule: String`, `rule_payload: String`, plus owned `Metadata` (~200+ B). Per active TCP connection. | High — at 10k active conns this is ~5+ MiB of stats overhead in addition to the actual relay buffers. |
 | `meowz-common/src/adapter_type.rs:5` `AdapterType` enum | 14 unit variants → 1 byte discriminant. Already tight. | None. |
-| `meowz-common/src/error.rs:4` `MeowError` enum | Not yet read; size unknown. `large_enum_variant` lint (added in addendum) will surface if any variant dominates. | TBD baseline. |
+| `meowz-common/src/error.rs:4` `MeowZError` enum | Not yet read; size unknown. `large_enum_variant` lint (added in addendum) will surface if any variant dominates. | TBD baseline. |
 | Proxy adapter dispatch | `Box<dyn ProxyAdapter>` — heap indirection per adapter instance. There is **no** sum-type / enum dispatch. Adapter count is small and bounded; trait-object indirection cost is amortised across the proxy's lifetime. | Low priority; mention in baseline, do not refactor in M2. |
 | String interning crates | Zero usage of `Arc<str>` / `SmolStr` / `CompactString` / `SmartString` / `SmallVec` anywhere in the workspace. | Greenfield — pick once, apply broadly. |
 | DNS cache entry layout | Not yet probed; ADR-0011 baseline measures. | TBD. |
@@ -202,7 +202,7 @@ no sum-type carrying inline variants. So the bullet doesn't directly
 apply to the current code.
 
 If `large_enum_variant` lint (M1 addendum A1) flags any **other** enum
-during M2.baseline — most likely `MeowError`, possibly a config-side
+during M2.baseline — most likely `MeowZError`, possibly a config-side
 adapter-config enum — that enum's largest variant gets boxed in a
 dedicated M2.enum-variant subtask. Otherwise no work happens here.
 

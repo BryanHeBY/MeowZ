@@ -1,4 +1,4 @@
-//! Lookups through meow's resolver, its answer cache, and the flushes.
+//! Lookups through meowz's resolver, its answer cache, and the flushes.
 
 use std::fmt::Write as _;
 

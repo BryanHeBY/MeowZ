@@ -9,13 +9,13 @@ aarch64 and x86_64 OpenWrt devices are attached to every
 
 | Package | Architectures |
 |---------|---------------|
-| `meow_<ver>_<arch>.ipk` | `aarch64_generic`, `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_cortex-a76`, `x86_64` |
-| `luci-app-meow_<ver>_all.ipk` | any (LuCI app, architecture-independent) |
-| `meow_<ver>-r1_<arch>.apk` | same architectures as the ipk |
-| `luci-app-meow_<ver>-r1_all.apk` | any (LuCI app, architecture-independent) |
+| `meowz_<ver>_<arch>.ipk` | `aarch64_generic`, `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_cortex-a76`, `x86_64` |
+| `luci-app-meowz_<ver>_all.ipk` | any (LuCI app, architecture-independent) |
+| `meowz_<ver>-r1_<arch>.apk` | same architectures as the ipk |
+| `luci-app-meowz_<ver>-r1_all.apk` | any (LuCI app, architecture-independent) |
 
-The packages retain the existing `meow` and `luci-app-meow` names for in-place
-upgrades. Both formats install `meowz` as a command alias for `/usr/bin/meow`.
+Both formats install the engine at `/usr/bin/meowz`. The LuCI app is listed as
+**Services → MeowZ**.
 
 OpenWrt 25.12 and later replaced opkg with apk; use the `.apk` files there and
 the `.ipk` files on 24.10 and older. Both formats carry the same payload,
@@ -66,41 +66,41 @@ Transfer the packages to the device and install.
 OpenWrt 24.10 and older (opkg):
 
 ```sh
-opkg install ./meow_<ver>_<arch>.ipk
+opkg install ./meowz_<ver>_<arch>.ipk
 # optional, for the LuCI integration:
-opkg install ./luci-app-meow_<ver>_all.ipk
+opkg install ./luci-app-meowz_<ver>_all.ipk
 ```
 
 OpenWrt 25.12 and newer (apk). The packages are unsigned, so apk needs
 `--allow-untrusted`:
 
 ```sh
-apk add --allow-untrusted ./meow_<ver>-r1_<arch>.apk
+apk add --allow-untrusted ./meowz_<ver>-r1_<arch>.apk
 # optional, for the LuCI integration:
-apk add --allow-untrusted ./luci-app-meow_<ver>-r1_all.apk
+apk add --allow-untrusted ./luci-app-meowz_<ver>-r1_all.apk
 ```
 
 Upgrades work the same way (`apk add --allow-untrusted ./newer.apk`). Edited
-`/etc/config/meow` and `/etc/meow/config.yaml` are kept; the packaged copy is
-written next to them as `*.apk-new`. `apk del meow` leaves the config files in
-place; `apk del --purge meow` removes them too.
+`/etc/config/meowz` and `/etc/meowz/config.yaml` are kept; the packaged copy is
+written next to them as `*.apk-new`. `apk del meowz` leaves the config files in
+place; `apk del --purge meowz` removes them too.
 
-The `meow` package installs:
+The `meowz` package installs:
 
-- `/usr/bin/meow` — the static binary
-- `/etc/init.d/meow` — procd init script (enabled on install, but the
+- `/usr/bin/meowz` — the static binary
+- `/etc/init.d/meowz` — procd init script (enabled on install, but the
   service is **not started** until you set `enabled` to `1`)
-- `/etc/config/meow` — UCI service settings (enable flag, config path,
+- `/etc/config/meowz` — UCI service settings (enable flag, config path,
   working directory, panel port)
-- `/etc/meow/config.yaml` — default meow configuration (mixed HTTP/SOCKS5
+- `/etc/meowz/config.yaml` — default meowz configuration (mixed HTTP/SOCKS5
   proxy on `:7890` for the LAN, REST API + web panel on `:9090`,
   rule mode with `MATCH,DIRECT`)
 
-Both `/etc/config/meow` and `/etc/meow/config.yaml` are conffiles: opkg
+Both `/etc/config/meowz` and `/etc/meowz/config.yaml` are conffiles: opkg
 preserves your edits across upgrades.
 
-LuCI's delegated file permissions are confined to `/etc/meow/config.yaml` and
-its validation scratch files; the managed service uses these fixed paths. Custom paths require running meow
+LuCI's delegated file permissions are confined to `/etc/meowz/config.yaml` and
+its validation scratch files; the managed service uses these fixed paths. Custom paths require running meowz
 manually over SSH.
 Validation uses a fixed-argument helper, and OpenWrt disables external SIP003
 executables at both validation and runtime (built-in plugins remain supported).
@@ -111,39 +111,60 @@ are deferred during `-t`, including strict validation; cached rule payloads and
 inline definitions are still checked. ECH DNS lookup and DNS bootstrap for
 hostname-bearing upstreams are deferred to startup.
 
+## Upgrade from 1.0.0 or earlier
+
+The old and new engine packages both own `/usr/bin/meowz`. Back up the router's
+configuration and stop the old services before replacing the packages. Connect
+directly to the router if it currently carries your proxy traffic.
+
+1. Save `/etc/config/meow` and the entire `/etc/meow/` directory. These can contain
+   the API secret, proxy credentials and any downloaded rule files.
+2. Stop the old services with `/etc/init.d/meow-arp stop` and
+   `/etc/init.d/meow stop`, then remove the old packages with
+   `opkg remove luci-app-meow meow` or `apk del luci-app-meow meow`. Omit
+   the LuCI package if it was never installed.
+3. Install `meowz` and, if used, `luci-app-meowz` as shown above. Restore the saved
+   UCI file to `/etc/config/meowz` and the saved data to `/etc/meowz/`. Change
+   any absolute paths that still point to `/etc/meow`, including UCI
+   `main.config_file` and `main.work_dir` if present. Keep both config files at
+   mode `0600`.
+4. Validate the restored config with
+   `meowz -d /etc/meowz -f /etc/meowz/config.yaml -t`. Start the new service if it
+   was enabled before the upgrade and check the **Services → MeowZ** page.
+
 ## Configure and start
 
-Edit `/etc/meow/config.yaml` (add your proxies, groups and rules — see
+Edit `/etc/meowz/config.yaml` (add your proxies, groups and rules — see
 [config.example.yaml](../config.example.yaml)), then:
 
 ```sh
-uci set meow.main.enabled='1'
-uci commit meow
-/etc/init.d/meow start
+uci set meowz.main.enabled='1'
+uci commit meowz
+/etc/init.d/meowz start
 ```
 
-The init script validates the config (`meow -t`) before starting and logs a
+The init script validates the config (`meowz -t`) before starting and logs a
 message via `logger` if validation fails. procd restarts the service when
-either `/etc/config/meow` or the YAML config changes, and respawns it if it
+either `/etc/config/meowz` or the YAML config changes, and respawns it if it
 crashes.
 
 ## LuCI app
 
-`luci-app-meow` adds **Services → meow**. Runtime data comes from the
-meow REST API through authenticated LuCI RPC (including on HTTPS pages), and proxy management is the built-in web panel, so LuCI does
+`luci-app-meowz` adds **Services → meowz**. Runtime data comes from the
+meowz REST API through authenticated LuCI RPC (including on HTTPS pages), and proxy management is the built-in web panel, so LuCI does
 not reimplement a dashboard:
 
 - **Overview**: service state and version, transparent-proxy state, proxy
   mode switch (`PATCH /configs`) with a one-line explanation of each mode,
   current speed, traffic totals and active connections (`/connections`).
   Start/Stop/Restart buttons match the service state and report failures.
-  When meow is disabled a banner offers **Enable and start**; when it is
+  When meowz is disabled a banner offers **Enable and start**; when it is
   enabled but stopped, the banner points to the Log.
-- **Panel**: meow's built-in web dashboard (`http://<router>:<panel_port>/ui`)
+- **Panel**: meowz's built-in web dashboard (`http://<router>:<panel_port>/ui`)
   embedded in LuCI, covering proxy selection, subscriptions, groups and
   rules. The API secret is passed in the URL fragment (`#token=`), so the
   panel works without typing it again.
-- **Configuration**: raw YAML editor. Edits are validated with `meow -t`
+- **Configuration**: raw YAML editor. Edits are validated with `meowz -t`
   before they replace the file. Saving explicitly restarts a running service;
   a stopped service stays stopped. Restart failures are reported separately.
   Validation uses cached rule providers and local geodata without downloading;
@@ -159,7 +180,7 @@ not reimplement a dashboard:
   transparent proxy (on/off with live status, TCP+UDP or TCP only, LAN
   interface, DNS handling; ports, IPv6 and bypass networks under Advanced).
   "Proxy IPv6" is offered only in TCP-only mode, the one mode that supports it.
-- **Log**: meow's entries from the system log, oldest first and following the
+- **Log**: meowz's entries from the system log, oldest first and following the
   newest entry; text filter, level filter (all / warnings and errors / errors),
   errors in red and warnings in orange, Pause/Resume, and Download.
 
@@ -167,8 +188,8 @@ The init script uses `panel_port` for the controller address. It binds to
 loopback when the UCI `secret` is empty and to `0.0.0.0` when the secret is
 set. The UCI secret overrides the YAML secret through a root-only runtime
 file passed with `--secret-file`. Use a single line of printable ASCII
-without trailing spaces. The package sets `/etc/config/meow` and
-`/etc/meow/config.yaml` to mode `0600` on install and upgrade.
+without trailing spaces. The package sets `/etc/config/meowz` and
+`/etc/meowz/config.yaml` to mode `0600` on install and upgrade.
 
 OpenWrt's default firewall blocks WAN-side access. If LuCI is served over
 HTTPS, the Panel view offers a new-tab link to avoid mixed content. Overview
@@ -177,29 +198,29 @@ contacts only the router's loopback API.
 
 ## Transparent proxy (gateway / side router)
 
-Enable **Settings → Transparent proxy** (or `uci set meow.tproxy.enabled=1`).
+Enable **Settings → Transparent proxy** (or `uci set meowz.tproxy.enabled=1`).
 The default mode needs `kmod-nft-socket` and `kmod-nft-tproxy`; install them
 with `opkg install` (`apk add` on newer OpenWrt). Startup checks the generated
 rules and logs an install hint when kernel support is missing.
-`/usr/share/meow/gateway.sh` then loads an nftables table
-`inet meow_gateway` for traffic arriving on the chosen LAN interface:
+`/usr/share/meowz/gateway.sh` then loads an nftables table
+`inet meowz_gateway` for traffic arriving on the chosen LAN interface:
 
 - **`mode tproxy`** (default): nat `REDIRECT` for **TCP** plus kernel TPROXY
-  for **UDP**. TCP is redirected (not TPROXY'd) because meow's TCP listener
+  for **UDP**. TCP is redirected (not TPROXY'd) because meowz's TCP listener
   recovers the original destination via `SO_ORIGINAL_DST`, which only the
   conntrack DNAT that `REDIRECT` creates populates; a TPROXY'd TCP flow leaves
   no conntrack entry, so its destination resolves to the listener's own
-  address and meow dials itself in a loop. UDP has no `REDIRECT` equivalent
+  address and meowz dials itself in a loop. UDP has no `REDIRECT` equivalent
   and a real `IP_TRANSPARENT` listener, so a mangle-prerouting `tproxy to
   :<tproxy_port>` rule marks datagrams `0x2333` and a policy route (`ip rule
   fwmark 0x2333 lookup 233`, `local default dev lo table 233`) delivers them.
 - **`mode redirect`**: nat `REDIRECT`, TCP only (no UDP).
-- **Loop avoidance**: both chains `return` early on meow's own outbound, which
+- **Loop avoidance**: both chains `return` early on meowz's own outbound, which
   carries the `routing-mark` (`9527` = `0x2537`) as an SO_MARK, so proxied
   traffic is never re-captured. The firewall mark (`0x2333`) and `routing-mark`
   are deliberately different; keep `routing-mark` in the YAML matching the
   `ROUTING_MARK` in `gateway.sh`.
-- **DNS hijack**: LAN UDP DNS (port 53, any resolver) is redirected to meow's
+- **DNS hijack**: LAN UDP DNS (port 53, any resolver) is redirected to meowz's
   resolver (`dns_port`, default 1053), which is needed for fake-ip.
 - Private, reserved, multicast and router-local destinations bypass the
   proxy. Add more with `list bypass`.
@@ -218,14 +239,14 @@ Saving **Settings** synchronizes the selected local YAML before saving UCI:
   upstream DNS settings are retained.
 - Disabling transparent proxy removes only `tproxy-lan`; custom listeners,
   proxies and rules remain intact. Disabling DNS hijacking stops the firewall
-  redirect but leaves the resolver configured for meow's own use.
+  redirect but leaves the resolver configured for meowz's own use.
 - IPv6 capture uses a dual-stack TCP listener in REDIRECT mode. IPv6 with
   UDP TPROXY remains rejected by the current OpenWrt/LuCI automatic
   configuration: the core Linux listener is dual-stack capable, but this
   wrapper's scripts, UI validation, dual-stack policy routing, socket-divert
   behaviour and DNS scope have not been reworked and device-tested for it.
 
-The candidate YAML is checked with `meow -t` before replacement. Validation
+The candidate YAML is checked with `meowz -t` before replacement. Validation
 and upload errors prevent the UCI save; a subsequent UCI save failure restores
 YAML. YAML is written on **Save**; **Save & Apply** also applies UCI and restarts
 the service. The Configuration tab reapplies these same settings when saving
@@ -248,7 +269,7 @@ address by one of:
 
 ## Clients tab: bypass and ARP steering
 
-**Services → meow → Clients** lists the LAN clients this router knows about —
+**Services → meowz → Clients** lists the LAN clients this router knows about —
 DHCP leases, static leases (`/etc/config/dhcp` hosts) and neighbours — with
 their hostname, IPv4/IPv6 addresses, MAC and source.
 
@@ -256,29 +277,29 @@ their hostname, IPv4/IPv6 addresses, MAC and source.
 
 Tick **Bypass** for a client and Save & Apply: its traffic is no longer
 captured by the transparent proxy **and** its DNS is no longer hijacked to
-meow (so fake-ip answers never reach it). Clients are matched by MAC, so a new
+meowz (so fake-ip answers never reach it). Clients are matched by MAC, so a new
 DHCP lease keeps the setting. The list is stored as
-`list bypass_mac '<MAC>'` in the `tproxy` section of `/etc/config/meow`;
-`gateway.sh` loads it into the nftables set `inet meow_gateway bypass_src`,
+`list bypass_mac '<MAC>'` in the `tproxy` section of `/etc/config/meowz`;
+`gateway.sh` loads it into the nftables set `inet meowz_gateway bypass_src`,
 checked first in both capture chains. CLI equivalent:
-`uci add_list meow.tproxy.bypass_mac=<MAC>`, `uci commit meow`,
-`/etc/init.d/meow restart`.
+`uci add_list meowz.tproxy.bypass_mac=<MAC>`, `uci commit meowz`,
+`/etc/init.d/meowz restart`.
 
 ### Selecting clients by ARP (advanced, opt-in)
 
 Steering lives in the collapsed **ARP client steering (advanced)** section;
 enabling it reveals a **Steer** column (a client is either bypassed or
-steered, never both). For each ticked client, the `meow-arp` service (`arp-hijack.sh`)
+steered, never both). For each ticked client, the `meowz-arp` service (`arp-hijack.sh`)
 periodically sends it a unicast ARP reply announcing this router as the
 client's gateway, so the client's off-LAN traffic arrives here and is
 transparently proxied — without touching the client or the main router's DHCP.
 
 This is **ARP spoofing**. It is appropriate only for devices you administer on
 a network you control, and it is **off by default**: the `arp_hijack` section
-of `/etc/config/meow` starts disabled and empty, so no device is ever affected
+of `/etc/config/meowz` starts disabled and empty, so no device is ever affected
 until you enable steering and tick it. Untick a client (Save & Apply) to
-release it; its ARP cache relearns the real gateway once meow stops announcing.
-Steering uses meow's built-in Linux `arp-reply` command. Each Ethernet and
+release it; its ARP cache relearns the real gateway once meowz stops announcing.
+Steering uses meowz's built-in Linux `arp-reply` command. Each Ethernet and
 ARP target address is the selected client's MAC; no broadcast replies or
 external `arping` implementation are used. Stopping steering is passive:
 clients return to the real gateway when their ARP entries expire.
@@ -289,8 +310,8 @@ Notes and limits:
   router's own ARP; a network with Dynamic ARP Inspection or port security
   will drop it.
 - `gateway` (empty = the interface's real gateway) is the IP announced.
-- CLI: `uci set meow.arp.enabled=1`, `uci add_list meow.arp.client=<MAC>`,
-  `uci commit meow`, `/etc/init.d/meow-arp restart`.
+- CLI: `uci set meowz.arp.enabled=1`, `uci add_list meowz.arp.client=<MAC>`,
+  `uci commit meowz`, `/etc/init.d/meowz-arp restart`.
 - Prefer the DHCP-option approach where the main router supports it: it is
   reliable, survives reboots, and is not a spoofing technique.
 
@@ -317,7 +338,7 @@ the OpenWrt SDK:
 
 ```sh
 cargo zigbuild --release --target aarch64-unknown-linux-musl --bin meowz
-openwrt/build-ipk.sh meow \
+openwrt/build-ipk.sh meowz \
     --binary target/aarch64-unknown-linux-musl/release/meowz \
     --version 0.16.0-1 --arch aarch64_generic --outdir dist
 openwrt/build-ipk.sh luci --version 0.16.0-1 --outdir dist
@@ -330,7 +351,7 @@ needs apk-tools 3 (`apk mkpkg`) and root, and takes the apk-style
 ```sh
 # one-time: fetch a pinned static apk-tools 3 (Linux x86_64 / aarch64)
 openwrt/install-apk-tools.sh ~/.cache/apk-tools
-sudo APK=$HOME/.cache/apk-tools/apk openwrt/build-apk.sh meow \
+sudo APK=$HOME/.cache/apk-tools/apk openwrt/build-apk.sh meowz \
     --binary target/aarch64-unknown-linux-musl/release/meowz \
     --version 0.16.0-r1 --arch aarch64_generic --outdir dist
 sudo APK=$HOME/.cache/apk-tools/apk openwrt/build-apk.sh luci --version 0.16.0-r1 --outdir dist
@@ -344,35 +365,35 @@ the default `apk` in current Alpine).
 `tests/test_openwrt_docker.sh` is a multi-container **side-router** test: it
 builds an OpenWrt router container that bridges an internal LAN to a WAN, puts
 an HTTP + UDP-echo origin on the WAN and two clients on the LAN (whose only
-route out is through the router), enables meow's transparent proxy, and asserts
+route out is through the router), enables meowz's transparent proxy, and asserts
 the full data path — TCP **and** UDP TPROXY (each client's flow shows up in
-meow's log), DNS hijack (fake-ip answer), the REST API + built-in panel, and
+meowz's log), DNS hijack (fake-ip answer), the REST API + built-in panel, and
 that the LuCI Clients view + ACL ship. It is hermetic (the origin is on an
 RFC 5737 test-net so it is actually proxied, not bypassed as a private range)
 and needs no physical NIC or real LAN.
 
 The CI `openwrt` job runs this suite, including package installation, shipped
 config validation, mixed-port HTTP relay, service stop/restart, and LuCI: `rpcd`
-loads the `luci-app-meow` ACL group and a root `ubus` login expands the meow
+loads the `luci-app-meowz` ACL group and a root `ubus` login expands the meowz
 file/exec grants, and the Clients view is registered in the on-device menu.
 
 ```sh
-# requirements: docker, cargo-zigbuild + zig (or MEOW_BINARY), and the
+# requirements: docker, cargo-zigbuild + zig (or MEOWZ_BINARY), and the
 # Docker host kernel with nftables TPROXY support.
-# MEOW_REQUIRE_DOCKER=1 makes missing prerequisites fail (used in CI).
+# MEOWZ_REQUIRE_DOCKER=1 makes missing prerequisites fail (used in CI).
 bash tests/test_openwrt_docker.sh
 # KEEP=1 leaves the containers/networks up for inspection.
 ```
 
-`tests/test_luci_meow.sh` statically validates the `luci-app-meow` package with
+`tests/test_luci_meowz.sh` statically validates the `luci-app-meowz` package with
 no device or container: it parses every view (the way LuCI loads them), checks
 the menu and ACL JSON, and cross-checks the wiring — every menu view has a view
 file and vice-versa, `require tools.*` modules exist, and the ACL's exec grants
-for meow's own scripts reference files the package actually ships and installs.
+for meowz's own scripts reference files the package actually ships and installs.
 
 ```sh
 # requirements: node + jq (SKIPs otherwise)
-bash tests/test_luci_meow.sh
+bash tests/test_luci_meowz.sh
 ```
 
 ## Not yet provided
@@ -381,6 +402,6 @@ bash tests/test_luci_meow.sh
   later once this stabilizes).
 - An apk repository/feed (per-release `.apk` files only; they are unsigned).
 - 32-bit arm / mips release ipks — the static armv7 tarball
-  (`meow-<ref>-armv7-unknown-linux-musleabihf.tar.gz`) covers 32-bit arm
+  (`meowz-<ref>-armv7-unknown-linux-musleabihf.tar.gz`) covers 32-bit arm
   without a package; mips has no release artifact (boring-sys, required
   by every feature bundle, does not build there).

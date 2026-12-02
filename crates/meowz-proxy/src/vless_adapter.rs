@@ -18,7 +18,8 @@
 
 use async_trait::async_trait;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 use smol_str::SmolStr;
 use tracing::debug;
@@ -186,7 +187,7 @@ impl VlessAdapter {
                 let stream = dialer
                     .dial(&server, port, false)
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 let stream = transport.connect(stream).await?;
                 #[cfg(feature = "vless-encryption")]
                 let stream = match &encryption {
@@ -327,7 +328,7 @@ impl VlessAdapter {
             .dialer
             .dial(&self.server, self.port, internal)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         phases.tcp_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
         let stream = if shared {
@@ -371,7 +372,7 @@ impl VlessAdapter {
         stream: Box<dyn meowz_transport::Stream>,
         metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
-        let addr = addr_from_metadata(metadata).map_err(MeowError::NotSupported)?;
+        let addr = addr_from_metadata(metadata).map_err(MeowZError::NotSupported)?;
 
         // Choose flow string for the request header addon.
         let flow_str = match self.flow {
@@ -380,7 +381,7 @@ impl VlessAdapter {
             None => None,
             #[cfg(not(feature = "vless-vision"))]
             Some(VlessFlow::XtlsRprxVision) => {
-                return Err(MeowError::Config(
+                return Err(MeowZError::Config(
                     "vless: xtls-rprx-vision requires the `vless-vision` Cargo feature; \
                      rebuild with --features vless-vision"
                         .into(),
@@ -603,7 +604,7 @@ impl ProxyAdapter for VlessAdapter {
         // conn that blackholes.
         #[cfg(not(all(feature = "mux", feature = "vless-vision")))]
         if matches!(self.flow, Some(VlessFlow::XtlsRprxVision)) {
-            return Err(MeowError::NotSupported(format!(
+            return Err(MeowZError::NotSupported(format!(
                 "vless '{}': xtls-rprx-vision UDP needs a Mux.Cool session — \
                  rebuild with the `mux` and `vless-vision` features (a bare \
                  Cmd::Udp request carries no flow addon and strict servers \
@@ -625,7 +626,7 @@ impl ProxyAdapter for VlessAdapter {
         // a locally-resolved `UdpTarget::Addr` instead of a truncated wire
         // frame (issue #657).  Checked before dialing so the refusal costs
         // no handshake.
-        let addr = addr_from_metadata(metadata).map_err(MeowError::NotSupported)?;
+        let addr = addr_from_metadata(metadata).map_err(MeowZError::NotSupported)?;
         let (stream, _phases) = self.dial_stream(metadata.is_internal()).await?;
 
         let conn = VlessPacketConn::new(stream, &self.uuid_bytes, metadata.dst_port, &addr).await?;

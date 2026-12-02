@@ -22,7 +22,7 @@ use std::io;
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crate::error::{MeowError, Result};
+use crate::error::{MeowZError, Result};
 
 /// Ceiling on one outbound dial: the adapter's own name resolution, TCP
 /// connect, and whatever handshake its protocol performs before it yields a
@@ -95,7 +95,7 @@ where
         .scope(deadline, async {
             match tokio::time::timeout_at(deadline, fut).await {
                 Ok(result) => result,
-                Err(_) => Err(MeowError::Io(io::Error::new(
+                Err(_) => Err(MeowZError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "dial via {via} exceeded the {}s deadline",
@@ -121,11 +121,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_dial_keeps_its_own_error() {
         let err = with_dial_timeout::<_, ()>("mock", async {
-            Err(MeowError::Proxy("connection refused".into()))
+            Err(MeowZError::Proxy("connection refused".into()))
         })
         .await
         .unwrap_err();
-        assert!(matches!(err, MeowError::Proxy(_)), "got {err:?}");
+        assert!(matches!(err, MeowZError::Proxy(_)), "got {err:?}");
     }
 
     /// A server that accepts and then never speaks must not park the caller.
@@ -136,7 +136,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        let MeowError::Io(io_err) = err else {
+        let MeowZError::Io(io_err) = err else {
             panic!("expected an io error, got {err:?}");
         };
         assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);

@@ -23,7 +23,8 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use meowz_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowZError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result,
 };
 use smol_str::SmolStr;
 use std::fmt;
@@ -105,7 +106,7 @@ impl HttpAdapter {
             .dialer
             .dial(&self.server, self.port, internal)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         self.wrap_tls(tcp).await
     }
 
@@ -123,8 +124,8 @@ impl HttpAdapter {
                 .connect(Box::new(stream))
                 .await
                 .map_err(|e| match e {
-                    meowz_transport::TransportError::Io(e) => MeowError::Io(e),
-                    other => MeowError::Proxy(other.to_string()),
+                    meowz_transport::TransportError::Io(e) => MeowZError::Io(e),
+                    other => MeowZError::Proxy(other.to_string()),
                 })
         } else {
             Ok(stream)
@@ -134,7 +135,7 @@ impl HttpAdapter {
     /// Run the HTTP CONNECT handshake over `stream`.
     ///
     /// On success the stream is ready for tunnelled application data.
-    /// On failure returns the appropriate `MeowError` variant.
+    /// On failure returns the appropriate `MeowZError` variant.
     async fn run_connect<S>(
         &self,
         stream: &mut S,
@@ -148,20 +149,20 @@ impl HttpAdapter {
         stream
             .write_all(request.as_bytes())
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
 
         // ── Read status line ─────────────────────────────────────────────────
         let status_line = read_line(stream).await?;
         let status_str = std::str::from_utf8(&status_line)
-            .map_err(|_| MeowError::Proxy("http proxy: non-UTF-8 status line".into()))?
+            .map_err(|_| MeowZError::Proxy("http proxy: non-UTF-8 status line".into()))?
             .trim_end_matches(['\r', '\n']);
 
         let status_code = parse_http_status(status_str)?;
 
         match status_code {
             200..=299 => {}
-            407 => return Err(MeowError::ProxyAuthFailed),
-            code => return Err(MeowError::HttpConnectFailed(code)),
+            407 => return Err(MeowZError::ProxyAuthFailed),
+            code => return Err(MeowZError::HttpConnectFailed(code)),
         }
 
         // ── Drain response headers ───────────────────────────────────────────
@@ -180,7 +181,7 @@ impl HttpAdapter {
             }
             header_count += 1;
             if header_count > MAX_RESPONSE_HEADERS {
-                return Err(MeowError::Proxy(format!(
+                return Err(MeowZError::Proxy(format!(
                     "http proxy: response has more than {MAX_RESPONSE_HEADERS} headers"
                 )));
             }
@@ -253,7 +254,7 @@ impl ProxyAdapter for HttpAdapter {
     }
 
     async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        Err(MeowError::NotSupported(
+        Err(MeowZError::NotSupported(
             "http proxy: UDP not supported (HTTP CONNECT is TCP-only)".into(),
         ))
     }
@@ -300,7 +301,7 @@ impl ProxyAdapter for HttpAdapter {
 /// honest for any path that bypasses it.
 fn connect_target(metadata: &Metadata) -> Result<meowz_common::AddrDisplay<'_>> {
     if !metadata.host.is_empty() && !meowz_common::is_valid_host(&metadata.host) {
-        return Err(MeowError::Proxy(format!(
+        return Err(MeowZError::Proxy(format!(
             "http proxy: CONNECT host {:?} is not a hostname",
             metadata.host
         )));
@@ -313,19 +314,19 @@ fn parse_http_status(line: &str) -> Result<u16> {
     let mut parts = line.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
     if !version.starts_with("HTTP/") {
-        return Err(MeowError::Proxy(format!(
+        return Err(MeowZError::Proxy(format!(
             "http proxy: unexpected response line: {line:?}"
         )));
     }
     let code_str = parts.next().unwrap_or("");
     code_str
         .parse::<u16>()
-        .map_err(|_| MeowError::Proxy(format!("http proxy: invalid status code: {code_str:?}")))
+        .map_err(|_| MeowZError::Proxy(format!("http proxy: invalid status code: {code_str:?}")))
 }
 
 fn validate_connect_target(target: &str) -> Result<()> {
     if target.is_empty() || target.bytes().any(|b| b <= b' ' || b == 0x7f) {
-        return Err(MeowError::Config(
+        return Err(MeowZError::Config(
             "http proxy: CONNECT target contains whitespace or control bytes".into(),
         ));
     }
@@ -334,7 +335,7 @@ fn validate_connect_target(target: &str) -> Result<()> {
 
 fn validate_header_name(name: &str) -> Result<()> {
     if name.is_empty() || !name.bytes().all(is_header_token_byte) {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "http proxy: invalid extra header name {name:?}"
         )));
     }
@@ -343,7 +344,7 @@ fn validate_header_name(name: &str) -> Result<()> {
 
 fn validate_header_value(name: &str, value: &str) -> Result<()> {
     if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "http proxy: invalid value for extra header {name:?}"
         )));
     }
@@ -380,13 +381,13 @@ async fn read_line<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Ve
     let mut line = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     loop {
-        reader.read_exact(&mut byte).await.map_err(MeowError::Io)?;
+        reader.read_exact(&mut byte).await.map_err(MeowZError::Io)?;
         line.push(byte[0]);
         if line.ends_with(b"\r\n") {
             return Ok(line);
         }
         if line.len() > 8192 {
-            return Err(MeowError::Proxy(
+            return Err(MeowZError::Proxy(
                 "http proxy: response header line too long (> 8 KiB)".into(),
             ));
         }
@@ -572,7 +573,7 @@ mod tests {
         let meta = make_metadata("example.com", 443);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::ProxyAuthFailed),
+            matches!(err, MeowZError::ProxyAuthFailed),
             "407 must map to ProxyAuthFailed; got {err:?}"
         );
     }
@@ -587,7 +588,7 @@ mod tests {
         let meta = make_metadata("example.com", 443);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::HttpConnectFailed(503)),
+            matches!(err, MeowZError::HttpConnectFailed(503)),
             "503 must map to HttpConnectFailed(503); got {err:?}"
         );
     }
@@ -663,7 +664,7 @@ mod tests {
             .await
             .expect_err("invalid header must error");
         assert!(
-            matches!(err, MeowError::Config(ref msg) if msg.contains("X-Foo")),
+            matches!(err, MeowZError::Config(ref msg) if msg.contains("X-Foo")),
             "expected config error naming X-Foo, got {err:?}"
         );
     }
@@ -761,7 +762,7 @@ mod tests {
         let meta = make_metadata("example.com", 443);
         let err = adapter.dial_tcp(&meta).await.err().expect("expected Err");
         assert!(
-            matches!(err, MeowError::Proxy(ref msg) if msg.contains("more than 100 headers")),
+            matches!(err, MeowZError::Proxy(ref msg) if msg.contains("more than 100 headers")),
             "101 response headers must trigger the cap error; got {err:?}"
         );
     }

@@ -350,7 +350,7 @@ Two changes landed:
 1. `zstd = { version = "0.14", default-features = false }` in the
    workspace Cargo.toml — drops `legacy` (v0.1–v0.7 frame decoders that
    `ZSTD_decompress` dispatches into, keeping them LTO-live), `arrays`
-   and `zdict_builder`. meow uses only `zstd::encode_all` and
+   and `zdict_builder`. meowz uses only `zstd::encode_all` and
    `zstd::stream::Decoder` on current-version frames; `cargo fetch`
    leaves `Cargo.lock` byte-identical.
 2. `.cargo/config.toml` `[env]` — target-qualified

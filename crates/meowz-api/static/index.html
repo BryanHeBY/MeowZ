@@ -238,7 +238,7 @@ function formatTime(ts) {
 }
 
 async function api(path, opts) {
-  const secret = localStorage.getItem('meow-secret') || '';
+  const secret = localStorage.getItem('meowz-secret') || '';
   const headers = { 'Content-Type': 'application/json' };
   if (secret) headers['Authorization'] = 'Bearer ' + secret;
   const res = await fetch(API + path, { headers, ...opts });
@@ -562,7 +562,7 @@ function connectTraffic() {
   }
   const url = new URL('/traffic', API);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  const secret = localStorage.getItem('meow-secret') || '';
+  const secret = localStorage.getItem('meowz-secret') || '';
   if (secret) url.searchParams.set('token', secret);
   const socket = new WebSocket(url);
   trafficSocket = socket;
@@ -593,15 +593,15 @@ window.addEventListener('pageshow', () => connectTraffic());
 // The fragment is never sent to the server; strip it once stored.
 const hashToken = new URLSearchParams(location.hash.slice(1)).get('token');
 if (hashToken !== null) {
-  localStorage.setItem('meow-secret', hashToken);
+  localStorage.setItem('meowz-secret', hashToken);
   history.replaceState(null, '', location.pathname + location.search);
 }
 
 // Restore API secret from localStorage
 const secretInput = document.getElementById('api-secret');
-secretInput.value = localStorage.getItem('meow-secret') || '';
+secretInput.value = localStorage.getItem('meowz-secret') || '';
 secretInput.addEventListener('change', e => {
-  localStorage.setItem('meow-secret', e.target.value);
+  localStorage.setItem('meowz-secret', e.target.value);
   connectTraffic();
   loadOverview();
 });

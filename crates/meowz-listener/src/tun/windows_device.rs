@@ -609,7 +609,7 @@ mod tests {
         // adapter probe the listener warns with, without needing a real
         // adapter. The backing store is u64-aligned, like the API's own
         // allocation, so the struct written into it stays aligned.
-        let mut names: Vec<Vec<u16>> = ["meow-addr-test", "meow-addr-test-2"]
+        let mut names: Vec<Vec<u16>> = ["meowz-addr-test", "meowz-addr-test-2"]
             .iter()
             .map(|name| name.encode_utf16().chain(Some(0)).collect())
             .collect();
@@ -627,12 +627,12 @@ mod tests {
             (*first).FriendlyName = names[0].as_mut_ptr();
             (*second).FriendlyName = names[1].as_mut_ptr();
         }
-        assert!(table_has_adapter(&store, "meow-addr-test"));
-        assert!(table_has_adapter(&store, "meow-addr-test-2"));
+        assert!(table_has_adapter(&store, "meowz-addr-test"));
+        assert!(table_has_adapter(&store, "meowz-addr-test-2"));
         // The whole friendly name has to match — a prefix or a
         // superstring of one entry's name must not hit.
-        assert!(!table_has_adapter(&store, "meow-addr-tes"));
-        assert!(!table_has_adapter(&store, "meow-addr-test-22"));
+        assert!(!table_has_adapter(&store, "meowz-addr-tes"));
+        assert!(!table_has_adapter(&store, "meowz-addr-test-22"));
     }
 
     /// A test adapter's name: the listener's own naming scheme
@@ -641,7 +641,7 @@ mod tests {
     /// it created only on a clean close — can never be reopened and
     /// reconfigured by mistake.
     fn adapter_name(tag: &str) -> String {
-        let base = format!("meow-addr-test-{tag}-{}", std::process::id());
+        let base = format!("meowz-addr-test-{tag}-{}", std::process::id());
         crate::tun::device_name_for_attempt(Some(&base), 0).unwrap()
     }
 

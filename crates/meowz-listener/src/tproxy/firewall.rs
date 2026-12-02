@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 use std::process::Command;
 
 /// Per-process sequence for managed firewall objects — a listener's
-/// nftables table / pf anchor is named `meow_tproxy_{pid}_{seq}` /
-/// `com.apple/com.meow.tproxy.{pid}.{seq}`, so two listeners (or two meow
+/// nftables table / pf anchor is named `meowz_tproxy_{pid}_{seq}` /
+/// `com.apple/com.meowz.tproxy.{pid}.{seq}`, so two listeners (or two meowz
 /// processes) never share kernel state, teardown removes only what the
 /// instance created, and a dead owner's leftovers are identifiable for
 /// the startup sweep (issue #621).
@@ -55,14 +55,14 @@ fn pid_alive(pid: u32) -> bool {
 
 /// Whether `pid` runs a copy of this binary — the second half of the
 /// ownership check. `kill(pid, 0)` alone is fooled by pid reuse: a dead
-/// meow's `meow_tproxy_<pid>_<seq>` survives forever if some unrelated
+/// meowz's `meowz_tproxy_<pid>_<seq>` survives forever if some unrelated
 /// process took the pid (its stale redirect keeps black-holing traffic).
 /// Comparing `/proc/<pid>/exe` (linux) / `proc_pidpath` (macOS) with our
-/// own executable distinguishes "live meow sibling" (keep) from
+/// own executable distinguishes "live meowz sibling" (keep) from
 /// "recycled foreign pid" (stale). Unverifiable → keep: never delete
 /// what we can't reason about.
 #[cfg(target_os = "linux")]
-fn pid_is_meow(pid: u32) -> bool {
+fn pid_is_meowz(pid: u32) -> bool {
     match (
         std::fs::read_link(format!("/proc/{pid}/exe")),
         std::env::current_exe(),
@@ -74,7 +74,7 @@ fn pid_is_meow(pid: u32) -> bool {
 
 /// macOS variant of the linux `/proc/<pid>/exe` check above.
 #[cfg(target_os = "macos")]
-fn pid_is_meow(pid: u32) -> bool {
+fn pid_is_meowz(pid: u32) -> bool {
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if n <= 0 {
@@ -98,13 +98,13 @@ fn pid_is_meow(pid: u32) -> bool {
 /// (the classifiers compile under `all(test, unix)`), fall back to
 /// "can't verify → keep".
 #[cfg(all(test, unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn pid_is_meow(_pid: u32) -> bool {
+fn pid_is_meowz(_pid: u32) -> bool {
     true
 }
 
 /// The owner pid and per-process sequence embedded in a managed name's
-/// `<pid><sep><seq>` suffix (`_` for nftables `meow_tproxy_*`, `.` for
-/// pf `com.meow.tproxy.*`). Both halves must be all digits — a plain
+/// `<pid><sep><seq>` suffix (`_` for nftables `meowz_tproxy_*`, `.` for
+/// pf `com.meowz.tproxy.*`). Both halves must be all digits — a plain
 /// `u32::parse` would accept a leading `+`.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn managed_suffix(rest: &str, sep: char) -> Option<(u32, u32)> {
@@ -143,7 +143,7 @@ impl FirewallGuard {
     /// - **macOS**: `user` UID matching (pf has no mark support) + IP bypass.
     ///
     /// Each call manages a table/anchor unique to this listener instance
-    /// (`meow_tproxy_{pid}_{seq}` / `com.apple/com.meow.tproxy.{pid}.{seq}`)
+    /// (`meowz_tproxy_{pid}_{seq}` / `com.apple/com.meowz.tproxy.{pid}.{seq}`)
     /// and first sweeps leftovers whose owning pid is dead — an uncleaned
     /// output-chain redirect otherwise keeps black-holing traffic after a
     /// crash (issue #621).
@@ -314,32 +314,38 @@ fn ephemeral_port_first() -> u16 {
 /// Gated to `all(test, unix)` rather than bare `test`: the only users are
 /// unix-gated, so a bare `test` compiles an unused const on Windows.
 #[cfg(any(target_os = "macos", all(test, unix)))]
-const PF_ANCHOR_PREFIX: &str = "com.meow.tproxy";
+const PF_ANCHOR_PREFIX: &str = "com.meowz.tproxy";
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const LEGACY_PF_ANCHOR_PREFIX: &str = "com.meow.tproxy";
 
 /// Whether `rel` (an anchor name relative to `com.apple/`) is a
-/// meow-managed anchor whose owner is gone: the legacy shared anchor
-/// `com.meow.tproxy` (pre-#621 naming), `com.meow.tproxy.<pid>.<seq>`
-/// whose pid is dead or was recycled by a non-meow process, or an
+/// meowz-managed anchor whose owner is gone: the legacy shared anchor
+/// `com.meowz.tproxy` (pre-#621 naming), `com.meowz.tproxy.<pid>.<seq>`
+/// whose pid is dead or was recycled by a non-meowz process, or an
 /// own-pid name with `seq >= reserved_seq` — a table of OUR pid that
 /// this boot never created can only be a prior process's leftover under
 /// a recycled pid (pid reuse to self would otherwise collide with the
 /// upcoming `add`, failing setup outright).
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn stale_anchor(rel: &str, own_pid: u32, reserved_seq: u32) -> bool {
-    if rel == PF_ANCHOR_PREFIX {
+    if rel == PF_ANCHOR_PREFIX || rel == LEGACY_PF_ANCHOR_PREFIX {
         return true;
     }
-    let Some(rest) = rel.strip_prefix("com.meow.tproxy.") else {
+    if let Some(rest) = rel.strip_prefix("com.meow.tproxy.") {
+        // An older binary may still be running during an upgrade.
+        return managed_suffix(rest, '.').is_some_and(|(pid, _)| pid == own_pid || !pid_alive(pid));
+    }
+    let Some(rest) = rel.strip_prefix("com.meowz.tproxy.") else {
         return false;
     };
     match managed_suffix(rest, '.') {
         Some((pid, seq)) if pid == own_pid => seq >= reserved_seq,
-        Some((pid, _)) => !pid_alive(pid) || !pid_is_meow(pid),
+        Some((pid, _)) => !pid_alive(pid) || !pid_is_meowz(pid),
         None => false,
     }
 }
 
-/// Flush pf anchors left behind by dead meow processes — a stale `rdr`
+/// Flush pf anchors left behind by dead meowz processes — a stale `rdr`
 /// under `com.apple/*` keeps redirecting host TCP to a dead listener
 /// port. Best-effort: failures warn and continue (issue #621).
 #[cfg(target_os = "macos")]
@@ -373,7 +379,10 @@ fn sweep_stale_anchors(reserved_seq: u32) {
             // it may belong to a still-running old-version process — the
             // sweep then interrupts that instance's redirect until it
             // exits (accepted: the alternative is leaking it forever).
-            Ok(o) if o.status.success() && rel == PF_ANCHOR_PREFIX => {
+            Ok(o)
+                if o.status.success()
+                    && (rel == PF_ANCHOR_PREFIX || rel == LEGACY_PF_ANCHOR_PREFIX) =>
+            {
                 warn!("swept legacy shared pf anchor '{full}'");
             }
             Ok(o) if o.status.success() => info!("swept stale pf anchor '{full}'"),
@@ -395,7 +404,7 @@ impl PlatformGuard {
     ) -> io::Result<Self> {
         // Nest under `com.apple/` so the default `/etc/pf.conf`'s
         // `rdr-anchor "com.apple/*"` actually evaluates our rules. A sibling
-        // anchor (e.g. `com.meow.tproxy`) loads fine but is never referenced by
+        // anchor (e.g. `com.meowz.tproxy`) loads fine but is never referenced by
         // the active ruleset, so its `rdr` never takes effect (verified: a
         // sibling anchor does not intercept; a `com.apple/*` child does).
         // The `.{pid}.{seq}` suffix keeps every listener instance's anchor
@@ -413,7 +422,7 @@ impl PlatformGuard {
         // `create_new` so a pre-planted symlink in /tmp can't redirect a
         // root-privileged write (the name is predictable). A stale
         // same-name file (dead process that had our pid) is removed first.
-        let tmp_path = format!("/tmp/meow_tproxy_{pid}_{seq}.conf");
+        let tmp_path = format!("/tmp/meowz_tproxy_{pid}_{seq}.conf");
         let _ = std::fs::remove_file(&tmp_path);
         let wrote = std::fs::OpenOptions::new()
             .write(true)
@@ -495,37 +504,42 @@ struct PlatformGuard {
     torn_down: bool,
 }
 
-/// nftables table prefix — managed tables are `meow_tproxy_{pid}_{seq}`.
+/// nftables table prefix — managed tables are `meowz_tproxy_{pid}_{seq}`.
 /// Gated to `all(test, unix)` rather than bare `test`: the only users are
 /// unix-gated, so a bare `test` compiles an unused const on Windows.
 #[cfg(any(target_os = "linux", all(test, unix)))]
-const NFT_TABLE_PREFIX: &str = "meow_tproxy";
+const NFT_TABLE_PREFIX: &str = "meowz_tproxy";
+#[cfg(any(target_os = "linux", all(test, unix)))]
+const LEGACY_NFT_TABLE_PREFIX: &str = "meow_tproxy";
 
-/// Whether `name` is a meow-managed nft table whose owner is gone: the
-/// legacy shared table `meow_tproxy` (pre-#621 naming),
-/// `meow_tproxy_<pid>_<seq>` whose pid is dead or was recycled by a
-/// non-meow process, or an own-pid name with `seq >= reserved_seq` — a
+/// Whether `name` is a meowz-managed nft table whose owner is gone: the
+/// legacy shared table `meowz_tproxy` (pre-#621 naming),
+/// `meowz_tproxy_<pid>_<seq>` whose pid is dead or was recycled by a
+/// non-meowz process, or an own-pid name with `seq >= reserved_seq` — a
 /// table of OUR pid this boot never created can only be a prior
 /// process's leftover under a recycled pid, and would otherwise collide
 /// with the upcoming `add` and fail setup outright (issue #621 review).
-/// Tables owned by live meow processes — including a sibling listener in
+/// Tables owned by live meowz processes — including a sibling listener in
 /// this one — are kept.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn stale_table(name: &str, own_pid: u32, reserved_seq: u32) -> bool {
-    if name == NFT_TABLE_PREFIX {
+    if name == NFT_TABLE_PREFIX || name == LEGACY_NFT_TABLE_PREFIX {
         return true;
     }
-    let Some(rest) = name.strip_prefix("meow_tproxy_") else {
+    if let Some(rest) = name.strip_prefix("meow_tproxy_") {
+        return managed_suffix(rest, '_').is_some_and(|(pid, _)| pid == own_pid || !pid_alive(pid));
+    }
+    let Some(rest) = name.strip_prefix("meowz_tproxy_") else {
         return false;
     };
     match managed_suffix(rest, '_') {
         Some((pid, seq)) if pid == own_pid => seq >= reserved_seq,
-        Some((pid, _)) => !pid_alive(pid) || !pid_is_meow(pid),
+        Some((pid, _)) => !pid_alive(pid) || !pid_is_meowz(pid),
         None => false,
     }
 }
 
-/// Delete managed tables left behind by dead meow processes — an
+/// Delete managed tables left behind by dead meowz processes — an
 /// uncleaned output-chain redirect keeps black-holing host TCP.
 /// `reserved_seq` is the just-allocated sequence of the instance about
 /// to be created: own-pid names at or above it predate this boot and
@@ -561,10 +575,10 @@ fn sweep_stale_tables(reserved_seq: u32) {
             Ok(o) if o.status.success() => {
                 // A swept name whose embedded pid is still alive was the
                 // reused-pid/replaced-binary case: if that pid actually
-                // runs a live meow (different exe path), its redirect is
+                // runs a live meowz (different exe path), its redirect is
                 // now open — surface it louder than routine debris.
                 let swept_live_pid = name
-                    .strip_prefix("meow_tproxy_")
+                    .strip_prefix("meowz_tproxy_")
                     .and_then(|rest| managed_suffix(rest, '_'))
                     .is_some_and(|(pid, _)| pid_alive(pid));
                 if swept_live_pid {
@@ -772,8 +786,8 @@ mod tests {
 
     #[test]
     fn nft_ruleset_contains_expected_skeleton() {
-        let rs = build_nft_ruleset("meow_tproxy", 7893, None, &[]);
-        assert!(rs.contains("table inet meow_tproxy {"));
+        let rs = build_nft_ruleset("meowz_tproxy", 7893, None, &[]);
+        assert!(rs.contains("table inet meowz_tproxy {"));
         assert!(rs.contains("chain output {"));
         assert!(rs.contains("type nat hook output priority -100; policy accept;"));
         assert!(rs.contains("tcp dport 1-65535 redirect to :7893"));
@@ -928,7 +942,7 @@ mod tests {
     /// scheduling bet that flakes on loaded runners.
     ///
     /// Gated to linux/macos like the only call sites: other unixes have no
-    /// exe check (`pid_is_meow` falls back to keep), so the probed
+    /// exe check (`pid_is_meowz` falls back to keep), so the probed
     /// condition can never hold there — and an unused helper would warn.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn eventually(mut f: impl FnMut() -> bool) -> bool {
@@ -949,22 +963,22 @@ mod tests {
     fn stale_table_classification() {
         let live = std::process::id();
         // Legacy shared table is always stale once per-instance naming lands.
-        assert!(stale_table("meow_tproxy", live, 0));
-        assert!(stale_table(&format!("meow_tproxy_{DEAD_PID}_0"), live, 0));
+        assert!(stale_table("meowz_tproxy", live, 0));
+        assert!(stale_table(&format!("meowz_tproxy_{DEAD_PID}_0"), live, 0));
         // pid 0 is never a real owner (`kill(0,0)` would probe our own
         // process group) — treated as stale.
-        assert!(stale_table("meow_tproxy_0_0", live, 0));
+        assert!(stale_table("meowz_tproxy_0_0", live, 0));
         // Own-pid tables: seq >= the just-reserved one predates this boot
         // (a dead process recycled our pid) → stale; below it → a sibling
         // created earlier this boot → keep.
-        assert!(stale_table(&format!("meow_tproxy_{live}_0"), live, 0));
-        assert!(!stale_table(&format!("meow_tproxy_{live}_0"), live, 1));
-        assert!(!stale_table(&format!("meow_tproxy_{live}_0"), live, 7));
+        assert!(stale_table(&format!("meowz_tproxy_{live}_0"), live, 0));
+        assert!(!stale_table(&format!("meowz_tproxy_{live}_0"), live, 1));
+        assert!(!stale_table(&format!("meowz_tproxy_{live}_0"), live, 7));
         // A live pid whose executable is verifiably foreign is a pid-reuse
         // leftover → swept. Spawn a child for this instead of hardcoding
         // pid 1: on an unprivileged Linux runner /proc/1/exe is EACCES,
         // which classifies as unverifiable → kept — that made a pid-1
-        // assertion fail in CI. Gated to the OSes whose `pid_is_meow`
+        // assertion fail in CI. Gated to the OSes whose `pid_is_meowz`
         // actually resolves an exe; other unixes always keep.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -977,7 +991,7 @@ mod tests {
             // parent's image (macOS posix_spawn lag / transient /proc read
             // failure both classify as keep) — wait until the classifier
             // sees the real `sleep` image (foreign exe → stale).
-            let name = format!("meow_tproxy_{foreign}_0");
+            let name = format!("meowz_tproxy_{foreign}_0");
             let is_stale = eventually(|| stale_table(&name, live, 0));
             // Pin the intended arm: the child must still be running — a
             // dead unreaped child still passes kill(pid, 0) but its exe
@@ -994,25 +1008,29 @@ mod tests {
             );
         }
         // Foreign tables are never swept.
-        assert!(!stale_table("meow_ext_fw", live, 0));
-        assert!(!stale_table("meow_tproxyx_1_0", live, 0));
-        assert!(!stale_table("meow_tproxy_noseq", live, 0));
+        assert!(!stale_table("meowz_ext_fw", live, 0));
+        assert!(!stale_table("meowz_tproxyx_1_0", live, 0));
+        assert!(!stale_table("meowz_tproxy_noseq", live, 0));
     }
 
     #[cfg(unix)]
     #[test]
     fn stale_anchor_classification() {
         let live = std::process::id();
-        assert!(stale_anchor("com.meow.tproxy", live, 0));
+        assert!(stale_anchor("com.meowz.tproxy", live, 0));
         assert!(stale_anchor(
-            &format!("com.meow.tproxy.{DEAD_PID}.0"),
+            &format!("com.meowz.tproxy.{DEAD_PID}.0"),
             live,
             0
         ));
-        assert!(stale_anchor("com.meow.tproxy.0.0", live, 0));
+        assert!(stale_anchor("com.meowz.tproxy.0.0", live, 0));
         // Own-pid seq boundary — same rule as tables.
-        assert!(stale_anchor(&format!("com.meow.tproxy.{live}.0"), live, 0));
-        assert!(!stale_anchor(&format!("com.meow.tproxy.{live}.0"), live, 1));
+        assert!(stale_anchor(&format!("com.meowz.tproxy.{live}.0"), live, 0));
+        assert!(!stale_anchor(
+            &format!("com.meowz.tproxy.{live}.0"),
+            live,
+            1
+        ));
         // Same live-foreign-pid case for anchors — spawned child, not
         // pid 1 (see stale_table_classification for why).
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1022,7 +1040,7 @@ mod tests {
                 .spawn()
                 .expect("spawn foreign-pid child");
             let foreign = child.id();
-            let name = format!("com.meow.tproxy.{foreign}.0");
+            let name = format!("com.meowz.tproxy.{foreign}.0");
             let is_stale = eventually(|| stale_anchor(&name, live, 0));
             assert!(
                 child.try_wait().unwrap().is_none(),
@@ -1036,6 +1054,6 @@ mod tests {
             );
         }
         assert!(!stale_anchor("com.apple.networking", live, 0));
-        assert!(!stale_anchor("com.meow.tproxyx.1.0", live, 0));
+        assert!(!stale_anchor("com.meowz.tproxyx.1.0", live, 0));
     }
 }

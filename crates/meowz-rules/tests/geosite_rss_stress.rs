@@ -111,7 +111,7 @@ fn geosite_rss_real_dat_100k_queries() {
     use std::path::PathBuf;
 
     let home = std::env::var("HOME").unwrap_or_default();
-    let dat_path = PathBuf::from(&home).join(".config/meow/geosite.dat");
+    let dat_path = PathBuf::from(&home).join(".config/meowz/geosite.dat");
     if !dat_path.exists() {
         eprintln!("Skipping: {} not found", dat_path.display());
         return;

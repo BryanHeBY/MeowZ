@@ -28,7 +28,7 @@ runs:
         echo "$RUNNER_TEMP/ci-ssserver/bin" >> "$GITHUB_PATH"
 
     - name: Save ssserver
-      if: steps.cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.repository == 'BryanHeBY/meow-rs' || github.repository == 'BryanHeBY/meowz') && github.ref_name == github.event.repository.default_branch
+      if: steps.cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.repository == 'BryanHeBY/meowz' && github.ref_name == github.event.repository.default_branch
       uses: actions/cache/save@v4
       with:
         path: ${{ runner.temp }}/ci-ssserver/bin/ssserver

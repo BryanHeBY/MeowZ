@@ -1056,7 +1056,7 @@ pub fn reset_scratch(mut buf: Vec<u8>, scratch_len: usize) -> Vec<u8> {
 }
 
 /// `SO_RCVBUFFORCE` needs `CAP_NET_ADMIN`, so it fails harmlessly (EPERM)
-/// for an unprivileged meow.
+/// for an unprivileged meowz.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn force_recv_buffer(socket: &tokio::net::UdpSocket) {
     use std::os::fd::AsRawFd;

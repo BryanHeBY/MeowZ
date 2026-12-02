@@ -172,7 +172,7 @@ Candidate scope:
   where safe.
 - **Structured tracing.** OpenTelemetry export for traces and metrics,
   opt-in.
-- **Config validation CLI.** `meow check` with actionable error messages,
+- **Config validation CLI.** `meowz check` with actionable error messages,
   schema export.
 - **Subscription robustness.** Retry/backoff, signed subscriptions where
   the provider supports it, better error surfacing in the web UI.

@@ -38,7 +38,7 @@ transport, or bootstrap reachability. It does not enable IPv6 forwarding.
 | `default-nameserver` | list | `[]` | Bootstrap servers to resolve DoT/DoH hostnames |
 | `proxy-server-nameserver` | list | `[]` | Dedicated upstreams for proxy server hostnames; when unset they use `nameserver` |
 | `nameserver-policy` | map | — | Per-domain upstream routing |
-| `response-rules` | ordered list | `[]` | Query-type-specific local answers (meow extension) |
+| `response-rules` | ordered list | `[]` | Query-type-specific local answers (meowz extension) |
 | `nameserver-policy-exclusive` | bool | `false` | Confine policy-matched queries to that entry's upstreams |
 | `fallback-filter` | block | — | When to use `fallback` |
 | `fake-ip-range` | string | `198.18.0.1/16` | Fake-IP CIDR pool |
@@ -86,7 +86,7 @@ rules:
   resolved aborts the dial before the rule scan. The bootstrap resolver is
   dual-stack regardless of the `ipv6` flag (DNS infrastructure must stay
   reachable for AAAA-only names). Because the resolution happens at dial
-  time — when meow's own listener may already be the system resolver — there
+  time — when meowz's own listener may already be the system resolver — there
   is deliberately no system-DNS fallback: `respect-rules` with a hostname
   upstream and an empty `default-nameserver` is a config error at load
   (IP-literal-only configs and entries with a resolvable explicit proxy tag
@@ -107,7 +107,7 @@ rules:
 
 ## Ordered response rules
 
-`dns.response-rules` is an opt-in meow extension for local DNS answers.
+`dns.response-rules` is an opt-in meowz extension for local DNS answers.
 Use `nameserver-policy` to select upstreams and `response-rules` to select
 the answer sent to a DNS client. The first matching rule wins, including
 `forward`. A query with no matching rule uses the ordinary pipeline.

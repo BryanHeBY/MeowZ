@@ -51,7 +51,7 @@ const REALITY_HANDSHAKE_SLOTS: usize = 256;
 const REALITY_COVER_SLOTS: usize = 64;
 
 /// Cover-target dial deadline. The cover branch must look like a direct
-/// reverse proxy stall rather than a meow-internal long-lived attempt.
+/// reverse proxy stall rather than a meowz-internal long-lived attempt.
 const COVER_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Listener-facing `type: vless` spec. `certificate`/`private_key` stay
@@ -213,13 +213,13 @@ fn build_security_runtime(
         } => {
             let (certificate_chain_pem, private_key_pem) =
                 crate::pem::load_identity_pair(&certificate, &private_key, "vless")
-                    .map_err(|e| meowz_common::MeowError::Config(e.to_string()))?;
+                    .map_err(|e| meowz_common::MeowZError::Config(e.to_string()))?;
             let server = TlsServer::new(&TlsServerConfig {
                 certificate_chain_pem,
                 private_key_pem,
                 alpn,
             })
-            .map_err(|e| meowz_common::MeowError::Config(format!("vless TLS: {e}")))?;
+            .map_err(|e| meowz_common::MeowZError::Config(format!("vless TLS: {e}")))?;
             Ok(SecurityRuntime::StandardTls(server))
         }
         VlessSecuritySpec::Reality(spec) => {
@@ -235,7 +235,7 @@ fn build_security_runtime(
                 max_time_difference: Some(Duration::from_micros(spec.max_time_difference_us)),
                 now: Some(meowz_common::protocol_now),
             })
-            .map_err(|e| meowz_common::MeowError::Config(format!("vless REALITY: {e}")))?;
+            .map_err(|e| meowz_common::MeowZError::Config(format!("vless REALITY: {e}")))?;
             // The transport's current relay interface carries one shared
             // token-bucket capacity for both directions. Use the larger
             // configured burst rather than silently tightening a direction
@@ -311,7 +311,7 @@ impl VlessListener {
         spec: VlessListenerSpec,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if spec.users.is_empty() {
-            return Err(Box::new(meowz_common::MeowError::Config(
+            return Err(Box::new(meowz_common::MeowZError::Config(
                 "vless listener: users must not be empty".into(),
             )));
         }

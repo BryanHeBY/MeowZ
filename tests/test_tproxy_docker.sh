@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end transparent proxy integration test using Docker.
 #
-# Builds a Linux meow binary in a builder container with the cargo target
+# Builds a Linux meowz binary in a builder container with the cargo target
 # cache on a host-mounted directory, then runs the netns/nftables assertions
 # in a small privileged runtime image. Keeping cargo's multi-GB target out of
 # image layers matters on Docker Desktop VMs with small disks; CI uses a
@@ -17,32 +17,32 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # --- Dependency check ---
 if ! command -v docker &>/dev/null; then
     echo "SKIP: docker not found in PATH"
-    [ "${MEOW_REQUIRE_DOCKER:-0}" != 1 ] || exit 1
+    [ "${MEOWZ_REQUIRE_DOCKER:-0}" != 1 ] || exit 1
     exit 0
 fi
 
 if ! docker info >/dev/null 2>&1; then
     echo "SKIP: docker daemon not running"
-    [ "${MEOW_REQUIRE_DOCKER:-0}" != 1 ] || exit 1
+    [ "${MEOWZ_REQUIRE_DOCKER:-0}" != 1 ] || exit 1
     exit 0
 fi
 
-BUILDER_IMAGE="${MEOW_TPROXY_BUILDER_IMAGE:-meow-tproxy-builder}"
+BUILDER_IMAGE="${MEOWZ_TPROXY_BUILDER_IMAGE:-meowz-tproxy-builder}"
 FEATURES="ss,trojan,vless,vless-vision,vless-encryption,vmess,snell,hysteria2,anytls,ech-tls-tunnel,dns-server,dns-encrypted,listener-http,listener-socks5,listener-tproxy,listener-mixed"
 
-if [ -n "${MEOW_TPROXY_CACHE_ROOT:-}" ]; then
-    CACHE_ROOT="$MEOW_TPROXY_CACHE_ROOT"
+if [ -n "${MEOWZ_TPROXY_CACHE_ROOT:-}" ]; then
+    CACHE_ROOT="$MEOWZ_TPROXY_CACHE_ROOT"
     CACHE_TEMP=0
 elif [ -d /Volumes/CK_Data ]; then
-    CACHE_ROOT="/Volumes/CK_Data/meow-tproxy-docker-cache"
+    CACHE_ROOT="/Volumes/CK_Data/meowz-tproxy-docker-cache"
     CACHE_TEMP=0
 else
-    CACHE_ROOT="$(mktemp -d /tmp/meow-tproxy-build.XXXXXX)"
+    CACHE_ROOT="$(mktemp -d /tmp/meowz-tproxy-build.XXXXXX)"
     CACHE_TEMP=1
 fi
 CHECKOUT_ID="$(printf %s "$ROOT_DIR" | cksum | awk '{print $1}')"
 RUN_ID="$$-$(date +%s)-$RANDOM"
-DOCKER_IMAGE="meow-tproxy-test-$RUN_ID"
+DOCKER_IMAGE="meowz-tproxy-test-$RUN_ID"
 TARGET_DIR="$CACHE_ROOT/target-$CHECKOUT_ID"
 CARGO_HOME_DIR="$CACHE_ROOT/cargo-home"
 BUILD_CTX="$CACHE_ROOT/context-$RUN_ID"
@@ -61,7 +61,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Preparing builder image ==="
-if [ "$BUILDER_IMAGE" = "meow-tproxy-builder" ] \
+if [ "$BUILDER_IMAGE" = "meowz-tproxy-builder" ] \
     && ! docker image inspect "$BUILDER_IMAGE" >/dev/null 2>&1; then
     docker build -t "$BUILDER_IMAGE" -f - "$EMPTY_CTX" <<'DOCKERFILE'
 FROM rust:1-bookworm
@@ -81,15 +81,15 @@ docker run --rm \
     -e CARGO_TARGET_DIR=/target \
     -e CARGO_PROFILE_DEV_DEBUG=0 \
     -e RUSTUP_TOOLCHAIN="$RUSTC_VERSION" \
-    -e MEOW_FEATURES="$FEATURES" \
+    -e MEOWZ_FEATURES="$FEATURES" \
     "$BUILDER_IMAGE" \
     sh -c '
         set -eu
         cd /src
         # TProxy does not need TUN/lwIP; retain the transport coverage without it.
         cargo build --locked -p meowz --no-default-features \
-            --features="$MEOW_FEATURES"
-        strip -o /target/meow-tproxy /target/debug/meowz
+            --features="$MEOWZ_FEATURES"
+        strip -o /target/meowz-tproxy /target/debug/meowz
         rustc --edition=2021 -O -C debuginfo=0 \
             -o /target/tproxy-e2e-helper \
             /src/tests/tproxy-docker/udp-e2e-helper.rs
@@ -98,14 +98,14 @@ docker run --rm \
 
 rm -rf "$BUILD_CTX"
 mkdir -p "$BUILD_CTX"
-cp "$TARGET_DIR/meow-tproxy" "$BUILD_CTX/meowz"
+cp "$TARGET_DIR/meowz-tproxy" "$BUILD_CTX/meowz"
 cp "$TARGET_DIR/tproxy-e2e-helper" "$BUILD_CTX/tproxy-e2e-helper"
 cp \
-    "$ROOT_DIR/tests/tproxy-docker/meow-tproxy.yaml" \
-    "$ROOT_DIR/tests/tproxy-docker/meow-tproxy-ext.yaml" \
-    "$ROOT_DIR/tests/tproxy-docker/meow-tproxy-udp.yaml" \
-    "$ROOT_DIR/tests/tproxy-docker/meow-tproxy-udp6-only.yaml" \
-    "$ROOT_DIR/tests/tproxy-docker/meow-tproxy-multi.yaml" \
+    "$ROOT_DIR/tests/tproxy-docker/meowz-tproxy.yaml" \
+    "$ROOT_DIR/tests/tproxy-docker/meowz-tproxy-ext.yaml" \
+    "$ROOT_DIR/tests/tproxy-docker/meowz-tproxy-udp.yaml" \
+    "$ROOT_DIR/tests/tproxy-docker/meowz-tproxy-udp6-only.yaml" \
+    "$ROOT_DIR/tests/tproxy-docker/meowz-tproxy-multi.yaml" \
     "$ROOT_DIR/tests/tproxy-docker/guest-init.sh" \
     "$BUILD_CTX/"
 
@@ -117,11 +117,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY meowz /usr/local/bin/meowz
 COPY tproxy-e2e-helper /usr/local/bin/tproxy-e2e-helper
-COPY meow-tproxy.yaml /etc/meow-tproxy.yaml
-COPY meow-tproxy-ext.yaml /etc/meow-tproxy-ext.yaml
-COPY meow-tproxy-udp.yaml /etc/meow-tproxy-udp.yaml
-COPY meow-tproxy-udp6-only.yaml /etc/meow-tproxy-udp6-only.yaml
-COPY meow-tproxy-multi.yaml /etc/meow-tproxy-multi.yaml
+COPY meowz-tproxy.yaml /etc/meowz-tproxy.yaml
+COPY meowz-tproxy-ext.yaml /etc/meowz-tproxy-ext.yaml
+COPY meowz-tproxy-udp.yaml /etc/meowz-tproxy-udp.yaml
+COPY meowz-tproxy-udp6-only.yaml /etc/meowz-tproxy-udp6-only.yaml
+COPY meowz-tproxy-multi.yaml /etc/meowz-tproxy-multi.yaml
 COPY guest-init.sh /run-tests.sh
 RUN chmod +x /run-tests.sh /usr/local/bin/meowz /usr/local/bin/tproxy-e2e-helper
 DOCKERFILE

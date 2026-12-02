@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use meowz_common::{MeowError, ProxyPacketConn, Result};
+use meowz_common::{MeowZError, ProxyPacketConn, Result};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
@@ -202,8 +202,8 @@ where
             }
         })
         .await
-        .map_err(MeowError::Io)?;
-        parse_response_frame(&frame[..n], buf).map_err(MeowError::Io)
+        .map_err(MeowZError::Io)?;
+        parse_response_frame(&frame[..n], buf).map_err(MeowZError::Io)
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
@@ -220,7 +220,7 @@ where
         // datagram must not brick an otherwise healthy conn (the codec's
         // own check inside `poll_write_packet_frame` stays as backstop).
         if frame.len() > self.max_frame {
-            return Err(MeowError::Io(io::Error::new(
+            return Err(MeowZError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "snell: packet frame too large",
             )));
@@ -234,7 +234,7 @@ where
             stream.poll_write_packet_frame(cx, &frame, &mut progress)
         })
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
         guard.complete = true;
         Ok(buf.len())
     }

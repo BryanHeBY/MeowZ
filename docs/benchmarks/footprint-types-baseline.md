@@ -82,9 +82,9 @@ Expected reduction: 48 → 32 B (−33%).
 
 ---
 
-## `MeowError` pre-probe (lead directive 2026-05-12)
+## `MeowZError` pre-probe (lead directive 2026-05-12)
 
-**`MeowError` total: 32 bytes** — **NEGATIVE RESULT: no escalation.**
+**`MeowZError` total: 32 bytes** — **NEGATIVE RESULT: no escalation.**
 
 Threshold is 64 B; 32 B is well under it. No `M2.enum-variant-mihomo-error` subtask needed.
 
@@ -100,7 +100,7 @@ Threshold is 64 B; 32 B is well under it. No `M2.enum-variant-mihomo-error` subt
 | `Socks5ConnectFailed(u8)` | u8 | 1 B |
 | `NoAcceptableMethod` | unit | 0 B |
 | `NoProxyAvailable` | unit | 0 B |
-| `RelayHopFailed` | `{hop: usize, source: Box<MeowError>}` | 16 B |
+| `RelayHopFailed` | `{hop: usize, source: Box<MeowZError>}` | 16 B |
 | `UdpNotSupported` | unit | 0 B |
 | `Other(String)` | String | 24 B |
 

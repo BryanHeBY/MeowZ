@@ -31,46 +31,49 @@ fn systemd_unit_generation_table() {
     let cases: &[(&str, &str, &str, &[&str])] = &[
         (
             "read-write paths for config dir",
-            "/usr/bin/meow",
-            "/etc/meow/config.yaml",
-            &["ReadWritePaths=\"/etc/meow\""],
+            "/usr/bin/meowz",
+            "/etc/meowz/config.yaml",
+            &["ReadWritePaths=\"/etc/meowz\""],
         ),
         (
             "exec start uses absolute config path",
-            "/usr/bin/meow",
-            "/etc/meow/config.yaml",
-            &["ExecStart=\"/usr/bin/meow\" -f \"/etc/meow/config.yaml\""],
+            "/usr/bin/meowz",
+            "/etc/meowz/config.yaml",
+            &["ExecStart=\"/usr/bin/meowz\" -f \"/etc/meowz/config.yaml\""],
         ),
         (
             "hardening: protect system strict",
-            "/usr/bin/meow",
-            "/etc/meow/config.yaml",
+            "/usr/bin/meowz",
+            "/etc/meowz/config.yaml",
             &["ProtectSystem=strict"],
         ),
         (
             "runtime directory for the controller file",
-            "/usr/bin/meow",
-            "/etc/meow/config.yaml",
-            &["RuntimeDirectory=meow", "RuntimeDirectoryMode=0700"],
+            "/usr/bin/meowz",
+            "/etc/meowz/config.yaml",
+            &["RuntimeDirectory=meowz", "RuntimeDirectoryMode=0700"],
         ),
         (
             "working directory matches config parent",
-            "/usr/bin/meow",
-            "/opt/meow/config.yaml",
-            &["WorkingDirectory=/opt/meow", "ReadWritePaths=\"/opt/meow\""],
+            "/usr/bin/meowz",
+            "/opt/meowz/config.yaml",
+            &[
+                "WorkingDirectory=/opt/meowz",
+                "ReadWritePaths=\"/opt/meowz\"",
+            ],
         ),
         (
             "nested config path consistency",
-            "/usr/bin/meow",
-            "/var/lib/meow/configs/config.yaml",
+            "/usr/bin/meowz",
+            "/var/lib/meowz/configs/config.yaml",
             &[
-                "WorkingDirectory=/var/lib/meow/configs",
-                "ReadWritePaths=\"/var/lib/meow/configs\"",
+                "WorkingDirectory=/var/lib/meowz/configs",
+                "ReadWritePaths=\"/var/lib/meowz/configs\"",
             ],
         ),
         (
             "edge case: config at filesystem root",
-            "/usr/bin/meow",
+            "/usr/bin/meowz",
             "/config.yaml",
             &["WorkingDirectory=/", "ReadWritePaths=\"/\""],
         ),
@@ -103,11 +106,11 @@ fn systemd_unit_emits_each_field_per_its_grammar() {
     // ExecStart argv and ReadWritePaths are quoted word lists;
     // WorkingDirectory is a raw rvalue — systemd does not unquote it
     // (issue #689).
-    let unit = meowz::generate_systemd_unit("/opt/my dir/meow", "/etc/100% real/config.yaml")
+    let unit = meowz::generate_systemd_unit("/opt/my dir/meowz", "/etc/100% real/config.yaml")
         .expect("space/percent paths must generate");
 
     assert!(
-        unit.contains("ExecStart=\"/opt/my dir/meow\" -f \"/etc/100%% real/config.yaml\""),
+        unit.contains("ExecStart=\"/opt/my dir/meowz\" -f \"/etc/100%% real/config.yaml\""),
         "ExecStart must quote argv and double %:\n{unit}"
     );
     assert!(
@@ -125,7 +128,7 @@ fn systemd_unit_emits_each_field_per_its_grammar() {
     assert!(!unit.contains("100% "), "unescaped % survived:\n{unit}");
 
     // Escapes inside the quoted argument slot.
-    let unit2 = meowz::generate_systemd_unit("/usr/bin/meow", "/etc/a\"b\\c/d$config.yaml")
+    let unit2 = meowz::generate_systemd_unit("/usr/bin/meowz", "/etc/a\"b\\c/d$config.yaml")
         .expect("quote/backslash/$ path must generate");
     assert!(
         unit2.contains("-f \"/etc/a\\\"b\\\\c/d$$config.yaml\""),
@@ -162,15 +165,19 @@ fn systemd_unit_arg_slot_c_escapes() {
     // in the ExecStart -f argument (CUNESCAPE decodes \n/\r/\t) — this
     // is the only slot with an escape channel; the dir half stays clean.
     for (label, cfg, needle) in [
-        ("tab", "/etc/meow/a\tb.yaml", "-f \"/etc/meow/a\\tb.yaml\""),
+        (
+            "tab",
+            "/etc/meowz/a\tb.yaml",
+            "-f \"/etc/meowz/a\\tb.yaml\"",
+        ),
         (
             "newline",
-            "/etc/meow/a\nb.yaml",
-            "-f \"/etc/meow/a\\nb.yaml\"",
+            "/etc/meowz/a\nb.yaml",
+            "-f \"/etc/meowz/a\\nb.yaml\"",
         ),
-        ("cr", "/etc/meow/a\rb.yaml", "-f \"/etc/meow/a\\rb.yaml\""),
+        ("cr", "/etc/meowz/a\rb.yaml", "-f \"/etc/meowz/a\\rb.yaml\""),
     ] {
-        let unit = meowz::generate_systemd_unit("/usr/bin/meow", cfg)
+        let unit = meowz::generate_systemd_unit("/usr/bin/meowz", cfg)
             .unwrap_or_else(|e| panic!("[{label}] arg slot must generate: {e}"));
         assert!(
             unit.contains(needle),
@@ -198,7 +205,7 @@ fn systemd_unit_rejects_unrepresentable_paths() {
         ("tab-in-dir", "/etc/a\tb"),
         ("cr-in-dir", "/etc/a\rb"),
     ] {
-        let err = gen("/usr/bin/meow", &format!("{bad}/config.yaml"))
+        let err = gen("/usr/bin/meowz", &format!("{bad}/config.yaml"))
             .expect_err(&format!("[{label}] config path must be rejected"));
         assert!(
             err.to_string().contains("cannot represent"),
@@ -208,37 +215,37 @@ fn systemd_unit_rejects_unrepresentable_paths() {
 
     // exe_path program word: systemd's string_is_safe refuses these.
     for (label, bad) in [
-        ("quote", "/opt/a\"b/meow"),
-        ("apostrophe", "/opt/a'b/meow"),
-        ("backslash", "/opt/a\\b/meow"),
-        ("del", "/opt/a\x7fb/meow"),
-        ("newline", "/opt/a\nb/meow"),
+        ("quote", "/opt/a\"b/meowz"),
+        ("apostrophe", "/opt/a'b/meowz"),
+        ("backslash", "/opt/a\\b/meowz"),
+        ("del", "/opt/a\x7fb/meowz"),
+        ("newline", "/opt/a\nb/meowz"),
     ] {
-        let err = gen(bad, "/etc/meow/config.yaml")
+        let err = gen(bad, "/etc/meowz/config.yaml")
             .expect_err(&format!("[{label}] exe path must be rejected"));
         let _ = err;
     }
 
     // ':' in work_dir would parse as a ReadWritePaths bind pair.
-    gen("/usr/bin/meow", "/etc/a:b/config.yaml").expect_err("':' in work_dir must be rejected");
+    gen("/usr/bin/meowz", "/etc/a:b/config.yaml").expect_err("':' in work_dir must be rejected");
 
     // Relative or `..`-containing paths produce non-absolute/broken dirs.
     for (label, cfg) in [
         ("bare filename", "config.yaml"),
-        ("relative", "etc/meow/config.yaml"),
+        ("relative", "etc/meowz/config.yaml"),
         ("dotdot", "/etc/../x/config.yaml"),
     ] {
-        gen("/usr/bin/meow", cfg).expect_err(&format!("[{label}] must be rejected"));
+        gen("/usr/bin/meowz", cfg).expect_err(&format!("[{label}] must be rejected"));
     }
 
     // Same for exe_path: program word must be absolute, `..`-free, and
     // not a directory.
     for (label, exe) in [
-        ("relative exe", "meow"),
-        ("dotdot exe", "/opt/../x/meow"),
-        ("dir exe", "/opt/meow/"),
+        ("relative exe", "meowz"),
+        ("dotdot exe", "/opt/../x/meowz"),
+        ("dir exe", "/opt/meowz/"),
     ] {
-        gen(exe, "/etc/meow/config.yaml").expect_err(&format!("[{label}] must be rejected"));
+        gen(exe, "/etc/meowz/config.yaml").expect_err(&format!("[{label}] must be rejected"));
     }
 
     // WorkingDirectory hazards: trailing backslash (line continuation),
@@ -249,7 +256,7 @@ fn systemd_unit_rejects_unrepresentable_paths() {
         ("hash in dir", "/etc/a#b/config.yaml"),
         ("semicolon in dir", "/etc/a;b/config.yaml"),
     ] {
-        gen("/usr/bin/meow", cfg).expect_err(&format!("[{label}] must be rejected"));
+        gen("/usr/bin/meowz", cfg).expect_err(&format!("[{label}] must be rejected"));
     }
 }
 
@@ -260,7 +267,7 @@ fn save_config_works_in_writable_subdir_of_readonly_parent() {
     // Simulates the systemd ProtectSystem=strict scenario:
     // parent directory is read-only, but config dir is writable via ReadWritePaths.
     let parent = tempfile::tempdir().unwrap();
-    let config_dir = parent.path().join("meow");
+    let config_dir = parent.path().join("meowz");
     std::fs::create_dir_all(&config_dir).unwrap();
 
     let config_path = config_dir.join("config.yaml");

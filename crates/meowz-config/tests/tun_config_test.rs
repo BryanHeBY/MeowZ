@@ -81,7 +81,7 @@ async fn t3_full_section_parses_every_field() {
     let yaml = r#"
 tun:
   enable: true
-  device: meow0
+  device: meowz0
   mtu: 9000
   inet4-address: 198.18.0.1/16
   auto-route: false
@@ -91,7 +91,7 @@ tun:
 "#;
     let cfg = load_config_from_str(yaml).await.expect("config must load");
     assert!(cfg.tun.enable);
-    assert_eq!(cfg.tun.device.as_deref(), Some("meow0"));
+    assert_eq!(cfg.tun.device.as_deref(), Some("meowz0"));
     assert_eq!(cfg.tun.mtu, 9000);
     assert_eq!(cfg.tun.inet4_address.to_string(), "198.18.0.1/16");
     assert!(!cfg.tun.auto_route);
@@ -291,11 +291,11 @@ async fn t10_disabled_section_parses_fields() {
     let yaml = r#"
 tun:
   enable: false
-  device: meow0
+  device: meowz0
 "#;
     let cfg = load_config_from_str(yaml).await.expect("config must load");
     assert!(!cfg.tun.enable);
-    assert_eq!(cfg.tun.device.as_deref(), Some("meow0"));
+    assert_eq!(cfg.tun.device.as_deref(), Some("meowz0"));
 }
 
 // ─── T11–T14: auto-route modes (#375) ─────────────────────────────────────

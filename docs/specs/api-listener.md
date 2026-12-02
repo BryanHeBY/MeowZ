@@ -41,7 +41,7 @@ In scope:
   `strict: true`.
 
 Out of scope: PEM file watching with last-good-pair fallback (upstream
-reloads file-backed identities; meow snapshots them at bind),
+reloads file-backed identities; meowz snapshots them at bind),
 `external-controller-routing-mark` enforcement, mTLS client auth, ECH.
 
 ## Decoder contract (mirrors mihomo's weak YAML→Go unmarshal)
@@ -63,7 +63,7 @@ reloads file-backed identities; meow snapshots them at bind),
 - `tls:` must be a mapping (`tls: 5` is a hard error); a null/absent
   `tls:` is fine.
 - Top-level `certificate`/`private-key` are **not** aliases for the
-  nested keys — mihomo reads them under `tls:` only. meow parses them
+  nested keys — mihomo reads them under `tls:` only. meowz parses them
   into `extra` and warns *misplaced* with a `tls.*` hint; they never
   feed the listener identity.
 - `meowz -t` and `PUT /configs` validate decode + shape only: no socket
@@ -147,7 +147,7 @@ the h2 server into a no-TLS build.
 ### Deliberate divergences (Unix socket)
 
 Upstream unlinks whatever occupies the path, binds, `chmod 0666`s it,
-serves without auth, and leaves a stale socket on exit. meow:
+serves without auth, and leaves a stale socket on exit. meowz:
 
 - refuses a non-socket path and another user's socket;
 - refuses a configured path that cannot fit `sun_path` (103 usable
@@ -164,7 +164,7 @@ serves without auth, and leaves a stale socket on exit. meow:
   "cannot prove" on other unixes, which keeps the file and skips the
   endpoint. Spellings the kernel recorded relative are resolved under
   the *holder's* cwd (`PROC_PIDVNODEPATHINFO` on Apple; the `socket:[ino]`
-  fd link → `/proc/<pid>/cwd` chain on Linux), never under meow's own;
+  fd link → `/proc/<pid>/cwd` chain on Linux), never under meowz's own;
   and an enumeration that cannot be fetched whole — the pid list or a
   per-pid fd table still filling its capped buffer — answers "cannot
   prove" rather than a silent "not bound". A live answer means live,
@@ -221,8 +221,8 @@ middleware selection (probe-verified, issue #974):
 | absent | set or unset | configured path on `["*"]`/`true` defaults |
 
 Only an explicit `secret: ""` fires the permissive path — map presence
-alone never does. meow mounts the CORS layer only under a configured
-secret, so the `AllowAll` row has no meow counterpart: with `secret`
+alone never does. meowz mounts the CORS layer only under a configured
+secret, so the `AllowAll` row has no meowz counterpart: with `secret`
 unset *or* `""` the controller mounts no CORS middleware at all and the
 Host/Origin/Sec-Fetch-Site guard answers cross-origin preflights 403 —
 it already admits only same-origin browser requests, and emitting `*`

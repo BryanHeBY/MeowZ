@@ -219,7 +219,7 @@ spec review.
 - `docs/specs/proxy-vmess.md` — the three worked examples that
   forced the ADR.
 - `docs/specs/dns-doh-dot.md` — applies the rule to encrypted DNS.
-- `docs/adr/0001-meow-transport-crate.md` — architectural sibling
+- `docs/adr/0001-meowz-transport-crate.md` — architectural sibling
   ADR; same ADR format.
 - qa convention established in-session: inline test-bullet citations
   of the form `upstream: file::fn` plus `NOT X` lines on test bullets

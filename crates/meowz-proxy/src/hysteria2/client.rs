@@ -353,9 +353,9 @@ async fn connect_new(
 /// the classification dead-marking reads.
 fn remember(prev: Option<Error>, next: Error) -> Option<Error> {
     let next_errno =
-        matches!(next, Error::Io(ref e) if meowz_common::MeowError::io_errno_backed(e));
+        matches!(next, Error::Io(ref e) if meowz_common::MeowZError::io_errno_backed(e));
     let prev_errno =
-        matches!(prev, Some(Error::Io(ref e)) if meowz_common::MeowError::io_errno_backed(e));
+        matches!(prev, Some(Error::Io(ref e)) if meowz_common::MeowZError::io_errno_backed(e));
     if next_errno || !prev_errno {
         Some(next)
     } else {
@@ -428,7 +428,7 @@ async fn dial_server_association(
                         bound = Some((conn, addr));
                         break;
                     }
-                    Err(e) => last_err = meowz_common::MeowError::prefer_errno_io(last_err, e),
+                    Err(e) => last_err = meowz_common::MeowZError::prefer_errno_io(last_err, e),
                 }
             }
             bound.ok_or_else(|| match last_err {
@@ -449,7 +449,7 @@ async fn resolve_server_host(server: &ServerTarget) -> Result<Vec<SocketAddr>> {
     meowz_common::resolve_host_all(&server.host, server.port)
         .await
         .map_err(|e| {
-            if meowz_common::MeowError::io_errno_backed(&e) {
+            if meowz_common::MeowZError::io_errno_backed(&e) {
                 Error::Io(e)
             } else {
                 Error::Resolve(format!("{}:{}: {e}", server.host, server.port))

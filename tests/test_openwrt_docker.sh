@@ -2,14 +2,14 @@
 # Docker-based OpenWrt side-router end-to-end test.
 #
 # Stands up a small, self-contained topology out of Docker containers and
-# verifies meow transparently proxies real client traffic through an OpenWrt
+# verifies meowz transparently proxies real client traffic through an OpenWrt
 # "side router":
 #
 #     origin (HTTP + UDP echo)                 client1, client2
-#        |  meow-e2e-wan (203.0.113.0/24)           |  meow-e2e-lan (10.13.37.0/24, internal)
+#        |  meowz-e2e-wan (203.0.113.0/24)           |  meowz-e2e-lan (10.13.37.0/24, internal)
 #        +------------- router (OpenWrt) ----------+
 #                    eth0 203.0.113.1   eth1 10.13.37.1
-#                    meow + gateway.sh (tproxy) + luci-app-meow
+#                    meowz + gateway.sh (tproxy) + luci-app-meowz
 #
 # The LAN is a Docker *internal* network, so a client can reach the origin
 # ONLY by being routed and proxied through the router — exactly the side-router
@@ -20,17 +20,17 @@
 # over HTTP); UDP TPROXY (client -> origin echo); DNS hijack (fake-ip answer);
 # and that a second client works too.
 #
-# Requirements: docker, and either MEOW_BINARY (a prebuilt static musl meow for
+# Requirements: docker, and either MEOWZ_BINARY (a prebuilt static musl meowz for
 # the Docker server arch) or cargo-zigbuild + zig to build one. The Docker
 # host kernel needs nftables TPROXY support. Missing prerequisites skip locally;
-# MEOW_REQUIRE_DOCKER=1 (set in CI) makes them fail.
+# MEOWZ_REQUIRE_DOCKER=1 (set in CI) makes them fail.
 #
 # Usage: bash tests/test_openwrt_docker.sh
 #
 # Environment overrides:
-#   MEOW_BINARY       prebuilt static musl meow binary for the host arch
+#   MEOWZ_BINARY       prebuilt static musl meowz binary for the host arch
 #   OPENWRT_VERSION   openwrt/rootfs image version (default below)
-#   MEOW_PACKAGE_PROXY optional HTTP proxy used only for package downloads
+#   MEOWZ_PACKAGE_PROXY optional HTTP proxy used only for package downloads
 #   KEEP              set to 1 to leave the containers/networks up on exit
 
 set -euo pipefail
@@ -39,7 +39,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OPENWRT_VERSION="${OPENWRT_VERSION:-24.10.7}"
 
-PFX="meow-e2e-$$"
+PFX="meowz-e2e-$$"
 NET_WAN="$PFX-wan"
 NET_LAN="$PFX-lan"
 ROUTER="$PFX-router"
@@ -61,7 +61,7 @@ PASS=0; FAIL=0
 pass() { echo "TEST_PASS: $1"; PASS=$((PASS + 1)); }
 fail() { echo "TEST_FAIL: $1 ${2:+-- $2}"; FAIL=$((FAIL + 1)); }
 skip() {
-    if [ "${MEOW_REQUIRE_DOCKER:-0}" = 1 ]; then
+    if [ "${MEOWZ_REQUIRE_DOCKER:-0}" = 1 ]; then
         echo "FAIL: $1 (Docker coverage is required)"; exit 1
     fi
     echo "SKIP: $1"; exit 0
@@ -88,11 +88,11 @@ NO_PROXY_ENV=(-e HTTP_PROXY= -e HTTPS_PROXY= -e ALL_PROXY= -e http_proxy= -e htt
 # optionally installing the explicit package-download proxy.
 package_exec() {
     local container="$1"; shift
-    docker exec -e MEOW_PACKAGE_PROXY="${MEOW_PACKAGE_PROXY:-}" "$container" sh -c '
+    docker exec -e MEOWZ_PACKAGE_PROXY="${MEOWZ_PACKAGE_PROXY:-}" "$container" sh -c '
         unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
-        if [ -n "$MEOW_PACKAGE_PROXY" ]; then
-            export HTTP_PROXY="$MEOW_PACKAGE_PROXY" HTTPS_PROXY="$MEOW_PACKAGE_PROXY"
-            export http_proxy="$MEOW_PACKAGE_PROXY" https_proxy="$MEOW_PACKAGE_PROXY"
+        if [ -n "$MEOWZ_PACKAGE_PROXY" ]; then
+            export HTTP_PROXY="$MEOWZ_PACKAGE_PROXY" HTTPS_PROXY="$MEOWZ_PACKAGE_PROXY"
+            export http_proxy="$MEOWZ_PACKAGE_PROXY" https_proxy="$MEOWZ_PACKAGE_PROXY"
         fi
         exec "$@"
     ' sh "$@"
@@ -122,17 +122,17 @@ if [ "$(uname -s)" = Linux ]; then
     done
 fi
 
-# --- Build (or locate) the meow binary for the container arch ---
-if [ -n "${MEOW_BINARY:-}" ]; then
-    BINARY="$MEOW_BINARY"
+# --- Build (or locate) the meowz binary for the container arch ---
+if [ -n "${MEOWZ_BINARY:-}" ]; then
+    BINARY="$MEOWZ_BINARY"
 else
     command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1 ||
-        skip "no MEOW_BINARY and cargo-zigbuild/zig not available"
-    echo "=== Building $RUST_TARGET meow binary ==="
+        skip "no MEOWZ_BINARY and cargo-zigbuild/zig not available"
+    echo "=== Building $RUST_TARGET meowz binary ==="
     ( cd "$ROOT_DIR" && cargo zigbuild --release --target "$RUST_TARGET" --bin meowz )
     BINARY="$ROOT_DIR/target/$RUST_TARGET/release/meowz"
 fi
-[ -f "$BINARY" ] || { echo "FAIL: meow binary not found: $BINARY"; exit 1; }
+[ -f "$BINARY" ] || { echo "FAIL: meowz binary not found: $BINARY"; exit 1; }
 
 WORK="$(mktemp -d)"
 cleanup() {
@@ -144,7 +144,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Building ipks ($OW_ARCH) ==="
-bash "$ROOT_DIR/openwrt/build-ipk.sh" meow --binary "$BINARY" --version 0.0.0-e2e --arch "$OW_ARCH" --outdir "$WORK" >/dev/null
+bash "$ROOT_DIR/openwrt/build-ipk.sh" meowz --binary "$BINARY" --version 0.0.0-e2e --arch "$OW_ARCH" --outdir "$WORK" >/dev/null
 bash "$ROOT_DIR/openwrt/build-ipk.sh" luci --version 0.0.0-e2e --outdir "$WORK" >/dev/null
 
 echo "=== Pulling $IMAGE ==="
@@ -235,8 +235,8 @@ for t in 1 2 3 4 5; do /etc/init.d/network restart; sleep 2; ifstatus lan | grep
 
 echo "=== Install ipks ==="
 docker exec "$ROUTER" mkdir -p /tmp/ipk
-docker exec -i "$ROUTER" sh -c 'cat > /tmp/ipk/meow.ipk' < "$WORK/meow_0.0.0-e2e_${OW_ARCH}.ipk"
-docker exec -i "$ROUTER" sh -c 'cat > /tmp/ipk/luci.ipk' < "$WORK/luci-app-meow_0.0.0-e2e_all.ipk"
+docker exec -i "$ROUTER" sh -c 'cat > /tmp/ipk/meowz.ipk' < "$WORK/meowz_0.0.0-e2e_${OW_ARCH}.ipk"
+docker exec -i "$ROUTER" sh -c 'cat > /tmp/ipk/luci.ipk' < "$WORK/luci-app-meowz_0.0.0-e2e_all.ipk"
 # Install both packages via opkg, including LuCI dependencies and postinst.
 # Containers use their host kernel, so kernel-module packages cannot be
 # installed here. nftables userspace and the actual rule probe cover that gap.
@@ -244,36 +244,36 @@ package_exec "$ROUTER" sh -ec '
 mkdir -p /var/lock
 opkg update
 opkg install luci-base nftables ip-full
-opkg install /tmp/ipk/meow.ipk
+opkg install /tmp/ipk/meowz.ipk
 opkg install /tmp/ipk/luci.ipk
 ' >"$WORK/opkg.log" 2>&1 || { cat "$WORK/opkg.log"; exit 1; }
 
 # Probe capabilities in the router namespace (also works with Docker Desktop).
 rexec 'set -e
-nft add table inet meow_probe
-nft "add chain inet meow_probe pre { type filter hook prerouting priority mangle; }"
-nft add rule inet meow_probe pre meta l4proto udp tproxy to :7893
-nft delete table inet meow_probe
+nft add table inet meowz_probe
+nft "add chain inet meowz_probe pre { type filter hook prerouting priority mangle; }"
+nft add rule inet meowz_probe pre meta l4proto udp tproxy to :7893
+nft delete table inet meowz_probe
 ' || skip "Docker host kernel lacks nftables TPROXY support"
 
-for path in /usr/bin/meow /etc/init.d/meow /etc/config/meow /etc/meow/config.yaml /etc/rc.d/S95meow /www/luci-static/resources/view/meow/panel.js /www/luci-static/resources/view/meow/settings.js; do
+for path in /usr/bin/meowz /etc/init.d/meowz /etc/config/meowz /etc/meowz/config.yaml /etc/rc.d/S95meowz /www/luci-static/resources/view/meowz/panel.js /www/luci-static/resources/view/meowz/settings.js; do
     check "package installs $path" "INSTALLED" rexec "test -e $path && echo INSTALLED"
 done
-check "shipped config validates" "VALID" rexec '/usr/bin/meow -d /etc/meow -f /etc/meow/config.yaml -t && echo VALID'
-check "meowz command resolves to the packaged engine" "MEOWZ" rexec 'test "$(readlink /usr/bin/meowz)" = meow && test -x /usr/bin/meowz && echo MEOWZ'
+check "shipped config validates" "VALID" rexec '/usr/bin/meowz -d /etc/meowz -f /etc/meowz/config.yaml -t && echo VALID'
+check "meowz command resolves to the packaged engine" "MEOWZ" rexec 'test ! -L /usr/bin/meowz && test -x /usr/bin/meowz && echo MEOWZ'
 
-echo "=== Enable meow + transparent proxy (tproxy) ==="
+echo "=== Enable meowz + transparent proxy (tproxy) ==="
 rexec '
 set -e
-uci set meow.main.enabled=1
-uci set meow.tproxy.enabled=1
-uci set meow.tproxy.mode=tproxy
-uci set meow.tproxy.interface=lan
-uci commit meow
-/etc/init.d/meow restart
+uci set meowz.main.enabled=1
+uci set meowz.tproxy.enabled=1
+uci set meowz.tproxy.mode=tproxy
+uci set meowz.tproxy.interface=lan
+uci commit meowz
+/etc/init.d/meowz restart
 '
-# gateway.sh loads once meow has bound the listener.
-rexec '/usr/share/meow/gateway.sh wait && /usr/share/meow/gateway.sh up' >/dev/null 2>&1
+# gateway.sh loads once meowz has bound the listener.
+rexec '/usr/share/meowz/gateway.sh wait && /usr/share/meowz/gateway.sh up' >/dev/null 2>&1
 sleep 2
 
 echo "=== Clients (LAN-only; routed through the router) ==="
@@ -294,56 +294,56 @@ echo ""
 echo "=== Assertions ==="
 
 # Router service + control plane
-check "procd service running"      "MEOW_UP"    bash -c "docker exec $ROUTER sh -c 'pidof meow >/dev/null && echo MEOW_UP'"
-check "REST API /version"          "version"    rexec '/usr/libexec/meow-api GET /version'
+check "procd service running"      "MEOWZ_UP"    bash -c "docker exec $ROUTER sh -c 'pidof meowz >/dev/null && echo MEOWZ_UP'"
+check "REST API /version"          "version"    rexec '/usr/libexec/meowz-api GET /version'
 check "built-in panel /ui"         "MeowZ"    rexec 'uclient-fetch -q -O - http://127.0.0.1:9090/ui'
-check "LuCI Clients asset served"  "meow Clients" bash -c "docker exec $ROUTER cat /www/luci-static/resources/view/meow/clients.js"
-check "LuCI ACL grants arp exec"   "arp-hijack.sh clients" bash -c "docker exec $ROUTER cat /usr/share/rpcd/acl.d/luci-app-meow.json"
-check "LuCI ACL grants host hints" "getHostHints" bash -c "docker exec $ROUTER cat /usr/share/rpcd/acl.d/luci-app-meow.json"
-check "arp steering off by default" "0"         bash -c "docker exec $ROUTER uci -q get meow.arp.enabled"
+check "LuCI Clients asset served"  "meowz Clients" bash -c "docker exec $ROUTER cat /www/luci-static/resources/view/meowz/clients.js"
+check "LuCI ACL grants arp exec"   "arp-hijack.sh clients" bash -c "docker exec $ROUTER cat /usr/share/rpcd/acl.d/luci-app-meowz.json"
+check "LuCI ACL grants host hints" "getHostHints" bash -c "docker exec $ROUTER cat /usr/share/rpcd/acl.d/luci-app-meowz.json"
+check "arp steering off by default" "0"         bash -c "docker exec $ROUTER uci -q get meowz.arp.enabled"
 
 # Firewall / routing plumbing (firewall:false -> only gateway.sh's table)
-check "gateway nft table loaded"   "meow_gateway" bash -c "docker exec $ROUTER nft list tables"
+check "gateway nft table loaded"   "meowz_gateway" bash -c "docker exec $ROUTER nft list tables"
 check "tproxy fwmark policy route" "lookup 233"   bash -c "docker exec $ROUTER ip rule"
 
-# Data path: client -> origin, forced through the router + meow tproxy
+# Data path: client -> origin, forced through the router + meowz tproxy
 check "client1 TCP via tproxy"     "pong-http"  bash -c "docker exec $C1 wget -q -T 10 -O - http://$ORIGIN_IP/probe"
 check "client2 TCP via tproxy"     "pong-http"  bash -c "docker exec $C2 wget -q -T 10 -O - http://$ORIGIN_IP/probe"
-check "meow logged client TCP flow" "$ORIGIN_IP:80" bash -c "docker exec $ROUTER logread -e meow | sed 's/\x1b\[[0-9;]*m//g'"
+check "meowz logged client TCP flow" "$ORIGIN_IP:80" bash -c "docker exec $ROUTER logread -e meowz | sed 's/\x1b\[[0-9;]*m//g'"
 
 # DNS hijack: any name resolves to a fake-ip (198.18/16) via the router.
-check "DNS hijack returns fake-ip" "198.18."   bash -c "docker exec $C1 nslookup probe.meow.test $ROUTER_LAN 2>&1 | tail -n +3"
+check "DNS hijack returns fake-ip" "198.18."   bash -c "docker exec $C1 nslookup probe.meowz.test $ROUTER_LAN 2>&1 | tail -n +3"
 
 # UDP is mandatory: no successful run may silently omit it.
 check "client1 UDP via tproxy" "ping-udp" bash -c "docker exec $C1 sh -c 'echo ping-udp | nc -u -w2 $ORIGIN_IP $UDP_PORT'"
-check "meow logged client UDP flow" "$ORIGIN_IP:$UDP_PORT" bash -c "docker exec $ROUTER logread -e meow | sed 's/\\x1b\\[[0-9;]*m//g'"
+check "meowz logged client UDP flow" "$ORIGIN_IP:$UDP_PORT" bash -c "docker exec $ROUTER logread -e meowz | sed 's/\\x1b\\[[0-9;]*m//g'"
 check "mixed-port HTTP proxy relay" "pong-http" docker exec "$C1" sh -c "printf 'GET http://$ORIGIN_IP/probe HTTP/1.1\\r\\nHost: $ORIGIN_IP\\r\\nConnection: close\\r\\n\\r\\n' | nc -w 10 $ROUTER_LAN 7890"
 
-# --- LuCI: rpcd actually loads the meow ACL group, and the menu is on-device ---
+# --- LuCI: rpcd actually loads the meowz ACL group, and the menu is on-device ---
 # rpcd ships in the base image; it reads /usr/share/rpcd/acl.d. A root ubus
-# login expands the granted access-groups, so the meow file grants must appear
+# login expands the granted access-groups, so the meowz file grants must appear
 # in the session's ACLs — the same grants a logged-in LuCI user relies on.
 rexec '/etc/init.d/rpcd restart 2>/dev/null; sleep 1'
 LOGIN='ubus call session login "{\"username\":\"root\",\"password\":\"\"}"'
 check "LuCI rpcd loads arp-hijack grant" "arp-hijack.sh clients" bash -c "docker exec $ROUTER sh -c '$LOGIN'"
-check "LuCI rpcd loads meow-arp grant"   "meow-arp restart"      bash -c "docker exec $ROUTER sh -c '$LOGIN'"
-check "LuCI rpcd loads config grant"     "/etc/meow"             bash -c "docker exec $ROUTER sh -c '$LOGIN'"
-check "LuCI menu registers Clients view" "meow/clients"          bash -c "docker exec $ROUTER grep -o meow/clients /usr/share/luci/menu.d/luci-app-meow.json"
+check "LuCI rpcd loads meowz-arp grant"   "meowz-arp restart"      bash -c "docker exec $ROUTER sh -c '$LOGIN'"
+check "LuCI rpcd loads config grant"     "/etc/meowz"             bash -c "docker exec $ROUTER sh -c '$LOGIN'"
+check "LuCI menu registers Clients view" "meowz/clients"          bash -c "docker exec $ROUTER grep -o meowz/clients /usr/share/luci/menu.d/luci-app-meowz.json"
 
-check "random install secret" "SECRET_OK" rexec 'secret=$(uci -q get meow.main.secret); [ "${#secret}" -eq 64 ] && echo SECRET_OK'
+check "random install secret" "SECRET_OK" rexec 'secret=$(uci -q get meowz.main.secret); [ "${#secret}" -eq 64 ] && echo SECRET_OK'
 check "unauthenticated API rejected" "401" rexec 'curl --noproxy "*" -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9090/configs'
 
 # Authenticated LuCI API bridge works without cross-origin browser HTTP.
-check "LuCI API bridge installed executable" "EXECUTABLE" rexec 'test -x /usr/libexec/meow-api && echo EXECUTABLE'
-check "LuCI API bridge GET" "version" rexec '/usr/libexec/meow-api GET /version'
-check "LuCI RPC grants API bridge" "/usr/libexec/meow-api GET /version" bash -c "docker exec $ROUTER sh -c '$LOGIN'"
-check "LuCI bridge rejects arbitrary destinations" "REJECTED" rexec 'if /usr/libexec/meow-api GET http://example.com >/dev/null 2>&1; then exit 1; else echo REJECTED; fi'
-rexec "/usr/libexec/meow-api PATCH /configs '{\"mode\":\"direct\"}'"
-check "LuCI API bridge changes mode" '"mode":"direct"' rexec '/usr/libexec/meow-api GET /configs'
-rexec "/usr/libexec/meow-api PATCH /configs '{\"mode\":\"rule\"}'"
-rexec 'uci set meow.main.secret=container-test-secret; uci commit meow; /etc/init.d/meow restart'
-check "LuCI API bridge uses configured secret" "version" rexec '/usr/libexec/meow-api GET /version'
-rexec 'uci set meow.main.secret=""; uci commit meow; /etc/init.d/meow restart'
+check "LuCI API bridge installed executable" "EXECUTABLE" rexec 'test -x /usr/libexec/meowz-api && echo EXECUTABLE'
+check "LuCI API bridge GET" "version" rexec '/usr/libexec/meowz-api GET /version'
+check "LuCI RPC grants API bridge" "/usr/libexec/meowz-api GET /version" bash -c "docker exec $ROUTER sh -c '$LOGIN'"
+check "LuCI bridge rejects arbitrary destinations" "REJECTED" rexec 'if /usr/libexec/meowz-api GET http://example.com >/dev/null 2>&1; then exit 1; else echo REJECTED; fi'
+rexec "/usr/libexec/meowz-api PATCH /configs '{\"mode\":\"direct\"}'"
+check "LuCI API bridge changes mode" '"mode":"direct"' rexec '/usr/libexec/meowz-api GET /configs'
+rexec "/usr/libexec/meowz-api PATCH /configs '{\"mode\":\"rule\"}'"
+rexec 'uci set meowz.main.secret=container-test-secret; uci commit meowz; /etc/init.d/meowz restart'
+check "LuCI API bridge uses configured secret" "version" rexec '/usr/libexec/meowz-api GET /version'
+rexec 'uci set meowz.main.secret=""; uci commit meowz; /etc/init.d/meowz restart'
 check "empty secret restricts API to loopback" "LOOPBACK_ONLY" docker exec "$C1" sh -c "if wget -q -T 2 -O /dev/null http://$ROUTER_LAN:9090/configs; then exit 1; else echo LOOPBACK_ONLY; fi"
 
 # Both Ethernet and ARP targets must be the selected MAC, never broadcast.
@@ -353,65 +353,65 @@ for c in $CLIENTS; do
     docker exec "$c" ip neigh replace "$LAN_GW" lladdr 02:00:00:00:00:fe nud reachable dev eth0
 done
 sleep 2
-rexec "uci set meow.arp.gateway=$LAN_GW; uci add_list meow.arp.client=$CLIENT_MAC; uci commit meow; /usr/share/meow/arp-hijack.sh once"
+rexec "uci set meowz.arp.gateway=$LAN_GW; uci add_list meowz.arp.client=$CLIENT_MAC; uci commit meowz; /usr/share/meowz/arp-hijack.sh once"
 check "selected client receives unicast ARP" "$ROUTER_MAC" docker exec "$C1" ip neigh show "$LAN_GW"
 check "unselected client keeps gateway MAC" "02:00:00:00:00:fe" docker exec "$C2" ip neigh show "$LAN_GW"
-rexec 'uci set meow.arp.interval=bad; uci commit meow'
-check "ARP interval rejected" "REJECTED" rexec 'if /usr/share/meow/arp-hijack.sh once; then exit 1; else echo REJECTED; fi'
-rexec 'uci set meow.arp.interval=2; uci commit meow'
-rexec 'uci set meow.tproxy.ipv6=1; uci commit meow'
-check "raw UCI IPv6 tproxy rejected" "REJECTED" rexec 'if /usr/share/meow/gateway.sh up; then exit 1; else echo REJECTED; fi'
-rexec 'uci set meow.tproxy.ipv6=0; uci set meow.tproxy.tproxy_port="7893; flush ruleset"; uci commit meow'
-check "raw UCI port injection rejected" "REJECTED" rexec 'if /usr/share/meow/gateway.sh up; then exit 1; else echo REJECTED; fi'
-rexec 'uci set meow.tproxy.tproxy_port=7893; uci commit meow'
-check "invalid settings preserve active rules" "meow_gateway" rexec 'nft list table inet meow_gateway'
+rexec 'uci set meowz.arp.interval=bad; uci commit meowz'
+check "ARP interval rejected" "REJECTED" rexec 'if /usr/share/meowz/arp-hijack.sh once; then exit 1; else echo REJECTED; fi'
+rexec 'uci set meowz.arp.interval=2; uci commit meowz'
+rexec 'uci set meowz.tproxy.ipv6=1; uci commit meowz'
+check "raw UCI IPv6 tproxy rejected" "REJECTED" rexec 'if /usr/share/meowz/gateway.sh up; then exit 1; else echo REJECTED; fi'
+rexec 'uci set meowz.tproxy.ipv6=0; uci set meowz.tproxy.tproxy_port="7893; flush ruleset"; uci commit meowz'
+check "raw UCI port injection rejected" "REJECTED" rexec 'if /usr/share/meowz/gateway.sh up; then exit 1; else echo REJECTED; fi'
+rexec 'uci set meowz.tproxy.tproxy_port=7893; uci commit meowz'
+check "invalid settings preserve active rules" "meowz_gateway" rexec 'nft list table inet meowz_gateway'
 # Per-client bypass (LuCI Clients tab): MAC set checked before DNS hijack.
 CLIENT_MAC_UC=$(echo "$CLIENT_MAC" | tr 'a-f' 'A-F')
-rexec "uci add_list meow.tproxy.bypass_mac=$CLIENT_MAC_UC; uci commit meow; /usr/share/meow/gateway.sh up"
-check "bypass MAC loaded into nft set" "$CLIENT_MAC" rexec 'nft list set inet meow_gateway bypass_src'
-check "bypass precedes DNS hijack" "BYPASS_FIRST" rexec 'nft list chain inet meow_gateway dstnat | awk "/bypass_src/{b=NR} /dport 53/{d=NR} END{if (b && d && b < d) print \"BYPASS_FIRST\"}"'
-check "bypass skips UDP tproxy" "bypass_src" rexec 'nft list chain inet meow_gateway mangle_tproxy'
+rexec "uci add_list meowz.tproxy.bypass_mac=$CLIENT_MAC_UC; uci commit meowz; /usr/share/meowz/gateway.sh up"
+check "bypass MAC loaded into nft set" "$CLIENT_MAC" rexec 'nft list set inet meowz_gateway bypass_src'
+check "bypass precedes DNS hijack" "BYPASS_FIRST" rexec 'nft list chain inet meowz_gateway dstnat | awk "/bypass_src/{b=NR} /dport 53/{d=NR} END{if (b && d && b < d) print \"BYPASS_FIRST\"}"'
+check "bypass skips UDP tproxy" "bypass_src" rexec 'nft list chain inet meowz_gateway mangle_tproxy'
 # Issue #743: UDP/53 bypasses UDP TPROXY even with DNS hijacking off.
-rexec "uci set meow.tproxy.dns_hijack=0; uci commit meow; /usr/share/meow/gateway.sh up"
-check "UDP/53 skips tproxy without dns_hijack" "dport 53 return" rexec 'nft list chain inet meow_gateway mangle_tproxy'
-check "no DNS redirect without dns_hijack" "NO_REDIRECT" rexec 'nft list chain inet meow_gateway dstnat | grep -q "dport 53 redirect" || echo NO_REDIRECT'
-rexec "uci set meow.tproxy.dns_hijack=1; uci commit meow; /usr/share/meow/gateway.sh up"
-check "UDP/53 skips tproxy with dns_hijack" "dport 53 return" rexec 'nft list chain inet meow_gateway mangle_tproxy'
-rexec 'uci del_list meow.tproxy.bypass_mac="'"$CLIENT_MAC_UC"'"; uci add_list meow.tproxy.bypass_mac="aa:bb:cc:dd:ee:ff; flush ruleset"; uci commit meow'
-check "raw UCI bypass MAC injection rejected" "REJECTED" rexec 'if /usr/share/meow/gateway.sh up; then exit 1; else echo REJECTED; fi'
-rexec 'uci delete meow.tproxy.bypass_mac; uci commit meow; /usr/share/meow/gateway.sh up'
-check "bypass set empty after clearing" "EMPTY" rexec 'nft list set inet meow_gateway bypass_src | grep -q elements || echo EMPTY'
+rexec "uci set meowz.tproxy.dns_hijack=0; uci commit meowz; /usr/share/meowz/gateway.sh up"
+check "UDP/53 skips tproxy without dns_hijack" "dport 53 return" rexec 'nft list chain inet meowz_gateway mangle_tproxy'
+check "no DNS redirect without dns_hijack" "NO_REDIRECT" rexec 'nft list chain inet meowz_gateway dstnat | grep -q "dport 53 redirect" || echo NO_REDIRECT'
+rexec "uci set meowz.tproxy.dns_hijack=1; uci commit meowz; /usr/share/meowz/gateway.sh up"
+check "UDP/53 skips tproxy with dns_hijack" "dport 53 return" rexec 'nft list chain inet meowz_gateway mangle_tproxy'
+rexec 'uci del_list meowz.tproxy.bypass_mac="'"$CLIENT_MAC_UC"'"; uci add_list meowz.tproxy.bypass_mac="aa:bb:cc:dd:ee:ff; flush ruleset"; uci commit meowz'
+check "raw UCI bypass MAC injection rejected" "REJECTED" rexec 'if /usr/share/meowz/gateway.sh up; then exit 1; else echo REJECTED; fi'
+rexec 'uci delete meowz.tproxy.bypass_mac; uci commit meowz; /usr/share/meowz/gateway.sh up'
+check "bypass set empty after clearing" "EMPTY" rexec 'nft list set inet meowz_gateway bypass_src | grep -q elements || echo EMPTY'
 docker exec -i "$ROUTER" sh -c 'cat > /tmp/delegated-luci.sh' < "$SCRIPT_DIR/openwrt-docker/delegated-luci.sh"
 check "delegated LuCI transports and validation policy" "DELEGATED_OK" rexec 'sh /tmp/delegated-luci.sh'
 # Stop while the managed gateway instance is still waiting for a missing port.
-rexec 'uci set meow.tproxy.tproxy_port=65001; uci commit meow; /etc/init.d/meow restart'
+rexec 'uci set meowz.tproxy.tproxy_port=65001; uci commit meowz; /etc/init.d/meowz restart'
 sleep 1
-rexec '/etc/init.d/meow stop'
+rexec '/etc/init.d/meowz stop'
 sleep 32
-check "stopped gateway cannot resurrect rules" "CLEAN" rexec '! nft list table inet meow_gateway >/dev/null 2>&1 && ! ip rule | grep -q "lookup 233" && echo CLEAN'
-rexec 'uci set meow.tproxy.tproxy_port=7893; uci commit meow'
+check "stopped gateway cannot resurrect rules" "CLEAN" rexec '! nft list table inet meowz_gateway >/dev/null 2>&1 && ! ip rule | grep -q "lookup 233" && echo CLEAN'
+rexec 'uci set meowz.tproxy.tproxy_port=7893; uci commit meowz'
 
 # Preserve the old packaging suite's lifecycle coverage and prove restart.
-rexec '/etc/init.d/meow stop'
+rexec '/etc/init.d/meowz stop'
 for _ in $(seq 1 20); do
-    rexec 'pidof meow' >/dev/null 2>&1 || break
+    rexec 'pidof meowz' >/dev/null 2>&1 || break
     sleep 1
 done
-check "service stop" "STOPPED" rexec '! pidof meow >/dev/null && echo STOPPED'
-check "gateway teardown" "CLEAN" rexec '! nft list table inet meow_gateway >/dev/null 2>&1 && echo CLEAN'
-rexec '/etc/init.d/meow start'
+check "service stop" "STOPPED" rexec '! pidof meowz >/dev/null && echo STOPPED'
+check "gateway teardown" "CLEAN" rexec '! nft list table inet meowz_gateway >/dev/null 2>&1 && echo CLEAN'
+rexec '/etc/init.d/meowz start'
 for _ in $(seq 1 30); do
-    rexec '/usr/libexec/meow-api GET /version' >/dev/null 2>&1 && break
+    rexec '/usr/libexec/meowz-api GET /version' >/dev/null 2>&1 && break
     sleep 1
 done
-check "service restart" "version" rexec '/usr/libexec/meow-api GET /version'
+check "service restart" "version" rexec '/usr/libexec/meowz-api GET /version'
 
 if [ "$FAIL" -gt 0 ]; then
     echo ""; echo "=== Debug (failures present) ==="
     echo "-- opkg.log --"; rexec 'cat /tmp/opkg.log 2>/dev/null | tail -20'
-    echo "-- meow listener --"; rexec 'ss -lntup 2>/dev/null | grep 7893 || netstat -lntup 2>/dev/null | grep 7893'
-    echo "-- mangle_tproxy chain --"; rexec 'nft list chain inet meow_gateway mangle_tproxy 2>/dev/null'
-    echo "-- meow log tail --"; rexec 'logread -e meow | sed "s/\x1b\[[0-9;]*m//g" | tail -8'
+    echo "-- meowz listener --"; rexec 'ss -lntup 2>/dev/null | grep 7893 || netstat -lntup 2>/dev/null | grep 7893'
+    echo "-- mangle_tproxy chain --"; rexec 'nft list chain inet meowz_gateway mangle_tproxy 2>/dev/null'
+    echo "-- meowz log tail --"; rexec 'logread -e meowz | sed "s/\x1b\[[0-9;]*m//g" | tail -8'
 fi
 
 echo ""

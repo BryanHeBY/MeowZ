@@ -2,14 +2,14 @@
 //!
 //! A UDP flow is one mux stream opened with the stream-request flagUDP bit;
 //! its payload is length-prefixed datagrams: `[len u16 BE][data]` in both
-//! directions (identical framing to meow's VLESS UDP-over-TCP).  The first
+//! directions (identical framing to meowz's VLESS UDP-over-TCP).  The first
 //! server→client byte is still the stream response status (consumed by
 //! `MuxStream`), and the stream is bound to the destination carried in the
 //! stream request — datagrams carry no per-packet address.
 
 use super::client::{MuxSession, MuxStream};
 use bytes::{BufMut, BytesMut};
-use meowz_common::{MeowError, ProxyPacketConn, Result};
+use meowz_common::{MeowZError, ProxyPacketConn, Result};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -57,13 +57,13 @@ impl MuxPacketConn {
     /// Write one datagram as `[len u16 BE][data]`.
     pub async fn write_datagram(&self, data: &[u8]) -> Result<usize> {
         if data.len() > u16::MAX as usize {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "mux: UDP packet ({} bytes) exceeds u16 framing",
                 data.len()
             )));
         }
         let mut writer = self.writer.lock().await;
-        writer.write_datagram(data).await.map_err(MeowError::Io)?;
+        writer.write_datagram(data).await.map_err(MeowZError::Io)?;
         Ok(data.len())
     }
 
@@ -109,9 +109,9 @@ impl PacketReader {
                 .stream
                 .read(&mut self.len[self.len_pos..])
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             if read == 0 {
-                return Err(MeowError::Io(std::io::Error::new(
+                return Err(MeowZError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "mux: EOF while reading UDP packet length",
                 )));
@@ -128,9 +128,9 @@ impl PacketReader {
                 .stream
                 .read(&mut self.payload[self.payload_pos..])
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             if read == 0 {
-                return Err(MeowError::Io(std::io::Error::new(
+                return Err(MeowZError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "mux: EOF while reading UDP packet payload",
                 )));
@@ -144,7 +144,7 @@ impl PacketReader {
             // the matchable variant lets the caller drop just this packet
             // instead of retiring the conn.
             self.reset();
-            return Err(MeowError::UdpPacketTooLarge {
+            return Err(MeowZError::UdpPacketTooLarge {
                 packet_len,
                 buffer_len: out.len(),
             });
@@ -262,7 +262,7 @@ impl ProxyPacketConn for MuxPacketConn {
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        Err(MeowError::NotSupported(
+        Err(MeowZError::NotSupported(
             "MuxPacketConn has no local UDP addr (UDP-over-mux)".into(),
         ))
     }
@@ -729,7 +729,7 @@ mod tests {
         use crate::vless::header::{Cmd, VlessAddr};
         use crate::vless::VlessConn;
         use crate::StreamConn;
-        use meowz_common::{MeowError, ProxyConn};
+        use meowz_common::{MeowZError, ProxyConn};
 
         // b831381d-6324-4d53-ad4f-8cda48b30811
         const UUID: [u8; 16] = [
@@ -740,7 +740,7 @@ mod tests {
             Box::pin(async move {
                 let tcp = tokio::net::TcpStream::connect(("127.0.0.1", 4411))
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 let addr = VlessAddr::domain(super::super::MUX_DESTINATION_FQDN).unwrap();
                 let conn = VlessConn::new(
                     Box::new(tcp),

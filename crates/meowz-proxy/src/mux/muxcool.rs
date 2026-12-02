@@ -35,7 +35,7 @@
 
 use super::client::MuxSession;
 use bytes::{BufMut, Bytes, BytesMut};
-use meowz_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
+use meowz_common::{MeowZError, ProxyConn, ProxyPacketConn, Result};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -1341,7 +1341,7 @@ impl ProxyPacketConn for PacketConn {
                                 // error), so the conn stays usable — the
                                 // matchable variant lets the caller drop
                                 // just this packet.
-                                return Err(MeowError::UdpPacketTooLarge {
+                                return Err(MeowZError::UdpPacketTooLarge {
                                     packet_len: bytes.len(),
                                     buffer_len: buf.len(),
                                 });
@@ -1353,16 +1353,16 @@ impl ProxyPacketConn for PacketConn {
                             return Ok((bytes.len(), src));
                         }
                         Event::Eof => {
-                            return Err(MeowError::Io(io::Error::new(
+                            return Err(MeowZError::Io(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "mux.cool: UDP stream closed",
                             )));
                         }
-                        Event::Error(e) => return Err(MeowError::Io(e)),
+                        Event::Error(e) => return Err(MeowZError::Io(e)),
                     }
                 }
                 None => {
-                    return Err(MeowError::Io(io::Error::new(
+                    return Err(MeowZError::Io(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "mux.cool: UDP stream closed",
                     )));
@@ -1373,7 +1373,7 @@ impl ProxyPacketConn for PacketConn {
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         if buf.len() > MAX_UDP_PAYLOAD {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "mux.cool: UDP packet ({} bytes) exceeds peer limit ({MAX_UDP_PAYLOAD} bytes)",
                 buf.len(),
             )));
@@ -1384,12 +1384,12 @@ impl ProxyPacketConn for PacketConn {
         self.session
             .send_frame(frame)
             .await
-            .map_err(MeowError::Io)?;
+            .map_err(MeowZError::Io)?;
         Ok(buf.len())
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        Err(MeowError::NotSupported(
+        Err(MeowZError::NotSupported(
             "mux.cool PacketConn has no local UDP addr (UDP-over-mux)".into(),
         ))
     }
@@ -2808,7 +2808,7 @@ mod tests {
         use crate::mux::{DialFn, MuxClient, MuxOptions, Protocol};
         use crate::vless::VlessConn;
         use crate::StreamConn;
-        use meowz_common::{MeowError, ProxyConn};
+        use meowz_common::{MeowZError, ProxyConn};
 
         // b831381d-6324-4d53-ad4f-8cda48b30811 (sb.json vless-mux-in)
         const UUID: [u8; 16] = [
@@ -2819,7 +2819,7 @@ mod tests {
             Box::pin(async move {
                 let tcp = tokio::net::TcpStream::connect(("127.0.0.1", 4411))
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 let conn = VlessConn::new_mux(Box::new(tcp), &UUID, None).await?;
                 Ok(Box::new(StreamConn(Box::new(conn))) as Box<dyn ProxyConn>)
             })

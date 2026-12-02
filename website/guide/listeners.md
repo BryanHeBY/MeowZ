@@ -88,7 +88,7 @@ own OS-assigned port.
 - **`http`** — HTTP CONNECT proxy.
 - **`socks5`** — SOCKS5 proxy; supports inbound auth.
 - **`tproxy`** — firewall transparent proxy (Linux / experimental macOS); see [Transparent Proxy](./transparent-proxy).
-- **`redir`** — mihomo's REDIRECT inbound: TCP only, meow owns no firewall rules (the deployer's `REDIRECT` rules steer traffic in); see [Transparent Proxy](./transparent-proxy).
+- **`redir`** — mihomo's REDIRECT inbound: TCP only, meowz owns no firewall rules (the deployer's `REDIRECT` rules steer traffic in); see [Transparent Proxy](./transparent-proxy).
 - **`shadowsocks`** — Shadowsocks server inbound; its `udp` field gates the
   SS UDP relay (default `true`) and is unrelated to tproxy's `udp`.
   Included in the release binaries (the `listener-shadowsocks` cargo
@@ -210,7 +210,7 @@ rules:
 ## Inspecting listeners
 
 `GET /listeners` returns the active listeners with their name, type, port, and bind
-address; `tproxy` entries additionally report `firewall` (whether meow manages
+address; `tproxy` entries additionally report `firewall` (whether meowz manages
 the redirect rules or they are externally owned). For [ephemeral listeners](#ephemeral-ports)
 the reported port is the actual OS-assigned one, not the configured `0`. See the
 [REST API reference](../reference/rest-api).

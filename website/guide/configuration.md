@@ -62,7 +62,7 @@ Use it as a pre-flight check.
 
 Internal HTTPS downloads (providers, subscriptions, geodata, `external-ui-url`)
 verify against bundled Mozilla roots plus the OS trust store (mihomo-like).
-Set `MEOW_HTTP_SYSTEM_CA=false` to restore Mozilla-only; see
+Set `MEOWZ_HTTP_SYSTEM_CA=false` to restore Mozilla-only; see
 [Providers](./providers#type-http). Hostname and chain checks stay on.
 Outbound proxy TLS is not affected.
 

@@ -5,7 +5,7 @@ Last updated: 2026-11-12. Tracks the `wireguard` Cargo feature (issue
 Audience: users routing traffic through a WireGuard peer — a commercial
 WG VPN, Cloudflare WARP, or a self-hosted WireGuard server.
 
-The `wireguard` proxy type is a userspace WireGuard client: meow performs
+The `wireguard` proxy type is a userspace WireGuard client: meowz performs
 the Noise handshake and transport encryption in-process, terminates the
 tunnel's IP packets in an embedded TCP/IP stack, and dials each flow's
 destination from inside the tunnel — the mirror image of the `tun:`
@@ -244,7 +244,7 @@ to the chained path unchanged.
 - **`ip-stack` is accepted but always smoltcp.** `gvisor` maps to the
   built-in smoltcp stack; `system` logs a warn-once and uses smoltcp
   too — there is no kernel WireGuard mode in Phase-1 (a kernel WG
-  device would be an OS-managed interface outside meow's adapter
+  device would be an OS-managed interface outside meowz's adapter
   model).
 - **One pump task per adapter.** Every flow through a node shares a
   single-actor event loop on the shared runtime (perf-7 moved it off
@@ -259,7 +259,7 @@ to the chained path unchanged.
 
 ## WireGuard inbound (`listeners: - type: wireguard`)
 
-The mirror image of the node: meow as the WireGuard *server* — a static
+The mirror image of the node: meowz as the WireGuard *server* — a static
 multi-peer responder that decrypts inner IPv4/IPv6 traffic and feeds it
 through the same route engine a `tun:` inbound uses. Semantically it is
 "a TUN carried over WireGuard"; the shape follows sing-box's `wireguard`
@@ -345,7 +345,7 @@ never logged. Implementation details: [spec](specs/proxy-wireguard-server.md).
 The WireGuard implementation is a **vendored fork of
 [`boringtun`](https://github.com/cloudflare/boringtun) 0.7.1**
 (BSD-3-Clause, Cloudflare), carried in-tree as `crates/meowz-wireguard`
-(published under the `meow-` name like `meowz-anytls`/`meowz-lwip` so
+(published under the `meowz-` name like `meowz-anytls`/`meowz-lwip` so
 `meowz-proxy`'s optional `wireguard` feature resolves from crates.io; the
 in-crate `LICENSE` and `UPSTREAM` files record provenance). `ring` is removed — its AEAD and constant-time-equality
 call sites are patched onto the workspace's RustCrypto crates

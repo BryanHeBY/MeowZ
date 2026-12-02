@@ -52,7 +52,7 @@ D5 — Pluggable dialers (MeowZ `dialer-proxy`)
   - `util/tls.rs`: `SyncStream` (`AsyncStream + Sync`) is the boxed
     transport unit; `TlsConnect::connect_stream` is a new method with
     a fail-loud default — the only implementation today is
-    `meowz-proxy`'s `MeowTlsConnect`.
+    `meowz-proxy`'s `MeowZTlsConnect`.
   - `client.rs`: `Client` gains `transport_dialer:
     Option<Arc<dyn TransportDialer>>` plus `set_transport_dialer`;
     `create_new_session` dials through it when present and merges

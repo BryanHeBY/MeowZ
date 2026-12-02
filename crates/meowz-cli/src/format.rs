@@ -67,7 +67,7 @@ pub fn bytes(count: u64) -> String {
 }
 
 /// An RFC 3339 time as `2026-10-22 08:30:01Z`: whole seconds, keeping the
-/// offset meow wrote.
+/// offset meowz wrote.
 pub fn time(rfc3339: &str) -> String {
     let text = rfc3339.replacen('T', " ", 1);
     let Some(dot) = text.find('.') else {

@@ -203,8 +203,8 @@ fn rule_engine_pressure_zero_alloc_free_on_critical_path() {
     let _guard = serial();
 
     let required_providers = [
-        "/Users/mlv/.config/meow/Country.mmdb",
-        "/Users/mlv/.config/meow/geosite.dat",
+        "/Users/mlv/.config/meowz/Country.mmdb",
+        "/Users/mlv/.config/meowz/geosite.dat",
     ];
     if let Some(missing) = required_providers
         .iter()

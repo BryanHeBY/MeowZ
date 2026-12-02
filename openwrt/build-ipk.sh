@@ -6,11 +6,11 @@
 # `Architecture:` control field. Works with both GNU tar and bsdtar (macOS).
 #
 # Usage:
-#   build-ipk.sh meow --binary <path> --version <ver> --arch <openwrt-arch> [--outdir <dir>]
+#   build-ipk.sh meowz --binary <path> --version <ver> --arch <openwrt-arch> [--outdir <dir>]
 #   build-ipk.sh luci --version <ver> [--outdir <dir>]
 #
 # Examples:
-#   build-ipk.sh meow --binary target/aarch64-unknown-linux-musl/release/meowz \
+#   build-ipk.sh meowz --binary target/aarch64-unknown-linux-musl/release/meowz \
 #       --version 0.16.0 --arch aarch64_generic --outdir dist
 #   build-ipk.sh luci --version 0.16.0 --outdir dist
 
@@ -54,7 +54,7 @@ installed_size() {
     find "$1" -type f -exec wc -c {} + | awk 'END { print $1 }'
 }
 
-build_meow() {
+build_meowz() {
     local binary="" version="" arch="" outdir="."
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -74,63 +74,64 @@ build_meow() {
              "$staging/data/usr/bin" \
              "$staging/data/etc/init.d" \
              "$staging/data/etc/config" \
-             "$staging/data/etc/meow" \
+             "$staging/data/etc/meowz" \
              "$staging/data/etc/uci-defaults" \
-             "$staging/data/usr/share/meow"
+             "$staging/data/usr/share/meowz"
 
-    install -m 755 "$binary" "$staging/data/usr/bin/meow"
-    ln -s meow "$staging/data/usr/bin/meowz"
-    install -m 755 "$SCRIPT_DIR/meow/files/meow.init" "$staging/data/etc/init.d/meow"
-    install -m 600 "$SCRIPT_DIR/meow/files/meow.config" "$staging/data/etc/config/meow"
-    install -m 600 "$SCRIPT_DIR/meow/files/config.yaml" "$staging/data/etc/meow/config.yaml"
-    install -m 755 "$SCRIPT_DIR/meow/files/gateway.sh" "$staging/data/usr/share/meow/gateway.sh"
-    install -m 755 "$SCRIPT_DIR/meow/files/arp-hijack.sh" "$staging/data/usr/share/meow/arp-hijack.sh"
-    install -m 755 "$SCRIPT_DIR/meow/files/meow-arp.init" "$staging/data/etc/init.d/meow-arp"
-    install -m 755 "$SCRIPT_DIR/meow/files/meow.uci-defaults" "$staging/data/etc/uci-defaults/80_meow"
+    install -m 755 "$binary" "$staging/data/usr/bin/meowz"
+    install -m 755 "$SCRIPT_DIR/meowz/files/meowz.init" "$staging/data/etc/init.d/meowz"
+    install -m 600 "$SCRIPT_DIR/meowz/files/meowz.config" "$staging/data/etc/config/meowz"
+    install -m 600 "$SCRIPT_DIR/meowz/files/config.yaml" "$staging/data/etc/meowz/config.yaml"
+    install -m 755 "$SCRIPT_DIR/meowz/files/gateway.sh" "$staging/data/usr/share/meowz/gateway.sh"
+    install -m 755 "$SCRIPT_DIR/meowz/files/arp-hijack.sh" "$staging/data/usr/share/meowz/arp-hijack.sh"
+    install -m 755 "$SCRIPT_DIR/meowz/files/meowz-arp.init" "$staging/data/etc/init.d/meowz-arp"
+    install -m 755 "$SCRIPT_DIR/meowz/files/meowz.uci-defaults" "$staging/data/etc/uci-defaults/80_meowz"
 
     cat > "$staging/control/control" <<EOF
-Package: meow
+Package: meowz
 Version: ${version}
 Depends: libc
+Conflicts: meow
 Section: net
 Architecture: ${arch}
 Installed-Size: $(installed_size "$staging/data")
 Maintainer: ${MAINTAINER}
+Homepage: https://github.com/BryanHeBY/MeowZ
 Description:  A high-performance, rule-based tunneling proxy kernel in Rust,
   compatible with mihomo (Clash Meta). Static binary; configuration lives in
-  /etc/meow/config.yaml, service settings in /etc/config/meow.
+  /etc/meowz/config.yaml, service settings in /etc/config/meowz.
 EOF
 
     cat > "$staging/control/conffiles" <<EOF
-/etc/config/meow
-/etc/meow/config.yaml
+/etc/config/meowz
+/etc/meowz/config.yaml
 EOF
 
     cat > "$staging/control/postinst" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
-[ -f /etc/uci-defaults/80_meow ] && sh /etc/uci-defaults/80_meow && rm -f /etc/uci-defaults/80_meow
-/etc/init.d/meow enable || true
-# meow-arp self-gates on the (default-off) arp_hijack section, so enabling it
+[ -f /etc/uci-defaults/80_meowz ] && sh /etc/uci-defaults/80_meowz && rm -f /etc/uci-defaults/80_meowz
+/etc/init.d/meowz enable || true
+# meowz-arp self-gates on the (default-off) arp_hijack section, so enabling it
 # is safe: it steers nothing until clients are selected in LuCI.
-/etc/init.d/meow-arp enable || true
+/etc/init.d/meowz-arp enable || true
 exit 0
 EOF
 
     cat > "$staging/control/prerm" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
-/etc/init.d/meow-arp stop 2>/dev/null
-/etc/init.d/meow-arp disable 2>/dev/null
-/etc/init.d/meow stop 2>/dev/null
-/etc/init.d/meow disable || true
+/etc/init.d/meowz-arp stop 2>/dev/null
+/etc/init.d/meowz-arp disable 2>/dev/null
+/etc/init.d/meowz stop 2>/dev/null
+/etc/init.d/meowz disable || true
 exit 0
 EOF
 
     chmod 755 "$staging/control/postinst" "$staging/control/prerm"
 
     mkdir -p "$outdir"
-    pack_ipk "$staging" "${outdir}/meow_${version}_${arch}.ipk"
+    pack_ipk "$staging" "${outdir}/meowz_${version}_${arch}.ipk"
     rm -rf "$staging"
 }
 
@@ -145,7 +146,7 @@ build_luci() {
     done
     [ -n "$version" ] || usage
 
-    local staging app="$SCRIPT_DIR/luci-app-meow"
+    local staging app="$SCRIPT_DIR/luci-app-meowz"
     staging="$(mktemp -d)"
     mkdir -p "$staging/control" "$staging/data/www/luci-static" "$staging/data"
 
@@ -155,19 +156,21 @@ build_luci() {
     find "$staging/data" -type d -exec chmod 755 {} +
     find "$staging/data" -type f -exec chmod 644 {} +
 
-    chmod 755 "$staging/data/usr/libexec/meow-api" "$staging/data/usr/libexec/meow-validate"
+    chmod 755 "$staging/data/usr/libexec/meowz-api" "$staging/data/usr/libexec/meowz-validate"
 
     cat > "$staging/control/control" <<EOF
-Package: luci-app-meow
+Package: luci-app-meowz
 Version: ${version}
-Depends: libc, luci-base, meow, curl
+Depends: libc, luci-base, meowz, curl
+Conflicts: luci-app-meow
 Section: luci
 Architecture: all
 Installed-Size: $(installed_size "$staging/data")
 Maintainer: ${MAINTAINER}
-Description:  LuCI support for meow: status overview, YAML config editor,
+Homepage: https://github.com/BryanHeBY/MeowZ
+Description:  LuCI support for meowz: status overview, YAML config editor,
   service and transparent-proxy (gateway / side-router) settings, per-client
-  proxy bypass, opt-in ARP-based client steering, logs, and the built-in meow
+  proxy bypass, opt-in ARP-based client steering, logs, and the built-in meowz
   web panel embedded in LuCI. Client steering uses the built-in unicast ARP
   sender.
 EOF
@@ -190,12 +193,12 @@ EOF
     chmod 755 "$staging/control/postinst" "$staging/control/postrm"
 
     mkdir -p "$outdir"
-    pack_ipk "$staging" "${outdir}/luci-app-meow_${version}_all.ipk"
+    pack_ipk "$staging" "${outdir}/luci-app-meowz_${version}_all.ipk"
     rm -rf "$staging"
 }
 
 case "${1:-}" in
-    meow) shift; build_meow "$@" ;;
+    meowz) shift; build_meowz "$@" ;;
     luci) shift; build_luci "$@" ;;
     *) usage ;;
 esac

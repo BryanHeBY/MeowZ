@@ -21,7 +21,7 @@
 //! only for `enable: true` plus a non-empty `url` — upstream's `auto()`
 //! (`NewHealthCheck` zeroes the interval when either is missing) —
 //! and between ticks the loop also wakes on member commits, like
-//! upstream's `setProxies` → `hc.check()`. meow tracks no per-provider
+//! upstream's `setProxies` → `hc.check()`. meowz tracks no per-provider
 //! traffic, so `lazy` does not skip ticks here.
 
 use std::collections::HashMap;

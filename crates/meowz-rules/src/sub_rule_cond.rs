@@ -4,9 +4,9 @@
 //! ([`parse_sub_rule_reference`]):
 //!
 //! ```text
-//! SUB-RULE,<name>                    // plain reference (existing MEOW)
+//! SUB-RULE,<name>                    // plain reference (existing MEOWZ)
 //! SUB-RULE,(<cond>),<name>           // mihomo's conditional form
-//! SUB-RULE,(<cond>),<name>,<target>  // MEOW extension: exhaust fallback
+//! SUB-RULE,(<cond>),<name>,<target>  // MEOWZ extension: exhaust fallback
 //! ```
 //!
 //! `<cond>` is one parenthesised predicate expression whose *leaves* are
@@ -15,7 +15,7 @@
 //! `payloadToRule` applies to logic legs (`rules/logic/logic.go`), which
 //! is where condition leaves build through (issue #974 review).
 //! Combination is either mihomo's prefix form (`(AND,((a),(b)))`,
-//! `(NOT,((a)))`) or MEOW's infix `&` `|` `!` extension (precedence
+//! `(NOT,((a)))`) or MEOWZ's infix `&` `|` `!` extension (precedence
 //! `!` > `&` > `|`, left-associative, parentheses override). The head
 //! split and the expression grammar are deliberately separate passes so
 //! the reference-graph builder can extract `<name>` without re-parsing
@@ -44,7 +44,7 @@ pub struct SubRuleRef {
     pub name: String,
     /// The balanced `(…)` condition text for the conditional forms.
     pub cond: Option<String>,
-    /// MEOW's fourth field — the fallback target applied when a true
+    /// MEOWZ's fourth field — the fallback target applied when a true
     /// condition's block exhausts without yielding one.
     pub fallback: Option<String>,
 }

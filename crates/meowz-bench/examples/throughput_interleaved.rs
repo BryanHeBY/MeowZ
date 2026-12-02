@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 
 #[derive(Parser)]
 struct Args {
-    /// SOCKS addresses in result-variant order (e.g. meow and mihomo).
+    /// SOCKS addresses in result-variant order (e.g. meowz and mihomo).
     #[arg(required = true, num_args = 2..=3)]
     proxies: Vec<SocketAddr>,
 

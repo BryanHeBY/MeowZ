@@ -12,7 +12,7 @@ runs:
         test "$VERSION_CODENAME" = noble
         keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
         test -r "$keyring"
-        work=$(mktemp -d "${RUNNER_TEMP:?}/meow-apt.XXXXXX")
+        work=$(mktemp -d "${RUNNER_TEMP:?}/meowz-apt.XXXXXX")
         trap 'sudo rm -rf -- "$work"' EXIT
         chmod 0755 "$work"
         mkdir -m 0755 "$work/lists"

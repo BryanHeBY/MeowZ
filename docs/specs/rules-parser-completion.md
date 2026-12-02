@@ -308,9 +308,9 @@ ADR-0002: silently skipping the rule causes misrouting.
 **ASN DB discovery chain** (architect approved, 2026-04-11 — no new
 YAML key in M1; mirrors the existing GEOIP Country.mmdb pattern):
 
-1. `$XDG_CONFIG_HOME/meow/GeoLite2-ASN.mmdb`
-2. `$HOME/.config/meow/GeoLite2-ASN.mmdb`
-3. `./meow/GeoLite2-ASN.mmdb`
+1. `$XDG_CONFIG_HOME/meowz/GeoLite2-ASN.mmdb`
+2. `$HOME/.config/meowz/GeoLite2-ASN.mmdb`
+3. `./meowz/GeoLite2-ASN.mmdb`
 
 Lazy-load: scan rules at parse time for any `IP-ASN` entries; only
 load the DB if at least one `IP-ASN` rule exists (same pattern as

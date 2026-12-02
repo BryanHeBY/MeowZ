@@ -371,7 +371,7 @@ mod tls {
         };
         let key = PKey::from_rsa(Rsa::generate(2048)?)?;
         let mut name_b = X509Name::builder()?;
-        name_b.append_entry_by_text("CN", "meow")?;
+        name_b.append_entry_by_text("CN", "meowz")?;
         let name = name_b.build();
         let mut b = X509::builder()?;
         b.set_version(2)?;
@@ -1280,7 +1280,7 @@ mod apple {
         /// real case requires).
         #[test]
         fn relatively_bound_socket_is_detected() {
-            const HELPER_ENV: &str = "MEOW_TEST_REL_BIND_DIR";
+            const HELPER_ENV: &str = "MEOWZ_TEST_REL_BIND_DIR";
             if let Ok(dir) = std::env::var(HELPER_ENV) {
                 // Helper mode: bind "rel.sock" under `dir`, then hold.
                 std::env::set_current_dir(dir).unwrap();
@@ -1512,7 +1512,7 @@ async fn bind_unix_staging(
     static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..8 {
         let tmp = resolved.with_extension(format!(
-            "meow-tmp-{}-{}",
+            "meowz-tmp-{}-{}",
             std::process::id(),
             STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -1548,12 +1548,12 @@ async fn bind_unix_staging(
     )
 }
 
-/// Bind `external-controller-unix` — meow's deliberately safer handling
+/// Bind `external-controller-unix` — meowz's deliberately safer handling
 /// (issue #974): where upstream unlinks an existing path unconditionally,
-/// meow refuses a non-socket path, refuses another user's socket, and
+/// meowz refuses a non-socket path, refuses another user's socket, and
 /// reclaims only a *verified stale* socket it owns (connect →
 /// `ECONNREFUSED` means nothing listens). The bound socket is `0600` —
-/// upstream's `0666` opens the controller to every local user; meow also
+/// upstream's `0666` opens the controller to every local user; meowz also
 /// keeps Bearer auth on, deliberate divergences both.
 #[cfg(unix)]
 pub async fn bind_unix(path: &str) -> Result<(UnixEndpoint, UnixSocketGuard)> {

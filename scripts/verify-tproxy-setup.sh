@@ -1,39 +1,39 @@
 #!/usr/bin/env bash
-# verify-tproxy-setup.sh — bring up / tear down a rig for testing meow's
-# *local-outbound* transparent proxy (the firewall meow auto-manages when a
+# verify-tproxy-setup.sh — bring up / tear down a rig for testing meowz's
+# *local-outbound* transparent proxy (the firewall meowz auto-manages when a
 # tproxy listener is configured; NOT the LAN-gateway rules).
 #
 # `up` aliases a non-loopback IP onto the loopback (10.88.0.1), runs a TCP echo
-# server there, confirms the path is open, then starts meow with a tproxy
+# server there, confirms the path is open, then starts meowz with a tproxy
 # listener and a single `MATCH,REJECT` rule — and leaves it all running.
 # Then run verify-tproxy-test.sh to assert interception. `down` cleans up.
 #
 # REJECT (not DIRECT) avoids a redirect loop: on macOS the rdr is `on lo0`, so a
-# DIRECT relay back to the lo0 test IP would be re-redirected into meow.
+# DIRECT relay back to the lo0 test IP would be re-redirected into meowz.
 #
-# macOS loop-avoidance is UID-based, so meow skips its own uid — meow must run
-# as a different user than the test client. meow needs root for pf/nft anyway,
+# macOS loop-avoidance is UID-based, so meowz skips its own uid — meowz must run
+# as a different user than the test client. meowz needs root for pf/nft anyway,
 # so it runs as root here; run THIS script (and the test) as a NON-root user.
 #
 # Usage:
-#   ./verify-tproxy-setup.sh up --meow /path/to/meow
+#   ./verify-tproxy-setup.sh up --meowz /path/to/meowz
 #   ./verify-tproxy-setup.sh down
 #   ./verify-tproxy-setup.sh status
 set -uo pipefail
 
-STATE_DIR="${TMPDIR:-/tmp}/meow-tproxy-verify"
+STATE_DIR="${TMPDIR:-/tmp}/meowz-tproxy-verify"
 STATE="$STATE_DIR/state"
-LOG="$STATE_DIR/meow.log"
-CFG="$STATE_DIR/meow.yaml"
+LOG="$STATE_DIR/meowz.log"
+CFG="$STATE_DIR/meowz.yaml"
 ECHO_PY="$STATE_DIR/echo.py"
-MEOW_PIDF="$STATE_DIR/meow.pid"
+MEOWZ_PIDF="$STATE_DIR/meowz.pid"
 ECHO_PIDF="$STATE_DIR/echo.pid"
 
 TEST_IP="10.88.0.1"
 ECHO_PORT="9999"
 TPROXY_PORT="7893"
 DNS_PORT="15353"
-MEOW="${MEOW:-meow}"
+MEOWZ="${MEOWZ:-meowz}"
 OS="$(uname)"
 
 die() { echo "error: $*" >&2; exit 2; }
@@ -45,14 +45,14 @@ remove_alias() {
 
 cmd="${1:-}"; shift || true
 while [ $# -gt 0 ]; do case "$1" in
-  --meow) MEOW="$2"; shift 2;;
+  --meowz) MEOWZ="$2"; shift 2;;
   -h|--help) sed -n '2,28p' "$0"; exit 0;;
   *) die "unknown option: $1";;
 esac; done
 
 case "$cmd" in
   down)
-    [ -f "$MEOW_PIDF" ] && asroot kill "$(cat "$MEOW_PIDF")" 2>/dev/null || true
+    [ -f "$MEOWZ_PIDF" ] && asroot kill "$(cat "$MEOWZ_PIDF")" 2>/dev/null || true
     [ -f "$ECHO_PIDF" ] && kill "$(cat "$ECHO_PIDF")" 2>/dev/null || true
     sleep 1; remove_alias; rm -rf "$STATE_DIR"
     echo "tproxy test rig torn down"; exit 0;;
@@ -64,7 +64,7 @@ case "$cmd" in
 esac
 
 [ "$(id -u)" != 0 ] || die "run as a NON-root user (the test client must not be uid-bypassed); it sudo's where needed"
-command -v "$MEOW" >/dev/null 2>&1 || die "meow binary not found ($MEOW); pass --meow PATH"
+command -v "$MEOWZ" >/dev/null 2>&1 || die "meowz binary not found ($MEOWZ); pass --meowz PATH"
 
 mkdir -p "$STATE_DIR"
 
@@ -87,11 +87,11 @@ nohup python3 "$ECHO_PY" "$TEST_IP" "$ECHO_PORT" >/dev/null 2>&1 &
 echo $! > "$ECHO_PIDF"
 sleep 1
 
-# 3. baseline: without meow the path must be open, or the rig is broken
+# 3. baseline: without meowz the path must be open, or the rig is broken
 BASE="$(printf 'HELLO\n' | nc -w 4 "$TEST_IP" "$ECHO_PORT" 2>/dev/null || true)"
 printf '%s' "$BASE" | grep -q ECHO_OK || { remove_alias; kill "$(cat "$ECHO_PIDF")" 2>/dev/null; die "baseline failed: echo server unreachable ('${BASE:-<none>}')"; }
 
-# 4. meow config: tproxy listener + MATCH,REJECT
+# 4. meowz config: tproxy listener + MATCH,REJECT
 cat > "$CFG" <<EOF
 tproxy-port: $TPROXY_PORT
 mode: rule
@@ -102,11 +102,11 @@ proxy-groups: []
 rules: [ "MATCH,REJECT" ]
 EOF
 
-# 5. meow as root, detached; wait up to 90s (first start may fetch geodata DBs)
-asroot bash -c "nohup '$MEOW' -f '$CFG' >'$LOG' 2>&1 & echo \$! > '$MEOW_PIDF'"
+# 5. meowz as root, detached; wait up to 90s (first start may fetch geodata DBs)
+asroot bash -c "nohup '$MEOWZ' -f '$CFG' >'$LOG' 2>&1 & echo \$! > '$MEOWZ_PIDF'"
 for _ in $(seq 1 180); do
   grep -qE "TProxy listener.*started" "$LOG" 2>/dev/null && break
-  asroot kill -0 "$(cat "$MEOW_PIDF" 2>/dev/null)" 2>/dev/null || break
+  asroot kill -0 "$(cat "$MEOWZ_PIDF" 2>/dev/null)" 2>/dev/null || break
   sleep 0.5
 done
 
@@ -116,7 +116,7 @@ TEST_IP=$TEST_IP
 ECHO_PORT=$ECHO_PORT
 TPROXY_PORT=$TPROXY_PORT
 LOG=$LOG
-MEOW_PID=$(cat "$MEOW_PIDF" 2>/dev/null)
+MEOWZ_PID=$(cat "$MEOWZ_PIDF" 2>/dev/null)
 ECHO_PID=$(cat "$ECHO_PIDF" 2>/dev/null)
 EOF
 

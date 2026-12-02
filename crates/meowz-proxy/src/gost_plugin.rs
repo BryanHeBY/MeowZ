@@ -41,7 +41,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use meowz_common::{MeowError, Result};
+use meowz_common::{MeowZError, Result};
 use meowz_transport::{
     tls::{ClientCert, EchOpts, TlsConfig, TlsLayer},
     ws::{WsConfig, WsLayer},
@@ -135,14 +135,14 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
                 if value.eq_ignore_ascii_case("websocket") || value.eq_ignore_ascii_case("ws") {
                     mode_seen = true;
                 } else {
-                    return Err(MeowError::Config(format!(
+                    return Err(MeowZError::Config(format!(
                         "{PLUGIN}: unsupported mode '{value}' (only 'websocket'/'ws' is supported)"
                     )));
                 }
             }
             "host" => {
                 if value.is_empty() {
-                    return Err(MeowError::Config(format!(
+                    return Err(MeowZError::Config(format!(
                         "{PLUGIN}: 'host' must not be empty"
                     )));
                 }
@@ -155,7 +155,7 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
             // composes the request line from the raw string).
             "path" => {
                 if value.chars().any(|c| c.is_ascii_control() || c == ' ') {
-                    return Err(MeowError::Config(format!(
+                    return Err(MeowZError::Config(format!(
                         "{PLUGIN}: 'path' contains an invalid character"
                     )));
                 }
@@ -215,7 +215,7 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
                     if cfg.headers.len() >= meowz_transport::MAX_EXTRA_HEADERS
                         && !cfg.headers.contains_key(k)
                     {
-                        return Err(MeowError::Config(format!(
+                        return Err(MeowZError::Config(format!(
                             "{PLUGIN}: more than {} header= entries",
                             meowz_transport::MAX_EXTRA_HEADERS
                         )));
@@ -233,7 +233,7 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
     }
 
     if !mode_seen {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "{PLUGIN}: missing required 'mode=websocket' opt"
         )));
     }
@@ -252,7 +252,7 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
         }
         (None, None) => {}
         _ => {
-            return Err(MeowError::Config(format!(
+            return Err(MeowZError::Config(format!(
                 "{PLUGIN}: 'certificate' and 'private-key' must both be set"
             )));
         }
@@ -265,7 +265,7 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
                 let list = base64::engine::general_purpose::STANDARD
                     .decode(&b64)
                     .map_err(|e| {
-                        MeowError::Config(format!(
+                        MeowZError::Config(format!(
                             "{PLUGIN}: base64 decode ech-opts.config failed: {e}"
                         ))
                     })?;
@@ -275,7 +275,7 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
                 // Upstream falls back to a DNS HTTPS-record query; that
                 // resolver path is not implemented — declare it rather than
                 // silently running without ECH.
-                return Err(MeowError::Config(
+                return Err(MeowZError::Config(
                     "{PLUGIN}: ech-opts.enable without ech-opts.config \
                      (DNS-queried ECH is not supported)"
                         .into(),
@@ -559,7 +559,7 @@ pub async fn dial(
     let tcp = dialer
         .dial(server_host, server_port, internal)
         .await
-        .map_err(MeowError::Io)?;
+        .map_err(MeowZError::Io)?;
 
     // 2) Optional TLS handshake via the reloadable layer — `current()`
     //    re-stats the cert/key files and rebuilds on change.
@@ -567,7 +567,7 @@ pub async fn dial(
     // A `tls=true` config without a layer would silently dial plaintext —
     // refuse rather than ship an unencrypted stream (issue #621 review).
     if cfg.tls && tls_layer.is_none() {
-        return Err(MeowError::Config(format!(
+        return Err(MeowZError::Config(format!(
             "{PLUGIN}: tls=true but no TLS layer was built"
         )));
     }
@@ -585,7 +585,7 @@ pub async fn dial(
         .map_err(transport_to_proxy_err)?;
 
     // 4) Optional smux session (upstream `smux.DefaultConfig()` +
-    //    `KeepAliveDisabled` — meow's smux v1 never *sends* keepalive NOPs,
+    //    `KeepAliveDisabled` — meowz's smux v1 never *sends* keepalive NOPs,
     //    matching upstream, but inbound NOP frames from the peer are
     //    handled: `CMD_NOP` is consumed in the session read loop).
     //    The session is single-stream by construction, so the stream gets
@@ -599,9 +599,9 @@ pub async fn dial(
             stream,
             crate::mux::smux::MAX_RECEIVE_BUFFER,
         )
-        .map_err(MeowError::Io)?,
+        .map_err(MeowZError::Io)?,
     );
-    let stream = session.open_stream().await.map_err(MeowError::Io)?;
+    let stream = session.open_stream().await.map_err(MeowZError::Io)?;
     Ok(Box::new(stream))
 }
 

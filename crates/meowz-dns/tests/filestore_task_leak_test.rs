@@ -41,7 +41,7 @@ async fn filestore_does_not_leak_flush_task_on_drop() {
 
     const N: usize = 50;
     for i in 0..N {
-        let path = tmp.join(format!("meow-fakeip-leak-{}-{i}.json", std::process::id()));
+        let path = tmp.join(format!("meowz-fakeip-leak-{}-{i}.json", std::process::id()));
         let store = FileStore::open(&path).expect("open FileStore");
         // Each open() spawned a flush task; dropping the store should reclaim it.
         drop(store);

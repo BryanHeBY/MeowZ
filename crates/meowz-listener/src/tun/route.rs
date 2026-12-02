@@ -598,7 +598,7 @@ mod tests {
                 eligible: false,
                 ..candidate("::/0", "not-an-egress", false, 0)
             },
-            candidate("::/1", "meow-split", false, 0),
+            candidate("::/1", "meowz-split", false, 0),
             candidate("::/0", "primary-v6", false, 20),
             candidate("::/0", "tied-v6", false, 20),
         ];
@@ -608,8 +608,8 @@ mod tests {
     #[test]
     fn fallback_fails_closed_without_an_eligible_default() {
         let table = [
-            candidate("::/1", "meow-split", false, 0),
-            candidate("8000::/1", "meow-split", false, 0),
+            candidate("::/1", "meowz-split", false, 0),
+            candidate("8000::/1", "meowz-split", false, 0),
             candidate("::/0", "scoped", true, 0),
             DefaultCandidate {
                 eligible: false,

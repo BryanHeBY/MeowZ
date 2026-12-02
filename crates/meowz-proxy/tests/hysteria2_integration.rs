@@ -20,7 +20,7 @@ const OBFS_PASSWORD: &str = "test-hysteria2-obfs-password";
 const T: Duration = Duration::from_secs(30);
 
 fn docker_required() -> bool {
-    std::env::var_os("MEOW_REQUIRE_DOCKER").is_some()
+    std::env::var_os("MEOWZ_REQUIRE_DOCKER").is_some()
         || std::env::var_os("MIHOMO_REQUIRE_INTEGRATION_BINS").is_some()
 }
 
@@ -140,7 +140,7 @@ fn write_server_files(dir: &Path, port: u16, obfs: Option<Hy2Obfs>) -> PathBuf {
 fn ensure_hysteria_binary(dir: &Path) -> Option<PathBuf> {
     // Allow the same pinned release binary to be supplied locally when the
     // Docker registry is unavailable. CI still uses IMAGE_HYSTERIA by default.
-    if let Some(path) = std::env::var_os("MEOW_HYSTERIA_BIN") {
+    if let Some(path) = std::env::var_os("MEOWZ_HYSTERIA_BIN") {
         let path = PathBuf::from(path);
         return path.is_file().then_some(path);
     }
@@ -162,7 +162,7 @@ fn ensure_hysteria_binary(dir: &Path) -> Option<PathBuf> {
     // of one process.
     static EXTRACTS: AtomicUsize = AtomicUsize::new(0);
     let extract_name = format!(
-        "meow-hy2-extract-{}-{}",
+        "meowz-hy2-extract-{}-{}",
         std::process::id(),
         EXTRACTS.fetch_add(1, Ordering::Relaxed)
     );
@@ -209,12 +209,12 @@ fn ensure_hysteria_binary(dir: &Path) -> Option<PathBuf> {
 
 fn start_hysteria_server(port: u16, obfs: Option<Hy2Obfs>) -> Option<HysteriaServer> {
     // The Docker image only yields a Linux binary; any platform can run with a
-    // native binary supplied through MEOW_HYSTERIA_BIN.
-    if !cfg!(target_os = "linux") && std::env::var_os("MEOW_HYSTERIA_BIN").is_none() {
-        skip_or_panic("test requires Linux or MEOW_HYSTERIA_BIN");
+    // native binary supplied through MEOWZ_HYSTERIA_BIN.
+    if !cfg!(target_os = "linux") && std::env::var_os("MEOWZ_HYSTERIA_BIN").is_none() {
+        skip_or_panic("test requires Linux or MEOWZ_HYSTERIA_BIN");
         return None;
     }
-    if std::env::var_os("MEOW_HYSTERIA_BIN").is_none() && !docker_available() {
+    if std::env::var_os("MEOWZ_HYSTERIA_BIN").is_none() && !docker_available() {
         skip_or_panic("docker daemon is not available");
         return None;
     }
@@ -429,7 +429,7 @@ async fn round_trip(server_obfs: Option<Hy2Obfs>, client_obfs: Option<Hy2Obfs>) 
         Err(_) => panic!("hysteria2 TCP dial timed out\n{}", server.logs()),
     };
 
-    let tcp_payload = b"meow hysteria2 tcp";
+    let tcp_payload = b"meowz hysteria2 tcp";
     timeout(T, conn.write_all(tcp_payload))
         .await
         .expect("tcp write timed out")

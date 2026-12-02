@@ -706,7 +706,7 @@ async fn exhausted_stream_credit_spreads_then_reports_a_local_limit() {
     assert_eq!(endpoint.connections(), 2, "two streams per connection");
     let error = client.tcp("one.too.many.test:443").await.err().unwrap();
     assert!(
-        meowz_common::MeowError::Io(error).is_local_resource_error(),
+        meowz_common::MeowZError::Io(error).is_local_resource_error(),
         "a spent stream budget is our own limit, not an unhealthy endpoint"
     );
     assert_eq!(endpoint.connections(), 2);
@@ -1086,7 +1086,7 @@ impl meowz_common::ProxyPacketConn for BridgedConn {
             .socket
             .recv(buf)
             .await
-            .map_err(meowz_common::MeowError::Io)?;
+            .map_err(meowz_common::MeowZError::Io)?;
         Ok((n, self.remote))
     }
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meowz_common::Result<usize> {
@@ -1094,12 +1094,12 @@ impl meowz_common::ProxyPacketConn for BridgedConn {
         self.socket
             .send(buf)
             .await
-            .map_err(meowz_common::MeowError::Io)
+            .map_err(meowz_common::MeowZError::Io)
     }
     fn local_addr(&self) -> meowz_common::Result<SocketAddr> {
         self.socket
             .local_addr()
-            .map_err(meowz_common::MeowError::Io)
+            .map_err(meowz_common::MeowZError::Io)
     }
     fn close(&self) -> meowz_common::Result<()> {
         Ok(())

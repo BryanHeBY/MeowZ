@@ -23,7 +23,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
 };
 
-const SERVICE_NAME: &str = "meow";
+const SERVICE_NAME: &str = "meowz";
 const SERVICE_DISPLAY_NAME: &str = "MeowZ Proxy Service";
 const SERVICE_DESCRIPTION: &str = "MeowZ rule-based proxy kernel";
 const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -65,25 +65,25 @@ define_windows_service!(ffi_service_main, service_main);
 
 pub(super) fn dispatch() -> Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
-        .context("failed to connect meow to the Windows Service Control Manager")
+        .context("failed to connect meowz to the Windows Service Control Manager")
 }
 
 pub(super) fn install(config_override: Option<&str>, args: &Args) -> Result<()> {
     let current_exe = std::env::current_exe()?;
-    let executable_path = existing_file_absolute(&current_exe, "meow executable")?;
+    let executable_path = existing_file_absolute(&current_exe, "meowz executable")?;
     let current_dir = std::env::current_dir()?;
-    let default_home = meowz_config::meow_config_dir();
+    let default_home = meowz_config::meowz_config_dir();
     let requested_home =
         resolve_service_home(args.directory.as_deref(), &default_home, &current_dir);
     std::fs::create_dir_all(&requested_home).with_context(|| {
         format!(
-            "failed to create meow home directory {}",
+            "failed to create meowz home directory {}",
             requested_home.display()
         )
     })?;
     let home_dir = std::path::absolute(&requested_home).with_context(|| {
         format!(
-            "failed to resolve meow home directory {}",
+            "failed to resolve meowz home directory {}",
             requested_home.display()
         )
     })?;
@@ -119,35 +119,35 @@ pub(super) fn install(config_override: Option<&str>, args: &Args) -> Result<()> 
     let (service, updated) = match manager.open_service(SERVICE_NAME, service_access) {
         Ok(service) => {
             stop_and_wait(&service, SERVICE_STOP_TIMEOUT)
-                .context("failed to stop the existing meow service before updating it")?;
+                .context("failed to stop the existing meowz service before updating it")?;
             service
                 .change_config(&service_info)
-                .context("failed to update the existing meow service")?;
+                .context("failed to update the existing meowz service")?;
             (service, true)
         }
         Err(error) if is_winapi_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {
             let service = manager
                 .create_service(&service_info, service_access)
                 .context(
-                    "failed to create the meow Windows service; run PowerShell as Administrator",
+                    "failed to create the meowz Windows service; run PowerShell as Administrator",
                 )?;
             (service, false)
         }
         Err(error) if is_winapi_error(&error, ERROR_SERVICE_MARKED_FOR_DELETE) => {
             anyhow::bail!(
-                "the meow service is pending deletion; wait for it to disappear or restart Windows before installing again"
+                "the meowz service is pending deletion; wait for it to disappear or restart Windows before installing again"
             )
         }
         Err(error) => {
             return Err(error).context(
-                "failed to open the meow Windows service; run PowerShell as Administrator",
+                "failed to open the meowz Windows service; run PowerShell as Administrator",
             )
         }
     };
 
     service
         .set_description(SERVICE_DESCRIPTION)
-        .context("failed to set the meow service description")?;
+        .context("failed to set the meowz service description")?;
     service
         .update_failure_actions(ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 60 * 60)),
@@ -171,18 +171,18 @@ pub(super) fn install(config_override: Option<&str>, args: &Args) -> Result<()> 
                 },
             ]),
         })
-        .context("failed to configure meow service recovery")?;
+        .context("failed to configure meowz service recovery")?;
     service
         .set_failure_actions_on_non_crash_failures(true)
-        .context("failed to enable meow service recovery for non-crash failures")?;
+        .context("failed to enable meowz service recovery for non-crash failures")?;
 
     service
         .start::<&OsStr>(&[])
-        .context("failed to start the meow Windows service")?;
+        .context("failed to start the meowz Windows service")?;
     wait_until_running(&service, SERVICE_START_TIMEOUT)?;
 
     println!(
-        "meow service {} and started.",
+        "meowz service {} and started.",
         if updated { "updated" } else { "installed" }
     );
     println!();
@@ -208,16 +208,16 @@ pub(super) fn uninstall() -> Result<()> {
     let service = match manager.open_service(SERVICE_NAME, service_access) {
         Ok(service) => service,
         Err(error) if is_winapi_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {
-            println!("meow service is not installed.");
+            println!("meowz service is not installed.");
             return Ok(());
         }
         Err(error) if is_winapi_error(&error, ERROR_SERVICE_MARKED_FOR_DELETE) => {
-            println!("meow service is already pending deletion.");
+            println!("meowz service is already pending deletion.");
             return Ok(());
         }
         Err(error) => {
             return Err(error).context(
-                "failed to open the meow Windows service; run PowerShell as Administrator",
+                "failed to open the meowz Windows service; run PowerShell as Administrator",
             )
         }
     };
@@ -226,7 +226,7 @@ pub(super) fn uninstall() -> Result<()> {
     // current process is shutting down and open handles are being released.
     service
         .delete()
-        .context("failed to mark the meow Windows service for deletion")?;
+        .context("failed to mark the meowz Windows service for deletion")?;
     if let Err(error) = stop_and_wait(&service, SERVICE_STOP_TIMEOUT) {
         eprintln!("warning: {error:#}");
     }
@@ -236,7 +236,7 @@ pub(super) fn uninstall() -> Result<()> {
     while Instant::now() < deadline {
         match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
             Err(error) if is_winapi_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {
-                println!("meow service uninstalled.");
+                println!("meowz service uninstalled.");
                 println!("Configuration and logs were preserved.");
                 return Ok(());
             }
@@ -259,7 +259,7 @@ pub(super) fn uninstall() -> Result<()> {
     }
 
     println!(
-        "meow service is marked for deletion and will be removed after all handles close or Windows restarts."
+        "meowz service is marked for deletion and will be removed after all handles close or Windows restarts."
     );
     println!("Configuration and logs were preserved.");
     Ok(())
@@ -271,19 +271,19 @@ pub(super) fn status() -> Result<()> {
     let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
         Ok(service) => service,
         Err(error) if is_winapi_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {
-            println!("meow service is not installed.");
+            println!("meowz service is not installed.");
             return Ok(());
         }
         Err(error) if is_winapi_error(&error, ERROR_SERVICE_MARKED_FOR_DELETE) => {
-            println!("meow service is pending deletion.");
+            println!("meowz service is pending deletion.");
             return Ok(());
         }
-        Err(error) => return Err(error).context("failed to open the meow Windows service"),
+        Err(error) => return Err(error).context("failed to open the meowz Windows service"),
     };
 
     let service_status = service
         .query_status()
-        .context("failed to query the meow Windows service status")?;
+        .context("failed to query the meowz Windows service status")?;
     print!("{}", format_service_status(&service_status));
     Ok(())
 }
@@ -292,7 +292,7 @@ fn service_main(_arguments: Vec<OsString>) {
     if let Err(error) = run_service() {
         // A service process has no visible console, but this still helps when
         // the internal entry point is invoked manually while debugging.
-        eprintln!("meow Windows service failed: {error:#}");
+        eprintln!("meowz Windows service failed: {error:#}");
     }
 }
 
@@ -332,7 +332,7 @@ fn run_service() -> Result<()> {
     };
 
     let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)
-        .context("failed to register the meow service control handler")?;
+        .context("failed to register the meowz service control handler")?;
     {
         let mut state = lifecycle.state.lock();
         state.status_handle = Some(status_handle);
@@ -449,7 +449,7 @@ fn program_data_dir() -> Result<PathBuf> {
 }
 
 fn log_dir_from_program_data(program_data: &Path) -> PathBuf {
-    program_data.join("meow").join("logs")
+    program_data.join("meowz").join("logs")
 }
 
 fn service_log_dir() -> Result<PathBuf> {
@@ -490,7 +490,7 @@ fn wait_until_running(
             ServiceState::Running => return Ok(()),
             ServiceState::Stopped => {
                 anyhow::bail!(
-                    "meow service stopped during startup with exit code {:?}; check the service log",
+                    "meowz service stopped during startup with exit code {:?}; check the service log",
                     status.exit_code
                 )
             }
@@ -507,11 +507,11 @@ fn wait_until_running(
 
         let now = Instant::now();
         if now >= overall_deadline {
-            anyhow::bail!("timed out waiting for the meow service to start")
+            anyhow::bail!("timed out waiting for the meowz service to start")
         }
         if now >= progress_deadline {
             anyhow::bail!(
-                "meow service stopped making startup progress at checkpoint {}",
+                "meowz service stopped making startup progress at checkpoint {}",
                 last_checkpoint.unwrap_or(0)
             )
         }
@@ -537,7 +537,7 @@ fn stop_and_wait(service: &windows_service::service::Service, timeout: Duration)
         }
 
         if Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for the meow service to stop");
+            anyhow::bail!("timed out waiting for the meowz service to stop");
         }
         thread::sleep(status_poll_interval(status.wait_hint));
     }
@@ -637,7 +637,7 @@ mod tests {
 
     #[test]
     fn service_info_preserves_unicode_paths_and_expected_launch_order() {
-        let executable = Path::new(r"C:\Program Files\meow 猫\meow.exe");
+        let executable = Path::new(r"C:\Program Files\meowz 猫\meowz.exe");
         let config = Path::new(r"C:\Users\测试 User\配置 files\config.yaml");
         let home = config.parent().unwrap();
         let info = build_service_info(executable, config, home);
@@ -666,38 +666,38 @@ mod tests {
         let program_data = Path::new(r"D:\Shared Program Data");
         assert_eq!(
             log_dir_from_program_data(program_data),
-            PathBuf::from(r"D:\Shared Program Data\meow\logs")
+            PathBuf::from(r"D:\Shared Program Data\meowz\logs")
         );
     }
 
     #[test]
     fn default_service_home_matches_cli_default_under_install_cwd() {
         let cwd = Path::new(r"E:\test");
-        let home = resolve_service_home(None, Path::new("meow"), cwd);
-        assert_eq!(home, PathBuf::from(r"E:\test\meow"));
+        let home = resolve_service_home(None, Path::new("meowz"), cwd);
+        assert_eq!(home, PathBuf::from(r"E:\test\meowz"));
     }
 
     #[test]
     fn explicit_service_home_preserves_absolute_and_resolves_relative_paths() {
         let cwd = Path::new(r"E:\test");
-        let relative = resolve_service_home(Some("custom 猫 data"), Path::new("meow"), cwd);
+        let relative = resolve_service_home(Some("custom 猫 data"), Path::new("meowz"), cwd);
         assert_eq!(relative, PathBuf::from(r"E:\test\custom 猫 data"));
 
         let absolute = resolve_service_home(
-            Some(r"D:\Shared Program Data\meow"),
+            Some(r"D:\Shared Program Data\meowz"),
             Path::new("ignored"),
             cwd,
         );
-        assert_eq!(absolute, PathBuf::from(r"D:\Shared Program Data\meow"));
+        assert_eq!(absolute, PathBuf::from(r"D:\Shared Program Data\meowz"));
     }
 
     #[test]
     fn relative_config_resolves_under_home_like_a_direct_run() {
         let cwd = Path::new(r"E:\test");
-        let home = Path::new(r"D:\meow-data");
+        let home = Path::new(r"D:\meowz-data");
 
         let under_home = resolve_service_config("config.yaml", Some(home), cwd);
-        assert_eq!(under_home, PathBuf::from(r"D:\meow-data\config.yaml"));
+        assert_eq!(under_home, PathBuf::from(r"D:\meowz-data\config.yaml"));
 
         let under_cwd = resolve_service_config("config.yaml", None, cwd);
         assert_eq!(under_cwd, PathBuf::from(r"E:\test\config.yaml"));

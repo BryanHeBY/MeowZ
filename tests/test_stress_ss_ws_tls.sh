@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Local SS + WS + TLS stress: stand up ssserver with v2ray-plugin in
-# WS+TLS server mode, point meow at it, then run the gstatic crawl
+# WS+TLS server mode, point meowz at it, then run the gstatic crawl
 # stress. Measures peak RSS the same way as test_stress_gstatic.sh.
 #
 # Requirements: ssserver, v2ray-plugin, openssl, curl.
@@ -28,12 +28,12 @@ for cmd in ssserver v2ray-plugin openssl curl; do
     command -v "$cmd" >/dev/null || { echo "ERROR: $cmd not on PATH" >&2; exit 1; }
 done
 
-WORK_DIR="$(mktemp -d -t meow-ss-stress.XXXXXX)"
-MEOW_LOG="$WORK_DIR/meow.log"
+WORK_DIR="$(mktemp -d -t meowz-ss-stress.XXXXXX)"
+MEOWZ_LOG="$WORK_DIR/meowz.log"
 RSS_LOG="$WORK_DIR/rss.log"
 SS_LOG="$WORK_DIR/ss.log"
 PLUGIN_LOG="$WORK_DIR/plugin.log"
-MEOW_CONFIG="$WORK_DIR/meow.yaml"
+MEOWZ_CONFIG="$WORK_DIR/meowz.yaml"
 
 PIDS=()
 
@@ -71,8 +71,8 @@ PIDS+=($!)
 
 sleep 1
 
-# --- meow config: client uses built-in v2ray-plugin (ws+tls) ---
-cat > "$MEOW_CONFIG" <<EOF
+# --- meowz config: client uses built-in v2ray-plugin (ws+tls) ---
+cat > "$MEOWZ_CONFIG" <<EOF
 mixed-port: $PROXY_PORT
 allow-lan: false
 bind-address: "127.0.0.1"
@@ -103,10 +103,10 @@ rules:
   - MATCH,local-ss
 EOF
 
-echo "==> Starting meow on :$PROXY_PORT"
-"$ROOT_DIR/target/release/meowz" -f "$MEOW_CONFIG" >"$MEOW_LOG" 2>&1 &
-MEOW_PID=$!
-PIDS+=($MEOW_PID)
+echo "==> Starting meowz on :$PROXY_PORT"
+"$ROOT_DIR/target/release/meowz" -f "$MEOWZ_CONFIG" >"$MEOWZ_LOG" 2>&1 &
+MEOWZ_PID=$!
+PIDS+=($MEOWZ_PID)
 
 # Wait for the inbound port to come up.
 for _ in $(seq 1 30); do
@@ -114,9 +114,9 @@ for _ in $(seq 1 30); do
         -o /dev/null "http://www.gstatic.com/generate_204" 2>/dev/null; then
         break
     fi
-    if ! kill -0 "$MEOW_PID" 2>/dev/null; then
-        echo "ERROR: meow died. Log:" >&2
-        cat "$MEOW_LOG" >&2
+    if ! kill -0 "$MEOWZ_PID" 2>/dev/null; then
+        echo "ERROR: meowz died. Log:" >&2
+        cat "$MEOWZ_LOG" >&2
         exit 1
     fi
     sleep 1
@@ -135,7 +135,7 @@ URLS=(
 (
     end=$(( $(date +%s) + DURATION + COOLDOWN + 5 ))
     while [[ $(date +%s) -lt $end ]]; do
-        rss_kb=$(ps -o rss= -p "$MEOW_PID" 2>/dev/null | tr -d ' ')
+        rss_kb=$(ps -o rss= -p "$MEOWZ_PID" 2>/dev/null | tr -d ' ')
         [[ -n "$rss_kb" ]] && echo "$(date +%s) $rss_kb" >> "$RSS_LOG"
         sleep 1
     done

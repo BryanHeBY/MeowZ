@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use meowz_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
+use meowz_common::{MeowZError, ProxyConn, ProxyPacketConn, Result};
 use meowz_transport::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -66,8 +66,8 @@ impl VlessConn {
         let mut buf = BytesMut::new();
         encode_request(&mut buf, uuid_bytes, flow, cmd, dst_port, addr);
         tracing::debug!("VLESS: writing {} byte request header", buf.len());
-        stream.write_all(&buf).await.map_err(MeowError::Io)?;
-        stream.flush().await.map_err(MeowError::Io)?;
+        stream.write_all(&buf).await.map_err(MeowZError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
         tracing::debug!("VLESS: request header sent, response will be read lazily");
 
         Ok(Self {
@@ -122,8 +122,8 @@ impl VlessConn {
     ) -> Result<Self> {
         let mut buf = BytesMut::new();
         encode_mux_request(&mut buf, uuid_bytes, flow);
-        stream.write_all(&buf).await.map_err(MeowError::Io)?;
-        stream.flush().await.map_err(MeowError::Io)?;
+        stream.write_all(&buf).await.map_err(MeowZError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
         Ok(Self {
             inner: stream,
             response_pending: true,
@@ -422,9 +422,9 @@ impl VlessUdpReader {
                     .stream
                     .read(&mut self.hdr[self.hdr_pos..])
                     .await
-                    .map_err(MeowError::Io)?;
+                    .map_err(MeowZError::Io)?;
                 if n == 0 {
-                    return Err(MeowError::Proxy(
+                    return Err(MeowZError::Proxy(
                         "vless: server closed after header — check UUID and server config".into(),
                     ));
                 }
@@ -439,7 +439,7 @@ impl VlessUdpReader {
                     "vless: response version mismatch (expected 0x00) — \
                      check UUID and whether a TLS layer is required"
                 );
-                return Err(MeowError::Proxy(format!(
+                return Err(MeowZError::Proxy(format!(
                     "vless: version mismatch: expected 0x00, got {version:#04x}"
                 )));
             }
@@ -460,9 +460,9 @@ impl VlessUdpReader {
                         .stream
                         .read(&mut self.payload[self.payload_pos..])
                         .await
-                        .map_err(MeowError::Io)?;
+                        .map_err(MeowZError::Io)?;
                     if n == 0 {
-                        return Err(MeowError::Proxy(
+                        return Err(MeowZError::Proxy(
                             "vless: server closed mid response-header addon".into(),
                         ));
                     }
@@ -479,9 +479,9 @@ impl VlessUdpReader {
                 .stream
                 .read(&mut self.len[self.len_pos..])
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             if n == 0 {
-                return Err(MeowError::Io(std::io::Error::new(
+                return Err(MeowZError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "vless: EOF while reading UDP packet length",
                 )));
@@ -499,9 +499,9 @@ impl VlessUdpReader {
                 .stream
                 .read(&mut self.payload[self.payload_pos..])
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(MeowZError::Io)?;
             if n == 0 {
-                return Err(MeowError::Io(std::io::Error::new(
+                return Err(MeowZError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "vless: EOF while reading UDP packet payload",
                 )));
@@ -516,7 +516,7 @@ impl VlessUdpReader {
             // matchable variant so the caller can drop just this packet
             // instead of retiring the conn.
             self.reset_datagram();
-            return Err(MeowError::UdpPacketTooLarge {
+            return Err(MeowZError::UdpPacketTooLarge {
                 packet_len,
                 buffer_len: buf.len(),
             });
@@ -538,8 +538,8 @@ impl VlessPacketConn {
         // Write request header with Cmd::Udp.
         let mut buf = BytesMut::new();
         encode_request(&mut buf, uuid_bytes, None, Cmd::Udp, dst_port, addr);
-        stream.write_all(&buf).await.map_err(MeowError::Io)?;
-        stream.flush().await.map_err(MeowError::Io)?;
+        stream.write_all(&buf).await.map_err(MeowZError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
 
         // The wire identity reads report: the request's fixed target. A
         // domain carries no locally-known IP — report the port on the
@@ -575,7 +575,7 @@ impl ProxyPacketConn for VlessPacketConn {
         // permanently desync the stream framing — reject like the trojan,
         // mux, anytls and snell datagram writers already do.
         if buf.len() > u16::MAX as usize {
-            return Err(MeowError::Proxy(format!(
+            return Err(MeowZError::Proxy(format!(
                 "vless udp: datagram {}B exceeds u16 frame limit",
                 buf.len()
             )));
@@ -588,11 +588,11 @@ impl ProxyPacketConn for VlessPacketConn {
         frame.put_u16(buf.len() as u16);
         frame.put_slice(buf);
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
-        writer.write_all(&frame).await.map_err(MeowError::Io)?;
+        writer.write_all(&frame).await.map_err(MeowZError::Io)?;
         // Fully buffered once `write_all` returns; a cancelled `flush`
         // cannot tear framing, so it runs unguarded.
         guard.complete = true;
-        writer.flush().await.map_err(MeowError::Io)?;
+        writer.flush().await.map_err(MeowZError::Io)?;
         Ok(buf.len())
     }
 
@@ -610,7 +610,7 @@ impl ProxyPacketConn for VlessPacketConn {
     }
 
     fn local_addr(&self) -> Result<std::net::SocketAddr> {
-        Err(MeowError::NotSupported(
+        Err(MeowZError::NotSupported(
             "VlessPacketConn has no local UDP addr (UDP-over-TCP)".into(),
         ))
     }

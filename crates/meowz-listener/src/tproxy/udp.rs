@@ -1,7 +1,7 @@
 //! UDP TPROXY datagram path for the `tproxy` listener (issue #564).
 //!
 //! Linux-only and opt-in (`listeners[].udp: true`); requires
-//! `firewall: false` — meow never installs the PREROUTING TPROXY rules,
+//! `firewall: false` — meowz never installs the PREROUTING TPROXY rules,
 //! the matching `ip rule`/`local` route table, or any sysctl. The
 //! deployment contract is in `docs/tproxy-gateway.md`.
 //!
@@ -2289,9 +2289,9 @@ mod tests {
     use super::flow;
     use async_trait::async_trait;
     use meowz_common::adapter::ProxyAdapter;
-    use meowz_common::error::Result as MeowResult;
+    use meowz_common::error::Result as MeowZResult;
     use meowz_common::{
-        AdapterType, DelayHistory, DnsMode, MeowError, Metadata, Proxy, ProxyConn, ProxyHealth,
+        AdapterType, DelayHistory, DnsMode, MeowZError, Metadata, Proxy, ProxyConn, ProxyHealth,
         ProxyPacketConn, TunnelMode,
     };
     use meowz_tunnel::Tunnel;
@@ -2334,7 +2334,7 @@ mod tests {
 
     #[async_trait]
     impl ProxyPacketConn for RecordingConn {
-        async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+        async fn read_packet(&self, buf: &mut [u8]) -> MeowZResult<(usize, SocketAddr)> {
             let recv = async {
                 let mut rx = self.replies.lock().await;
                 match rx.recv().await {
@@ -2352,11 +2352,11 @@ mod tests {
                 None => recv.await,
                 Some(gate) => tokio::select! {
                     v = recv => v,
-                    () = gate.notified() => Err(MeowError::Proxy("injected read failure".into())),
+                    () = gate.notified() => Err(MeowZError::Proxy("injected read failure".into())),
                 },
             }
         }
-        async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> MeowResult<usize> {
+        async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> MeowZResult<usize> {
             self.writes.lock().unwrap().push((buf.to_vec(), *addr));
             self.wrote.notify_one();
             if let Some(gate) = &self.gates.write {
@@ -2364,10 +2364,10 @@ mod tests {
             }
             Ok(buf.len())
         }
-        fn local_addr(&self) -> MeowResult<SocketAddr> {
+        fn local_addr(&self) -> MeowZResult<SocketAddr> {
             Ok("0.0.0.0:0".parse().unwrap())
         }
-        fn close(&self) -> MeowResult<()> {
+        fn close(&self) -> MeowZResult<()> {
             self.closed.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -2427,17 +2427,17 @@ mod tests {
         fn support_udp(&self) -> bool {
             true
         }
-        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
-            Err(MeowError::NotSupported("recording: tcp".into()))
+        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowZResult<Box<dyn ProxyConn>> {
+            Err(MeowZError::NotSupported("recording: tcp".into()))
         }
-        async fn dial_udp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+        async fn dial_udp(&self, metadata: &Metadata) -> MeowZResult<Box<dyn ProxyPacketConn>> {
             self.dials.fetch_add(1, Ordering::SeqCst);
             self.meta_log
                 .lock()
                 .unwrap()
                 .push(metadata.remote_address().to_string());
             if self.fail_dial {
-                return Err(MeowError::NotSupported("recording: udp".into()));
+                return Err(MeowZError::NotSupported("recording: udp".into()));
             }
             let (reply_tx, replies) = mpsc::channel(8);
             let conn = ConnHandle {

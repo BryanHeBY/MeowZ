@@ -196,7 +196,7 @@ allocation and packet validation stay with their current owners.
 
 The follow-up implementation uses the dedicated ordered
 `dns.response-rules` list documented in the [DNS guide](../../website/guide/dns.md#ordered-response-rules).
-The schema is a meow extension under review. Rule predicates reuse the
+The schema is a meowz extension under review. Rule predicates reuse the
 domain trie and loaded geosite/provider matchers. The main resolver owns
 the immutable rule list for its generation, and only DNS wire handlers
 apply its actions. `GET /dns/query` remains an upstream diagnostic.

@@ -509,31 +509,31 @@ fn test_metadata_internal_never_serializes() {
 }
 
 // ============================================================
-// MeowError
+// MeowZError
 // ============================================================
 
 #[test]
 fn test_error_display() {
-    let err = MeowError::Config("bad config".to_string());
+    let err = MeowZError::Config("bad config".to_string());
     assert_eq!(err.to_string(), "Config error: bad config");
 
-    let err = MeowError::Dns("lookup failed".to_string());
+    let err = MeowZError::Dns("lookup failed".to_string());
     assert_eq!(err.to_string(), "DNS error: lookup failed");
 
-    let err = MeowError::Proxy("connection refused".to_string());
+    let err = MeowZError::Proxy("connection refused".to_string());
     assert_eq!(err.to_string(), "Proxy error: connection refused");
 
-    let err = MeowError::NotSupported("udp".to_string());
+    let err = MeowZError::NotSupported("udp".to_string());
     assert_eq!(err.to_string(), "Not supported: udp");
 
-    let err = MeowError::Other("something".to_string());
+    let err = MeowZError::Other("something".to_string());
     assert_eq!(err.to_string(), "something");
 }
 
 #[test]
 fn test_error_from_io() {
     let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "not found");
-    let err: MeowError = io_err.into();
+    let err: MeowZError = io_err.into();
     assert!(err.to_string().contains("not found"));
 }
 

@@ -2,7 +2,7 @@
 //!
 //! **Client side** is TLS-library-agnostic: the host hands the
 //! [`Client`](crate::client::Client) an implementation of [`TlsConnect`] that turns a
-//! freshly dialled `TcpStream` into a handshaken TLS stream. In meow that is
+//! freshly dialled `TcpStream` into a handshaken TLS stream. In meowz that is
 //! `meowz-transport`'s BoringSSL `TlsLayer`; this crate links no TLS library
 //! for the client at all.
 //!
@@ -174,7 +174,7 @@ mod tests {
 
     // `ServerConfig::builder()` below auto-detects the process CryptoProvider
     // and panics if two are ever linked. Install ring explicitly first,
-    // matching meow's integration tests. Idempotent — ignores the Err when a
+    // matching meowz's integration tests. Idempotent — ignores the Err when a
     // default is already set.
     fn install_ring() {
         let _ = rustls::crypto::ring::default_provider().install_default();

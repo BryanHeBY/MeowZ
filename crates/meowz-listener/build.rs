@@ -2,7 +2,7 @@
 //! builds can `include_bytes!` it as a last-resort sidecar.
 //!
 //! Non-Windows targets, and Windows builds without `listener-tun`, skip
-//! the download. Override the file with `MEOW_WINTUN_DLL=/path/to/wintun.dll`.
+//! the download. Override the file with `MEOWZ_WINTUN_DLL=/path/to/wintun.dll`.
 
 use std::env;
 use std::fs;
@@ -16,7 +16,7 @@ const WINTUN_SHA256: &str = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c7
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../scripts/fetch-wintun.sh");
-    println!("cargo:rerun-if-env-changed=MEOW_WINTUN_DLL");
+    println!("cargo:rerun-if-env-changed=MEOWZ_WINTUN_DLL");
 
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
         return;
@@ -28,7 +28,7 @@ fn main() {
     if let Err(e) = prepare_wintun() {
         panic!(
             "failed to embed wintun.dll: {e}\n\
-             Set MEOW_WINTUN_DLL to a signed wintun.dll, or run \
+             Set MEOWZ_WINTUN_DLL to a signed wintun.dll, or run \
              scripts/fetch-wintun.sh --target $TARGET --outdir <dir>."
         );
     }
@@ -40,10 +40,10 @@ fn prepare_wintun() -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
 
-    if let Ok(src) = env::var("MEOW_WINTUN_DLL") {
+    if let Ok(src) = env::var("MEOWZ_WINTUN_DLL") {
         let src = PathBuf::from(src);
         if !src.is_file() {
-            return Err(format!("MEOW_WINTUN_DLL is not a file: {}", src.display()));
+            return Err(format!("MEOWZ_WINTUN_DLL is not a file: {}", src.display()));
         }
         fs::copy(&src, &dest).map_err(|e| format!("copy {}: {e}", src.display()))?;
         return Ok(());

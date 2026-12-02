@@ -233,7 +233,7 @@ fn rule_ir_fixture_memory_footprint() {
     let rules = match rebuilt {
         Ok(res) => res.rules,
         // The fixture contains GEOIP rules that eagerly load the local GeoIP/
-        // geosite databases (resolved under `~/.config/meow`). Those data files
+        // geosite databases (resolved under `~/.config/meowz`). Those data files
         // are absent on CI and most dev machines, so skip the measurement
         // instead of failing — this is an opt-in footprint probe, not a
         // correctness gate. Run it where the geo databases exist.

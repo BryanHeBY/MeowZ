@@ -3,7 +3,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
-const root = join(__dirname, '../openwrt/luci-app-meow/htdocs/luci-static/resources');
+const root = join(__dirname, '../openwrt/luci-app-meowz/htdocs/luci-static/resources');
 function load(file, modules, globals = {}) {
   const source = readFileSync(join(root, file), 'utf8');
   const scope = { _: x => x, E: (tag, attrs, children) => ({ tag, attrs, children }), ...globals };
@@ -28,7 +28,7 @@ test('timed notifications use the native LuCI API when available', () => {
     },
     addNotification() { assert.fail('native notifications must not create a fallback banner'); }
   };
-  const helper = load('tools/meow.js', {
+  const helper = load('tools/meowz.js', {
     baseclass: extend, rpc: { declare: () => () => {} }, ui
   }, { setTimeout: () => assert.fail('the native API owns notification expiry') });
   const content = { tag: 'p' };
@@ -47,7 +47,7 @@ test('timed notifications expire independently with the LuCI 23.05 API', () => {
     visible.add(node);
     return node;
   } };
-  const helper = load('tools/meow.js', {
+  const helper = load('tools/meowz.js', {
     baseclass: extend, rpc: { declare: () => () => {} }, ui
   }, { setTimeout: (callback, timeout) => { timers.push({ callback, timeout }); } });
   const firstContent = { tag: 'p' }, secondContent = { tag: 'pre' };
@@ -73,7 +73,7 @@ test('timed notifications keep their class with the OpenWrt 24.10.0 API', () => 
     const classList = new Set(classes);
     return { classes: classList, classList: { add: c => classList.add(c) }, remove() {} };
   } };
-  const helper = load('tools/meow.js', {
+  const helper = load('tools/meowz.js', {
     baseclass: extend, rpc: { declare: () => () => {} }, ui
   }, { setTimeout: (callback, timeout) => { timers.push({ callback, timeout }); } });
   const notification = helper.addTimeLimitedNotification(null, {}, 3000, 'info');
@@ -85,7 +85,7 @@ test('timed notifications keep their class with the OpenWrt 24.10.0 API', () => 
 test('manually dismissed timed notifications can expire safely', () => {
   const visible = new Set();
   let expire;
-  const helper = load('tools/meow.js', {
+  const helper = load('tools/meowz.js', {
     baseclass: extend, rpc: { declare: () => () => {} },
     ui: { addNotification: () => {
       const node = { classList: { add() {} }, remove: () => visible.delete(node) };
@@ -106,7 +106,7 @@ for (const action of ['start', 'stop']) {
     const setTimeout = (callback, timeout) => { timers.push({ callback, timeout }); };
     const modules = {
       baseclass: extend, view: extend,
-      rpc: { declare: () => async () => ({ meow: { instances: { meow: { running: action !== 'stop' } } } }) },
+      rpc: { declare: () => async () => ({ meowz: { instances: { meowz: { running: action !== 'stop' } } } }) },
       fs: { exec: async (...args) => { commands.push(args); return { code: 0 }; } },
       ui: { addNotification: (...args) => {
         notifications.push(args);
@@ -114,8 +114,8 @@ for (const action of ['start', 'stop']) {
       } }
     };
     const globals = { setTimeout, L: { resolveDefault: (promise, fallback) => promise.catch(() => fallback) } };
-    modules['tools.meow'] = load('tools/meow.js', modules, globals);
-    const view = load('view/meow/overview.js', modules, { setTimeout });
+    modules['tools.meowz'] = load('tools/meowz.js', modules, globals);
+    const view = load('view/meowz/overview.js', modules, { setTimeout });
     view.nodes = {};
     let refreshed = 0;
     view.refresh = async nodes => { assert.equal(nodes, view.nodes); refreshed++; };
@@ -124,7 +124,7 @@ for (const action of ['start', 'stop']) {
     assert.equal(timers[0].timeout, 1500);
     timers[0].callback();
     await operation;
-    assert.deepEqual(JSON.parse(JSON.stringify(commands)), [['/etc/init.d/meow', [action]]]);
+    assert.deepEqual(JSON.parse(JSON.stringify(commands)), [['/etc/init.d/meowz', [action]]]);
     assert.deepEqual(notifications.map(n => n[2]), ['info']);
     assert.equal(refreshed, 1);
   });
@@ -136,7 +136,7 @@ for (const result of [{ code: 1, stderr: 'init failed' }, { code: 0 }]) {
     const setTimeout = (callback, timeout) => { timers.push({ callback, timeout }); };
     const modules = {
       baseclass: extend, view: extend,
-      rpc: { declare: () => async () => ({ meow: { instances: { meow: { running: false } } } }) },
+      rpc: { declare: () => async () => ({ meowz: { instances: { meowz: { running: false } } } }) },
       fs: { exec: async () => result },
       ui: { addNotification: (...args) => {
         notifications.push(args);
@@ -144,8 +144,8 @@ for (const result of [{ code: 1, stderr: 'init failed' }, { code: 0 }]) {
       } }
     };
     const globals = { setTimeout, L: { resolveDefault: (promise, fallback) => promise.catch(() => fallback) } };
-    modules['tools.meow'] = load('tools/meow.js', modules, globals);
-    const view = load('view/meow/overview.js', modules, { setTimeout });
+    modules['tools.meowz'] = load('tools/meowz.js', modules, globals);
+    const view = load('view/meowz/overview.js', modules, { setTimeout });
     let refreshed = 0;
     view.refresh = async () => { refreshed++; };
     const operation = view.service('start');
@@ -161,11 +161,11 @@ test('Overview refresh populates status with only declared dependencies', async 
   const el = () => ({ style: {}, value: undefined });
   const nodes = { banner: {}, service: {}, gateway: {}, modeHelp: {}, rate: {}, totals: {}, conns: {},
     modeButtons: [], actions: { start: el(), stop: el(), restart: el() } };
-  const view = load('view/meow/overview.js', {
+  const view = load('view/meowz/overview.js', {
     view: extend, dom: { content: (node, value) => { node.value = value; } },
     fs: { exec: async () => ({ code: 0 }) }, uci: { get: () => '0' },
     ui: { createHandlerFn: () => () => {} },
-    'tools.meow': { serviceRunning: async () => true, api: async () => null }
+    'tools.meowz': { serviceRunning: async () => true, api: async () => null }
   }, { L: { resolveDefault: p => p, url: (...p) => p.join('/') } });
   await view.refresh(nodes);
   assert.equal(nodes.service.value[0].children, 'Running');
@@ -179,11 +179,11 @@ test('Overview explains a disabled service and offers to enable it', async () =>
   const el = () => ({ style: {} });
   const nodes = { banner: {}, service: {}, gateway: {}, modeHelp: {}, rate: {}, totals: {}, conns: {},
     modeButtons: [], actions: { start: el(), stop: el(), restart: el() } };
-  const view = load('view/meow/overview.js', {
+  const view = load('view/meowz/overview.js', {
     view: extend, dom: { content: (node, value) => { node.value = value; } },
     fs: { exec: async () => ({ code: 1 }) }, uci: { get: () => '0' },
     ui: { createHandlerFn: (ctx, name) => name },
-    'tools.meow': { serviceRunning: async () => false, api: async () => { throw new Error('down'); } }
+    'tools.meowz': { serviceRunning: async () => false, api: async () => { throw new Error('down'); } }
   }, { L: { resolveDefault: p => p.catch(() => null), url: (...p) => p.join('/') } });
   await view.refresh(nodes);
   assert.equal(nodes.service.value.children, 'Disabled');
@@ -197,7 +197,7 @@ test('Log polling has an explicitly imported DOM dependency; filters and highlig
   let log = 'a INFO started\nb WARN slow\nc ERROR boom';
   const el = (tag, attrs, children) => ({ tag, attrs: attrs || {}, children, style: {}, value: '',
     classList: { toggle() {} }, scrollHeight: 0, scrollTop: 0, clientHeight: 0 });
-  const view = load('view/meow/log.js', {
+  const view = load('view/meowz/log.js', {
     view: extend, dom: { content: (node, value) => { node.children = value; } },
     poll: { add: fn => { refresh = fn; } }, fs: { exec_direct: async () => log },
     ui: { createHandlerFn: () => () => {} }
@@ -230,14 +230,14 @@ for (const protocol of ['http:', 'https:']) {
   test(protocol + ' Overview API uses authenticated RPC; panel uses HTTP', async () => {
     const calls = [];
     const uci = { get: (c, s, o) => (o === 'secret' ? 'abc' : null) };
-    const api = load('tools/meow.js', {
+    const api = load('tools/meowz.js', {
       baseclass: extend, rpc: { declare: () => async () => ({}) }, uci,
       fs: { exec: async (...args) => { calls.push(args); return { code: 0, stdout: '{"version":"test"}' }; } }
     }, { window: { location: { protocol, hostname: 'router.test' } } });
     assert.equal((await api.api('GET', '/version')).version, 'test');
-    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['/usr/libexec/meow-api', ['GET', '/version']]]);
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['/usr/libexec/meowz-api', ['GET', '/version']]]);
     assert.equal(api.panelURL(), 'http://router.test:9090/ui#token=abc');
-    const panel = load('view/meow/panel.js', { view: extend, 'tools.meow': api, uci, ui: {} },
+    const panel = load('view/meowz/panel.js', { view: extend, 'tools.meowz': api, uci, ui: {} },
       { window: { location: { protocol } } });
     const tree = panel.render();
     assert.equal(tree.children.some(n => n.tag === 'iframe'), protocol === 'http:');
@@ -250,10 +250,10 @@ test('Panel without an API secret explains loopback-only access instead of a bla
   const uci = {
     get: () => null, set: (...a) => writes.push(a), save: async () => {}, apply: async () => {}
   };
-  const api = load('tools/meow.js', { baseclass: extend, rpc: { declare: () => () => {} }, uci },
+  const api = load('tools/meowz.js', { baseclass: extend, rpc: { declare: () => () => {} }, uci },
     { window: { location: { protocol: 'http:', hostname: 'router.test' } } });
-  const panel = load('view/meow/panel.js', {
-    view: extend, 'tools.meow': api, uci, ui: { createHandlerFn: (ctx, name) => name }
+  const panel = load('view/meowz/panel.js', {
+    view: extend, 'tools.meowz': api, uci, ui: { createHandlerFn: (ctx, name) => name }
   }, { window: { location: { protocol: 'http:' } }, L: { url: p => p } });
   const tree = panel.render();
   assert.ok(!tree.children.some(n => n && n.tag === 'iframe'));
@@ -261,7 +261,7 @@ test('Panel without an API secret explains loopback-only access instead of a bla
 });
 
 test('API bridge errors propagate instead of rendering success', async () => {
-  const api = load('tools/meow.js', {
+  const api = load('tools/meowz.js', {
     baseclass: extend, rpc: { declare: () => () => {} },
     fs: { exec: async () => ({ code: 22, stderr: 'API unauthorized' }) }
   });
@@ -269,7 +269,7 @@ test('API bridge errors propagate instead of rendering success', async () => {
 });
 
 test('mode changes accept an empty successful API response', async () => {
-  const api = load('tools/meow.js', {
+  const api = load('tools/meowz.js', {
     baseclass: extend, rpc: { declare: () => () => {} },
     fs: { exec: async () => ({ code: 0 }) }
   });

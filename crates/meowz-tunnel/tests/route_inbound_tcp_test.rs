@@ -208,7 +208,7 @@ async fn route_inbound_tcp_prefix_counts_as_upload() {
 #[tokio::test]
 async fn route_inbound_tcp_drop_verdict_never_dials() {
     use meowz_common::{
-        AdapterType, DnsMode, MeowError, Proxy, ProxyAdapter, ProxyConn, ProxyPacketConn,
+        AdapterType, DnsMode, MeowZError, Proxy, ProxyAdapter, ProxyConn, ProxyPacketConn,
     };
     use meowz_dns::fakeip::{MemoryStore, Pool};
     use meowz_proxy::dialer::ProxyRegistry;
@@ -240,10 +240,10 @@ async fn route_inbound_tcp_drop_verdict_never_dials() {
         }
         async fn dial_tcp(&self, _m: &Metadata) -> meowz_common::Result<Box<dyn ProxyConn>> {
             self.dials.fetch_add(1, Ordering::SeqCst);
-            Err(MeowError::Other("counting proxy dial".into()))
+            Err(MeowZError::Other("counting proxy dial".into()))
         }
         async fn dial_udp(&self, _m: &Metadata) -> meowz_common::Result<Box<dyn ProxyPacketConn>> {
-            Err(MeowError::UdpNotSupported)
+            Err(MeowZError::UdpNotSupported)
         }
     }
 

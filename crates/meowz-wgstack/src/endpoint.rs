@@ -2959,7 +2959,7 @@ mod tests {
                         buf[..n].copy_from_slice(&pkt[..n]);
                         Ok((n, self.remote))
                     }
-                    None => Err(meowz_common::MeowError::Proxy(
+                    None => Err(meowz_common::MeowZError::Proxy(
                         "fake conn: inbound closed".into(),
                     )),
                 }
@@ -2982,12 +2982,14 @@ mod tests {
                 self.write_started.notify_one();
                 let _held = self.held.lock().await;
                 if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(meowz_common::MeowError::Proxy("fake conn: closed".into()));
+                    return Err(meowz_common::MeowZError::Proxy("fake conn: closed".into()));
                 }
                 self.outbound
                     .send((Bytes::copy_from_slice(buf), *addr))
                     .await
-                    .map_err(|_| meowz_common::MeowError::Proxy("fake conn: outbox gone".into()))?;
+                    .map_err(|_| {
+                        meowz_common::MeowZError::Proxy("fake conn: outbox gone".into())
+                    })?;
                 Ok(buf.len())
             })
         }
@@ -3312,7 +3314,7 @@ mod tests {
         {
             Box::pin(async move {
                 tokio::time::sleep(self.delay).await;
-                Err(meowz_common::MeowError::Io(io::Error::from(
+                Err(meowz_common::MeowZError::Io(io::Error::from(
                     io::ErrorKind::ConnectionReset,
                 )))
             })

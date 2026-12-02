@@ -36,8 +36,8 @@ const SKILL: &str = include_str!("../skills/meowz-cli/SKILL.md");
     name = "meowz-cli",
     version,
     about = "Control a running MeowZ instance over its REST API",
-    after_help = "Environment: MEOW_CONTROLLER (host:port), MEOW_CONFIG (config file), \
-                  MEOW_SECRET (API secret)."
+    after_help = "Environment: MEOWZ_CONTROLLER (host:port), MEOWZ_CONFIG (config file), \
+                  MEOWZ_SECRET (API secret)."
 )]
 struct Cli {
     #[command(flatten)]
@@ -85,7 +85,7 @@ enum Command {
     /// Active connections
     #[command(subcommand, visible_alias = "connections")]
     Conn(ConnCommand),
-    /// Lookups through meow's resolver, and its caches
+    /// Lookups through meowz's resolver, and its caches
     #[command(subcommand)]
     Dns(DnsCommand),
     /// Proxy and rule providers
@@ -112,13 +112,13 @@ enum Command {
         #[arg(long)]
         count: Option<NonZeroUsize>,
     },
-    /// Bytes each proxy carried since meow started
+    /// Bytes each proxy carried since meowz started
     Stats,
     /// Configured named listeners
     Listeners,
     /// Reload the config from a file
     Reload {
-        /// Config to load [default: --config, else the one the running meow
+        /// Config to load [default: --config, else the one the running meowz
         /// loaded]
         path: Option<PathBuf>,
         /// Apply the config even when its strict checks, TUN, listeners or
@@ -216,7 +216,7 @@ enum ConnCommand {
 
 #[derive(Subcommand)]
 enum DnsCommand {
-    /// Resolve a name through meow's resolver
+    /// Resolve a name through meowz's resolver
     Query {
         name: String,
         /// Record type: A, AAAA, CNAME, TXT, MX, HTTPS, …

@@ -1017,7 +1017,7 @@ proxies:
     );
 }
 
-/// D16e: unknown mux protocol → proxy rejected with a loud warn (meow's
+/// D16e: unknown mux protocol → proxy rejected with a loud warn (meowz's
 /// warn+skip parse semantics; mihomo hard-errors on the same input).
 #[cfg(feature = "mux")]
 #[tokio::test]
@@ -1733,7 +1733,7 @@ proxies:
 }
 #[tokio::test]
 async fn parse_vless_xhttp_unsupported_mode_skipped() {
-    // `stream-up` is a named XHTTP mode meow does not implement, so it hits
+    // `stream-up` is a named XHTTP mode meowz does not implement, so it hits
     // the generic "unsupported xhttp mode" rejection — `auto` no longer
     // reaches that branch (it resolves like Xray first).
     let yaml = r#"

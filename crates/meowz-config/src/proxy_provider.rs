@@ -55,7 +55,7 @@ pub struct HealthCheckConfig {
     pub expected_status: String,
     /// Upstream `Lazy` skips a tick when the provider saw no traffic in
     /// the last interval. Parsed for config compatibility only, never
-    /// read: meow tracks no per-provider last-touch, so ticks are never
+    /// read: meowz tracks no per-provider last-touch, so ticks are never
     /// skipped (same precedent as group `lazy` — #555, ADR-0002; an
     /// explicit `lazy: true` warns at build).
     pub lazy: bool,
@@ -316,7 +316,7 @@ impl NodeOverride {
     ];
 
     /// Parse the block. Unknown keys, and the two constructs that need
-    /// machinery meow does not carry, warn; a wrongly-typed value is a
+    /// machinery meowz does not carry, warn; a wrongly-typed value is a
     /// build error (upstream's YAML unmarshal rejects it too).
     fn from_raw(provider: &str, raw: &HashMap<String, serde_json::Value>) -> Result<Self, String> {
         let mut out = Self::default();
@@ -2313,7 +2313,7 @@ fn build_health_check_config(
         expected_status: hc.expected_status.clone().unwrap_or_default(),
         // Upstream defaults `lazy: true` (`healthCheckSchema{Lazy: true}`,
         // parser.go) and skips ticks the provider saw no traffic during.
-        // We keep `false`: meow tracks no per-provider last-touch, so
+        // We keep `false`: meowz tracks no per-provider last-touch, so
         // `lazy` could only ever mean "never probe" — parsed for compat,
         // not honoured (same precedent as group `lazy` — #555, ADR-0002).
         lazy: hc.lazy.unwrap_or(false),
@@ -3392,7 +3392,7 @@ header:
             metadata: &meowz_common::Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
             self.seen.lock().unwrap().push(metadata.clone());
-            Err(meowz_common::MeowError::NotSupported(
+            Err(meowz_common::MeowZError::NotSupported(
                 "recording front refuses connections".to_string(),
             ))
         }
@@ -4628,7 +4628,7 @@ header:
                 .push((m.host.to_string(), m.dst_port));
             let stream = tokio::net::TcpStream::connect((m.host.as_str(), m.dst_port))
                 .await
-                .map_err(meowz_common::MeowError::Io)?;
+                .map_err(meowz_common::MeowZError::Io)?;
             Ok(Box::new(stream))
         }
         async fn dial_udp(

@@ -472,7 +472,7 @@ async fn reality_ordinary_tls_is_transparently_cover_relayed() {
 
 // ─── XUDP (UDP-over-Vision) tests ───────────────────────────────────────────
 //
-// Two client shapes: the real meow VlessAdapter vision UDP path (production
+// Two client shapes: the real meowz VlessAdapter vision UDP path (production
 // Mux.Cool client: bare New then Keep+Data per datagram) and a raw harness
 // that hand-encodes vision/XUDP frames for multi-session, domain, negative
 // and boundary shapes the client adapter cannot express.
@@ -829,7 +829,7 @@ fn assert_ipv4_source(target: &meowz_proxy::mux::xudp::XudpTarget, ip: [u8; 4], 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn xudp_echo_end_to_end_meow_client() {
+async fn xudp_echo_end_to_end_meowz_client() {
     let echo = start_udp_echo("127.0.0.1:0").await;
     let (cert, key) = tls_cert();
     let tunnel = tunnel_with_rules(&[]);
@@ -1368,7 +1368,7 @@ impl meowz_common::ProxyAdapter for ProbeUdpProxy {
         &self,
         _metadata: &Metadata,
     ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-        Err(meowz_common::MeowError::NotSupported("no tcp".into()))
+        Err(meowz_common::MeowZError::NotSupported("no tcp".into()))
     }
     async fn dial_udp(
         &self,
@@ -1582,7 +1582,7 @@ fn tunnel_with_named_proxy(name: &str, proxy: Arc<dyn meowz_common::Proxy>) -> T
 
 /// Acceptance test for the F11 cross-crate fix: passes only once
 /// meowz-common carries a matchable "packet consumed but oversized" error
-/// (e.g. `MeowError::UdpPacketTooLarge`), meowz-proxy's framed UDP readers
+/// (e.g. `MeowZError::UdpPacketTooLarge`), meowz-proxy's framed UDP readers
 /// emit it after fully draining the datagram, and the XUDP flow replies
 /// loop treats it as drop-this-packet rather than flow-fatal. Until then
 /// the flow dies and the marker never arrives.
@@ -1772,7 +1772,7 @@ impl meowz_common::ProxyAdapter for GatedDialProxy {
         &self,
         _metadata: &Metadata,
     ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-        Err(meowz_common::MeowError::NotSupported("no tcp".into()))
+        Err(meowz_common::MeowZError::NotSupported("no tcp".into()))
     }
     async fn dial_udp(
         &self,

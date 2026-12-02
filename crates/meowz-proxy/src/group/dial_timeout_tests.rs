@@ -4,7 +4,7 @@ use super::urltest::UrlTestGroup;
 use async_trait::async_trait;
 use meowz_common::DIAL_TIMEOUT;
 use meowz_common::{
-    with_dial_timeout, AdapterType, DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter,
+    with_dial_timeout, AdapterType, DelayHistory, MeowZError, Metadata, Proxy, ProxyAdapter,
     ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
 use std::sync::Arc;
@@ -33,14 +33,14 @@ impl ProxyAdapter for SlowProxy {
     }
     async fn dial_tcp(&self, _: &Metadata) -> Result<Box<dyn ProxyConn>> {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        Err(MeowError::Io(std::io::Error::new(
+        Err(MeowZError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "native handshake timed out",
         )))
     }
     async fn dial_udp(&self, _: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        Err(MeowError::Io(std::io::Error::new(
+        Err(MeowZError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "native handshake timed out",
         )))
@@ -95,7 +95,7 @@ async fn time_out(group: &dyn Proxy, udp: bool) {
     let err = with_dial_timeout(group.name(), dial(group, udp))
         .await
         .unwrap_err();
-    assert!(matches!(err, MeowError::Io(ref err) if err.kind() == std::io::ErrorKind::TimedOut));
+    assert!(matches!(err, MeowZError::Io(ref err) if err.kind() == std::io::ErrorKind::TimedOut));
     assert_eq!(started.elapsed(), DIAL_TIMEOUT);
 }
 
