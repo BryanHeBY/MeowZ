@@ -4,15 +4,21 @@
 
 # MeowZ
 
-A Rust proxy kernel forked from [meow-rs](https://github.com/meow-rs/meow-rs), a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It provides rule-based tunneling with multiple proxy protocols, transparent proxy, DNS snooping, a persistent logbook, a REST API, and a built-in web dashboard.
+MeowZ is an independently released fork of [meow-rs](https://github.com/meow-rs/meow-rs), a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It follows upstream development and provides rule-based tunneling, transparent proxying, DNS, a REST API, and a built-in dashboard.
 
-MeowZ keeps [`dialer-proxy` chains](#dialer-proxy-chains) working when a member of the dialer group can pass its URL test but cannot reach the chained server. Its [logbook](#logbook) records events such as reloads, provider failures, crashes and chained nodes going down, and survives restarts.
+## What MeowZ focuses on
+
+- **Stability.** More reliable TUN startup and network changes, safer DNS reloads, and improved proxy session cleanup.
+- **Usability.** Clearer configuration validation, better visibility into [`dialer-proxy` chains](#dialer-proxy-chains), and a persistent [logbook](#logbook) for troubleshooting.
+- **Delivery.** MeowZ binaries and crates have their own release and package names. Existing mihomo-style configurations remain the starting point for migration.
+
+The [roadmap](docs/roadmap.md) includes future ZeroTier support for private networking. The kernel already supports WireGuard.
 
 ## Upgrading to MeowZ
 
 Use `meowz` (`meowz.exe` on Windows) for the engine and `meowz-cli` for the controller. Update scripts that refer to the executable or download archives by filename. Cargo builds the engine with `cargo build --release -p meowz`. Rust dependencies use `meowz` or `meowz-*` in Cargo and `meowz` or `meowz_*` in Rust imports.
 
-Existing YAML files, default data directories, service IDs, `MEOW_*` environment variables and REST API fields carry over. If a service records the old executable path, run `meowz install` with the same configuration and home directory to refresh it.
+Existing mihomo-style configurations, default data directories, service IDs, `MEOW_*` environment variables and REST API fields carry over. Run `meowz -t -f config.yaml` to check your configuration before upgrading. If a service records the old executable path, run `meowz install` with the same configuration and home directory to refresh it.
 
 ## Features
 

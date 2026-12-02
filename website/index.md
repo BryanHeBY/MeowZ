@@ -3,8 +3,8 @@ layout: home
 
 hero:
   name: MeowZ
-  text: The manual
-  tagline: Every feature and every config key of the Rust proxy kernel that always lands on its feet — protocols, rules, DNS, transparent proxy, and the REST API.
+  text: Rule-based proxy kernel
+  tagline: An independent fork of meow-rs focused on reliable operation and mihomo-compatible configuration.
   image:
     src: /appicon.png
     alt: MeowZ

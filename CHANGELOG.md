@@ -10,8 +10,9 @@ the canonical, in-repo source a release is cut from.
 
 ### Changed
 
-- Adopt the MeowZ name. The engine is now `meowz`, the controller helper is
-  `meowz-cli`, and the workspace publishes as `meowz` and `meowz-*`.
+- Release MeowZ as an independent fork of meow-rs, with a focus on stability,
+  configuration compatibility and ease of use. The engine is `meowz`, the
+  controller helper is `meowz-cli`, and the workspace publishes as `meowz` and `meowz-*`.
   Existing config, data directories, service IDs and REST API conventions
   carry over. OpenWrt packages retain their existing names and include a
   `meowz` command alongside `meow`.
@@ -63,6 +64,11 @@ the canonical, in-repo source a release is cut from.
   stay on; outbound proxy TLS is unchanged. (#1031)
 
 ### Fixed
+
+- Improve reliability during Linux network changes and DNS reloads, and make
+  AnyTLS session cleanup more predictable. Refine Shadowsocks and WebSocket I/O.
+- Reject invalid static proxies at config load and validate listener material
+  during `meowz -t` so configuration errors surface before deployment.
 
 - `proxy-providers.*.filter` / `exclude-filter` and the group-level fields
   of the same name now compile with `fancy-regex`, which supports the
