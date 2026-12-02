@@ -1184,7 +1184,10 @@ mod linux {
     #[test]
     fn resolver_snapshot_recognises_both_backup_generations() {
         assert_eq!(owned_sidecar(MARKER.as_bytes()), Some(SIDECAR));
-        assert_eq!(owned_sidecar(LEGACY_MARKER.as_bytes()), Some(LEGACY_SIDECAR));
+        assert_eq!(
+            owned_sidecar(LEGACY_MARKER.as_bytes()),
+            Some(LEGACY_SIDECAR)
+        );
         assert_eq!(owned_sidecar(b"nameserver 192.0.2.53"), None);
     }
 }
