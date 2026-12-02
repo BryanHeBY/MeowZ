@@ -82,7 +82,7 @@ done \
 for level in z 2 3; do
     check_space "$target"
     check_space "$out"
-    printf 'CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q CARGO_PROFILE_PERFORMANCE_OPT_LEVEL=%q cargo build --offline --locked --profile performance -p meow-app --bin meow --no-default-features --features %q\n' \
+    printf 'CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q CARGO_PROFILE_PERFORMANCE_OPT_LEVEL=%q cargo build --offline --locked --profile performance -p meowz --bin meowz --no-default-features --features %q\n' \
         "$jobs" "$target" "$level" "$features" | tee -a "$out/commands.txt"
     CARGO_BUILD_JOBS=$jobs CARGO_TARGET_DIR=$target CARGO_PROFILE_PERFORMANCE_OPT_LEVEL=$level \
         python3 - "$target" "$out" "$out/build-$level.log" "$features" <<'PY'
@@ -95,7 +95,7 @@ import time
 
 target, out, log, features = sys.argv[1:]
 command = ["cargo", "build", "--offline", "--locked", "--profile", "performance",
-           "-p", "meow-app", "--bin", "meow", "--no-default-features", "--features", features]
+           "-p", "meowz", "--bin", "meowz", "--no-default-features", "--features", features]
 # Leave a 1 GiB cushion for writes between polls and during shutdown.
 stop_at = 26 * 1024**3
 with open(log, "w", encoding="utf-8") as stream:
@@ -126,9 +126,9 @@ with open(log, "w", encoding="utf-8") as stream:
         print(f"Cargo failed ({process.returncode}); see {log}", file=sys.stderr)
         sys.exit(1)
 PY
-    exe="$target/performance/meow"
+    exe="$target/performance/meowz"
     [[ -f $exe ]] || exe="$exe.exe"
-    cp "$exe" "$out/meow-$level"
-    { printf 'bytes '; wc -c < "$out/meow-$level"; "${hash[@]}" "$out/meow-$level"; } \
-        > "$out/meow-$level.txt"
+    cp "$exe" "$out/meowz-$level"
+    { printf 'bytes '; wc -c < "$out/meowz-$level"; "${hash[@]}" "$out/meowz-$level"; } \
+        > "$out/meowz-$level.txt"
 done

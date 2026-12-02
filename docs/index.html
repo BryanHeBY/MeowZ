@@ -3,12 +3,12 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>meow-rs — a proxy kernel that always lands on its feet</title>
-<meta name="description" content="meow-rs is a high-performance, rule-based tunneling proxy kernel in Rust: Shadowsocks, Trojan, VLESS, transparent proxy, DNS snooping, a REST API, and a built-in dashboard — in one ~6 MiB static binary.">
-<meta property="og:title" content="meow-rs — always lands on its feet">
+<title>MeowZ — a proxy kernel that always lands on its feet</title>
+<meta name="description" content="MeowZ is a high-performance, rule-based tunneling proxy kernel in Rust: Shadowsocks, Trojan, VLESS, transparent proxy, DNS snooping, a REST API, and a built-in dashboard — in one ~6 MiB static binary.">
+<meta property="og:title" content="MeowZ — always lands on its feet">
 <meta property="og:description" content="A high-performance proxy kernel in Rust. Rules in, packets out — over every wall.">
 <meta property="og:type" content="website">
-<meta property="og:image" content="https://meow-rs.github.io/meow-rs/appicon.png">
+<meta property="og:image" content="https://bryanheby.github.io/meowz/appicon.png">
 <link rel="icon" type="image/png" href="logo.png">
 <link rel="apple-touch-icon" href="appicon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -266,9 +266,9 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
 <!-- ─────────────── Nav ─────────────── -->
 <nav class="nav">
   <div class="wrap nav-in">
-    <a class="brand" href="#top" aria-label="meow-rs home">
+    <a class="brand" href="#top" aria-label="MeowZ home">
       <img src="logo.png" width="26" height="26" alt="" aria-hidden="true">
-      meow-rs
+      MeowZ
     </a>
     <div class="nav-links">
       <a href="#analysis">Analysis</a>
@@ -276,7 +276,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
       <a href="#features">Features</a>
       <a href="#architecture">Architecture</a>
       <a href="./guide/">Docs</a>
-      <a class="nav-cta" href="https://github.com/meow-rs/meow-rs">GitHub ↗</a>
+      <a class="nav-cta" href="https://github.com/BryanHeBY/meowz">GitHub ↗</a>
     </div>
   </div>
 </nav>
@@ -286,17 +286,17 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
   <div class="wrap">
     <span class="eyebrow"><span class="dot"></span>Small-batch Rust · proxy kernel</span>
     <h1>Always lands<br>on its <span class="ot">feet.</span></h1>
-    <p class="sub">meow-rs is a high-performance, rule-based tunneling proxy kernel in Rust — routing, transparent proxy, DNS snooping, and a built-in dashboard, packed into one&nbsp;~6&nbsp;MiB static binary.</p>
+    <p class="sub">MeowZ is a high-performance, rule-based tunneling proxy kernel in Rust — routing, transparent proxy, DNS snooping, and a built-in dashboard, packed into one&nbsp;~6&nbsp;MiB static binary.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="./guide/">Read the docs</a>
-      <a class="btn btn-ghost" href="https://github.com/meow-rs/meow-rs">View on GitHub</a>
+      <a class="btn btn-ghost" href="https://github.com/BryanHeBY/meowz">View on GitHub</a>
     </div>
     <div class="install-row">
       <div class="install">
-        <span class="cmd"><span class="pfx">$</span> cargo install meow-app</span>
-        <button type="button" data-copy="cargo install meow-app">Copy</button>
+        <span class="cmd"><span class="pfx">$</span> cargo install meowz</span>
+        <button type="button" data-copy="cargo install meowz">Copy</button>
       </div>
-      <a class="install-alt" href="https://github.com/meow-rs/meow-rs/releases/latest">or grab a prebuilt binary →</a>
+      <a class="install-alt" href="https://github.com/BryanHeBY/meowz/releases/latest">or grab a prebuilt binary →</a>
     </div>
   </div>
 </header>
@@ -322,7 +322,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
     <div class="rv">
       <span class="eyebrow">What's inside the tin</span>
       <h2>Guaranteed Analysis,<br>not vibes.</h2>
-      <p class="lede">Every claim on this page is a measured fact, not a tagline. meow-rs is engineered to a quantitative footprint bar — binary size, idle memory, and hot-path allocations are all under budget, every release.</p>
+      <p class="lede">Every claim on this page is a measured fact, not a tagline. MeowZ is engineered to a quantitative footprint bar — binary size, idle memory, and hot-path allocations are all under budget, every release.</p>
       <ul>
         <li><span class="tick">✓</span><span><b>Zero allocations</b> on the relay setup path — buffers live on the async stack frame, not the heap.</span></li>
         <li><span class="tick">✓</span><span><b>One static binary.</b> No runtime, no sidecar, no telemetry. Drop it on a box and run.</span></li>
@@ -330,7 +330,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
       </ul>
     </div>
 
-    <div class="label rv" role="figure" aria-label="Guaranteed Analysis label with measured meow-rs specifications">
+    <div class="label rv" role="figure" aria-label="Guaranteed Analysis label with measured MeowZ specifications">
       <div class="brandline"><span>MEOW-RS</span><span>WILD-CAUGHT ED.</span></div>
       <h3>Guaranteed Analysis</h3>
       <div class="serv"><span>Serving size</span><span>1 daemon (-f config.yaml)</span></div>
@@ -358,7 +358,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
     <div class="rv">
       <span class="eyebrow">One config feeds it all</span>
       <h2>One YAML.<br>Every protocol.</h2>
-      <p class="lede">Bring your existing Clash / mihomo config — meow-rs speaks the same dialect. Point it at a subscription or write rules by hand. It builds the routing table, opens the listeners, and serves a dashboard at <code style="font-family:var(--mono);font-size:.85em">/ui</code>.</p>
+      <p class="lede">Bring your existing Clash / mihomo config — MeowZ speaks the same dialect. Point it at a subscription or write rules by hand. It builds the routing table, opens the listeners, and serves a dashboard at <code style="font-family:var(--mono);font-size:.85em">/ui</code>.</p>
     </div>
     <div class="code rv" aria-label="Example config.yaml">
       <div class="bar"><i style="background:#FF5C46"></i><i style="background:#FF9E2C"></i><i style="background:#67C29A"></i><span class="fn">config.yaml</span></div>
@@ -489,18 +489,18 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
     <table class="tbl">
       <thead><tr><th>Crate</th><th>Purpose</th></tr></thead>
       <tbody>
-        <tr><td>meow-common</td><td>Core traits &amp; types — ProxyAdapter, Rule, Metadata, ProxyHealth</td></tr>
-        <tr><td>meow-trie</td><td>Domain trie for fast pattern matching</td></tr>
-        <tr><td>meow-transport</td><td>TLS (rustls + BoringSSL ECH), WebSocket, gRPC, H2, HTTPUpgrade</td></tr>
-        <tr><td>meow-proxy</td><td>Protocols (SS, Trojan, VLESS …) &amp; groups (Selector, URLTest, Fallback, Relay)</td></tr>
-        <tr><td>meow-rules</td><td>Rule matching engine &amp; parser with logic composition</td></tr>
-        <tr><td>meow-dns</td><td>Resolver, cache, snooping (IP→domain), FakeIP, UDP server</td></tr>
-        <tr><td>meow-tunnel</td><td>Core routing engine, TCP/UDP relay, connection statistics</td></tr>
-        <tr><td>meow-listener</td><td>Inbound handlers — Mixed / HTTP / SOCKS5 / TProxy</td></tr>
-        <tr><td>meow-config</td><td>YAML parsing, subscription fetcher, proxy providers</td></tr>
-        <tr><td>meow-api</td><td>REST API (Axum) + embedded web dashboard</td></tr>
-        <tr><td>meow-app</td><td>CLI entry point — health checks, subscription refresh, geodata</td></tr>
-        <tr><td>meow-bench</td><td>Standalone benchmark binary (throughput, latency, conn-rate, DNS, memory, reload, idle/steady footprint, proxied via sing-box)</td></tr>
+        <tr><td>meowz-common</td><td>Core traits &amp; types — ProxyAdapter, Rule, Metadata, ProxyHealth</td></tr>
+        <tr><td>meowz-trie</td><td>Domain trie for fast pattern matching</td></tr>
+        <tr><td>meowz-transport</td><td>TLS (rustls + BoringSSL ECH), WebSocket, gRPC, H2, HTTPUpgrade</td></tr>
+        <tr><td>meowz-proxy</td><td>Protocols (SS, Trojan, VLESS …) &amp; groups (Selector, URLTest, Fallback, Relay)</td></tr>
+        <tr><td>meowz-rules</td><td>Rule matching engine &amp; parser with logic composition</td></tr>
+        <tr><td>meowz-dns</td><td>Resolver, cache, snooping (IP→domain), FakeIP, UDP server</td></tr>
+        <tr><td>meowz-tunnel</td><td>Core routing engine, TCP/UDP relay, connection statistics</td></tr>
+        <tr><td>meowz-listener</td><td>Inbound handlers — Mixed / HTTP / SOCKS5 / TProxy</td></tr>
+        <tr><td>meowz-config</td><td>YAML parsing, subscription fetcher, proxy providers</td></tr>
+        <tr><td>meowz-api</td><td>REST API (Axum) + embedded web dashboard</td></tr>
+        <tr><td>meowz</td><td>CLI entry point — health checks, subscription refresh, geodata</td></tr>
+        <tr><td>meowz-bench</td><td>Standalone benchmark binary (throughput, latency, conn-rate, DNS, memory, reload, idle/steady footprint, proxied via sing-box)</td></tr>
       </tbody>
     </table>
     </div>
@@ -518,7 +518,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
       <div class="step rv"><h3>Build</h3><p>Requires Rust 1.89+.</p><pre>cargo build --release</pre></div>
       <div class="step rv"><h3>Configure</h3><p>Copy the example and add your servers.</p><pre>cp config.example.yaml \
    config.yaml</pre></div>
-      <div class="step rv"><h3>Run</h3><p>Start it, then open the dashboard.</p><pre>./target/release/meow \
+      <div class="step rv"><h3>Run</h3><p>Start it, then open the dashboard.</p><pre>./target/release/meowz \
   -f config.yaml
 <span class="c"># → 127.0.0.1:9090/ui</span></pre></div>
       <div class="step rv"><h3>Connect</h3><p>Point your tools at the proxy.</p><pre>export https_proxy=\
@@ -536,8 +536,8 @@ curl https://ipinfo.io</pre></div>
       <p>Crack open the tin, point it at your servers, and watch every connection land on the right side of the wall.</p>
       <div class="cta-row" style="margin:0">
         <a class="btn btn-primary" href="./guide/">Read the docs</a>
-        <a class="btn btn-ghost" href="https://github.com/meow-rs/meow-rs">Star it on GitHub</a>
-        <a class="btn btn-ghost" href="https://github.com/meow-rs/meow-rs/releases/latest">Grab a release</a>
+        <a class="btn btn-ghost" href="https://github.com/BryanHeBY/meowz">Star it on GitHub</a>
+        <a class="btn btn-ghost" href="https://github.com/BryanHeBY/meowz/releases/latest">Grab a release</a>
       </div>
     </div>
   </div>
@@ -548,10 +548,10 @@ curl https://ipinfo.io</pre></div>
   <div class="wrap foot-in">
     <span class="fb">
       <img src="logo.png" width="20" height="20" alt="" aria-hidden="true">
-      meow-rs
+      MeowZ
     </span>
-    <span>Licensed under <a href="https://github.com/meow-rs/meow-rs/blob/main/LICENSE">MIT</a>. A Rust take on the mihomo proxy kernel.</span>
-    <a href="https://github.com/meow-rs/meow-rs">GitHub ↗</a>
+    <span>Licensed under <a href="https://github.com/BryanHeBY/meowz/blob/main/LICENSE">MIT</a>. A Rust take on the mihomo proxy kernel.</span>
+    <a href="https://github.com/BryanHeBY/meowz">GitHub ↗</a>
   </div>
 </footer>
 

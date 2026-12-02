@@ -15,7 +15,7 @@
 # toolchain (rustc + armv7-unknown-linux-musleabihf-gcc + genuine target
 # sysroot). The time64-vs-libc disagreement exists here too; it is bridged by
 # the one-line cast below, which makes `boring`'s single set_time call
-# ABI-correct (meow-rs never calls set_time, so nothing on a live path
+# ABI-correct (MeowZ never calls set_time, so nothing on a live path
 # changes).
 #
 # Runs inside a container, with the repository bind-mounted at /src:
@@ -25,7 +25,7 @@
 #     bash scripts/build-armv7-musl.sh
 #
 # The image tag is suffixed with the HOST architecture (-amd64 / -arm64), not
-# the target one. Result lands in target/armv7-unknown-linux-musleabihf/release/meow
+# the target one. Result lands in target/armv7-unknown-linux-musleabihf/release/meowz
 # on the host, where the packaging steps of build.yml pick it up.
 
 set -euo pipefail
@@ -99,9 +99,9 @@ if [ "$target_added" -eq 0 ]; then
 fi
 export RUSTUP_TOOLCHAIN="$tc"
 
-# bindgen (meow-lwip and boring-sys) resolves headers relative to the BUILD
+# bindgen (meowz-lwip and boring-sys) resolves headers relative to the BUILD
 # MACHINE unless it is told otherwise: without the sysroot below, the clang
-# invocation parses the host's /usr/include and meow-lwip dies on
+# invocation parses the host's /usr/include and meowz-lwip dies on
 # 'bits/wordsize.h file not found'. TARGET_HOME and TARGET_C_INCLUDE_PATH are
 # exported by the toolchain image.
 export BINDGEN_EXTRA_CLANG_ARGS="--target=${TARGET} --sysroot=${TARGET_HOME} -I${TARGET_C_INCLUDE_PATH}"
@@ -128,10 +128,10 @@ cargo fetch --locked
 # boring types X509VerifyParam::set_time's argument as Rust libc's time_t
 # (i32 on 32-bit targets) while this musl declares time_t 64-bit, so bindgen
 # generates a 64-bit signature and rustc fails on the mismatch. The cast makes
-# the call ABI-correct; meow-rs never calls set_time, so nothing else changes.
+# the call ABI-correct; MeowZ never calls set_time, so nothing else changes.
 #
 # Every extracted version is patched, not just the first match: with a warm
-# cargo registry a previous build of another meow-rs tag can leave more than
+# cargo registry a previous build of another MeowZ tag can leave more than
 # one boring-<version> behind, and sed is idempotent here because the already
 # patched line no longer matches the pattern.
 #
@@ -170,9 +170,9 @@ if [ "$locked_patched" -eq 0 ]; then
     exit 1
 fi
 
-cargo build --release --locked --target "$TARGET" --bin meow
+cargo build --release --locked --target "$TARGET" --bin meowz
 
 # Hard guard against a regression that would ship a binary needing GLIBC_2.28:
 # that is the exact failure this target exists to avoid. Fails the build if
 # the linker ever produces a dynamically linked binary.
-file "target/${TARGET}/release/meow" | grep -q 'statically linked'
+file "target/${TARGET}/release/meowz" | grep -q 'statically linked'

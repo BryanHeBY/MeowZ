@@ -44,7 +44,7 @@ ECHO_PID=$!
 echo "Echo server started on 10.88.0.1:9999 (PID $ECHO_PID)"
 
 # --- Start meow ---
-meow -f /etc/meow-tproxy.yaml > /tmp/meow.log 2>&1 &
+meowz -f /etc/meow-tproxy.yaml > /tmp/meow.log 2>&1 &
 MEOW_PID=$!
 echo "meow started (PID $MEOW_PID)"
 
@@ -220,7 +220,7 @@ else
     fail "ext_fw_installed"
 fi
 
-meow -f /etc/meow-tproxy-ext.yaml > /tmp/meow-ext.log 2>&1 &
+meowz -f /etc/meow-tproxy-ext.yaml > /tmp/meow-ext.log 2>&1 &
 EXT_MEOW_PID=$!
 echo "meow (external fw) started (PID $EXT_MEOW_PID)"
 
@@ -462,7 +462,7 @@ udp_listening() {
     ss -uln 2>/dev/null | grep -qF -- "$1"
 }
 
-meow -f /etc/meow-tproxy-udp.yaml > /tmp/meow-udp.log 2>&1 &
+meowz -f /etc/meow-tproxy-udp.yaml > /tmp/meow-udp.log 2>&1 &
 UDP_MEOW_PID=$!
 echo "meow (udp tproxy) started (PID $UDP_MEOW_PID)"
 
@@ -498,7 +498,7 @@ else
     fail "udp_dual_listener_sockets"
 fi
 
-meow -f /etc/meow-tproxy-udp6-only.yaml > /tmp/meow-udp6only.log 2>&1 &
+meowz -f /etc/meow-tproxy-udp6-only.yaml > /tmp/meow-udp6only.log 2>&1 &
 UDP6_ONLY_MEOW_PID=$!
 echo "meow (udp6-only tproxy) started (PID $UDP6_ONLY_MEOW_PID)"
 
@@ -804,7 +804,7 @@ echo "=== Per-instance ownership phase (issue #621) ==="
 # A live sibling meow (phase-1 config) owns `meow_tproxy_<sib>_0` — the
 # keep-side of every sweep below. Its setup (and therefore its sweep)
 # is done once its listener-start line lands.
-meow -f /etc/meow-tproxy.yaml > /tmp/meow-sib.log 2>&1 &
+meowz -f /etc/meow-tproxy.yaml > /tmp/meow-sib.log 2>&1 &
 SIB_PID=$!
 for i in $(seq 1 20); do
     grep -qE "TProxy listener( '[^']*')? started" /tmp/meow-sib.log 2>/dev/null && break
@@ -841,7 +841,7 @@ else
     fail "sweep_plants_installed"
 fi
 
-meow -f /etc/meow-tproxy-multi.yaml > /tmp/meow-multi.log 2>&1 &
+meowz -f /etc/meow-tproxy-multi.yaml > /tmp/meow-multi.log 2>&1 &
 MULTI_PID=$!
 echo "meow (multi-listener) started (PID $MULTI_PID), sibling=$SIB_PID"
 
@@ -913,7 +913,7 @@ else
     fail "crash_residue"
 fi
 
-meow -f /etc/meow-tproxy-multi.yaml > /tmp/meow-multi2.log 2>&1 &
+meowz -f /etc/meow-tproxy-multi.yaml > /tmp/meow-multi2.log 2>&1 &
 MULTI2_PID=$!
 MULTI2_READY=0
 for i in $(seq 1 20); do

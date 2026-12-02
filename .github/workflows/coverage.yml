@@ -24,7 +24,7 @@ jobs:
     env:
       # Pinned sing-box version — one source for the download URL and the
       # cache key. Keep in sync with test.yml and SINGBOX_VERSION in
-      # crates/meow-app/tests/smux_singbox_integration.rs.
+      # crates/meowz/tests/smux_singbox_integration.rs.
       SINGBOX_VERSION: "1.14.0"
     steps:
       - uses: actions/checkout@v5
@@ -98,7 +98,7 @@ jobs:
       # The real-server smux E2E (smux_singbox_integration) REFUSES to
       # silently skip without this binary. The version pin lives in this
       # job's env (see above); keep it in sync with test.yml and
-      # SINGBOX_VERSION in crates/meow-app/tests/smux_singbox_integration.rs.
+      # SINGBOX_VERSION in crates/meowz/tests/smux_singbox_integration.rs.
       - name: Install sing-box (real-server smux E2E)
         run: |
           set -euo pipefail
@@ -119,28 +119,28 @@ jobs:
       - name: Set up Go (restls interop harness)
         uses: actions/setup-go@v5
         with:
-          go-version-file: crates/meow-transport/tests/support/restls-server/go.mod
+          go-version-file: crates/meowz-transport/tests/support/restls-server/go.mod
           cache: false
 
       - name: Build restls-server harness
-        run: go build -C crates/meow-transport/tests/support/restls-server -o "$RUNNER_TEMP/restls-server" .
+        run: go build -C crates/meowz-transport/tests/support/restls-server -o "$RUNNER_TEMP/restls-server" .
 
       - name: Set up Go (jls interop harness)
         uses: actions/setup-go@v5
         with:
-          go-version-file: crates/meow-transport/tests/support/jls-server/go.mod
+          go-version-file: crates/meowz-transport/tests/support/jls-server/go.mod
           cache: false
 
       - name: Build jls-server harness
-        run: go build -C crates/meow-transport/tests/support/jls-server -o "$RUNNER_TEMP/jls-server" .
+        run: go build -C crates/meowz-transport/tests/support/jls-server -o "$RUNNER_TEMP/jls-server" .
 
       - name: Set up Go (kcptun harness)
         uses: actions/setup-go@v5
         with:
-          go-version-file: crates/meow-proxy/tests/support/kcptun-server/go.mod
+          go-version-file: crates/meowz-proxy/tests/support/kcptun-server/go.mod
 
       - name: Build kcptun interop harness
-        working-directory: crates/meow-proxy/tests/support/kcptun-server
+        working-directory: crates/meowz-proxy/tests/support/kcptun-server
         run: go build -o "$RUNNER_TEMP/kcptun-server" .
 
       - name: Cache TrustTunnel endpoint
@@ -176,7 +176,7 @@ jobs:
         run: |
           # `--include-ignored` runs local-process integration tests (ssserver,
           # simple-obfs, embedded mock servers). Tests in
-          # crates/meow-dns/tests/doh_dot_integration.rs require outbound
+          # crates/meowz-dns/tests/doh_dot_integration.rs require outbound
           # internet (Cloudflare/Google DoH/DoT) and are not reachable from
           # GitHub-hosted runners — skip them by name. The mux `live_singbox_*`
           # interop probes require a manually started sing-box server

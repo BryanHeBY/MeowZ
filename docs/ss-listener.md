@@ -1,11 +1,11 @@
 # Shadowsocks inbound listener — encrypted server inbound
 
 Tracks the `listener-shadowsocks` feature. Audience: operators running
-meow-rs as a *server* (an encrypted inbound that terminates Shadowsocks
+MeowZ as a *server* (an encrypted inbound that terminates Shadowsocks
 AEAD/stream ciphers and forwards the decrypted flows through the normal
 routing engine).
 
-meow-rs already speaks Shadowsocks on the *client* (outbound) side via the
+MeowZ already speaks Shadowsocks on the *client* (outbound) side via the
 `shadowsocks` crate. This inbound mirrors upstream mihomo's `type:
 shadowsocks` listener — it accepts SS-encrypted TCP (and, with `udp: true`,
 UDP), decrypts, reads the SOCKS target address from the SS header, and hands
@@ -44,12 +44,12 @@ Run it with a release binary, or any default build (the feature is in the
 app's `full` bundle):
 
 ```bash
-./meow -f config.yaml
+./meowz -f config.yaml
 ```
 
-Any SS client (`sslocal`, the `shadowsocks` crate, or meow-rs's own outbound
+Any SS client (`sslocal`, the `shadowsocks` crate, or MeowZ's own outbound
 `ss` adapter) pointing at `server:8388` with the same cipher/password now
-tunnels through meow-rs's rules.
+tunnels through MeowZ's rules.
 
 ## Fields
 
@@ -77,10 +77,10 @@ use a `2022-blake3-*` cipher.
 ## simple-obfs (HTTP / TLS)
 
 The listener can terminate [simple-obfs](https://github.com/shadowsocks/simple-obfs)
-natively — no external `obfs-server` plugin. meow-rs ships both halves of the
-codec in-tree (`meow-transport`'s `simple_obfs` module: the client side used by
+natively — no external `obfs-server` plugin. MeowZ ships both halves of the
+codec in-tree (`meowz-transport`'s `simple_obfs` module: the client side used by
 the outbound `ss`/`snell` adapters, and a server side written here as the
-exact inverse). The two are byte-compatible, so a meow-rs server interops with
+exact inverse). The two are byte-compatible, so a MeowZ server interops with
 the reference `obfs-local` client and vice-versa.
 
 ```yaml
@@ -145,7 +145,7 @@ resolve → route → `dial_udp` → ordered upstream writes and owns the reply
 pump, so a slow destination can never head-of-line block the shared recv
 loop (issue #625; the same restructure #619 gave SOCKS5-UDP for #515).
 Idle flows are evicted after 60 s
-(`meow_tunnel::udp::DEFAULT_UDP_IDLE`, the same constant SOCKS5-UDP uses;
+(`meowz_tunnel::udp::DEFAULT_UDP_IDLE`, the same constant SOCKS5-UDP uses;
 the per-listener `udp-timeout` knob only applies to TProxy UDP and TUN
 listeners, not SS). The flow table is capped at the listener's
 `max-connections` value (default 256; `0` disables both the TCP and UDP
@@ -175,8 +175,8 @@ take half the room left under the 8 MiB aarch64 cap (ADR-0007). A build
 without the feature, such as `minimal`, fails `-t` and startup on a
 `type: shadowsocks` listener and names the feature;
 `--no-default-features --features minimal,listener-shadowsocks` adds it
-back. On meow-listener itself the feature stays off by default and pulls
-in the `shadowsocks` workspace dep and `meow-transport/simple-obfs`.
+back. On meowz-listener itself the feature stays off by default and pulls
+in the `shadowsocks` workspace dep and `meowz-transport/simple-obfs`.
 
 ## Differences from the other inbounds
 

@@ -31,7 +31,7 @@ concurrency:
 jobs:
   prepare:
     name: Prepare release branch
-    if: github.repository == 'meow-rs/meow-rs'
+    if: github.repository == 'BryanHeBY/meowz'
     runs-on: ubuntu-latest
     permissions:
       contents: write

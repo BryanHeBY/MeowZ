@@ -51,11 +51,11 @@ Evidence: mihomo v1.19.34 darwin/arm64 `-t` runs + symbol table (`sing-mux@v0.3.
 
 ## meow integration
 
-1. `crates/meow-proxy/src/mux/brutal.rs` (new, feature `mux`):
+1. `crates/meowz-proxy/src/mux/brutal.rs` (new, feature `mux`):
    `MuxBrutal{send_bps, receive_bps}`; `BRUTAL_EXCHANGE_DOMAIN =
    "_BrutalBwExchange"`; `string_to_bps(&str)->u64` (exact upstream
    semantics incl. silent-0 and wrapping mul); LEB128 `read_vstring`.
-2. `crates/meow-proxy/src/mux/client.rs`: `MuxOptions.brutal:
+2. `crates/meowz-proxy/src/mux/client.rs`: `MuxOptions.brutal:
    Option<MuxBrutal>` (Default `None`). `offer()`: when `brutal.is_some()`
    pick `sessions.front()` (same CAS-reserve path) else dial — mirrors
    `selectSession`. `create_session()`: wrap `(self.dial)()` in
@@ -66,7 +66,7 @@ Evidence: mihomo v1.19.34 darwin/arm64 `-t` runs + symbol table (`sing-mux@v0.3.
    `rate = min(send,server_recv)` → `carrier.apply_rate(rate)`; any
    error propagates (kills the carrier dial — upstream parity).
    `brutal-opts` + `protocol: muxcool` ⇒ parse-time hard error.
-3. `crates/meow-common/src/socket_protect.rs`: task-local
+3. `crates/meowz-common/src/socket_protect.rs`: task-local
    `BRUTAL_CARRIER: Option<Arc<BrutalCarrier>>` beside `DIALER_OPTS`
    (`BrutalCarrier{sockets: Mutex<Vec<TcpStream>>}`);
    `brutal_carrier_scope`, and `BRUTAL_CARRIER.scope(None,…)` cleared
@@ -82,7 +82,7 @@ Evidence: mihomo v1.19.34 darwin/arm64 `-t` runs + symbol table (`sing-mux@v0.3.
    empty vec → debug "no kernel socket" (≈ upstream's cannot-convert).
    Non-Linux: stash no-op, `apply_rate` → debug "TCP Brutal is only
    supported on Linux".
-4. `crates/meow-config/src/proxy_parser.rs` (~3651): replace warn-ignore
+4. `crates/meowz-config/src/proxy_parser.rs` (~3651): replace warn-ignore
    with `parse_brutal_opts` — run **before** the `!enabled` early return
    (upstream decodes eagerly). Map-check → `enabled` bool (reuse
    `mux_bool_field`) → `up`/`down` weak string (string verbatim; `null`/

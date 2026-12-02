@@ -1,12 +1,12 @@
-# Contributing to meow-rs
+# Contributing to MeowZ
 
-Thanks for your interest in meow-rs. This document describes the project's
+Thanks for your interest in MeowZ. This document describes the project's
 scope and the bar every pull request has to meet. Please read it before
 opening a PR; it saves review round-trips for both sides.
 
-## Scope: meow-rs is a client-only proxy kernel
+## Scope: MeowZ is a client-only proxy kernel
 
-meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo)
+MeowZ is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo)
 (Clash Meta) **client** kernel. It terminates connections from local
 applications (via SOCKS5/HTTP/mixed listeners, transparent proxy, or TUN),
 routes them by rule, and dials **remote** proxy servers over the supported
@@ -18,17 +18,17 @@ includes, for example:
 - Outbound protocol *servers* intended to serve remote clients (a Trojan,
   VLESS, VMess, Hysteria2, AnyTLS, or similar server mode).
 - Server management, user/quota accounting, or multi-tenant features.
-- Anything whose primary purpose is to run meow-rs on the *server* end of a
+- Anything whose primary purpose is to run MeowZ on the *server* end of a
   tunnel.
 
 What *is* in scope:
 
 - Inbound listeners that accept traffic from local applications or LAN
   devices (SOCKS5, HTTP, mixed, Shadowsocks inbound, TProxy, TUN). These
-  exist so that other clients on the same machine or network can use meow-rs
-  as their gateway, not so meow-rs can act as a public proxy server.
+  exist so that other clients on the same machine or network can use MeowZ
+  as their gateway, not so MeowZ can act as a public proxy server.
 - Embedded servers used only by the test suite, such as the Trojan mock
-  server in `tests/` or the server half of the vendored `meow-anytls` crate
+  server in `tests/` or the server half of the vendored `meowz-anytls` crate
   that the AnyTLS integration test spawns. These exist to make tests
   hermetic and must not be wired into the `meow` binary or its config.
 
@@ -37,7 +37,7 @@ describe the use case.
 
 ## Follow mihomo mainline for features and config
 
-meow-rs aims for configuration compatibility with real-world Clash Meta
+MeowZ aims for configuration compatibility with real-world Clash Meta
 subscriptions: a user's existing `config.yaml` should load, parse, and route
 the same way it does in mihomo.
 
@@ -49,7 +49,7 @@ When adding a new feature, proxy type, rule type, or config option:
 - **Prefer features that exist in mihomo mainline** (the `Alpha`/`Meta`
   branches of MetaCubeX/mihomo). A feature that only exists in a fork, or
   that mihomo has deprecated, needs a strong justification.
-- **Diverge only deliberately.** Where meow-rs intentionally behaves
+- **Diverge only deliberately.** Where MeowZ intentionally behaves
   differently from mihomo (for security or to avoid silent misrouting),
   the divergence must be classified and documented per
   [ADR-0002: Upstream divergence policy](docs/adr/0002-upstream-divergence-policy.md).
@@ -67,10 +67,10 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo test -p meow-listener --all-features --lib udp_port_53
+cargo test -p meowz-listener --all-features --lib udp_port_53
 
 # Mirrors the "Unit + integration tests (default features)" CI step.
-cargo test --lib --bin meow --bin meow-bench \
+cargo test --lib --bin meowz --bin meowz-bench \
   --test socks5_udp_user \
   --test common_test --test dns_cache_test --test dns_response_rules --test config_test \
   --test statistics_test --test rules_test --test api_test \
@@ -105,7 +105,7 @@ justification in the commit body. The ones contributors most often run into:
 
 | ADR | What it constrains |
 |-----|--------------------|
-| [0001](docs/adr/0001-meow-transport-crate.md) | `meow-transport` stays protocol-agnostic with no dependency on other meow-rs crates |
+| [0001](docs/adr/0001-meow-transport-crate.md) | `meowz-transport` stays protocol-agnostic with no dependency on other MeowZ crates |
 | [0002](docs/adr/0002-upstream-divergence-policy.md) | How and when to diverge from mihomo behaviour |
 | [0006](docs/adr/0006-m2-benchmark-methodology.md) / [0011](docs/adr/0011-m2-footprint-targets.md) | Throughput, latency, and key-type struct-size targets; byte deltas required in the commit body when touching `Metadata`, `ConnectionInfo`, `UdpSession`, or the DNS cache entries |
 | [0007](docs/adr/0007-m2-footprint-budget.md) | Stripped binary size caps per profile and target |

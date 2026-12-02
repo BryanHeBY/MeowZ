@@ -88,7 +88,7 @@ def main():
         "git_diff_sha256": hashlib.sha256(subprocess.check_output(["git", "diff", "--binary"], cwd=ROOT)).hexdigest(),
         "binaries": [{"path": str(p), "bytes": p.stat().st_size, "sha256": digest(p)} for p in binaries],
         "harness": {"path": str(harness), "bytes": harness.stat().st_size, "sha256": digest(harness)},
-        "benchmark_sources_sha256": {str(p.relative_to(ROOT)): digest(p) for p in [ROOT / "bench/run_profile.py", ROOT / "bench/profile_summary.py", ROOT / "crates/meow-bench/examples/profile_interleaved.rs", ROOT / "crates/meow-bench/src/bench_throughput.rs"]},
+        "benchmark_sources_sha256": {str(p.relative_to(ROOT)): digest(p) for p in [ROOT / "bench/run_profile.py", ROOT / "bench/profile_summary.py", ROOT / "crates/meowz-bench/examples/profile_interleaved.rs", ROOT / "crates/meowz-bench/src/bench_throughput.rs"]},
         "platform": platform.uname()._asdict(),
         "cpu": Path("/proc/cpuinfo").read_text().split("\n\n")[0],
         "memory": Path("/proc/meminfo").read_text(),

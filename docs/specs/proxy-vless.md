@@ -32,7 +32,7 @@ Upstream Go mihomo implements VLESS in `adapter/outbound/vless.go`
 
 In scope:
 
-1. New file `crates/meow-proxy/src/vless.rs` implementing
+1. New file `crates/meowz-proxy/src/vless.rs` implementing
    `VlessAdapter: ProxyAdapter`.
 2. Plain VLESS — UUID auth header, raw stream passthrough, no body
    cipher. Requires outer TLS to be safe; we do **not** gate on
@@ -41,7 +41,7 @@ In scope:
 3. `flow: xtls-rprx-vision` — XTLS-Vision TLS-splice mode. Bundled
    in M1.B-2 (architect 2026-04-18). See §XTLS-Vision.
 4. TCP outbound. `network: tcp | ws | grpc | h2 | httpupgrade` via
-   the `meow-transport` chain (`vless::transport::build_chain` in
+   the `meowz-transport` chain (`vless::transport::build_chain` in
    `vless.rs`).
 5. UDP-over-TCP: bare VLESS `cmd: 0x02` for non-vision flows
    (`vless/conn.rs`); a per-association Mux.Cool CommandMux session for
@@ -211,8 +211,8 @@ response or the TLS layer is missing.
 ### Address encoding
 
 Inline ~80 LOC in `vless/header.rs`. When a second consumer appears
-(e.g. VMess), promote to `meow-proxy/src/common/addr.rs` — not
-`meow-common`, which is for core traits, not protocol encoding
+(e.g. VMess), promote to `meowz-proxy/src/common/addr.rs` — not
+`meowz-common`, which is for core traits, not protocol encoding
 details. Do not create the shared module pre-emptively.
 
 | addr_type | Layout |
@@ -246,7 +246,7 @@ silently to the normal pass-through path.
 ### Vision mode algorithm
 
 ```
-1. Establish outer TLS (via meow-transport tls layer) + VLESS header.
+1. Establish outer TLS (via meowz-transport tls layer) + VLESS header.
 2. Receive the first chunk of application data the caller wants to send.
 3. Read the first 5 bytes (the TLS record header) from the application:
    - byte[0] == 0x16 (TLS handshake record type)
@@ -302,11 +302,11 @@ returns a `VisionConn` when `flow == Some(XtlsRprxVision)`, or a
 plain `VlessConn` otherwise. This keeps the adapter's transport chain
 and the vision-splice logic orthogonal.
 
-The DIRECT switch goes through `meow_transport::enable_raw_read_passthrough`
+The DIRECT switch goes through `meowz_transport::enable_raw_read_passthrough`
 / `enable_raw_write_passthrough`, which the BoringSSL TLS stream and the
 REALITY stream implement: past the switch they read and write the socket
 under TLS, after draining plaintext BoringSSL already decrypted.  The
-uplink sends DIRECT only when `meow_transport::supports_raw_passthrough`
+uplink sends DIRECT only when `meowz_transport::supports_raw_passthrough`
 says the transport can switch, and END otherwise (a Vision server accepts
 either).  The server decides DIRECT on the downlink by itself, so a
 transport that cannot switch reads fails with an `Unsupported` error.
@@ -370,7 +370,7 @@ one — vision UDP goes over a CommandMux session:
 ### File layout
 
 ```
-crates/meow-proxy/src/
+crates/meowz-proxy/src/
   vless.rs            // VlessAdapter + config parsing + transport::build_chain (~200 LOC)
   vless/
   ├── mod.rs          // pub use
@@ -380,8 +380,8 @@ crates/meow-proxy/src/
 ```
 
 Address encoding lives inline in `vless/header.rs` (~80 LOC). When a
-second consumer appears, promote to `meow-proxy/src/common/addr.rs`
-(not `meow-common` — this is a protocol encoding detail, not a core
+second consumer appears, promote to `meowz-proxy/src/common/addr.rs`
+(not `meowz-common` — this is a protocol encoding detail, not a core
 trait). No pre-emptive shared module.
 
 Total ~500 LOC for plain VLESS, ~700 LOC with Vision. Substantially
@@ -390,7 +390,7 @@ smaller than VMess because there is no crypto.
 ### Struct
 
 ```rust
-// crates/meow-proxy/src/vless.rs
+// crates/meowz-proxy/src/vless.rs
 
 pub struct VlessAdapter {
     name: String,
@@ -399,7 +399,7 @@ pub struct VlessAdapter {
     uuid: Uuid,                    // 16-byte binary form stored
     flow: Option<VlessFlow>,       // None | Some(XtlsRprxVision)
     udp: bool,
-    transport: TransportChain,     // from meow-transport
+    transport: TransportChain,     // from meowz-transport
     health: ProxyHealth,
     dialer: Arc<dyn TcpDialer>,
 }
@@ -438,7 +438,7 @@ impl ProxyAdapter for VlessAdapter {
 
 ### Config parser
 
-`meow-config/src/proxy_parser.rs::parse_vless` calls
+`meowz-config/src/proxy_parser.rs::parse_vless` calls
 `vless::transport::build_chain(network, opts)` defined inline in
 `vless.rs`. The `flow` field is parsed to `Option<VlessFlow>` with
 the hard-errors listed in §Divergences.
@@ -452,7 +452,7 @@ message. This prevents silent ignore.
 ### Feature flags
 
 ```toml
-# crates/meow-proxy/Cargo.toml
+# crates/meowz-proxy/Cargo.toml
 [features]
 default = ["vless"]
 vless = []               # no extra crypto deps — VLESS itself is dep-free
@@ -484,13 +484,13 @@ closes). Differentiate in logs:
 
 A PR implementing this spec must:
 
-1. `cargo build -p meow-proxy --features vless` compiles without any
+1. `cargo build -p meowz-proxy --features vless` compiles without any
    transport layers.
 2. `cargo build --features "vless,tls,ws"` compiles and produces a
    VLESS-over-WS-over-TLS adapter — the real-world minimum.
 3. TCP relay works against a real upstream `xray` server configured
    for plain VLESS+TLS. Integration test at
-   `crates/meow-proxy/tests/vless_integration.rs` — same skip-if-absent
+   `crates/meowz-proxy/tests/vless_integration.rs` — same skip-if-absent
    pattern as `vmess_integration.rs`.
 4. UDP relay works for a DNS query through the same `xray` server.
 5. `flow: xtls-rprx-vision` round-trips against an xray server with
@@ -619,7 +619,7 @@ Same skip-if-absent pattern as `vmess_integration.rs`. Binary name:
 ## Implementation checklist (for engineer handoff)
 
 - [ ] Add `vless` and `vless-vision` features to
-      `crates/meow-proxy/Cargo.toml`. No new crypto deps for `vless`;
+      `crates/meowz-proxy/Cargo.toml`. No new crypto deps for `vless`;
       `vless-vision` depends only on standard tokio IO.
 - [ ] Implement `vless/header.rs`: request encoder (addon + command
       + port + addr), response decoder, addr encoding inline (~80 LOC).
@@ -634,11 +634,11 @@ Same skip-if-absent pattern as `vmess_integration.rs`. Binary name:
       splice. Add the upstream-cite comment
       `// upstream: transport/vless/vision/vision.go`.
 - [ ] Implement `VlessAdapter` in `vless.rs` composing the above with
-      the `meow-transport` chain. Define `vless::transport::build_chain`
+      the `meowz-transport` chain. Define `vless::transport::build_chain`
       inline in `vless.rs` (VLESS is the first M1 consumer of this pattern).
 - [ ] Register `AdapterType::Vless` in
-      `crates/meow-common/src/adapter_type.rs`.
-- [ ] Wire YAML parsing in `meow-config/src/proxy_parser.rs`:
+      `crates/meowz-common/src/adapter_type.rs`.
+- [ ] Wire YAML parsing in `meowz-config/src/proxy_parser.rs`:
       - hard-errors for `flow: xtls-rprx-direct`, `flow: xtls-rprx-splice`,
         unknown flow strings.
       - hard-error for `reality-opts` presence.
@@ -659,7 +659,7 @@ Same skip-if-absent pattern as `vmess_integration.rs`. Binary name:
 
 1. **Addr-encoding dedup → inline, no pre-emptive shared module.**
    Inline ~80 LOC in `vless/header.rs`. When a second consumer appears,
-   promote to `meow-proxy/src/common/addr.rs` — not `meow-common`
+   promote to `meowz-proxy/src/common/addr.rs` — not `meowz-common`
    (protocol encoding detail, not a core trait). VLESS is the first
    consumer; create the shared module when the second appears.
 

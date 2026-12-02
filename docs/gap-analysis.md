@@ -1,4 +1,4 @@
-# meow-rs vs mihomo (Go) — Feature Gap Analysis
+# MeowZ vs mihomo (Go) — Feature Gap Analysis
 
 Authored by: architect
 Date: 2026-04-11
@@ -13,11 +13,11 @@ Upstream reference: https://github.com/MetaCubeX/mihomo (Alpha branch)
 
 ## Scope
 
-This document compared the 2026-04-11 `meow-rs` implementation against the upstream Go `mihomo` (Clash Meta) kernel, enumerating features that existed upstream but were missing, partial, or divergent in this port at that time.
+This document compared the 2026-04-11 `MeowZ` implementation against the upstream Go `mihomo` (Clash Meta) kernel, enumerating features that existed upstream but were missing, partial, or divergent in this port at that time.
 
 ### Explicitly excluded (non-goals)
 
-The following upstream features are **intentionally out of scope** for `meow-rs` and are **not** counted as gaps:
+The following upstream features are **intentionally out of scope** for `MeowZ` and are **not** counted as gaps:
 
 - **tun vpn / tun inbound** — we do not ship an in-process TUN device or sing-tun integration. Transparent proxy is served via `tproxy` (nftables/pf) only.
 - **VMess outbound** — dropped from M1 scope 2026-04-11. Protocol complexity (AEAD KDF, auth-id cache, legacy cipher quirks) for diminishing returns as modern users have migrated to VLESS. Spec preserved in `docs/specs/proxy-vmess.md` as a design record. Use VLESS instead.
@@ -26,7 +26,7 @@ The following upstream features are **intentionally out of scope** for `meow-rs`
 
 ## 1. Proxy / Outbound Protocols
 
-Upstream lives in `adapter/outbound/`. Current Rust adapters live in `crates/meow-proxy/src/`.
+Upstream lives in `adapter/outbound/`. Current Rust adapters live in `crates/meowz-proxy/src/`.
 
 | Protocol        | Upstream | Rust port | Status  | Notes |
 |-----------------|:--------:|:---------:|---------|-------|
@@ -62,14 +62,14 @@ feature — `simple-obfs` behind `ss-obfs`, `v2ray-plugin` behind
 `ss-v2ray-plugin`, the rest same-named; all are re-bundled into
 `default`/`full`, and `minimal` carries `ss-obfs` only):
 
-- `v2ray-plugin` (websocket + TLS) — `crates/meow-proxy/src/v2ray_plugin.rs` (`ss-v2ray-plugin`)
-- `gost-plugin` (websocket + TLS + smux) — `crates/meow-proxy/src/gost_plugin.rs` (`gost-plugin`)
-- `shadow-tls` (cover-TLS record transport, v1/v2/v3) — `crates/meow-proxy/src/shadow_tls_plugin.rs` (`shadow-tls`)
-- `restls` (record-level TLS client + tagged records, tls12/tls13) — `crates/meow-proxy/src/restls_plugin.rs` (`restls`)
-- `jls` (record-level TLS 1.3 client with hello-random auth) — `crates/meow-proxy/src/jls_plugin.rs` (`jls`)
-- `kcptun` (KCP ARQ + crypt/FEC/snappy over UDP, smux v1 pool, UDP-over-TCP relay) — `crates/meow-proxy/src/kcptun_plugin.rs` (`kcptun`)
-- `ech-tls-tunnel` (TLS-in-TLS with ECH) — `crates/meow-proxy/src/ech_tls_tunnel.rs` (`ech-tls-tunnel`)
-- `simple-obfs` — `crates/meow-proxy/src/shadowsocks_adapter.rs` (`BuiltinObfs`) (`ss-obfs`)
+- `v2ray-plugin` (websocket + TLS) — `crates/meowz-proxy/src/v2ray_plugin.rs` (`ss-v2ray-plugin`)
+- `gost-plugin` (websocket + TLS + smux) — `crates/meowz-proxy/src/gost_plugin.rs` (`gost-plugin`)
+- `shadow-tls` (cover-TLS record transport, v1/v2/v3) — `crates/meowz-proxy/src/shadow_tls_plugin.rs` (`shadow-tls`)
+- `restls` (record-level TLS client + tagged records, tls12/tls13) — `crates/meowz-proxy/src/restls_plugin.rs` (`restls`)
+- `jls` (record-level TLS 1.3 client with hello-random auth) — `crates/meowz-proxy/src/jls_plugin.rs` (`jls`)
+- `kcptun` (KCP ARQ + crypt/FEC/snappy over UDP, smux v1 pool, UDP-over-TCP relay) — `crates/meowz-proxy/src/kcptun_plugin.rs` (`kcptun`)
+- `ech-tls-tunnel` (TLS-in-TLS with ECH) — `crates/meowz-proxy/src/ech_tls_tunnel.rs` (`ech-tls-tunnel`)
+- `simple-obfs` — `crates/meowz-proxy/src/shadowsocks_adapter.rs` (`BuiltinObfs`) (`ss-obfs`)
 
 | Transport        | Upstream | Rust | Status |
 |------------------|:--------:|:----:|--------|
@@ -103,7 +103,7 @@ Upstream supports: `select`, `url-test`, `fallback`, `load-balance`, `relay`, `s
 
 ## 2. Inbound Listeners
 
-Upstream lives in `listener/`. Rust listeners live in `crates/meow-listener/src/`.
+Upstream lives in `listener/`. Rust listeners live in `crates/meowz-listener/src/`.
 
 | Listener      | Upstream | Rust | Status |
 |---------------|:--------:|:----:|--------|
@@ -128,7 +128,7 @@ Upstream lives in `listener/`. Rust listeners live in `crates/meow-listener/src/
 
 ## 3. Rule Types
 
-Upstream rules in `rules/common/` plus `logic/` and `provider/`. Rust rules in `crates/meow-rules/src/`.
+Upstream rules in `rules/common/` plus `logic/` and `provider/`. Rust rules in `crates/meowz-rules/src/`.
 
 | Rule Type       | Upstream | Rust (enum) | Rust (parser) | Status |
 |-----------------|:--------:|:-----------:|:-------------:|--------|
@@ -138,7 +138,7 @@ Upstream rules in `rules/common/` plus `logic/` and `provider/`. Rust rules in `
 | DOMAIN-REGEX    | Yes      | Yes         | Yes           | OK |
 | DOMAIN-WILDCARD | Yes      | No          | No            | **Gap** |
 | GEOSITE         | Yes      | Yes (enum)  | No            | **Gap** — parser path missing; no geosite DB loader |
-| GEOIP           | Yes      | Yes         | Yes           | OK — parser threads shared `Arc<Reader>` via `ParserContext`; `meow-config` lazy-loads `~/.config/meow/Country.mmdb` when any rule references GEOIP and fail-fasts with path + offending-rule on error |
+| GEOIP           | Yes      | Yes         | Yes           | OK — parser threads shared `Arc<Reader>` via `ParserContext`; `meowz-config` lazy-loads `~/.config/meow/Country.mmdb` when any rule references GEOIP and fail-fasts with path + offending-rule on error |
 | SRC-GEOIP       | Yes      | Yes (enum)  | No            | **Gap** |
 | IP-CIDR / IP-CIDR6 | Yes   | Yes         | Yes           | OK |
 | IP-SUFFIX       | Yes      | No          | No            | **Gap** |
@@ -170,7 +170,7 @@ Rust port (`config/rule_provider.rs`) supports: http + file + inline, domain/ipc
 
 ## 4. DNS Features
 
-Upstream `dns/` directory covers client/server/policy/middleware with numerous transport protocols. Rust crate is `meow-dns`.
+Upstream `dns/` directory covers client/server/policy/middleware with numerous transport protocols. Rust crate is `meowz-dns`.
 
 | Feature                     | Upstream | Rust | Status |
 |-----------------------------|:--------:|:----:|--------|
@@ -200,7 +200,7 @@ Upstream `dns/` directory covers client/server/policy/middleware with numerous t
 
 ## 5. REST API Endpoints
 
-Upstream `hub/route/` mounts these sub-routers, and Clash Dashboard / Yacd expects them. Rust routes are in `crates/meow-api/src/routes.rs`.
+Upstream `hub/route/` mounts these sub-routers, and Clash Dashboard / Yacd expects them. Rust routes are in `crates/meowz-api/src/routes.rs`.
 
 | Endpoint group    | Upstream | Rust | Status |
 |-------------------|:--------:|:----:|--------|
@@ -242,7 +242,7 @@ Upstream `hub/route/` mounts these sub-routers, and Clash Dashboard / Yacd expec
 > rows are all implemented — [mihomo-api-compatibility.md](mihomo-api-compatibility.md)
 > is the current endpoint matrix.
 
-### Non-standard endpoints (meow-rs additions)
+### Non-standard endpoints (MeowZ additions)
 
 These are unique to this port; document them for API consumers:
 
@@ -257,7 +257,7 @@ Recommendation: keep these under `/api/` namespace (already done for most) so th
 
 ## 6. Config Schema (YAML top-level keys)
 
-Upstream config keys documented at https://wiki.metacubex.one/. Checking `crates/meow-config/src/raw.rs`.
+Upstream config keys documented at https://wiki.metacubex.one/. Checking `crates/meowz-config/src/raw.rs`.
 
 ### Supported
 
@@ -314,7 +314,7 @@ deliberate carve-outs, all matching how the fields behave in mihomo:
 | `experimental` | Various flags (`sniff-tls-sni`, etc.) |
 | `sniffer` | TLS/HTTP sniffer config (SNI, Host header extraction), plus `sniff.QUIC` on TUN UDP flows (SNI from client Initials, v1/v2) |
 | `geodata-mode`, `geo-auto-update`, `geodata-loader` | GeoIP/GeoSite DB management |
-| `keep-alive-interval` | TCP keepalive (upstream's knob tunes *inbound listeners AND outbound dials*; meow-rs parses it only to warn — the inbound-socket equivalent is `tcp-keepalive*` + `tcp-idle-timeout`, see `config.example.yaml`; the outbound-dialer tuning is the residual gap) |
+| `keep-alive-interval` | TCP keepalive (upstream's knob tunes *inbound listeners AND outbound dials*; MeowZ parses it only to warn — the inbound-socket equivalent is `tcp-keepalive*` + `tcp-idle-timeout`, see `config.example.yaml`; the outbound-dialer tuning is the residual gap) |
 | `find-process-mode` | `off` / `strict` / `always` |
 | `tcp-concurrent` | Happy Eyeballs fast-open |
 | `external-ui-url` auto-download | `external-ui` / `external-ui-name` serve a static dir; the zip auto-download is not implemented (avoids an unzip dependency vs. ADR-0007 size caps) |
@@ -328,7 +328,7 @@ deliberate carve-outs, all matching how the fields behave in mihomo:
 flat alias for `geodata.url.*` with per-key precedence
 `geodata.url.*` > `geox-url.*` > built-in default. Its `geoip` key is
 accepted but warns and is ignored — upstream points it at `geoip.dat`,
-which meow-rs has no consumer for (the GeoIP MMDB URL lives under
+which MeowZ has no consumer for (the GeoIP MMDB URL lives under
 `geox-url.mmdb` / `geodata.url.mmdb`).
 
 ### DNS section sub-keys
@@ -358,7 +358,7 @@ These surfaced during the audit and warrant engineer follow-up even before new f
 5. **Rule-providers `interval`**: implemented for HTTP providers since M1.D-5 (background refresh task); ignored with a warning for `file` providers and rejected for `inline`.
 6. **Hosts trie**: allocated in `Resolver::new` but never populated from config.
 7. **In-flight dedup**: allocated but unused (`#[allow(dead_code)]`).
-8. **Logic rules reachability**: `meow-rules/src/logic.rs` exists but `parser.rs` never dispatches `AND/OR/NOT` — verify whether logic rules can be loaded from YAML at all.
+8. **Logic rules reachability**: `meowz-rules/src/logic.rs` exists but `parser.rs` never dispatches `AND/OR/NOT` — verify whether logic rules can be loaded from YAML at all.
 9. **`AdapterType` enum has variants without implementations**: `RejectDrop`, `Compatible`, `Pass`, `Relay`, `LoadBalance`, plus many protocol variants. Either implement or remove to avoid false signals.
 
 ---

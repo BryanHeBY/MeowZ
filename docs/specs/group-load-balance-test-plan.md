@@ -49,16 +49,16 @@ PM so the spec can be updated.
 ## Test helpers
 
 Unit tests live in `#[cfg(test)] mod tests` inside
-`crates/meow-proxy/src/group/load_balance.rs`.
+`crates/meowz-proxy/src/group/load_balance.rs`.
 
 Define a `MockProxy` that wraps `ProxyHealth` and records dial calls. Pattern
-mirrors `delay_support::TestAdapter` in `crates/meow-api/tests/api_test.rs`:
+mirrors `delay_support::TestAdapter` in `crates/meowz-api/tests/api_test.rs`:
 
 ```rust
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meow_common::{ProxyHealth, Metadata};
+    use meowz_common::{ProxyHealth, Metadata};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -172,7 +172,7 @@ derivation must each be pinned before the selection tests build on them.
 
 ---
 
-### F. Config parser (`meow-config`)
+### F. Config parser (`meowz-config`)
 
 | # | Case | Asserts |
 |---|------|---------|
@@ -183,7 +183,7 @@ derivation must each be pinned before the selection tests build on them.
 | F5 | `parse_load_balance_case_insensitive_strategy` **[guard-rail]** | `strategy: Round-Robin` or `ROUND-ROBIN` → either succeeds or errors consistently. Pick one behaviour and document it; do not let it panic. |
 | F6 | `parse_load_balance_missing_proxies_errors` | YAML with no `proxies:` list → parse error. NOT an empty group. |
 | F7 | `parse_load_balance_interval_zero_no_sweep` | `interval: 0` parses without error and produces a group with `interval == Duration::ZERO`. Group still functions for dials (LB has no manual selection); no background sweep spawned. |
-| F8 | `load_balance_expected_status_reaches_probe_loop` + `lb_expected_status_reaches_probe` | `expected-status: "204"` reaches `Proxy::expected_status()` (config → group plumbing, proxy_parser); a canned 204 against `expected_status("200")` marks the member dead through the real sweep (meow-tunnel health_check). #555 |
+| F8 | `load_balance_expected_status_reaches_probe_loop` + `lb_expected_status_reaches_probe` | `expected-status: "204"` reaches `Proxy::expected_status()` (config → group plumbing, proxy_parser); a canned 204 against `expected_status("200")` marks the member dead through the real sweep (meowz-tunnel health_check). #555 |
 
 ---
 
@@ -193,7 +193,7 @@ derivation must each be pinned before the selection tests build on them.
 |---|------|---------|
 | G1 | `adapter_type_is_load_balance` | `group.adapter_type() == AdapterType::LoadBalance`. |
 | G2 | `adapter_type_serialises_to_load_balance` | `serde_json::to_string(&AdapterType::LoadBalance)` → `"LoadBalance"`. Matches the REST `/proxies` JSON shape. |
-| G3 | `adapter_type_enum_variant_exists` **[guard-rail]** | `AdapterType::LoadBalance` can be matched in a `match` arm without `#[allow(unused)]`. Guards that the variant was added to `meow-common/src/adapter_type.rs` and the `_` arm was not left to catch it. |
+| G3 | `adapter_type_enum_variant_exists` **[guard-rail]** | `AdapterType::LoadBalance` can be matched in a `match` arm without `#[allow(unused)]`. Guards that the variant was added to `meowz-common/src/adapter_type.rs` and the `_` arm was not left to catch it. |
 | G4 | `group_name_returns_config_name` | `group.name()` returns the name supplied at construction. |
 | G5 | `group_addr_returns_empty` | `group.addr()` returns `""` (same as URLTest/Fallback — groups have no single address). |
 

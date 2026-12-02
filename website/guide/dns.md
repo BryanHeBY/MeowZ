@@ -1,6 +1,6 @@
 # DNS
 
-meow-rs ships its own caching DNS resolver and an optional DNS server. It handles
+MeowZ ships its own caching DNS resolver and an optional DNS server. It handles
 upstream selection, per-domain policy routing, FakeIP, and the IP→domain reverse table
 that powers domain-based rules for transparent flows.
 
@@ -132,7 +132,7 @@ Each `nameserver` / `fallback` entry is a server URL:
 | `rcode://REFUSED` | Synthetic error (testing) | — |
 
 An encrypted entry takes `?proxy=NAME` to tunnel the exchange through a proxy, and
-`?h3=` on `https://` entries. `#` is the SNI override, as everywhere in meow-rs.
+`?h3=` on `https://` entries. `#` is the SNI override, as everywhere in MeowZ.
 
 DoH speaks HTTP/2 through the `dns-doh-h2` feature (in the `full` bundle, out of `minimal`
 for binary size). Without it DoH offers only `http/1.1`, so a server that answers only over
@@ -304,14 +304,14 @@ It is a self-contained resolver, so a few things differ from the main one:
 
 ::: tip `#PROXY` nameservers
 A nameserver tagged `#PROXY` has to dial that proxy to answer a query. If the query *is*
-for that proxy's own server hostname, meow-rs would be waiting on itself, so this one hop
+for that proxy's own server hostname, MeowZ would be waiting on itself, so this one hop
 falls back to the `hosts:` map and the DNS cache, then to the OS resolver. Pinning such
 nodes in `hosts:` (or configuring them by IP) keeps them off the OS resolver entirely.
 
 Tagging a `proxy-server-nameserver` entry is the sharpest form of this: resolving node
 hostnames is the job you just gave it, so `proxy-server-nameserver: [223.5.5.5#HK]` can
 only work when `HK` itself needs no lookup — an IP-literal `server:`, or one pinned in
-`hosts:`. meow-rs warns at startup when the tagged node is reached by hostname (or is a
+`hosts:`. MeowZ warns at startup when the tagged node is reached by hostname (or is a
 group, whose member is only picked at dial time).
 :::
 

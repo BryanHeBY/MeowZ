@@ -469,7 +469,7 @@ is no connection to carry it.
 
 ## TLS & privacy features
 
-Across the TLS-capable protocols meow-rs supports:
+Across the TLS-capable protocols MeowZ supports:
 
 - **BoringSSL** is the TLS backend for every protocol.
 - **uTLS fingerprinting** via `client-fingerprint` — Chrome, Firefox, Safari, iOS,

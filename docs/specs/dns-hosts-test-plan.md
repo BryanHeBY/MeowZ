@@ -64,7 +64,7 @@ calls and returns a known IP distinct from the hosts value.
 ## Test helpers
 
 All unit tests live in `#[cfg(test)] mod tests` inside
-`crates/meow-dns/src/resolver.rs` (or a sibling test file if the resolver
+`crates/meowz-dns/src/resolver.rs` (or a sibling test file if the resolver
 tests are split).
 
 ### `HostsResolver` fixture
@@ -106,7 +106,7 @@ The `system_hosts_path: None` path skips `/etc/hosts` loading entirely
 | B2 | `wildcard_matches_different_subdomain` | Same `*.corp.internal` entry; query A `bar.corp.internal` → `10.0.0.50`. Guards that wildcard is not key-exact (NOT `foo.corp.internal` hardcoded). |
 | B3 | `wildcard_does_not_match_root_domain` | Entry `*.corp.internal: 10.0.0.50`; query A `corp.internal` → NOT matched by the wildcard (upstream fallback / NXDOMAIN). `*.` is single-label; only `+.corp.internal` includes the root. |
 | B4 | `wildcard_star_stored_verbatim` **[guard-rail]** | Inspect the trie after loading `*.corp.internal`; assert `corp.internal` does NOT match — there is no `*` → `+.` rewrite; the stored form is the single-label `*.` star kind, NOT `+.`. |
-| B5 | `wildcard_does_not_match_grandchild_beyond_one_label` | Entry `*.corp.internal`; query A `a.b.corp.internal` → NOT matched (upstream / NXDOMAIN). Resolved per `meow-trie::search`: `*.` (star) consumes exactly one label; `+.` is the any-depth form. |
+| B5 | `wildcard_does_not_match_grandchild_beyond_one_label` | Entry `*.corp.internal`; query A `a.b.corp.internal` → NOT matched (upstream / NXDOMAIN). Resolved per `meowz-trie::search`: `*.` (star) consumes exactly one label; `+.` is the any-depth form. |
 
 ---
 

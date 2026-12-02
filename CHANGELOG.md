@@ -1,12 +1,20 @@
 # Changelog
 
-All notable changes to meow-rs are documented in this file. The format is
+All notable changes to MeowZ and its meow-rs history are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Release notes are mirrored onto the GitHub Release for each tag; this file is
 the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
+
+### Changed
+
+- Adopt the MeowZ name. The engine is now `meowz`, the controller helper is
+  `meowz-cli`, and the workspace publishes as `meowz` and `meowz-*`.
+  Existing config, data directories, service IDs and REST API conventions
+  carry over. OpenWrt packages retain their existing names and include a
+  `meowz` command alongside `meow`.
 
 ### Added
 

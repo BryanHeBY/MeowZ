@@ -9,9 +9,9 @@ ADR: [ADR-0007](../adr/0007-m2-footprint-budget.md)
 cargo zigbuild --release --locked \
   --no-default-features --features minimal \
   --target aarch64-unknown-linux-musl \
-  --bin meow
+  --bin meowz
 # Binary already stripped by profile (strip = true); on CI use llvm-strip for ELF.
-wc -c < target/aarch64-unknown-linux-musl/release/meow
+wc -c < target/aarch64-unknown-linux-musl/release/meowz
 ```
 
 Release profile: `lto = fat, strip = true, codegen-units = 1, panic = abort, opt-level = "z"`
@@ -97,15 +97,15 @@ Measured 2026-08-19 at commit `3b57478` (main tip after PRs #414–#418, the
 Mux.Cool). Cross-compiled on macOS/Apple Silicon with cargo-zigbuild + zig
 0.13.0, same release profile as above (`lto=fat, strip=true,
 codegen-units=1, panic=abort, opt-level="z"`, mimalloc allocator). `mux` is
-in the `full` bundle (`meow-app/Cargo.toml`), so it is part of every
+in the `full` bundle (`meowz/Cargo.toml`), so it is part of every
 `default` build; it is excluded from `minimal` by design (ADR-0007 §1) and
 that profile is unaffected.
 
 **mipsel-unknown-linux-musl still not measured, different reason now**:
 #421 (`mux` used `std::sync::atomic::AtomicU64` directly instead of
-`meow_common::atomic::AtomicU`) was fixed by #447, so the compile-time
-blocker is gone — `crates/meow-proxy/src/mux/` now uses
-`meow_common::atomic::AtomicU` exclusively (verified: no raw `AtomicU64`
+`meowz_common::atomic::AtomicU`) was fixed by #447, so the compile-time
+blocker is gone — `crates/meowz-proxy/src/mux/` now uses
+`meowz_common::atomic::AtomicU` exclusively (verified: no raw `AtomicU64`
 remains under `mux/`). But the target still cannot be measured with this
 repo's established method (`cargo zigbuild --release --target
 mipsel-unknown-linux-musl`, same as the other targets in this doc):
@@ -178,7 +178,7 @@ same commit, same release profile:
 | `aarch64-unknown-linux-musl` | 11,018,768 B (~10.51 MiB) | 11,196,256 B (~10.68 MiB) | +177,488 B (~173 KiB, +1.6%) |
 | `x86_64-unknown-linux-musl` | 14,010,968 B (~13.36 MiB) | 14,238,600 B (~13.58 MiB) | +227,632 B (~222 KiB, +1.6%) |
 
-The `mux` module itself (~5.5 kLoC across `crates/meow-proxy/src/mux/`) adds
+The `mux` module itself (~5.5 kLoC across `crates/meowz-proxy/src/mux/`) adds
 well under 1 MiB on both hard-gated targets — small relative to the caps'
 headroom. The genuinely new dependencies are `yamux` 0.14,
 `nohash-hasher`, and `static_assertions` (`tokio-util` and `h2` were already
@@ -229,11 +229,11 @@ Build commands:
 ```bash
 # minimal A/B
 cargo zigbuild --release --no-default-features --features minimal \
-  --target x86_64-unknown-linux-musl --bin meow      # musl
-cargo build --release --no-default-features --features minimal --bin meow   # host
+  --target x86_64-unknown-linux-musl --bin meowz      # musl
+cargo build --release --no-default-features --features minimal --bin meowz   # host
 # default A/B
-cargo zigbuild --release --target x86_64-unknown-linux-musl --bin meow      # musl
-cargo build --release --bin meow                                           # host
+cargo zigbuild --release --target x86_64-unknown-linux-musl --bin meowz      # musl
+cargo build --release --bin meowz                                           # host
 ```
 
 | Target | Profile | Before (`4201881b`) | After (U4) | Delta |
@@ -244,15 +244,15 @@ cargo build --release --bin meow                                           # hos
 | `aarch64-apple-darwin` (host) | default | 9,967,584 B (~9.51 MiB) | 9,967,616 B (~9.51 MiB) | +32 B (≈0, as expected) |
 | `aarch64-unknown-linux-musl` | minimal | not measured (only the x86_64 leg was built) | | — |
 
-Dep-tree evidence (`cargo tree -p meow-proxy -e normal
+Dep-tree evidence (`cargo tree -p meowz-proxy -e normal
 --no-default-features --features ss`, base vs branch): `ss`-only drops
 `curve25519-dalek` and `x25519-dalek` (the x25519 key-exchange chain used
 by the restls transport, also reached transitively via jls); identical
-at the `meow-app` level. `Cargo.lock` is unchanged — every plugin dep
+at the `meowz` level. `Cargo.lock` is unchanged — every plugin dep
 was already declared optional, so feature rewiring moves no packages.
 
 Behavior: a `plugin: gost-plugin` ss node under an `ss`-without-`gost-plugin`
-build stays bound as an unavailable placeholder — `meow -f <yml> -t`
+build stays bound as an unavailable placeholder — `meowz -f <yml> -t`
 accepts the config (verified in both directions) and every dial through
 the node reports `plugin 'gost-plugin' is not compiled into this build;
 rebuild with \`--features gost-plugin\``; all built-in names stay reserved in
@@ -264,7 +264,7 @@ SIP003 subprocess path.
 Measured 2026-10-28 on macOS/Apple Silicon (`arm64`), rustc 1.98.1
 (`aarch64-apple-darwin`), workspace release profile (`lto = true,
 strip = true, codegen-units = 1, panic = "abort", opt-level = "z"`).
-`meow-api`'s `read_rss_bytes` now reads `VmRSS:` from `/proc/self/status`
+`meowz-api`'s `read_rss_bytes` now reads `VmRSS:` from `/proc/self/status`
 on Linux and keeps `sysinfo` only under
 `[target.'cfg(not(target_os = "linux"))'.dependencies]` with
 `default-features = false, features = ["system"]` — dropping `rayon` (and
@@ -272,7 +272,7 @@ its `crossbeam-deque`/`crossbeam-epoch`/`either`/`rayon-core` subtree)
 plus sysinfo's disk/network/component code from every shipped binary.
 
 Host `default` (full) feature-set A/B, same commit-parent vs. patched
-worktree, `cargo build --locked --release -p meow-app`, `wc -c`:
+worktree, `cargo build --locked --release -p meowz`, `wc -c`:
 
 | Target | Feature set | Before | After | Delta |
 |--------|------------|--------|-------|-------|
@@ -284,7 +284,7 @@ crossbeam subtree drops out of the macOS binary as well.
 
 Cross-link musl A/B (zig 0.13.0 + cargo-zigbuild 0.23.2, same recipe on
 the base commit), `cargo zigbuild --release --locked --target
-<triple> --bin meow`, `wc -c`:
+<triple> --bin meowz`, `wc -c`:
 
 | Target | Feature set | Before | After | Delta |
 |--------|------------|--------|-------|-------|
@@ -296,14 +296,14 @@ LTO already strips most unreachable `sysinfo`/`rayon` code; what leaves
 is the reachable procfs-parsing and work-stealing surface.
 
 Dep-graph evidence
-(`cargo tree --target x86_64-unknown-linux-musl -e normal -p meow-api`,
+(`cargo tree --target x86_64-unknown-linux-musl -e normal -p meowz-api`,
 before→after package-set diff): **removed** `sysinfo v0.32.1`,
 `rayon v1.12.0`, `rayon-core v1.13.0`, `crossbeam-deque v0.8.8`,
 `crossbeam-epoch v0.9.21`, `either v1.19.0`; **added** none. On
 `aarch64-apple-darwin` the same diff removes the rayon subtree but keeps
 `sysinfo v0.32.1` (now `system` component only). `Cargo.lock` is
 byte-identical — `rayon` remains locked via `criterion` (dev-dep) and
-`meow-dns`'s sysinfo dev-dep, and the lock records no target-cfg edges.
+`meowz-dns`'s sysinfo dev-dep, and the lock records no target-cfg edges.
 
 ## `ss-obfs`/`ss-v2ray-plugin` leave `minimal` — cap restored (2026-11-21)
 
@@ -318,15 +318,15 @@ panic = abort, opt-level = "z"`):
 | after (plugins behind `ss-obfs`/`ss-v2ray-plugin`) | 8,290,952 B (~7.91 MiB) | **−97,656 B headroom** |
 
 Delta: **−108,224 B (~−105.7 KiB)**. The two named modules contribute
-~18.7 KB of `meow_proxy` symbols (`simple_obfs` 13,356 B + `v2ray_plugin`
+~18.7 KB of `meowz_proxy` symbols (`simple_obfs` 13,356 B + `v2ray_plugin`
 5,340 B); the rest is dead-stripped machinery that only their dial paths
-instantiated — `meow_transport::simple_obfs::{client,server}` codecs, the
+instantiated — `meowz_transport::simple_obfs::{client,server}` codecs, the
 `first_flight` HTTP-obfs redial shim, `plugin_util` opts helpers, and the
 WS/TLS monomorphizations LTO can now drop. `plugin:`/`plugin-opts:`
 parsing, the external SIP003 subprocess path (`PluginKind::External` +
 `"failed to start ss plugin"`), and the feature-named "not compiled into
 this build" error strings remain in the stripped binary (verified via
-`strings`). `Cargo.lock` is unchanged — `meow-transport/simple-obfs`
+`strings`). `Cargo.lock` is unchanged — `meowz-transport/simple-obfs`
 stays in the graph for `snell` and `listener-shadowsocks`, which carry
 their own feature edges.
 

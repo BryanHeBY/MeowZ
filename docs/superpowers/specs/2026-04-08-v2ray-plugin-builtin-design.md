@@ -48,7 +48,7 @@ When `plugin == "v2ray-plugin"`, `ShadowsocksAdapter::dial_tcp` for each call:
 
 ## Components
 
-### New module: `crates/meow-proxy/src/v2ray_plugin.rs`
+### New module: `crates/meowz-proxy/src/v2ray_plugin.rs`
 
 ```rust
 pub struct V2rayPluginConfig {
@@ -131,13 +131,13 @@ futures-util = "0.3"
 http = "1"
 ```
 
-`crates/meow-proxy/Cargo.toml` adds `tokio-tungstenite`, `futures-util`, and
+`crates/meowz-proxy/Cargo.toml` adds `tokio-tungstenite`, `futures-util`, and
 `http`. `tokio-rustls` and `rustls` are already present, so TLS comes for free.
 `rcgen` is already in dev-dependencies for the trojan tests — reused here.
 
 ### Config parser
 
-No change to `meow-config/src/proxy_parser.rs`. The YAML map is already
+No change to `meowz-config/src/proxy_parser.rs`. The YAML map is already
 serialized into `k=v;k=v` by `serialize_plugin_opts` and passed through to
 `ShadowsocksAdapter::new`, which hands it off to `v2ray_plugin::parse_opts` when
 the plugin name is `v2ray-plugin`.
@@ -156,7 +156,7 @@ the plugin name is `v2ray-plugin`.
 
 ### Integration tests
 
-New file `crates/meow-proxy/tests/v2ray_plugin_integration.rs`.
+New file `crates/meowz-proxy/tests/v2ray_plugin_integration.rs`.
 
 Helpers:
 

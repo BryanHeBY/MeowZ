@@ -513,7 +513,7 @@ api.merge(ws_routes).merge(ui).layer(CorsLayer::permissive()).with_state(state)
 
 ### New Cargo dependencies
 
-**`meow-api/Cargo.toml`:**
+**`meowz-api/Cargo.toml`:**
 
 ```toml
 # RSS polling; per-crate (only used here). Non-Linux targets only —
@@ -530,7 +530,7 @@ not already declared at workspace level, add it to the workspace
 `[dependencies]` so the feature can be added explicitly. If it IS
 already declared (likely), add `features = ["formatting"]` to the
 workspace entry and reference `time = { workspace = true }` in
-`meow-api/Cargo.toml`. Do NOT add a new `chrono` dep.
+`meowz-api/Cargo.toml`. Do NOT add a new `chrono` dep.
 
 **`axum` workspace dep:** confirm `features = ["ws"]` is included.
 If not, add it. WebSocket support is gated behind the `ws` feature.
@@ -584,11 +584,11 @@ sufficient and avoids a duplicate dep.
     the upgrade completes.
 13. `GET /logs` (plain REST, not WS) with `?token=<secret>` and no Bearer
     header returns `401` — `?token=` is not accepted on REST routes.
-14. `cargo test -p meow-api` passes with no regressions.
+14. `cargo test -p meowz-api` passes with no regressions.
 
 ## Test plan (starting point — qa owns final shape)
 
-**Unit/integration (`crates/meow-api/tests/api_test.rs`):**
+**Unit/integration (`crates/meowz-api/tests/api_test.rs`):**
 
 *Log stream:*
 - `logs_ws_emits_info_events` — connect WS to `/logs?level=info`;
@@ -635,15 +635,15 @@ sufficient and avoids a duplicate dep.
 ## Implementation checklist (for engineer handoff)
 
 - [ ] Confirm `axum` workspace dep has `features = ["ws"]`; add if missing.
-- [ ] Add `sysinfo` to `meow-api/Cargo.toml` under
+- [ ] Add `sysinfo` to `meowz-api/Cargo.toml` under
       `[target.'cfg(not(target_os = "linux"))'.dependencies]` (per-crate,
       not workspace; Linux reads `/proc/self/status` instead).
 - [ ] Enable `features = ["formatting"]` on `time` in workspace deps
       (already in graph via hickory-server); reference as
-      `time = { workspace = true }` in `meow-api/Cargo.toml`.
+      `time = { workspace = true }` in `meowz-api/Cargo.toml`.
       Do NOT add `chrono`.
 - [ ] Define `LogMessage`, `LogLevel`, `LogBroadcastLayer`, `MessageVisitor`
-      in `crates/meow-api/src/log_stream.rs` (new file).
+      in `crates/meowz-api/src/log_stream.rs` (new file).
       Confirm: `on_event` uses `broadcast::Sender::send` only — no
       `.await`, no `blocking_send`.
 - [ ] Extend `AppState` with `log_tx: broadcast::Sender<LogMessage>`.
@@ -660,7 +660,7 @@ sufficient and avoids a duplicate dep.
       `read_rss_bytes()` and `read_os_memory_limit()` helpers
       (platform-cfg for Linux rlimit).
 - [ ] Add `close_all_connections()` to `ConnectionStats` in
-      `meow-tunnel`. Implement as drain on the active-connections map.
+      `meowz-tunnel`. Implement as drain on the active-connections map.
 - [ ] Implement `close_all_connections` handler in `routes.rs`.
 - [ ] Add `GET /dns/query` handler (`dns_query_get`) in `routes.rs`
       reading from `Query<DnsQueryRequest>` instead of `Json<>`.
@@ -682,7 +682,7 @@ sufficient and avoids a duplicate dep.
    lag frames > 1/subscriber/minute, bump to 512.
 
 2. **`sysinfo` per-crate** — correct. Not workspace-level; only
-   `meow-api` uses it, and only on non-Linux targets (Linux reads
+   `meowz-api` uses it, and only on non-Linux targets (Linux reads
    `VmRSS` from `/proc/self/status`). If a second crate ever needs it,
    promote then.
 

@@ -13,28 +13,27 @@ This page takes you from a fresh clone to a running proxy with a live dashboard.
 ## Build
 
 ```bash
-git clone https://github.com/meow-rs/meow-rs.git
-cd meow-rs
+git clone https://github.com/BryanHeBY/meowz.git
+cd meowz
 cargo build --release
 ```
 
-The binary lands at `./target/release/meow`. It is a single static-ish executable of
+The binary lands at `./target/release/meowz`. It is a single static-ish executable of
 roughly 6 MiB; you can copy it to any matching host and run it directly.
 
 ::: tip Prebuilt binaries
 If you don't want to compile, grab a build from the
-[releases page](https://github.com/meow-rs/meow-rs/releases/latest). Builds are published
+[releases page](https://github.com/BryanHeBY/meowz/releases/latest). Builds are published
 for Linux (x86_64/aarch64 gnu+musl, armv7 gnu+musl, riscv64 musl), macOS
 (x86_64/aarch64), and Windows MSVC (x86_64/aarch64/i686). Every binary
 ships with the default feature set (`full` + `boring-tls`).
 :::
 
 ::: warning Alpha builds (unstable)
-Every push to `main` also refreshes a rolling
-[`Prerelease-Alpha`](https://github.com/madeye/meow-rs/releases/tag/Prerelease-Alpha)
-prerelease with the same targets (and OpenWrt `.ipk`s). It is untested,
-may be broken, and is replaced on each push, so don't rely on it for anything
-important. `meow -v` shows `<version>-alpha+<sha>` for these builds.
+When the alpha workflow is enabled, it refreshes the rolling
+[`Prerelease-Alpha`](https://github.com/BryanHeBY/meowz/releases/tag/Prerelease-Alpha)
+prerelease with desktop and OpenWrt builds. `meowz -v` shows
+`<version>-alpha+<sha>` for these builds.
 :::
 
 ## Configure
@@ -74,10 +73,10 @@ See the [Configuration overview](./configuration) for every key, and
 
 ## Validate
 
-Before running for real, ask meow-rs to parse and validate the config without starting:
+Before running for real, ask MeowZ to parse and validate the config without starting:
 
 ```bash
-./target/release/meow -f config.yaml -t
+./target/release/meowz -f config.yaml -t
 ```
 
 This catches typos, unknown rule types, duplicate listener ports, and invalid proxy
@@ -86,7 +85,7 @@ fields up front. A clean exit means the config loads.
 ## Run
 
 ```bash
-./target/release/meow -f config.yaml
+./target/release/meowz -f config.yaml
 ```
 
 Then open the dashboard at **<http://127.0.0.1:9090/ui>** to switch proxies, edit rules,
@@ -109,4 +108,4 @@ For system-wide, device-wide capture without per-app proxy settings, set up a
 
 - [Configuration overview](./configuration) — the full top-level key reference.
 - [Rules](./rules) — every rule type and how matching works.
-- [CLI & Service](./cli) — flags, plus installing meow-rs as a systemd / launchd service.
+- [CLI & Service](./cli) — flags, plus installing MeowZ as a systemd / launchd service.

@@ -8,7 +8,7 @@
 
 A hysteria2 outbound multiplexes every proxied flow onto **one** QUIC
 connection, driven by a single quiche driver task
-(`crates/meow-proxy/src/hysteria2/driver.rs`). All recv/send crypto for
+(`crates/meowz-proxy/src/hysteria2/driver.rs`). All recv/send crypto for
 the connection serializes on that one task (~8.5–10 µs per datagram →
 roughly 143 MB/s ceiling on the bench rig). Upstream mihomo (quic-go)
 has the same shape — one connection, one core — so this is not a
@@ -65,7 +65,7 @@ struct ReconnectableClient {
 
 ### Config knob
 
-`quic-connections: K` on the proxy node — a meow-rs extension with no
+`quic-connections: K` on the proxy node — a MeowZ extension with no
 mihomo equivalent. Absent → `DEFAULT_QUIC_CONNECTIONS` (2); parsed as an
 unsigned integer (non-integer is a hard error); clamped to
 `1..=MAX_QUIC_CONNECTIONS` (8) with a warn on clamp, and a warn above 4
@@ -92,7 +92,7 @@ throughput across multiple flows/clients only.
 
 - Aggregate throughput scales roughly K× per extra driver task (up to
   available cores), exceeding mihomo parity.
-- `cargo test -p meow-proxy --lib hysteria2` covers round-robin
+- `cargo test -p meowz-proxy --lib hysteria2` covers round-robin
   distribution, per-slot death isolation + lazy heal, reset draining all
   slots, UDP affinity, per-slot front associations, and K=1 legacy
   regression against a new multi-connection in-process quiche peer.

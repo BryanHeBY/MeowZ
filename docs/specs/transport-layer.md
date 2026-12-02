@@ -1,4 +1,4 @@
-# Spec: Reusable transport layer (`meow-transport` crate)
+# Spec: Reusable transport layer (`meowz-transport` crate)
 
 Status: Approved (architect 2026-04-18, amendments applied)
 Owner: pm
@@ -25,7 +25,7 @@ must reuse `tls` and `ws` instead of the current per-adapter copies in
 In scope for this spec (all four engineer steps from ADR-0001 §Build
 sequence):
 
-1. Create `crates/meow-transport` with the `Transport` trait per
+1. Create `crates/meowz-transport` with the `Transport` trait per
    ADR-0001 §2.
 2. Ship five layers — `tls`, `ws`, `grpc` (gun), `h2`, `httpupgrade` —
    with the struct shapes, YAML mapping, and tests defined below.
@@ -35,13 +35,13 @@ sequence):
 
 ### Interaction with `simple_obfs.rs`
 
-`crates/meow-proxy/src/simple_obfs.rs` is **not** part of M1.A. It
+`crates/meowz-proxy/src/simple_obfs.rs` is **not** part of M1.A. It
 stays exactly where it is today, wired to Shadowsocks. Rationale:
 simple-obfs has no meaningful server-side variant in our client-only
 trait, the existing code is small and already tested, and sweeping it
 into the move would bloat the M1.A PRs for no architectural gain.
 Engineer must not touch `simple_obfs.rs` in any M1.A PR. A future ADR
-may introduce `meow-transport::obfs` if server-side obfs ever enters
+may introduce `meowz-transport::obfs` if server-side obfs ever enters
 scope; until then, leave it alone.
 
 ### Deferred items — quoted verbatim from ADR-0001 §"Open questions deferred"
@@ -60,7 +60,7 @@ Out of scope (deferred per ADR-0001 §Open questions):
   scope bug and must be bounced back.
 - **Reality, SMUX / mux.** Separate future ADRs. (`shadow-tls`, `restls`,
   `jls` and `kcptun` have since landed as SIP003 plugin transports:
-  `meow-transport` owns the wire protocol, `meow-proxy` owns the
+  `meowz-transport` owns the wire protocol, `meowz-proxy` owns the
   plugin option surface.)
 - **uTLS full fingerprint spoofing.** We accept a
   `client-fingerprint:` YAML key but stub it to a no-op with a
@@ -70,7 +70,7 @@ Out of scope (deferred per ADR-0001 §Open questions):
 ## User-facing YAML schema
 
 The upstream YAML shape for transports lives under each proxy entry.
-meow-rs accepts the same shape. The table below maps each upstream
+MeowZ accepts the same shape. The table below maps each upstream
 key to the layer that consumes it.
 
 ### Shared: `tls`
@@ -92,7 +92,7 @@ proxies:
     # key:  /etc/meow/client.key
 ```
 
-Rust struct (lives in `meow-transport::tls`):
+Rust struct (lives in `meowz-transport::tls`):
 
 ```rust
 #[derive(Debug, Clone)]
@@ -112,13 +112,13 @@ pub struct ClientCert {
 }
 ```
 
-Parsing lives in `meow-config` (not in `meow-transport`). Config
+Parsing lives in `meowz-config` (not in `meowz-transport`). Config
 builds the `TlsConfig` and hands it to the layer constructor — the
-crate boundary rule from ADR-0001 §1 says `meow-transport` never sees
+crate boundary rule from ADR-0001 §1 says `meowz-transport` never sees
 YAML.
 
 **SNI resolution (canonical, amended 2026-04-11 after M1.A-1 review):**
-`meow-config` resolves `TlsConfig.sni` before construction:
+`meowz-config` resolves `TlsConfig.sni` before construction:
 
 | YAML `servername:` | YAML `server:` | `TlsConfig.sni`      |
 |--------------------|----------------|----------------------|
@@ -186,8 +186,8 @@ Notes:
   spec's layer-config level, not at the `ws` layer default.
 - **`max-early-data` is capped at 2048.** Upstream mihomo leaves it
   unbounded; 2048 follows the Xray/sing-box convention and is a
-  deliberate divergence. meow-rs clamps at YAML parse time in
-  `meow-config` with a `warn!`, and `WsLayer::connect` re-clamps as a
+  deliberate divergence. MeowZ clamps at YAML parse time in
+  `meowz-config` with a `warn!`, and `WsLayer::connect` re-clamps as a
   backstop for programmatic construction. Do not silently accept 65535.
 - `host_header` takes precedence over `extra_headers` with key `Host`,
   but if both are set we log a `warn!` once. The warn fires at
@@ -298,7 +298,7 @@ let ws_stream  = ws_layer.connect(tls_stream).await?;
 
 ### Error taxonomy
 
-`meow-transport` exposes one error type:
+`meowz-transport` exposes one error type:
 
 ```rust
 #[derive(Debug, thiserror::Error)]
@@ -324,18 +324,18 @@ pub enum TransportError {
 
 Adapters (VMess, VLESS, Trojan) convert `TransportError` into
 `MeowError` at the crate boundary. The conversion lives
-in `meow-proxy` (not in `meow-common` or `meow-transport`),
+in `meowz-proxy` (not in `meowz-common` or `meowz-transport`),
 preserving ADR-0001 §1's leaf-crate rule.
 
 **Form: free function, not `From` impl.** The orphan rule blocks
-`impl From<TransportError> for MeowError` in `meow-proxy` because
+`impl From<TransportError> for MeowError` in `meowz-proxy` because
 both types are foreign to that crate. The canonical shape preserves
 `Io` verbatim — its `raw_os_error` feeds `DialFailureTracker`'s
 local-resource classification (issues #663/#668/#680), so only
 genuinely context-only variants stringify:
 
 ```rust
-// crates/meow-proxy/src/lib.rs
+// crates/meowz-proxy/src/lib.rs
 pub(crate) fn transport_to_proxy_err(e: TransportError) -> MeowError {
     match e {
         TransportError::Io(e) => MeowError::Io(e),
@@ -354,11 +354,11 @@ Call sites use `.map_err(transport_to_proxy_err)?` instead of `?`. The
 ergonomic cost is trivial and grep-ability is higher than a `From`
 impl would be. (Architect decision 2026-04-11, answering engineer Q1
 and correcting an earlier suggestion that assumed the `From` impl
-could live in `meow-proxy` — the orphan rule says otherwise.)
+could live in `meowz-proxy` — the orphan rule says otherwise.)
 
 Invariants the review enforces: **no adapter constructs
 `TransportError` variants by hand, and no `anyhow::Error` ever crosses
-the `meow-transport` boundary**. The crate-invariants test suite
+the `meowz-transport` boundary**. The crate-invariants test suite
 (`tests/crate_invariants_test.rs`) enforces the second one
 mechanically via a grep over `src/`.
 
@@ -369,7 +369,7 @@ The transport crate itself never constructs `MeowError`.
 Default workspace feature set:
 
 ```toml
-# crates/meow-transport/Cargo.toml
+# crates/meowz-transport/Cargo.toml
 [features]
 default = ["tls", "ws"]
 tls = ["dep:tokio-rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
@@ -386,7 +386,7 @@ httpupgrade = ["dep:httparse"]
 > for `h2` exactly once. Do not split them by accident in a future PR
 > trying to "save a crate" — you can't.
 
-`meow-app` enables `tls,ws,grpc,h2,httpupgrade` by default; router/
+`meowz` enables `tls,ws,grpc,h2,httpupgrade` by default; router/
 embedded profiles flip off whatever they don't need. The M2
 minimal-build budget is measured against `--no-default-features
 --features "tls,ws"`.
@@ -398,7 +398,7 @@ the layer work:
 
 **Step M1.A-1.migrate** (after `tls` layer lands):
 
-- `crates/meow-proxy/src/trojan.rs`: delete its inline rustls setup;
+- `crates/meowz-proxy/src/trojan.rs`: delete its inline rustls setup;
   build a `TlsLayer` from the existing Trojan YAML fields and call
   `tls_layer.connect(tcp).await?`.
 - Keep all Trojan protocol logic (password hash prefix, CRLF,
@@ -407,7 +407,7 @@ the layer work:
 
 **Step M1.A-2.migrate** (after `ws` layer lands):
 
-- `crates/meow-proxy/src/v2ray_plugin.rs`: becomes a SIP003-opts
+- `crates/meowz-proxy/src/v2ray_plugin.rs`: becomes a SIP003-opts
   parser that builds `[TlsLayer, WsLayer]` and returns the resulting
   stream to the SS adapter.
 - Gate: `cargo test --test v2ray_plugin_integration` stays green (this
@@ -423,8 +423,8 @@ considered merged:
 
 1. Struct shape matches the "Rust struct" block in the YAML schema
    section above.
-2. YAML parsing in `meow-config` produces the struct from a fixture
-   YAML file under `crates/meow-config/tests/fixtures/`.
+2. YAML parsing in `meowz-config` produces the struct from a fixture
+   YAML file under `crates/meowz-config/tests/fixtures/`.
 3. Unit tests listed under **Test plan** pass.
 4. Cargo feature gate works: `cargo check --no-default-features
    --features "<only this layer>"` builds, and
@@ -435,23 +435,23 @@ considered merged:
 
 Crate-wide:
 
-6. `meow-transport` has no dependency on `meow-proxy`, `meow-dns`,
-   or `meow-config`. `cargo tree -p meow-transport` shows only
-   `meow-common` from our workspace. Enforced by a shell test in CI
+6. `meowz-transport` has no dependency on `meowz-proxy`, `meowz-dns`,
+   or `meowz-config`. `cargo tree -p meowz-transport` shows only
+   `meowz-common` from our workspace. Enforced by a shell test in CI
    (`grep -v` on `cargo tree` output).
 7. `client-fingerprint:` YAML key is accepted, stored on `TlsConfig`,
    and emits exactly one `warn!` per distinct value at startup —
    asserted by a log-capture test.
 8. **No server-side code.** Grep the merged PR for `accept`, `bind`,
    `listen`, `Server`, `Acceptor`, and `TcpListener` inside
-   `meow-transport` and fail the review if any of them appear
+   `meowz-transport` and fail the review if any of them appear
    outside `tests/` helpers. The last one catches the
    `use tokio::net::TcpListener as _` case the other patterns would
    miss.
 
 ## Test plan (starting point — qa owns final shape)
 
-Tests live under `crates/meow-transport/tests/`. Each layer gets its
+Tests live under `crates/meowz-transport/tests/`. Each layer gets its
 own binary so they can be filtered individually.
 
 ### `tls`
@@ -514,8 +514,8 @@ own binary so they can be filtered individually.
 
 ### Crate-level
 
-- `no_proxy_dep` — shell test: `cargo tree -p meow-transport 2>&1 |
-  grep -qv 'meow-proxy'`. Runs in the lint job.
+- `no_proxy_dep` — shell test: `cargo tree -p meowz-transport 2>&1 |
+  grep -qv 'meowz-proxy'`. Runs in the lint job.
 - `feature_minimal_builds` — CI matrix adds three `cargo check` rows:
   `--no-default-features`, `--no-default-features --features tls`, and
   `--no-default-features --features "tls,ws"`.
@@ -529,7 +529,7 @@ own binary so they can be filtered individually.
 
 ## Implementation checklist (for engineer handoff)
 
-- [ ] **M1.A-1** Create `crates/meow-transport`, add to workspace,
+- [ ] **M1.A-1** Create `crates/meowz-transport`, add to workspace,
       implement `Transport` trait + `Stream` blanket impl + shared
       `TransportError`.
 - [ ] **M1.A-1** Implement `tls` layer (`TlsConfig`, `TlsLayer`).
@@ -559,7 +559,7 @@ own binary so they can be filtered individually.
 - Do not add `reality`, `smux`, or any layer not listed in ADR-0001 §3.
   (`shadow-tls`, `restls`, `jls` and `kcptun` were added later as SIP003
   plugin transports — new layers still need an ADR.)
-- Do not route YAML parsing through `meow-transport`. Config lives
-  in `meow-config` and hands pre-built structs across the crate
+- Do not route YAML parsing through `meowz-transport`. Config lives
+  in `meowz-config` and hands pre-built structs across the crate
   boundary.
 - Do not implement uTLS fingerprint spoofing (accept-and-warn only).

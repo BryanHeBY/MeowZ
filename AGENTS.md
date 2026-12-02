@@ -4,7 +4,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It provides rule-based tunneling with support for multiple proxy protocols (Shadowsocks, Trojan, Direct, Reject), transparent proxy (nftables/pf), DNS with snooping (IP→domain reverse table), and a REST API for runtime control. Licensed under MIT.
+MeowZ is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It provides rule-based tunneling with support for multiple proxy protocols (Shadowsocks, Trojan, Direct, Reject), transparent proxy (nftables/pf), DNS with snooping (IP→domain reverse table), and a REST API for runtime control. Licensed under MIT.
 
 ## Build Commands
 
@@ -14,10 +14,10 @@ meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mi
 cargo build --release
 
 # Run with config
-./target/release/meow -f config.yaml
+./target/release/meowz -f config.yaml
 
 # Test config validity
-./target/release/meow -f config.yaml -t
+./target/release/meowz -f config.yaml -t
 
 # Run all unit tests
 cargo test --lib
@@ -26,14 +26,14 @@ cargo test --lib
 cargo test --test rules_test           # 78 rule matching tests
 cargo test --test trojan_integration   # embedded mock server, no external deps
 cargo test --test shadowsocks_integration  # requires ssserver (see below)
-cargo test -p meow-proxy --features snell --test snell_server_docker_integration  # requires Docker; real Snell v3 + v6 servers
+cargo test -p meowz-proxy --features snell --test snell_server_docker_integration  # requires Docker; real Snell v3 + v6 servers
 bash tests/test_tproxy_docker.sh             # Docker-based tproxy e2e tests
 
 # Install ssserver for SS integration tests
 cargo install shadowsocks-rust --features "stream-cipher aead-cipher-2022" --locked
 
 # Run tests for a single crate
-cargo test -p meow-dns --lib
+cargo test -p meowz-dns --lib
 
 # Lint
 cargo clippy --all-targets
@@ -91,14 +91,14 @@ below.
 Config validation:
 
 ```bash
-cargo run -p meow-app -- -f /tmp/meow-one-proxy.yml -t
+cargo run -p meowz -- -f /tmp/meow-one-proxy.yml -t
 ```
 
 Start meow:
 
 ```bash
-RUST_LOG=meow=debug,meow_config=debug,meow_proxy=debug,meow_tunnel=debug \
-cargo run -p meow-app -- -f /tmp/meow-one-proxy.yml
+RUST_LOG=meowz=debug,meowz_config=debug,meowz_proxy=debug,meowz_tunnel=debug \
+cargo run -p meowz -- -f /tmp/meow-one-proxy.yml
 ```
 
 Default HTTPS curl:
@@ -146,43 +146,43 @@ Listeners (HTTP/SOCKS5/Mixed/TProxy/TUN/WireGuard/AnyTLS/VLESS)
 
 | Crate | Purpose |
 |-------|---------|
-| `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) — the "contracts" crate |
-| `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-proxy` | Proxy protocol implementations (SS, Trojan, Direct, Reject) and groups (Selector, URLTest, Fallback) |
-| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, process, logic composition) |
-| `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), UDP server |
-| `meow-tunnel` | Core routing engine: TCP/UDP relay, rule matching dispatch, connection statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus feature-gated TUN, WireGuard, AnyTLS and VLESS Vision/REALITY server inbounds) |
-| `meow-config` | YAML configuration parsing into typed structs |
-| `meow-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query |
-| `meow-app` | CLI entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API |
+| `meowz-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) — the "contracts" crate |
+| `meowz-trie` | Domain trie for efficient pattern matching |
+| `meowz-proxy` | Proxy protocol implementations (SS, Trojan, Direct, Reject) and groups (Selector, URLTest, Fallback) |
+| `meowz-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, process, logic composition) |
+| `meowz-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), UDP server |
+| `meowz-tunnel` | Core routing engine: TCP/UDP relay, rule matching dispatch, connection statistics |
+| `meowz-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus feature-gated TUN, WireGuard, AnyTLS and VLESS Vision/REALITY server inbounds) |
+| `meowz-config` | YAML configuration parsing into typed structs |
+| `meowz-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query |
+| `meowz` | CLI entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API |
 
 ### Startup Flow
 
-`meow-app/src/main.rs` → parse CLI args → `meow_config::load_config()` → create `Tunnel` → spawn DNS server, API server, and every configured listener (Mixed/SOCKS/HTTP/TProxy/TUN plus feature-gated server inbounds) as tokio tasks → await SIGINT/SIGTERM.
+`meowz/src/main.rs` → parse CLI args → `meowz_config::load_config()` → create `Tunnel` → spawn DNS server, API server, and every configured listener (Mixed/SOCKS/HTTP/TProxy/TUN plus feature-gated server inbounds) as tokio tasks → await SIGINT/SIGTERM.
 
 ### Server-inbound notes
 
-Feature-gated server inbounds live in `meow-listener`: WireGuard (`listener-wireguard`), AnyTLS (`listener-anytls`) and VLESS Vision (`listener-vless`). The VLESS listener terminates `xtls-rprx-vision` over TLS 1.3 or REALITY, routes TCP plus XUDP through the tunnel, stamps the authenticated user for `IN-USER`, and keeps REALITY cover traffic separate from authenticated flows. Its full contract is [docs/specs/listener-vless.md](docs/specs/listener-vless.md); flow metadata is `ConnType::Vless`, matchable via `IN-TYPE,VLESS`.
+Feature-gated server inbounds live in `meowz-listener`: WireGuard (`listener-wireguard`), AnyTLS (`listener-anytls`) and VLESS Vision (`listener-vless`). The VLESS listener terminates `xtls-rprx-vision` over TLS 1.3 or REALITY, routes TCP plus XUDP through the tunnel, stamps the authenticated user for `IN-USER`, and keeps REALITY cover traffic separate from authenticated flows. Its full contract is [docs/specs/listener-vless.md](docs/specs/listener-vless.md); flow metadata is `ConnType::Vless`, matchable via `IN-TYPE,VLESS`.
 
 ### Key Patterns
 
-- **`ProxyAdapter` trait** (`meow-common/src/adapter.rs`) — all proxy protocols implement this async trait for TCP connect and UDP relay
-- **`Rule` trait** (`meow-common/src/rule.rs`) — all rule types implement this for matching against `Metadata`
-- **Proxy groups** (`meow-proxy/src/group/`) — Selector, URLTest, Fallback wrap multiple adapters with selection strategies
-- **Tunnel** (`meow-tunnel/src/tunnel.rs`) — central `Arc`-shared routing engine; holds proxies, rules, DNS resolver, connection stats
+- **`ProxyAdapter` trait** (`meowz-common/src/adapter.rs`) — all proxy protocols implement this async trait for TCP connect and UDP relay
+- **`Rule` trait** (`meowz-common/src/rule.rs`) — all rule types implement this for matching against `Metadata`
+- **Proxy groups** (`meowz-proxy/src/group/`) — Selector, URLTest, Fallback wrap multiple adapters with selection strategies
+- **Tunnel** (`meowz-tunnel/src/tunnel.rs`) — central `Arc`-shared routing engine; holds proxies, rules, DNS resolver, connection stats
 
 ### Adding New Proxy Protocols
 
-1. Implement `ProxyAdapter` trait in a new file under `meow-proxy/src/`
-2. Add the adapter type variant to `AdapterType` enum in `meow-common/src/adapter_type.rs`
-3. Register parsing in `meow-config/src/lib.rs` proxy config section
+1. Implement `ProxyAdapter` trait in a new file under `meowz-proxy/src/`
+2. Add the adapter type variant to `AdapterType` enum in `meowz-common/src/adapter_type.rs`
+3. Register parsing in `meowz-config/src/lib.rs` proxy config section
 
 ### Adding New Rule Types
 
-1. Implement `Rule` trait in `meow-rules/src/`
-2. Add the rule type variant to `RuleType` enum in `meow-common/src/rule.rs`
-3. Register parsing in `meow-rules/src/parser.rs`
+1. Implement `Rule` trait in `meowz-rules/src/`
+2. Add the rule type variant to `RuleType` enum in `meowz-common/src/rule.rs`
+3. Register parsing in `meowz-rules/src/parser.rs`
 
 ## Key Dependencies
 

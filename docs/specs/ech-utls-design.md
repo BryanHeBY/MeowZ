@@ -74,14 +74,14 @@ pub ech: Option<EchOpts>,
 /// this layer (see §9), so the enum only ever carries an inline list.
 pub enum EchOpts {
     /// Inline base64-decoded ECH config list bytes.
-    /// YAML key: `ech-opts.config` (base64 string, decoded by meow-config before
+    /// YAML key: `ech-opts.config` (base64 string, decoded by meowz-config before
     /// constructing TlsConfig).
     Config(Vec<u8>),
 }
 ```
 
 DNS-sourced ECH (`ech-opts.enable = true` without `ech-opts.config`) is **implemented** at the
-config layer: `meow_config::ech_dns::preresolve_ech` queries the HTTPS (RR 65) record via
+config layer: `meowz_config::ech_dns::preresolve_ech` queries the HTTPS (RR 65) record via
 `hickory-resolver` and writes the wire-format `ECHConfigList` back as base64, keeping the enum
 single-variant so the `TlsConfig` schema stays stable.
 
@@ -90,8 +90,8 @@ single-variant so the `TlsConfig` schema stays stable.
 | YAML key | TlsConfig field | Notes |
 |----------|----------------|-------|
 | `ech-opts.enable` | triggers `ech: Some(EchOpts::Config(...))` when `config` also set | `enable: true` alone triggers the DNS HTTPS-record fetch |
-| `ech-opts.config` | `EchOpts::Config(base64_decoded_bytes)` | decoded by meow-config |
-| `ech-opts.query-server-name` | DNS lookup name override | honored by `meow_config::ech_dns` |
+| `ech-opts.config` | `EchOpts::Config(base64_decoded_bytes)` | decoded by meowz-config |
+| `ech-opts.query-server-name` | DNS lookup name override | honored by `meowz_config::ech_dns` |
 | `client-fingerprint` | `fingerprint: Option<String>` | existing field, same YAML key |
 
 ---
@@ -238,7 +238,7 @@ their `_Auto` equivalents in v1 (same boring parameters).
 
 `tokio_boring::SslStream<S>` implements `AsyncRead + AsyncWrite + Unpin + Send + Sync` when
 `S: AsyncRead + AsyncWrite + Unpin + Send + Sync` (verified from docs.rs/tokio-boring/5.0.0).
-`meow-transport`'s `Stream` trait (defined at `crates/meow-transport/src/lib.rs:53`) is a
+`meowz-transport`'s `Stream` trait (defined at `crates/meowz-transport/src/lib.rs:53`) is a
 blanket impl over exactly that bound:
 
 ```rust
@@ -277,9 +277,9 @@ Three proxy files call `TlsLayer::new`:
 
 | File | TlsConfig fields set | Path after change |
 |------|---------------------|------------------|
-| `crates/meow-proxy/src/trojan.rs:55–61` | `skip_cert_verify`, `sni` | rustls (no fingerprint/ECH) — **zero change** |
-| `crates/meow-proxy/src/v2ray_plugin.rs:147–151` | `skip_cert_verify`, `sni` | rustls — **zero change** |
-| `crates/meow-proxy/src/vless_adapter.rs` (test helpers) | `sni` only | rustls — **zero change** |
+| `crates/meowz-proxy/src/trojan.rs:55–61` | `skip_cert_verify`, `sni` | rustls (no fingerprint/ECH) — **zero change** |
+| `crates/meowz-proxy/src/v2ray_plugin.rs:147–151` | `skip_cert_verify`, `sni` | rustls — **zero change** |
+| `crates/meowz-proxy/src/vless_adapter.rs` (test helpers) | `sni` only | rustls — **zero change** |
 
 The `TlsLayer::new` call signature does not change. The dispatch happens internally based on the
 presence of `fingerprint`/`ech` fields. Existing callers need no modifications.

@@ -45,7 +45,7 @@ key remains accepted for compatibility; configuring both keys warns and prefers 
 3. The server recognizes the mux request header → switches into the mux
    service; the VLESS 2-byte response header (`[version, addons_len]`) is
    **lazily prefixed to the first downstream write** by the server, so the
-   client strips it on its first read (meow-rs's `VlessConn` already has
+   client strips it on its first read (MeowZ's `VlessConn` already has
    lazy `response_pending` consumption, which fits naturally).
 
 ### 2. Mux request header (protocol negotiation)
@@ -74,7 +74,7 @@ bytes per frame (larger writes are split). The reader parses the first 16
 frames the same way (a zero-length frame is legal and is not EOF);
 everything after the 16th frame passes through unframed. A sing-box
 inbound with `multiplex.padding: true` rejects clients that do not pad
-("non-padded connection rejected"). meow-rs implements this layer in
+("non-padded connection rejected"). MeowZ implements this layer in
 `padding.rs` (`PaddingConn`) for the three sing-mux protocols; Mux.Cool
 has no padding, so `padding: true` with `protocol: muxcool` is a hard
 config error (Class A per
@@ -100,7 +100,7 @@ silently send the unpadded traffic shape).
   flushes the 200 lazily**: the 200 HEADERS go on the wire only with the
   first response-body write, so the client **must not block waiting for
   the 200** — sing-mux uses lateHTTPConn (write side usable immediately,
-  read side waits for setup) — meow-rs likewise parses the response lazily
+  read side waits for setup) — MeowZ likewise parses the response lazily
   on the first read with a 5s (TCPTimeout) cap. On stream close sing-box
   sends RST_STREAM(NO_ERROR), treated as a clean EOF (the Go client maps
   it to io.EOF the same way). The sing-box *server* reaps idle h2mux
@@ -118,14 +118,14 @@ that stream.
 **Every stream's first downstream write carries a status byte**
 (serverConn.Write): [status u8], 0=success; 1=error followed by a varbin
 length-prefixed error message. The client strips the status byte on its
-first read (sing-mux clientConn.readResponse); meow-rs handles it uniformly
+first read (sing-mux clientConn.readResponse); MeowZ handles it uniformly
 in the MuxStream layer for all three protocols.
 
 **UDP streams**: a stream whose flags set flagUDP(1) is a UDP stream, bound
 to the destination in the stream request; afterwards both directions are
 [len u16 BE][data] datagram frames (the same framing as meow's VLESS
 UDP-over-TCP), with no per-packet addresses. The server handles them via
-serverPacketConn. meow-rs's `MuxPacketConn` implements this framing;
+serverPacketConn. MeowZ's `MuxPacketConn` implements this framing;
 `only-tcp: true` routes UDP over the plain non-mux path instead.
 `statistic: true` is parsed and warns that physical carrier tracking is
 unavailable — per-flow accounting lives in the existing
@@ -186,7 +186,7 @@ silently.
   minStreams; otherwise by global maxStreams.
 - Connection failure / closed session → retry at most 2 times; the
   *client* pool evicts zero-stream sessions after a 60s idle timeout
-  (meow-rs `IDLE_TIMEOUT`, mirroring sing-mux Service IdleTimeout).
+  (MeowZ `IDLE_TIMEOUT`, mirroring sing-mux Service IdleTimeout).
 - padding mode uses version=1 and wraps the session in the §2.1 padding
   layer; TCPTimeout=5s caps connection setup.
 
@@ -281,12 +281,12 @@ HandleMuxConnection on CommandMux, same frame lineage, no inbound config
 needed). Note: the `v1.mux.cool` magic destination (port 666) is the
 legacy v2ray address trick — sing-vmess defines it (`MuxDestination`) but
 never uses it; modern signaling is the CommandMux byte in the request
-header, which is what meow-rs sends.
+header, which is what MeowZ sends.
 
-## meow-rs Architecture Mapping
+## MeowZ Architecture Mapping
 
 ```
-crates/meow-proxy/src/mux/
+crates/meowz-proxy/src/mux/
   mod.rs        Protocol (+MuxCool), MuxClient (session pool + offer/offerNew + idle sweep)
   request.rs    §2 sing-mux request header encode/decode (incl. padding)
   padding.rs    §2.1 PaddingConn: padded-session framing (first 16 frames each way)
@@ -313,7 +313,7 @@ crates/meow-proxy/src/mux/
   parsed, default protocol=h2mux matching mihomo; smux/yamux/h2mux all
   implemented; unknown protocols reject the node with meow's warn+skip
   semantics (mihomo hard-errors on the same input).
-- Build gating: the `mux` Cargo feature (meow-proxy/meow-config/meow-app,
+- Build gating: the `mux` Cargo feature (meowz-proxy/meowz-config/meowz,
   on by default, excluded from `minimal`). A no-mux build reading an
   enabled mux block warns that the option was ignored.
 - Health checks / URLTest: delay probes over mux streams naturally reuse
@@ -371,7 +371,7 @@ crates/meow-proxy/src/mux/
      config) — plaintext VLESS (TCP 204/200 + UDP echo), Reality (204),
      Reality+Vision (204 + UDP echo; configs meow-muxcool.yml /
      meow-reality-muxcool.yml / meow-rv-muxcool.yml) all pass.
-   - CI: `crates/meow-app/tests/smux_singbox_integration.rs` runs the full
+   - CI: `crates/meowz/tests/smux_singbox_integration.rs` runs the full
      stack against the pinned sing-box (1.14.0), including `padding: true`
      smux / yamux / h2mux sessions against a VLESS inbound with
      `multiplex.padding: true` (which rejects unpadded clients).

@@ -7,7 +7,7 @@
 
 ## Summary
 
-Encrypted Client Hello (ECH) and uTLS-style browser fingerprint spoofing are implemented in meow-rs's TLS transport via a new `boring-tls` cargo feature backed by BoringSSL (boring 5.2 + tokio-boring 5.2 since #572; the workspace sat on 4.22 while the published quiche still required `boring < 5`). Six fingerprint profiles ship, inline-config and DNS-sourced ECH both work end-to-end, ECH key rotation self-heals on `ech_required` rejection, and all C1–C17 tests pass against a real loopback BoringSSL server with a live ECH keypair.
+Encrypted Client Hello (ECH) and uTLS-style browser fingerprint spoofing are implemented in MeowZ's TLS transport via a new `boring-tls` cargo feature backed by BoringSSL (boring 5.2 + tokio-boring 5.2 since #572; the workspace sat on 4.22 while the published quiche still required `boring < 5`). Six fingerprint profiles ship, inline-config and DNS-sourced ECH both work end-to-end, ECH key rotation self-heals on `ech_required` rejection, and all C1–C17 tests pass against a real loopback BoringSSL server with a live ECH keypair.
 
 ---
 
@@ -15,7 +15,7 @@ Encrypted Client Hello (ECH) and uTLS-style browser fingerprint spoofing are imp
 
 ### In scope (v1)
 
-- `boring-tls` cargo feature gate (optional at v1; on by default for `meow-app` since 0.20; a no-op alias of `tls` since the rustls backend was removed)
+- `boring-tls` cargo feature gate (optional at v1; on by default for `meowz` since 0.20; a no-op alias of `tls` since the rustls backend was removed)
 - `TlsBackend` enum dispatch (v1): boring activated when `fingerprint` or `ech` was set; rustls path unchanged. **Superseded** — see "Added since v1": the backend is now chosen at compile time and BoringSSL serves every handshake when `boring-tls` is on
 - Six named fingerprint profiles: `chrome` / `chrome120`, `firefox` / `firefox120`, `safari` / `safari16`, `ios`, `android`, `edge`
 - `random` meta-profile (weighted pick at `TlsLayer::new` time: chrome×6, safari×3, ios×2, firefox×1)
@@ -37,7 +37,7 @@ Encrypted Client Hello (ECH) and uTLS-style browser fingerprint spoofing are imp
   the loopback TLS test servers; `hysteria2` uses quiche on the same vendored
   BoringSSL.
 
-- **DNS-sourced ECH** (`ech-opts.enable: true` with no inline `config:`) — async pre-resolution pass over the proxy YAML map (`meow_config::ech_dns::preresolve_ech`) uses `hickory-resolver` against the system DNS config to fetch the wire-format `ECHConfigList` from the HTTPS (RR 65) record, then writes it back as base64 so the sync `parse_proxy` path stays sync. Wired into `build_config`, the API config-reload handlers, the proxy-provider refresh, and the subscription auto-update path.
+- **DNS-sourced ECH** (`ech-opts.enable: true` with no inline `config:`) — async pre-resolution pass over the proxy YAML map (`meowz_config::ech_dns::preresolve_ech`) uses `hickory-resolver` against the system DNS config to fetch the wire-format `ECHConfigList` from the HTTPS (RR 65) record, then writes it back as base64 so the sync `parse_proxy` path stays sync. Wired into `build_config`, the API config-reload handlers, the proxy-provider refresh, and the subscription auto-update path.
 - **ECH retry self-heal** — when the server returns `ech_required` with fresh `retry_configs`, `BoringInner` (now holding `ech: Mutex<Option<EchOpts>>`) rotates its stored ECH bytes to the server-signed key. The current connect still fails (the inner stream is consumed by `tokio_boring::connect`), but every subsequent connect through the same `TlsLayer` uses the refreshed key. The `retry_configs` read is gated on an authenticated `SSL_R_ECH_REJECTED` — `SSL_get0_ech_retry_configs` aborts debug builds and returns a malformed placeholder on any other failure. Validated end-to-end by `c16_ech_self_heal_uses_retry_configs_on_next_connect`, `c17_non_ech_failure_preserves_stored_ech_config` (SYSCALL driver) and `c18_cert_verify_failure_preserves_stored_ech_config` (SSL-code driver).
 
 ### Still deferred / out of scope
@@ -98,6 +98,6 @@ Encrypted Client Hello (ECH) and uTLS-style browser fingerprint spoofing are imp
 - Design doc: `docs/specs/ech-utls-design.md`
 - Test plan: `docs/specs/ech-utls-test-plan.md`
 - Branch: `feat/tls-ech-utls`
-- Primary code: `crates/meow-transport/src/tls.rs`
-- Test file: `crates/meow-transport/tests/boring_tls_test.rs`
-- Harness: `crates/meow-transport/tests/support/loopback.rs`
+- Primary code: `crates/meowz-transport/src/tls.rs`
+- Test file: `crates/meowz-transport/tests/boring_tls_test.rs`
+- Harness: `crates/meowz-transport/tests/support/loopback.rs`

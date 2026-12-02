@@ -15,7 +15,7 @@ Related gap-analysis rows: §5 `/providers/proxies*` endpoints, §6
 A real Clash Meta subscription file almost always uses proxy-providers
 rather than an inline `proxies:` list. The YAML file is a few lines;
 the actual proxy list is fetched at startup from an HTTP subscription
-URL. Without proxy-providers, meow-rs cannot load typical
+URL. Without proxy-providers, MeowZ cannot load typical
 real-world configs that point at managed subscription services — which
 is the principal barrier to M1 exit.
 
@@ -92,7 +92,7 @@ Out of scope:
 - Sharing the background-refresh tokio task structure with rule-
   providers in the same PR. The patterns are similar; dedup can happen
   naturally in M1.D-5 when the rule-provider spec absorbs the interval
-  story. For now, duplicate the refresh loop in `meow-config` and
+  story. For now, duplicate the refresh loop in `meowz-config` and
   leave a `// TODO: unify with rule-provider refresh in M1.D-5` marker.
 
 ## User-facing config
@@ -216,7 +216,7 @@ Two deliberate divergences from upstream to be aware of:
 - **Absent `proxy:` fetches direct, not rule-routed.** Upstream's empty
   `SpecialProxy` runs the fetch through the rule engine (so a
   `MATCH,PROXY` config proxies provider fetches); `internal_http` has no
-  rule-routing capability, so meow-rs fetches direct and requires an
+  rule-routing capability, so MeowZ fetches direct and requires an
   explicit `proxy:` for proxied egress. (Rule-providers diverge the other
   way: an absent `proxy` there defaults to the first `proxies:` entry.)
 - **Startup ordering.** Providers are initially fetched before the first
@@ -315,19 +315,19 @@ warn makes the gap visible.
 
 ## Internal design
 
-### New crate: `meow-providers` or module in `meow-config`?
+### New crate: `meow-providers` or module in `meowz-config`?
 
-**Recommendation: module inside `meow-config`**, not a new crate.
+**Recommendation: module inside `meowz-config`**, not a new crate.
 Reasoning:
 
 - The provider loading logic (HTTP fetch → YAML parse → `Vec<ProxyConfig>`)
-  depends heavily on `meow-config`'s proxy parser. A separate crate
-  would either depend on `meow-config` (creating a near-circular
+  depends heavily on `meowz-config`'s proxy parser. A separate crate
+  would either depend on `meowz-config` (creating a near-circular
   reference) or duplicate the parser.
-- Rule-providers already live in `crates/meow-config/src/rule_provider.rs`.
+- Rule-providers already live in `crates/meowz-config/src/rule_provider.rs`.
   Proxy-providers are the natural sibling: `proxy_provider.rs`.
 - The only new external dep is `reqwest` (HTTP client), which belongs
-  in `meow-config` rather than a separate crate.
+  in `meowz-config` rather than a separate crate.
 
 If the provider manager grows significantly in M2 (hot-reload, signed
 subscriptions), extract to a crate then.
@@ -339,7 +339,7 @@ of the rest of the system. They are a concrete record with two
 runtime variants (http, file) expressed as an enum:
 
 ```rust
-// crates/meow-config/src/proxy_provider.rs
+// crates/meowz-config/src/proxy_provider.rs
 
 pub struct ProxyProvider {
     pub name: String,
@@ -512,7 +512,7 @@ adapters directly, so `GET /providers/proxies/:name` reads each node's
 
 ### reqwest dependency
 
-`meow-config` gains a `reqwest` dep for HTTP provider fetch:
+`meowz-config` gains a `reqwest` dep for HTTP provider fetch:
 
 ```toml
 [dependencies]
@@ -520,7 +520,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 ```
 
 > **As shipped:** the provider HTTP client is the in-tree
-> `meow_config::internal_http` (no `reqwest` dependency) — the reqwest
+> `meowz_config::internal_http` (no `reqwest` dependency) — the reqwest
 > plan below was superseded so provider/subscription/geodata downloads
 > could ride `proxy:`-named hops through `Arc<dyn Proxy>` dials
 > (issue #625).
@@ -539,9 +539,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 Net new dep tree: ~12 crates. The `proxy-providers` feature gate allows
 minimal builds to drop reqwest entirely.
 
-**Feature gate:** `proxy-providers` feature on `meow-config` gates
+**Feature gate:** `proxy-providers` feature on `meowz-config` gates
 the reqwest dep. Default-on. M2 footprint audit flips if the dep
-tree is significant. Same pattern as `meow-dns/encrypted`.
+tree is significant. Same pattern as `meowz-dns/encrypted`.
 
 ```toml
 [features]
@@ -558,7 +558,7 @@ the provider would drop all proxies from the group without diagnostic.
 
 ### REST API additions
 
-All three endpoints live in `crates/meow-api/src/routes.rs` under
+All three endpoints live in `crates/meowz-api/src/routes.rs` under
 the existing `/providers` router.
 
 ```
@@ -607,8 +607,8 @@ handlers access providers through `State<Arc<AppState>>` as today.
 | 12 | A `use:`ing group's own health-check registration onto the provider — upstream `registerHealthCheckTask` lets a group's url/expected-status/filter/interval extend the provider's sweep set (and inherits `testUrl`/`expectedStatus` onto the group when unset) | B | Not implemented: group and provider sweeps are independent. Wiring the provider map into group parsing is out of scope. |
 | 13 | `health-check.url` absent — upstream `NewHealthCheck` zeroes the interval (no sweep; `execute` skips an empty testUrl) | B | Same observable behaviour (no sweep, manual endpoint 204s), but reached differently: we keep the url trimmed (upstream `strings.TrimSpace`s it before the empty check and the probe; no gstatic default) and filter the sweep at spawn. `enable: true` with no url additionally warns, naming the provider. |
 | 14 | `filter` / `exclude-filter` — upstream splits the value on a backtick and AND-combines the resulting patterns | B | Not implemented: the value is treated as a single pattern, so the backtick form fails to compile and the provider build errors exactly as it did before. Single-pattern configs are unaffected, and no airport config this was ported from uses the backtick form. |
-| 15 | `override.proxy-name` / `override-expr` / `udp-over-tcp` — upstream applies them (regexp2 name replacement, expression evaluator, Shadowsocks UOT) | B | Warn and skip: .NET-style replacement semantics and the expression evaluator are not ported, and meow-rs has no Shadowsocks UOT transport at the config layer. The node still routes with its published name; only the rewrite/flag is absent. |
-| 16 | Share-link payload schemes `hysteria`, `tuic`, `ssr`, `socks`/`http`, `mierus` — upstream parses them through `convert.ConvertsV2Ray` | B | Skipped with a warning, one line at a time. A payload made only of those schemes reports "no share link" rather than silently emptying the provider, and a mixed feed still yields every node meow-rs can dial. |
+| 15 | `override.proxy-name` / `override-expr` / `udp-over-tcp` — upstream applies them (regexp2 name replacement, expression evaluator, Shadowsocks UOT) | B | Warn and skip: .NET-style replacement semantics and the expression evaluator are not ported, and MeowZ has no Shadowsocks UOT transport at the config layer. The node still routes with its published name; only the rewrite/flag is absent. |
+| 16 | Share-link payload schemes `hysteria`, `tuic`, `ssr`, `socks`/`http`, `mierus` — upstream parses them through `convert.ConvertsV2Ray` | B | Skipped with a warning, one line at a time. A payload made only of those schemes reports "no share link" rather than silently emptying the provider, and a mixed feed still yields every node MeowZ can dial. |
 
 ## Acceptance criteria
 
@@ -639,7 +639,7 @@ A PR implementing this spec must:
 11. `interval:` on a `file` provider schedules a periodic re-read (see
     divergence #2 — no fs-watch; `interval: 0` = manual refresh only).
 12. Unknown `use:` provider name logs exactly one `warn!` per group.
-13. `crates/meow-config` with `--no-default-features` compiles; a
+13. `crates/meowz-config` with `--no-default-features` compiles; a
     config with `proxy-providers:` entries hard-errors at load with
     the "rebuild with --features proxy-providers" message.
 14. Selector group falls back to the **first proxy in the provider's
@@ -675,7 +675,7 @@ A PR implementing this spec must:
 
 ## Test plan (starting point — qa owns final shape)
 
-**Unit (`crates/meow-config/src/proxy_provider.rs`):**
+**Unit (`crates/meowz-config/src/proxy_provider.rs`):**
 
 - `filter_regex_keeps_matching_names` — provider with `filter: "^HK"`,
   fixture YAML with 3 proxies, assert only the HK-named proxy survives.
@@ -745,7 +745,7 @@ A PR implementing this spec must:
 - `get_providers_proxies_name_healthcheck_returns_204` — assert 204
   and that health-check results eventually appear in the provider state.
 
-**Integration (`crates/meow-config/tests/proxy_provider_test.rs`,
+**Integration (`crates/meowz-config/tests/proxy_provider_test.rs`,
 new file):**
 
 - `load_config_with_http_provider` — starts a local HTTP server
@@ -761,13 +761,13 @@ new file):**
 
 ## Implementation checklist (for engineer handoff)
 
-- [ ] Add `raw::RawProxyProvider` to `crates/meow-config/src/raw.rs`;
+- [ ] Add `raw::RawProxyProvider` to `crates/meowz-config/src/raw.rs`;
       add `proxy_providers: Option<HashMap<String, RawProxyProvider>>`
       to `RawConfig`.
 - [ ] Add `use`, `filter`, `exclude_filter`, `exclude_type`,
       `include_all` fields to `raw::RawProxyGroup` (and the existing
       `ProxyGroup` parsed struct).
-- [ ] Implement `crates/meow-config/src/proxy_provider.rs`:
+- [ ] Implement `crates/meowz-config/src/proxy_provider.rs`:
       - `ProxyProvider` struct + `ProviderConfig` enum.
       - `load_proxy_providers(raw, cache_dir, proxy_parser_ctx)
          -> HashMap<String, Arc<ProxyProvider>>`.
@@ -781,12 +781,12 @@ new file):**
 - [ ] Update proxy group resolution in `lib.rs` to merge provider
       proxies into each group's proxy list after provider loading.
 - [ ] Add `proxy_providers: HashMap<String, Arc<ProxyProvider>>` to
-      `AppState` in `meow-app/src/main.rs`.
+      `AppState` in `meowz/src/main.rs`.
 - [ ] Spawn background refresh tasks (one per http provider with
       interval > 0) and health-check tasks (one per provider with
       health-check.enable) in `main.rs`.
 - [ ] Add `selector_falls_back_when_selection_removed` guard in
-      `meow-proxy/src/group/selector.rs`. Fallback is deterministic:
+      `meowz-proxy/src/group/selector.rs`. Fallback is deterministic:
       first proxy in provider's current Vec iteration order (YAML order).
       `GET /proxies/:name` must report actual post-fallback proxy name.
       Re-selection consults live provider list, not a cached snapshot.
@@ -797,12 +797,12 @@ new file):**
       at construction time. Add a comment at the local-cache footgun:
       `// do not store proxy_list as a field — re-read from provider
       // on each sweep; see docs/specs/proxy-providers.md §concern-2`.
-- [ ] Add REST API routes in `meow-api/src/routes.rs`:
+- [ ] Add REST API routes in `meowz-api/src/routes.rs`:
       - `GET /providers/proxies`
       - `GET /providers/proxies/:name`
       - `PUT /providers/proxies/:name`
       - `GET /providers/proxies/:name/healthcheck`
-- [ ] Add `proxy-providers` Cargo feature to `meow-config/Cargo.toml`
+- [ ] Add `proxy-providers` Cargo feature to `meowz-config/Cargo.toml`
       gating `reqwest`. Hard-error path in `load_proxy_providers` when
       feature absent.
 - [ ] Add `// TODO: unify with rule-provider refresh in M1.D-5` comment

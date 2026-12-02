@@ -1,11 +1,11 @@
 # Configuration Overview
 
-meow-rs is driven by a single YAML file (default `config.yaml`, overridable with `-f`).
+MeowZ is driven by a single YAML file (default `config.yaml`, overridable with `-f`).
 The dialect is Clash / mihomo compatible. This page documents every **top-level** key;
 nested blocks (proxies, DNS, rules, …) each have a dedicated page linked below.
 
 ::: tip Validate before you run
-`meow -f config.yaml -t` parses and validates the whole file without starting the proxy.
+`meowz -f config.yaml -t` parses and validates the whole file without starting the proxy.
 Use it as a pre-flight check.
 :::
 
@@ -163,7 +163,7 @@ The semantics differ sharply from `proxy-providers`:
   the daemon saves the resulting config — fetched sections plus the
   `last-updated` stamp — back to disk, so subscription data survives
   restarts. The save re-serialises the whole file: hand-written comments,
-  formatting, and keys meow-rs does not model are lost (the previous file
+  formatting, and keys MeowZ does not model are lost (the previous file
   is kept once as `<config>.bak`). The save writes the daemon's
   **in-memory** config, so it also persists runtime mutations made through
   the API (e.g. `PATCH /configs`) — and conversely, hand-edits made to the
@@ -265,12 +265,12 @@ rules:
   - MATCH,Proxy
 ```
 
-The repository ships a fuller [`config.example.yaml`](https://github.com/meow-rs/meow-rs/blob/main/config.example.yaml)
+The repository ships a fuller [`config.example.yaml`](https://github.com/BryanHeBY/meowz/blob/main/config.example.yaml)
 you can copy as a starting point.
 
 ## Compatibility notes
 
-meow-rs prefers to **fail loudly** rather than silently accept ambiguous input. Compared
+MeowZ prefers to **fail loudly** rather than silently accept ambiguous input. Compared
 to upstream mihomo, the following are hard load-time errors instead of warnings:
 
 - Relay groups with fewer than 2 proxies.
@@ -279,7 +279,7 @@ to upstream mihomo, the following are hard load-time errors instead of warnings:
 - Deprecated VLESS flows (`xtls-rprx-direct` / `-splice`) and VMess `cipher: zero`.
 - Unsupported Hysteria2 options (`certificate`, `private-key`, server-side ECH, …).
 
-Forward-compatibility fields that meow-rs does not implement (e.g. some `geodata`
+Forward-compatibility fields that MeowZ does not implement (e.g. some `geodata`
 sub-keys) are accepted and ignored with a one-time warning so upstream configs still load.
 
 ### `strict: true` — fail loudly on unparseable entries
@@ -299,7 +299,7 @@ after a built-in adapter (`DIRECT`, `REJECT`, …), and a malformed `dialer-prox
 (which would otherwise silently drop the configured chain).
 
 This is opt-in because it rejects real-world mihomo subscriptions that mix in node types
-meow-rs does not support — under `strict`, one unsupported node fails the whole provider
+MeowZ does not support — under `strict`, one unsupported node fails the whole provider
 load. Fetch failures stay lenient: a provider that cannot be downloaded (or a `type: file`
 provider whose file is unreadable) starts empty and retries on each `interval` tick — or
 via a manual `PUT /providers/proxies/{name}` refresh or restart — since a network blip is

@@ -53,7 +53,7 @@ on `connect_over` must still implement it explicitly to pass.
 ## Test helpers
 
 All unit tests live in `#[cfg(test)] mod tests` inside
-`crates/meow-proxy/src/group/relay.rs`.
+`crates/meowz-proxy/src/group/relay.rs`.
 
 ### `MockProxy`
 
@@ -61,7 +61,7 @@ All unit tests live in `#[cfg(test)] mod tests` inside
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meow_common::{ProxyHealth, Metadata, ProxyConn};
+    use meowz_common::{ProxyHealth, Metadata, ProxyConn};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -151,7 +151,7 @@ an `AsyncRead + AsyncWrite + ProxyConn` that accepts all bytes and returns EOF.
 | D2 | `relay_first_hop_failure_includes_hop_0` | Proxy[0] `dial_tcp` fails; error → `hop == 0`. Guards that hop-0 failures are also wrapped (not passed through raw). |
 | D3 | `relay_last_hop_failure_includes_correct_index` | 3-proxy chain; proxy[2] (last) fails; error → `hop == 2`. |
 | D4 | `relay_hop_failure_source_is_inner_error` | `RelayHopFailed.source` contains the original inner `MeowError`. Verify by destructuring: `MeowError::RelayHopFailed { hop: 1, source }` and asserting `source` matches the mock's error variant. |
-| D5 | `relay_no_anyhow_at_public_boundary` **[guard-rail]** | `grep "anyhow::Context\|\.context(" crates/meow-proxy/src/group/relay.rs` → zero matches. `MeowError::RelayHopFailed` is used at every hop boundary — NOT `anyhow` wrapping at the return type. |
+| D5 | `relay_no_anyhow_at_public_boundary` **[guard-rail]** | `grep "anyhow::Context\|\.context(" crates/meowz-proxy/src/group/relay.rs` → zero matches. `MeowError::RelayHopFailed` is used at every hop boundary — NOT `anyhow` wrapping at the return type. |
 
 ---
 
@@ -180,7 +180,7 @@ an `AsyncRead + AsyncWrite + ProxyConn` that accepts all bytes and returns EOF.
 | # | Case | Asserts |
 |---|------|---------|
 | G1 | ~~`connect_over_is_required_no_default`~~ **void** | Superseded: the shipped trait has a default `Err(NotSupported)` impl. A `MockProxy` without `connect_over` compiles and fails relay calls at runtime; hop-failure tests (D1–D4) cover the visible behavior. |
-| G2 | `relay_has_debug_assert_on_proxy_len` **[guard-rail]** | `grep "debug_assert" crates/meow-proxy/src/group/relay.rs` → non-empty. Guards that `debug_assert!(proxies.len() >= 2)` is present in `relay.rs` as specified. The parse-time hard-error (B1/B2) prevents production use; the `debug_assert` catches test-harness mistakes. |
+| G2 | `relay_has_debug_assert_on_proxy_len` **[guard-rail]** | `grep "debug_assert" crates/meowz-proxy/src/group/relay.rs` → non-empty. Guards that `debug_assert!(proxies.len() >= 2)` is present in `relay.rs` as specified. The parse-time hard-error (B1/B2) prevents production use; the `debug_assert` catches test-harness mistakes. |
 | G3 | ~~`no_default_connect_over_in_adapter_trait`~~ **void** | Same as G1 — the default impl exists by design (hysteria2, SS external SIP003 rely on it). |
 
 ---

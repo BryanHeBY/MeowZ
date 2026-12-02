@@ -31,7 +31,7 @@ directly to the M1 "typical subscription loads and routes correctly" goal.
 In scope:
 
 1. `nameserver_policy: { pattern: [nameservers] }` YAML field parsed
-   in `meow-config/src/dns_parser.rs`.
+   in `meowz-config/src/dns_parser.rs`.
 2. Domain patterns: exact (bare) domains and the wildcard prefixes `+.`
    (apex plus any-depth subdomains), `*.` (exactly one subdomain label),
    and `.` (any-depth subdomains, apex excluded) — the same four kinds
@@ -203,7 +203,7 @@ matched domains.
 ### NameserverPolicy struct
 
 ```rust
-// in meow-dns/src/resolver.rs
+// in meowz-dns/src/resolver.rs
 
 pub struct PolicyEntry {
     nameservers: Vec<TokioResolver>,   // one per URL, pre-built at startup
@@ -232,7 +232,7 @@ impl NameserverPolicy {
 }
 ```
 
-**Trie reuse**: `DomainTrie` from `meow-trie` already supports the
+**Trie reuse**: `DomainTrie` from `meowz-trie` already supports the
 `+.` wildcard semantics used in rule matching. No new trie implementation
 needed — import and reuse.
 
@@ -374,7 +374,7 @@ boilerplate of a manual `FuturesUnordered` loop.
       — value string OR list → Vec<String> URLs.
       — warn-once and skip unknown-prefix entries (`geosite:`, `rule-set:`).
 - [ ] Parse `fallback-filter` fields in `dns_parser.rs`.
-- [ ] Build `NameserverPolicy` trie in `Resolver::new()`, reusing `DomainTrie` from `meow-trie`.
+- [ ] Build `NameserverPolicy` trie in `Resolver::new()`, reusing `DomainTrie` from `meowz-trie`.
 - [ ] Build `FallbackFilter` in `Resolver::new()`:
       — `geoip: true` with no MMDB: warn at startup, set `geoip_enabled = false`.
 - [ ] Change `main` from single `TokioResolver` to `Vec<TokioResolver>` with parallel dispatch.

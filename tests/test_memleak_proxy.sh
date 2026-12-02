@@ -49,7 +49,7 @@ fi
 
 # --- Build release binary (no-op if already up to date) ---
 echo "==> Building meow (release)..."
-cargo build --release --quiet --bin meow
+cargo build --release --quiet --bin meowz
 
 # --- Generate a minimal DIRECT-mode config ---
 CONFIG="$(mktemp -t meow-memleak.XXXXXX)"
@@ -79,7 +79,7 @@ EOF
 
 # --- Spawn meow ---
 echo "==> Starting meow on SOCKS5/HTTP port $MIXED_PORT (direct mode)..."
-"$ROOT_DIR/target/release/meow" -f "$CONFIG" >"$LOG" 2>&1 &
+"$ROOT_DIR/target/release/meowz" -f "$CONFIG" >"$LOG" 2>&1 &
 MEOW_PID=$!
 
 # Wait for readiness by probing the mixed port.

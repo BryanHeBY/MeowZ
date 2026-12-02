@@ -21,13 +21,13 @@ small." `docs/roadmap.md` §M2 item 3 translates that into:
 > Cargo feature flags for every optional protocol/transport; minimal-build
 > size budget for `aarch64-musl` and `mipsel-musl`.
 
-M1 landed the plumbing (ADR-0001's `meow-transport` feature set, per-crate
+M1 landed the plumbing (ADR-0001's `meowz-transport` feature set, per-crate
 Cargo features in every optional protocol). What's missing is the **budget**:
 a concrete byte count per (target, feature-profile) that the release CI
 enforces.
 
 Without numbers, "feature flags" means only "flags exist". A user running on
-a 16 MB / 32 MB flash router has no way to tell whether meow-rs fits
+a 16 MB / 32 MB flash router has no way to tell whether MeowZ fits
 and the team has no target to tune against. Same unfalsifiability problem
 as ADR-0006's perf claim.
 
@@ -47,7 +47,7 @@ The concrete decisions this ADR settles:
 
 ### 1. Two build profiles, two hard-gated targets + one soft target
 
-meow-rs releases in M2 publish **four hard-gated binaries** —
+MeowZ releases in M2 publish **four hard-gated binaries** —
 `{minimal, default} × {aarch64-linux-musl, x86_64-linux-musl}` — and
 **two soft-gated binaries** on `mipsel-linux-musl` (measured and
 published, not release-blocking). See §4 for what hard vs soft means.
@@ -92,7 +92,7 @@ Rationale for the minimal feature list:
 Feature set: whatever `cargo build --release` emits with default features.
 This is the "everything reasonable is on" binary that matches the typical
 Clash Meta install (`tls,ws,grpc,h2,httpupgrade,vless,...`). The feature list
-is defined by `meow-app/Cargo.toml`'s `[features] default = [...]`, not
+is defined by `meowz/Cargo.toml`'s `[features] default = [...]`, not
 here — this ADR freezes the *budget*, not the *contents* of the default set.
 
 **Targets — why two hard, one soft:**
@@ -117,7 +117,7 @@ emits 64-bit signatures and `boring` fails to compile (E0308) — and
 zig-linked static armv7 binaries were unreliable under QEMU in testing.
 A real musl cross toolchain container builds the target statically; the
 same time64-vs-`libc` disagreement there is bridged by a one-line cast in
-`boring` (`meow-rs` never calls `set_time`). It carries no cap here —
+`boring` (`MeowZ` never calls `set_time`). It carries no cap here —
 `minimal_budget_bytes` is 0 (informational) until someone measures the
 `minimal` feature set on it; if a cap is wanted, §6 applies as usual.
 
@@ -152,7 +152,7 @@ headroom across M2 feature growth.
 **Rationale for the numbers (not pulled from thin air):**
 
 - **mipsel `minimal` = 7 MiB.** The common legacy mipsel router flash is
-  16 MiB with ~6–8 MiB free after the OpenWRT base. 7 MiB lets meow-rs
+  16 MiB with ~6–8 MiB free after the OpenWRT base. 7 MiB lets MeowZ
   fit with overlayfs + config + logs, matching the tightest real user target
   we have.
 - **aarch64 `minimal` = 8 MiB.** Slightly looser — aarch64 codegen is ~8%
@@ -285,9 +285,9 @@ of a loaded config.
 ### Negative / risks
 
 - **`panic = "abort"` removes unwind.** Any non-abort panic handling in
-  `meow-api` (e.g. catch_unwind for per-request isolation) is blocked.
+  `meowz-api` (e.g. catch_unwind for per-request isolation) is blocked.
   Already ruled out by QA invariant (memory
-  `feedback_api_no_catch_panic.md` — "no CatchPanic on meow-api
+  `feedback_api_no_catch_panic.md` — "no CatchPanic on meowz-api
   router"), so this is consistent.
 - **`lto = "fat"` lengthens release builds.** Maybe 3–6 minutes added on
   x86_64-linux-musl. Acceptable at release cadence; dev builds use
@@ -357,9 +357,9 @@ Engineer-b (Task #28) executes:
    rustls (TLS), and hickory-server are unconditionally compiled. Before
    any §2 measurement is meaningful, add Cargo features for each:
    - `ss` (Shadowsocks + AEAD crates),
-   - `trojan` (Trojan adapter — already partly gated via `meow-transport`),
+   - `trojan` (Trojan adapter — already partly gated via `meowz-transport`),
    - `tls` (rustls + webpki + ALPN — may already exist via
-     `meow-transport::tls`; verify),
+     `meowz-transport::tls`; verify),
    - `dns-server` (hickory-server; distinct from `dns-client` for DoH/DoT
      upstream, so a minimal build can keep the UDP server without pulling
      rustls into the resolver path),
@@ -419,7 +419,7 @@ can bring the cap back down with a reduction amendment.
 
 ## Addendum (2026-10-29): `ss` built-in SIP003 plugins split into per-plugin features
 
-`meow-proxy`'s `ss` feature used to enable every in-process SIP003 plugin
+`meowz-proxy`'s `ss` feature used to enable every in-process SIP003 plugin
 transport at once: `simple-obfs`/`obfs`, `v2ray-plugin`, `gost-plugin`,
 `shadow-tls`, `restls`, `jls` (plus the already-separate `kcptun` and
 `ech-tls-tunnel` features). The `minimal` bundle exists to satisfy this
@@ -427,14 +427,14 @@ ADR's binary-size caps, and its `ss` contract only needs the two
 transports that cover the dominant deployments — `simple-obfs` and
 `v2ray-plugin` (§1 names the SS + `v2ray-plugin` story; `simple-obfs`
 ships inside `ss` as the second transport). Carrying `gost-plugin`
-(ws+TLS+smux), `shadow-tls`, `restls` and `jls` (each a `meow-transport`
+(ws+TLS+smux), `shadow-tls`, `restls` and `jls` (each a `meowz-transport`
 layer plus its parser and tests) in `minimal` spends size budget on
 plugins a minimal operator never configures.
 
 The `ss` built-in-plugin contract therefore narrows to `simple-obfs`/`obfs`
 + `v2ray-plugin`. The four heavier built-in SIP003 transports become
 opt-in cargo features — `gost-plugin`, `shadow-tls`, `restls`, `jls` —
-each implying `ss` (and its `meow-transport` layer for the TLS ones;
+each implying `ss` (and its `meowz-transport` layer for the TLS ones;
 `gost-plugin` also implies `mux` because its `mux:` option defaults to
 true), and each re-bundled into `default`/`full` so release binaries are
 unchanged.
@@ -465,12 +465,12 @@ Consequences:
 - `default`/`full` feature sets are unchanged: every release binary keeps
   all built-in plugins, so the default-build measurements carry over.
 - The nightly feature-powerset job groups the four new features
-  (`--group-features`), keeping the meow-proxy depth-4 leg count at 1788
+  (`--group-features`), keeping the meowz-proxy depth-4 leg count at 1788
   instead of 3676.
 
 ## Addendum (2026-11-12): WireGuard (Phase-1) — §6 amendment
 
-**Feature**: `wireguard` (meow-proxy, meow-wireguard)
+**Feature**: `wireguard` (meowz-proxy, meowz-wireguard)
 
 **Measurement plan**: After the feature PR merges, measure stripped aarch64-linux-musl
 release binary with and without `--features wireguard` using:
@@ -480,7 +480,7 @@ strip target/.../meow && wc -c meow
 ```
 Compare to the last recorded `default`/`full` baseline in this document.
 
-**Expected delta**: ~400–600 KiB for smoltcp + meow-wireguard (no ring; RustCrypto
+**Expected delta**: ~400–600 KiB for smoltcp + meowz-wireguard (no ring; RustCrypto
 crates already counted in the baseline via SS/snell/hysteria2 deps).
 
 **Budget posture**: If the delta breaches the `full`-profile cap, the amendment
@@ -502,9 +502,9 @@ plugin surfaces contribute ~18.7 KB of symbols (`simple_obfs` 13.4 KB +
 itself is not amended — the bundle contract is what changed.
 
 `ss` now carries *no* built-in plugin transport. Two opt-in features
-restore them — `ss-obfs` (implies `ss` + `meow-transport/simple-obfs`) and
-`ss-v2ray-plugin` (implies `ss`) — symmetric across `meow-proxy`,
-`meow-config` and `meow-app`, and re-bundled into `default`/`full`, so
+restore them — `ss-obfs` (implies `ss` + `meowz-transport/simple-obfs`) and
+`ss-v2ray-plugin` (implies `ss`) — symmetric across `meowz-proxy`,
+`meowz-config` and `meowz`, and re-bundled into `default`/`full`, so
 release binaries are unchanged. A `plugin: obfs`/`simple-obfs`/
 `v2ray-plugin` node under a build without the feature binds the same dead
 placeholder the 2026-10-29 mechanism provides, with the dial reason naming
@@ -528,7 +528,7 @@ Consequences:
   stay unconditional — that plumbing is shared by every plugin, built-in
   or external.
 - `snell` and `listener-shadowsocks` keep their own
-  `meow-transport/simple-obfs` activation — their obfs is a server/snell
+  `meowz-transport/simple-obfs` activation — their obfs is a server/snell
   concern, not the SS plugin surface this prunes.
 
 ## Addendum (2026-11-21): C-dep unwind tables + zstd default features — two mechanism-level trims
@@ -617,7 +617,7 @@ The 2026-11-21 addendum pruned both `ss-obfs` and `ss-v2ray-plugin` out of
 `minimal` to restore the 8 MiB cap; the C-dep unwind-table + zstd trims
 that landed the same day bought back ~289 KB. Operator demand for the
 dominant SIP003 transport makes `obfs` worth that headroom, so `minimal`
-now carries `ss-obfs` (`ss + meow-transport/simple-obfs`) again while
+now carries `ss-obfs` (`ss + meowz-transport/simple-obfs`) again while
 `ss-v2ray-plugin` and the heavier plugins stay out.
 
 Measured on the reference host (zigbuild, same release profile):
@@ -643,7 +643,7 @@ Consequences:
   size row vs Go; this ADR's §2 absolute cap complements it.
 - [ADR-0008](0008-m2-allocator-audit.md) §2 — allocator choice drives
   part of the §3 build discipline.
-- `crates/meow-bench/src/bench_binary_size.rs` — existing
+- `crates/meowz-bench/src/bench_binary_size.rs` — existing
   file-size-via-`metadata().len()` measurement; reuse in CI gate.
 - `docs/ci-status.md` — CI baseline this ADR's release workflow lands
   into.
@@ -657,7 +657,7 @@ release build read the existing single matrix entry; neither skips the check.
 
 On the same hosted Size gate, the fork measured 8,294,496 B at `90237c44`
 and 8,448,224 B after upstream integration at `a70ade20`
-([run 46230567389](https://github.com/BryanHeBY/meow-rs/actions/runs/46230567389)).
+([run 46230567389](https://github.com/BryanHeBY/MeowZ/actions/runs/46230567389)).
 The 153,728 B increase coincides with newly linked provider filter compatibility
 and internal HTTPS native trust support; the amount attributable to each
 change was not measured separately. The new cap gives the measured build

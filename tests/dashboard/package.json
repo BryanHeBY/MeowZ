@@ -1,8 +1,8 @@
 {
-  "name": "meow-dashboard-tests",
+  "name": "meowz-dashboard-tests",
   "private": true,
   "scripts": {
-    "test": "node --test ../../crates/meow-api/tests/ui_test.cjs && playwright test"
+    "test": "node --test ../../crates/meowz-api/tests/ui_test.cjs && playwright test"
   },
   "devDependencies": {
     "@playwright/test": "1.58.2"

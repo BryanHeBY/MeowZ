@@ -1,20 +1,18 @@
 <div align="center">
-  <img src="https://meow-rs.github.io/meow-rs/logo.png" alt="meow-rs — a ginger cat peeking over a wall" width="160">
+  <img src="docs/logo.png" alt="MeowZ logo" width="160">
 </div>
 
-# meow-rs
+# MeowZ
 
-A high-performance Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. Rule-based tunneling with support for multiple proxy protocols, transparent proxy, DNS snooping, a persistent logbook, a REST API, and a built-in web dashboard.
+A Rust proxy kernel forked from [meow-rs](https://github.com/meow-rs/meow-rs), a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It provides rule-based tunneling with multiple proxy protocols, transparent proxy, DNS snooping, a persistent logbook, a REST API, and a built-in web dashboard.
 
-Beyond mihomo, meow keeps [`dialer-proxy` chains](#dialer-proxy-chains) working when a member of the dialer group can pass its URL test but not reach the chained server, and keeps a [logbook](#logbook) of what the engine did (reloads, provider failures, crashes, chained nodes going down) that survives restarts.
+MeowZ keeps [`dialer-proxy` chains](#dialer-proxy-chains) working when a member of the dialer group can pass its URL test but cannot reach the chained server. Its [logbook](#logbook) records events such as reloads, provider failures, crashes and chained nodes going down, and survives restarts.
 
-## Apps
+## Upgrading to MeowZ
 
-meow-rs is the engine of the meow apps:
+Use `meowz` (`meowz.exe` on Windows) for the engine and `meowz-cli` for the controller. Update scripts that refer to the executable or download archives by filename. Cargo builds the engine with `cargo build --release -p meowz`. Rust dependencies use `meowz` or `meowz-*` in Cargo and `meowz` or `meowz_*` in Rust imports.
 
-- **Android** -- [meow-android](https://github.com/meow-rs/meow-android): [Google Play](https://play.google.com/store/apps/details?id=io.github.madeye.meow), [GitHub Releases](https://github.com/meow-rs/meow-android/releases/latest)
-- **iOS, iPadOS and Apple TV** -- [meow-ios](https://github.com/meow-rs/meow-ios): [App Store](https://apps.apple.com/us/app/meow-smart-vpn/id6778303404), [TestFlight public beta](https://testflight.apple.com/join/HSptQN3h)
-- **Homebrew CLI** -- `brew install meow` installs both `meow` and `meow-cli`
+Existing YAML files, default data directories, service IDs, `MEOW_*` environment variables and REST API fields carry over. If a service records the old executable path, run `meowz install` with the same configuration and home directory to refresh it.
 
 ## Features
 
@@ -65,7 +63,7 @@ proxy-groups:
     interval: 300
 ```
 
-meow keeps such chains up and shows what they do:
+MeowZ keeps such chains up and shows what they do:
 
 - **Skips members that cannot reach the chained server** -- a member of a `url-test`, `fallback` or `load-balance` dialer group can pass the group's URL test and still be unable to reach `home`'s server, for example when an airport's audit rules drop the port. meow notices when two chains in a row through that member close before any reply, and probes the chain itself after each health check, then routes the chain around the member until it works again; the group's other traffic keeps its normal pick. On by default, no config, no mihomo equivalent
 - **Keeps the chained node in its group** -- with `home` first in a `fallback` group, a failing front hop no longer moves traffic off `home`: a `url-test` dialer group keeps `home`'s chains on the member that last carried them instead of following its fastest member, a health check of `home` that fails is checked again through up to 3 other members before `home` counts as down, and a member refusing the connection counts against that member, not `home`
@@ -137,12 +135,12 @@ Logic composition rules (AND, OR, NOT) are also supported for combining conditio
 - **SOCKS5** -- SOCKS5 with optional authentication
 - **Transparent Proxy (TProxy)** -- Kernel-level traffic interception via nftables (Linux) or pf (macOS)
 - **AnyTLS** -- mihomo-compatible `type: anytls` server inbound (TLS via BoringSSL or explicit `allow-insecure` plaintext opt-in, multi-user `users:`, comma-separated multi-address `listen`, UDP-over-TCP v2 through the rules engine). See [docs/specs/listener-anytls.md](docs/specs/listener-anytls.md)
-- **TUN / Wintun** -- L3 inbound (`tun:`). On Windows this is a [Wintun](https://www.wintun.net/) adapter and is the transparent-proxy path; official Windows zips ship `wintun.dll` beside `meow.exe`, and the binary also embeds a copy to extract if the sidecar is missing
+- **TUN / Wintun** -- L3 inbound (`tun:`). On Windows this is a [Wintun](https://www.wintun.net/) adapter and is the transparent-proxy path; official Windows zips ship `wintun.dll` beside `meowz.exe`, and the binary also embeds a copy to extract if the sidecar is missing
 
 ### Transparent Proxy
 Intercept local traffic without per-app proxy configuration.
 
-- **Windows**: Wintun TUN adapter (`tun:`). Requires an elevated process and `wintun.dll` next to `meow.exe` (included in official zips). Fake-IP DNS capture; see [docs/tun.md](docs/tun.md).
+- **Windows**: Wintun TUN adapter (`tun:`). Requires an elevated process and `wintun.dll` next to `meowz.exe` (included in official zips). Fake-IP DNS capture; see [docs/tun.md](docs/tun.md).
 - **Linux / macOS**: nftables redirect (Linux) or pf anchor (macOS) via `tproxy-port`
 - **Loop avoidance (tproxy)**: SO_MARK on outbound DIRECT sockets (Linux), UID-based bypass (macOS), plus IP bypass for upstream proxy servers
 - **SNI extraction**: Peek at TLS ClientHello to recover hostname for HTTPS traffic
@@ -219,9 +217,9 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 
 ## Benchmarks
 
-Side-by-side against upstream Go mihomo v1.19.31 on the same host (Apple M4 Pro arm64, macOS 27.0.1, loopback `127.0.0.1`). Both binaries use the same direct-mode benchmark config with a mixed listener on port 17890; the DNS workload uses the matching fake-IP config on UDP port 15353. The table below reports the median of three successful runs from commit `095912e7` (`meow-rs` 0.21.2). Reproduce with `bash bench.sh` (auto-downloads the latest Go mihomo release).
+Side-by-side against upstream Go mihomo v1.19.31 on the same host (Apple M4 Pro arm64, macOS 27.0.1, loopback `127.0.0.1`). Both binaries use the same direct-mode benchmark config with a mixed listener on port 17890; the DNS workload uses the matching fake-IP config on UDP port 15353. The table below reports the median of three successful runs from commit `095912e7` (`MeowZ` 0.21.2). Reproduce with `bash bench.sh` (auto-downloads the latest Go mihomo release).
 
-| Metric | mihomo (Go) v1.19.31 | meow-rs v0.21.2 | Delta |
+| Metric | mihomo (Go) v1.19.31 | MeowZ v0.21.2 | Delta |
 |--------|-------------|--------------------|-------|
 | Binary size (stripped) | 54.0 MB | **7.8 MB** | **−86%** |
 | RSS idle | 31.3 MB | **9.7 MB** | **−69%** |
@@ -258,18 +256,18 @@ flowchart TD
 
 | Crate | Purpose |
 |-------|---------|
-| `meow-common` | Core traits and types (ProxyAdapter, Rule, Metadata) |
-| `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-transport` | TLS (BoringSSL), WebSocket, gRPC, H2, HTTPUpgrade layers |
-| `meow-proxy` | Proxy protocol implementations and groups |
-| `meow-rules` | Rule matching engine and parser |
-| `meow-dns` | DNS resolver, cache, DNS snooping, server |
-| `meow-tunnel` | Core routing, TCP/UDP relay, statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/AnyTLS) |
-| `meow-config` | YAML configuration parsing, subscription fetcher, config persistence |
-| `meow-api` | REST API (Axum) + embedded web UI |
-| `meow-app` | CLI entry point |
-| `meow-cli` | `meow-cli`: controls a running meow over the REST API |
+| `meowz-common` | Core traits and types (ProxyAdapter, Rule, Metadata) |
+| `meowz-trie` | Domain trie for efficient pattern matching |
+| `meowz-transport` | TLS (BoringSSL), WebSocket, gRPC, H2, HTTPUpgrade layers |
+| `meowz-proxy` | Proxy protocol implementations and groups |
+| `meowz-rules` | Rule matching engine and parser |
+| `meowz-dns` | DNS resolver, cache, DNS snooping, server |
+| `meowz-tunnel` | Core routing, TCP/UDP relay, statistics |
+| `meowz-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/AnyTLS) |
+| `meowz-config` | YAML configuration parsing, subscription fetcher, config persistence |
+| `meowz-api` | REST API (Axum) + embedded web UI |
+| `meowz` | CLI entry point |
+| `meowz-cli` | `meowz-cli`: controls a running meow over the REST API |
 
 ## Quick Start
 
@@ -289,10 +287,10 @@ cp config.example.yaml config.yaml
 # Edit config.yaml with your proxy servers...
 
 # Run
-./target/release/meow -f config.yaml
+./target/release/meowz -f config.yaml
 
 # Test config validity
-./target/release/meow -f config.yaml -t
+./target/release/meowz -f config.yaml -t
 ```
 
 ### Install as system service
@@ -300,15 +298,15 @@ cp config.example.yaml config.yaml
 **Linux (systemd):**
 
 ```bash
-sudo ./target/release/meow install -f /path/to/config.yaml
+sudo ./target/release/meowz install -f /path/to/config.yaml
 
 # Manage the service
 sudo systemctl status meow
 sudo systemctl restart meow
-sudo journalctl -u meow -f
+sudo journalctl -u meowz -f
 
 # Uninstall
-sudo ./target/release/meow uninstall
+sudo ./target/release/meowz uninstall
 ```
 
 **Windows (Service Control Manager):**
@@ -317,14 +315,14 @@ Open PowerShell as Administrator, then run:
 
 ```powershell
 # Install, enable automatic startup, and start the service
-.\target\release\meow.exe install -f 'C:\path\to\config.yaml'
+.\target\release\meowz.exe install -f 'C:\path\to\config.yaml'
 
 # Optional: pin the meow resource/cache home explicitly. The global -d flag
 # must appear before the install subcommand.
-.\target\release\meow.exe -d 'D:\meow-data' install -f 'C:\path\to\config.yaml'
+.\target\release\meowz.exe -d 'D:\meow-data' install -f 'C:\path\to\config.yaml'
 
 # Check status
-.\target\release\meow.exe status
+.\target\release\meowz.exe status
 Get-Service meow
 
 # Manage the service
@@ -341,7 +339,7 @@ $log = Get-ChildItem "$env:ProgramData\meow\logs\meow.*.log" |
 Get-Content $log.FullName -Wait
 
 # Uninstall
-.\target\release\meow.exe uninstall
+.\target\release\meowz.exe uninstall
 ```
 
 Installation keeps using the configuration file at the path passed to `-f`,
@@ -360,7 +358,7 @@ launch arguments. Uninstalling preserves both the configuration and the logs.
 Security notes:
 
 - The service executes the binary at its install-time location as LocalSystem
-  on every boot. Copy `meow.exe` to a directory writable only by
+  on every boot. Copy `meowz.exe` to a directory writable only by
   administrators (for example, `C:\Program Files\meow`) and run `install` from
   there, rather than registering a binary inside a user-writable directory.
 - `%ProgramData%\meow\logs` inherits the default ProgramData ACLs, so log
@@ -371,35 +369,32 @@ Security notes:
 **macOS (launchd user agent):**
 
 ```bash
-./target/release/meow install -f /path/to/config.yaml
+./target/release/meowz install -f /path/to/config.yaml
 
 # Config is copied to ~/Library/Application Support/meow/config.yaml
 # Logs are written to ~/Library/Logs/meow/
 
 # Check status
-./target/release/meow status
+./target/release/meowz status
 
 # View logs
 tail -f ~/Library/Logs/meow/meow.log
 
 # Uninstall
-./target/release/meow uninstall
+./target/release/meowz uninstall
 ```
 
 **OpenWrt (opkg / apk + LuCI):**
 
 Official `.ipk` (opkg) and `.apk` (OpenWrt 25.12+) packages for aarch64 routers — including a
 `luci-app-meow` that embeds the built-in web panel in LuCI — are attached
-to every [release](https://github.com/meow-rs/meow-rs/releases). See
+to every [release](https://github.com/BryanHeBY/meowz/releases). See
 [docs/openwrt.md](docs/openwrt.md).
 
-**Alpha builds (unstable):** every push to `main` refreshes the rolling
-[`Prerelease-Alpha`](https://github.com/madeye/meow-rs/releases/tag/Prerelease-Alpha)
-prerelease with binaries for all release targets plus OpenWrt `.ipk`s
-(`meow-alpha-<sha7>-<target>.*`), so you can try current `main` without
-compiling. These builds are untested and may break; `meow -v` reports
-`<version>-alpha+<sha7>`. Use the latest stable release for anything
-important.
+When enabled, the alpha workflow publishes rolling builds under
+[`Prerelease-Alpha`](https://github.com/BryanHeBY/meowz/releases/tag/Prerelease-Alpha).
+Alpha archives use `meowz-alpha-<sha7>-<target>.*`, and `meowz -v` reports
+`<version>-alpha+<sha7>`.
 
 ### Open the Web UI
 
@@ -413,17 +408,17 @@ From the **Subscriptions** tab you can add a Clash subscription URL to import pr
 
 ### Control it from the shell
 
-`meow-cli` ships beside `meow` in the desktop release archives (Windows, macOS, Linux on x86_64 and aarch64) and drives the same REST API. On the machine meow runs on, as the same user, it needs no options: once `external-controller` is up, meow writes its address and secret to a file only that user can read, and meow-cli reads it.
+`meowz-cli` ships beside `meowz` in desktop release archives for Windows, macOS and Linux on x86_64 and aarch64. Once the REST API starts, the engine writes the controller address and secret to a private file. Run the helper on the same machine and under the same user account to pick them up automatically.
 
 ```bash
-./target/release/meow-cli status
-./target/release/meow-cli group select "Proxy" "HK 01"
-./target/release/meow-cli conn list --filter youtube
+./target/release/meowz-cli status
+./target/release/meowz-cli group select "Proxy" "HK 01"
+./target/release/meowz-cli conn list --filter youtube
 ```
 
 `--controller` and `--config` (which reads `external-controller` and `secret` from a config) point it elsewhere.
 
-`--json` prints the API's answers for scripts. Those archives also carry an agent skill in `skills/meow-cli/` that teaches a coding agent to use it; `meow-cli skill` prints its `SKILL.md`. See the [meow-cli guide](https://meow-rs.github.io/meow-rs/guide/meow-cli).
+`--json` prints the API's answers for scripts. Those archives also carry an agent skill in `skills/meowz-cli/` that teaches a coding agent to use it; `meowz-cli skill` prints its `SKILL.md`. See the [meowz-cli guide](https://bryanheby.github.io/meowz/guide/meowz-cli).
 
 ### Use the Proxy
 
@@ -544,7 +539,7 @@ npm test
 The dependency-free traffic lifecycle regression tests can also run separately:
 
 ```bash
-node --test crates/meow-api/tests/ui_test.cjs
+node --test crates/meowz-api/tests/ui_test.cjs
 ```
 
 ```bash
@@ -562,7 +557,7 @@ cargo test --test config_persistence_test
 cargo test --test trojan_integration
 
 # Hysteria2 Docker integration tests (requires Docker)
-MEOW_REQUIRE_DOCKER=1 cargo test -p meow-proxy --features hysteria2 --test hysteria2_integration -- --nocapture
+MEOW_REQUIRE_DOCKER=1 cargo test -p meowz-proxy --features hysteria2 --test hysteria2_integration -- --nocapture
 
 # Shadowsocks integration tests (requires ssserver)
 cargo install shadowsocks-rust --features "stream-cipher aead-cipher-2022" --locked
@@ -574,7 +569,7 @@ bash tests/test_tproxy_docker.sh
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). In short: meow-rs is a client-only
+See [CONTRIBUTING.md](CONTRIBUTING.md). In short: MeowZ is a client-only
 kernel (no server-side features), new features and config keys should follow
 mihomo mainline, and every PR must pass the full CI test bar and respect the
 ADRs in [`docs/adr/`](docs/adr/).

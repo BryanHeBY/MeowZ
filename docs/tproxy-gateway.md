@@ -398,7 +398,7 @@ rules:      [ ... ]
 Validate without starting anything:
 
 ```bash
-meow -f /etc/meow/config.yaml -t
+meowz -f /etc/meow/config.yaml -t
 ```
 
 ---
@@ -545,7 +545,7 @@ Run meow as a normal service, and load the gateway rules in a companion unit
 tied to meow's lifecycle so they load/unload together.
 
 `/etc/systemd/system/meow.service` (standard) runs
-`meow -f /etc/meow/config.yaml` as root.
+`meowz -f /etc/meow/config.yaml` as root.
 
 `/etc/systemd/system/meow-gateway.service`:
 

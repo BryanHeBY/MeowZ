@@ -62,7 +62,7 @@ handler won't compile. Verify in `Cargo.toml` before opening the PR.
 Tests that actually receive WS frames (§B, §C, §D, §F) need a WS client. Add:
 
 ```toml
-# meow-api/Cargo.toml [dev-dependencies]
+# meowz-api/Cargo.toml [dev-dependencies]
 tokio-tungstenite = "0.24"
 ```
 
@@ -85,7 +85,7 @@ Add a `mod ws_support` block in `api_test.rs`:
 ```rust
 mod ws_support {
     use super::*;
-    use meow_api::routes::{create_router, AppState};
+    use meowz_api::routes::{create_router, AppState};
     use tokio::net::TcpListener;
     use tokio::task::AbortHandle;
 
@@ -213,7 +213,7 @@ Unit tests on the `LogMessage` and `LogLevel` types directly — no WS server ne
 
 Uses real server + WS client. Wall time with slack.
 
-Status: planned — not yet implemented in `crates/meow-api/tests/` as of
+Status: planned — not yet implemented in `crates/meowz-api/tests/` as of
 2026-10-28 (that directory currently has no `/memory` WebSocket cases).
 
 | # | Case | Asserts |
@@ -267,10 +267,10 @@ that are easy to violate silently.
 
 | # | Case | Asserts |
 |---|------|---------|
-| J1 | `log_broadcast_layer_no_blocking_send` **[guard-rail]** | `grep -r "blocking_send" crates/meow-api/src/` → empty. `on_event` must only call `broadcast::Sender::send` (sync, non-blocking). <br/> NOT `blocking_send` — that would park the tokio thread inside a tracing event, deadlocking if called from an async context. |
-| J2 | `no_catch_panic_on_api_router` **[guard-rail]** | `grep -r "CatchPanic\|catch_panic\|PanicHandler" crates/meow-api/src/` → zero matches in the `create_router` or middleware stack. NOT added as a "graceful WS error" shim — it swallows panics and defeats the soak-test panic-abort invariant (task #26). See `memory/feedback_api_no_catch_panic.md`. |
-| J3 | `no_chrono_dep_in_api` **[guard-rail]** | `grep "chrono" crates/meow-api/Cargo.toml` → empty. Use `time` crate only. <br/> Upstream: timestamp crate selected per architect 2026-04-11 (resolved Q3 in spec). |
-| J4 | `no_sysinfo_in_workspace_deps` **[guard-rail]** | `grep "sysinfo" Cargo.toml` (workspace root) → not present. `sysinfo` is per-crate (`meow-api/Cargo.toml` only) — it is not needed by any other crate and should not be promoted to workspace level. |
+| J1 | `log_broadcast_layer_no_blocking_send` **[guard-rail]** | `grep -r "blocking_send" crates/meowz-api/src/` → empty. `on_event` must only call `broadcast::Sender::send` (sync, non-blocking). <br/> NOT `blocking_send` — that would park the tokio thread inside a tracing event, deadlocking if called from an async context. |
+| J2 | `no_catch_panic_on_api_router` **[guard-rail]** | `grep -r "CatchPanic\|catch_panic\|PanicHandler" crates/meowz-api/src/` → zero matches in the `create_router` or middleware stack. NOT added as a "graceful WS error" shim — it swallows panics and defeats the soak-test panic-abort invariant (task #26). See `memory/feedback_api_no_catch_panic.md`. |
+| J3 | `no_chrono_dep_in_api` **[guard-rail]** | `grep "chrono" crates/meowz-api/Cargo.toml` → empty. Use `time` crate only. <br/> Upstream: timestamp crate selected per architect 2026-04-11 (resolved Q3 in spec). |
+| J4 | `no_sysinfo_in_workspace_deps` **[guard-rail]** | `grep "sysinfo" Cargo.toml` (workspace root) → not present. `sysinfo` is per-crate (`meowz-api/Cargo.toml` only) — it is not needed by any other crate and should not be promoted to workspace level. |
 
 ---
 
@@ -278,7 +278,7 @@ that are easy to violate silently.
 
 Acceptance mapping for the 6 spec divergence rows. Note: the row-4 cases
 F2/F3 — like all section-F `/memory` WebSocket cases — are planned but
-not yet implemented; `crates/meow-api/tests/` currently has no `/memory`
+not yet implemented; `crates/meowz-api/tests/` currently has no `/memory`
 WebSocket cases. Summary:
 
 | Spec row | Class | Test cases |

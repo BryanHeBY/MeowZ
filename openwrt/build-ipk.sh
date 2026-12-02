@@ -10,7 +10,7 @@
 #   build-ipk.sh luci --version <ver> [--outdir <dir>]
 #
 # Examples:
-#   build-ipk.sh meow --binary target/aarch64-unknown-linux-musl/release/meow \
+#   build-ipk.sh meow --binary target/aarch64-unknown-linux-musl/release/meowz \
 #       --version 0.16.0 --arch aarch64_generic --outdir dist
 #   build-ipk.sh luci --version 0.16.0 --outdir dist
 
@@ -79,6 +79,7 @@ build_meow() {
              "$staging/data/usr/share/meow"
 
     install -m 755 "$binary" "$staging/data/usr/bin/meow"
+    ln -s meow "$staging/data/usr/bin/meowz"
     install -m 755 "$SCRIPT_DIR/meow/files/meow.init" "$staging/data/etc/init.d/meow"
     install -m 600 "$SCRIPT_DIR/meow/files/meow.config" "$staging/data/etc/config/meow"
     install -m 600 "$SCRIPT_DIR/meow/files/config.yaml" "$staging/data/etc/meow/config.yaml"

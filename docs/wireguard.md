@@ -28,7 +28,7 @@ and torn down by `reset_sessions`:
 
 - **The Noise layer** is a vendored copy of Cloudflare's
   [`boringtun`](https://github.com/cloudflare/boringtun) 0.7.1
-  (`crates/meow-wireguard`, BSD-3-Clause) with `ring` replaced by the
+  (`crates/meowz-wireguard`, BSD-3-Clause) with `ring` replaced by the
   workspace's RustCrypto crates — `x25519-dalek`, `blake2`,
   `chacha20poly1305`. Only the `noise/` and serialization modules are
   vendored; boringtun's device/FFI/JNI halves never enter the tree.
@@ -37,8 +37,8 @@ and torn down by `reset_sessions`:
   `AeadCtx` — the key schedule is built once per session instead of per
   packet, on the same vendored BoringSSL the rest of the tree already
   links — while the Noise handshake stays on RustCrypto either way.
-  meow-proxy's `wireguard` feature enables it, so release builds take
-  the BoringSSL path; a standalone `meow-wireguard` build without it
+  meowz-proxy's `wireguard` feature enables it, so release builds take
+  the BoringSSL path; a standalone `meowz-wireguard` build without it
   keeps the pure-RustCrypto session path, and both backends produce
   identical wire bytes. See
   [Security note](#security-note) for what that ownership means.
@@ -169,7 +169,7 @@ selects it.
 
 ## Mihomo compatibility
 
-| mihomo field | meow-rs support | Notes |
+| mihomo field | MeowZ support | Notes |
 |-------------|-----------------|-------|
 | `server` | ✓ | |
 | `port` | ✓ | |
@@ -199,7 +199,7 @@ A WireGuard endpoint is itself a UDP destination — under
 `tun.auto-route: global` a naive `UdpSocket::bind` would send the
 tunnel's own handshake and transport packets back into the TUN device
 and strangle the session. The adapter therefore opens the endpoint
-socket through `meow_common::socket_protect::bind_udp_for_peer`, the
+socket through `meowz_common::socket_protect::bind_udp_for_peer`, the
 same path hysteria2's QUIC socket and kcptun use:
 
 - the socket takes the installed `OutboundBinding`
@@ -263,7 +263,7 @@ The mirror image of the node: meow as the WireGuard *server* — a static
 multi-peer responder that decrypts inner IPv4/IPv6 traffic and feeds it
 through the same route engine a `tun:` inbound uses. Semantically it is
 "a TUN carried over WireGuard"; the shape follows sing-box's `wireguard`
-inbound. Feature: `listener-wireguard` (meow-app `full`, never
+inbound. Feature: `listener-wireguard` (meowz `full`, never
 `minimal`); a build without it reports `needs feature
 'listener-wireguard'` at config validation.
 
@@ -312,7 +312,7 @@ listeners:
   `receiver_idx >> 8` dispatches responses/cookies/data in O(1), so
   peers stay cryptographically isolated.
 
-**Memory budget.** Inner TCP socket buffers come from `meow-wgstack`'s
+**Memory budget.** Inner TCP socket buffers come from `meowz-wgstack`'s
 `TCP_SOCKET_BUF` — 4 MiB per direction per connection, chosen because
 the rx half doubles as the advertised TCP window: per-flow inbound
 throughput caps at `buf / RTT`, so 4 MiB lifts a ~140 ms-RTT peer from
@@ -344,13 +344,13 @@ never logged. Implementation details: [spec](specs/proxy-wireguard-server.md).
 
 The WireGuard implementation is a **vendored fork of
 [`boringtun`](https://github.com/cloudflare/boringtun) 0.7.1**
-(BSD-3-Clause, Cloudflare), carried in-tree as `crates/meow-wireguard`
-(published under the `meow-` name like `meow-anytls`/`meow-lwip` so
-`meow-proxy`'s optional `wireguard` feature resolves from crates.io; the
+(BSD-3-Clause, Cloudflare), carried in-tree as `crates/meowz-wireguard`
+(published under the `meow-` name like `meowz-anytls`/`meowz-lwip` so
+`meowz-proxy`'s optional `wireguard` feature resolves from crates.io; the
 in-crate `LICENSE` and `UPSTREAM` files record provenance). `ring` is removed — its AEAD and constant-time-equality
 call sites are patched onto the workspace's RustCrypto crates
 (`x25519-dalek`, `blake2`, `chacha20poly1305`), and each replacement is
-enumerated in `crates/meow-wireguard/PATCHES.md` for replay on future
+enumerated in `crates/meowz-wireguard/PATCHES.md` for replay on future
 vendor bumps. A CI check fails the build if `ring` ever re-enters the
 crate's dependency tree, and an in-process two-peer test (handshake
 plus transport round-trip, no network) gates every merge. The optional

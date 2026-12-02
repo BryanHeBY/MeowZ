@@ -1,6 +1,6 @@
 # Benchmarks index
 
-This directory holds baseline measurements and audit findings for the meow-rs
+This directory holds baseline measurements and audit findings for the MeowZ
 refactor/cleanup-2026-05 work (M1 + M2).
 
 ## Baseline documents

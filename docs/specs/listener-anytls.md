@@ -32,7 +32,7 @@ In scope:
 Out of scope: mTLS client auth (`client-auth-type`,
 `client-auth-cert`), ECH (`ech-key`), and the TLS front layers
 (`shadow-tls`, `res-tls`, `jls-config`) — non-empty/enabled forms are
-hard config errors, not silent ignores. The vendored `meow-anytls`
+hard config errors, not silent ignores. The vendored `meowz-anytls`
 crate's rustls `server` feature stays a dev fixture.
 
 ## Configuration contract
@@ -42,7 +42,7 @@ crate's rustls `server` feature stays a dev fixture.
 | `users` | map string→string | `{}` | Ordered at build; each password stored as `SHA256(password)` — the wire credential. Empty table = upstream's reject-all state (warn, listener still serves). Empty username/password, duplicate usernames (parser rejects duplicate mapping keys first) and duplicate password digests are hard errors. |
 | `certificate` / `private-key` | string | — | Both or neither; both inline PEM (`-----BEGIN`) or both filesystem paths — mixed forms hard-error. |
 | `allow-insecure` | bool | `false` | `true` is the plaintext opt-in and is only legal **without** TLS material. With no certificate pair and no `allow-insecure` the build hard-errors. |
-| `padding-scheme` | string | crate default | Validated at build by `meow_common::anytls_padding` (same contract `PaddingFactory::new` enforces) so `-t`/`PUT` fail fast; `""` normalizes to the default scheme. |
+| `padding-scheme` | string | crate default | Validated at build by `meowz_common::anytls_padding` (same contract `PaddingFactory::new` enforces) so `-t`/`PUT` fail fast; `""` normalizes to the default scheme. |
 | `listen` | string | `bind-address` | IP literal, `host:port`, or a comma-separated list of them. Each segment resolves through the shared `listen:port`/`port` merge — a segment port may differ from `port` only when `port` is `0`/absent; a conflict hard-errors. Empty segments hard-error. |
 | `enable` | bool | `true` | `true` warns (redundant — presence enables); `false` hard-errors. |
 | `udp` | bool | `true` | `true` warns (UoT always on); `false` hard-errors — there is no listener-level UoT off switch. |
@@ -133,7 +133,7 @@ serve is a shape defect, not a degradable environment failure.
 
 ## Feature gating
 
-`listener-anytls` (meow-listener → meow-app forward, in `full`/`default`,
+`listener-anytls` (meowz-listener → meowz forward, in `full`/`default`,
 out of `minimal`). An uncompiled build still parses the entry, then
 fails `-t`/startup via `ensure_inbounds_supported` — never a silent
 dead port.

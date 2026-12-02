@@ -1,5 +1,5 @@
 # Config-reload benchmark (#558): the proxy runs with external-controller
-# enabled so meow-bench's `reload` workload can PUT /configs while echo
+# enabled so meowz-bench's `reload` workload can PUT /configs while echo
 # load runs.  Port must match `--api-port` (default 17892).
 #
 # The proxy/rule set is deliberately non-trivial so each reload pays a

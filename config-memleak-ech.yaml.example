@@ -3,7 +3,7 @@
 # Copy this file to config-memleak-ech.yaml (gitignored) and fill in your
 # ECH-TLS-tunnel server details. Then run:
 #
-#   cargo run --bin meow-bench -- --only memleak \
+#   cargo run --bin meowz-bench -- --only memleak \
 #       --memleak-config config-memleak-ech.yaml \
 #       --memleak-rounds 20 --memleak-conns 200 --concurrency 16
 

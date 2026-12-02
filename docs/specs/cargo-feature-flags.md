@@ -6,7 +6,7 @@ Tracks roadmap item: **M2** (Cargo feature flags, minimal-build)
 Lane: engineer-b (footprint + infra chain)
 ADR: [`docs/adr/0007-m2-footprint-budget.md`](../adr/0007-m2-footprint-budget.md)
 Upstream reference: Go mihomo uses build tags; not directly applicable to Rust.
-This is a meow-rs capability, not a parity feature.
+This is a MeowZ capability, not a parity feature.
 
 ## Motivation
 
@@ -25,22 +25,22 @@ exist yet.
 
 | Feature | Crate | What it gates |
 |---------|-------|---------------|
-| `ss` | `meow-proxy` | Shadowsocks adapter + `shadowsocks` crate dep; carries no built-in SIP003 plugin transport — each is a per-plugin feature below |
-| `ss-obfs` | `meow-proxy` | Built-in `ss` plugin: simple-obfs HTTP/TLS wrap (`plugin: obfs`/`simple-obfs`, implies `ss` + `meow-transport/simple-obfs`; in `default`/`full`/`minimal`) |
-| `ss-v2ray-plugin` | `meow-proxy` | Built-in `ss` plugin: v2ray-plugin WebSocket(+TLS) transport (`plugin: v2ray-plugin`, implies `ss`; in `default`/`full`, not `minimal`) |
-| `shadow-tls` | `meow-proxy` | Built-in `ss` plugin: shadow-tls v1/v2/v3 cover-TLS transport (implies `ss`; in `default`/`full`, not `minimal`) |
-| `restls` | `meow-proxy` | Built-in `ss` plugin: restls record-level TLS transport (implies `ss`; in `default`/`full`, not `minimal`) |
-| `jls` | `meow-proxy` | Built-in `ss` plugin: jls TLS 1.3 record transport (implies `ss`; in `default`/`full`, not `minimal`) |
-| `gost-plugin` | `meow-proxy` | Built-in `ss` plugin: gost-plugin WebSocket(+TLS/smux) transport (implies `ss` and `mux`; in `default`/`full`, not `minimal`) |
-| `trojan` | `meow-proxy` | Trojan adapter (TLS via `meow-transport`'s `tls` layer) |
-| `vless` | `meow-proxy` | VLESS adapter (M1.B-2) |
-| `http-outbound` | `meow-proxy` | HTTP CONNECT outbound |
-| `socks5-outbound` | `meow-proxy` | SOCKS5 outbound |
-| `load-balance` | `meow-proxy` | Load-balance group |
-| `relay` | `meow-proxy` | Relay group |
-| `public-suffix` | `meow-proxy` | Public-suffix list (`psl`, ~500 KB) for load-balance `consistent-hashing` eTLD+1 keys; in `full`, not `minimal`, which keys on the last two labels |
-| `wireguard` | `meow-proxy` | WireGuard outbound (issue #899): vendored boringtun Noise (`meow-wireguard`) + smoltcp userspace stack (`meow-wgstack`) behind a pump-thread actor; implies `meow-wireguard/wireguard-boring`; in `full`, not `minimal` |
-| `wireguard-boring` | `meow-wireguard` | Session data-path AEAD on BoringSSL `AeadCtx` (key schedule once per session, platform assembly) instead of a per-packet RustCrypto cipher — the handshake stays on RustCrypto and wire bytes are identical. Implied by `wireguard` and `listener-wireguard`; a standalone `meow-wireguard` build without it keeps the pure-RustCrypto session path |
+| `ss` | `meowz-proxy` | Shadowsocks adapter + `shadowsocks` crate dep; carries no built-in SIP003 plugin transport — each is a per-plugin feature below |
+| `ss-obfs` | `meowz-proxy` | Built-in `ss` plugin: simple-obfs HTTP/TLS wrap (`plugin: obfs`/`simple-obfs`, implies `ss` + `meowz-transport/simple-obfs`; in `default`/`full`/`minimal`) |
+| `ss-v2ray-plugin` | `meowz-proxy` | Built-in `ss` plugin: v2ray-plugin WebSocket(+TLS) transport (`plugin: v2ray-plugin`, implies `ss`; in `default`/`full`, not `minimal`) |
+| `shadow-tls` | `meowz-proxy` | Built-in `ss` plugin: shadow-tls v1/v2/v3 cover-TLS transport (implies `ss`; in `default`/`full`, not `minimal`) |
+| `restls` | `meowz-proxy` | Built-in `ss` plugin: restls record-level TLS transport (implies `ss`; in `default`/`full`, not `minimal`) |
+| `jls` | `meowz-proxy` | Built-in `ss` plugin: jls TLS 1.3 record transport (implies `ss`; in `default`/`full`, not `minimal`) |
+| `gost-plugin` | `meowz-proxy` | Built-in `ss` plugin: gost-plugin WebSocket(+TLS/smux) transport (implies `ss` and `mux`; in `default`/`full`, not `minimal`) |
+| `trojan` | `meowz-proxy` | Trojan adapter (TLS via `meowz-transport`'s `tls` layer) |
+| `vless` | `meowz-proxy` | VLESS adapter (M1.B-2) |
+| `http-outbound` | `meowz-proxy` | HTTP CONNECT outbound |
+| `socks5-outbound` | `meowz-proxy` | SOCKS5 outbound |
+| `load-balance` | `meowz-proxy` | Load-balance group |
+| `relay` | `meowz-proxy` | Relay group |
+| `public-suffix` | `meowz-proxy` | Public-suffix list (`psl`, ~500 KB) for load-balance `consistent-hashing` eTLD+1 keys; in `full`, not `minimal`, which keys on the last two labels |
+| `wireguard` | `meowz-proxy` | WireGuard outbound (issue #899): vendored boringtun Noise (`meowz-wireguard`) + smoltcp userspace stack (`meowz-wgstack`) behind a pump-thread actor; implies `meowz-wireguard/wireguard-boring`; in `full`, not `minimal` |
+| `wireguard-boring` | `meowz-wireguard` | Session data-path AEAD on BoringSSL `AeadCtx` (key schedule once per session, platform assembly) instead of a per-packet RustCrypto cipher — the handshake stays on RustCrypto and wire bytes are identical. Implied by `wireguard` and `listener-wireguard`; a standalone `meowz-wireguard` build without it keeps the pure-RustCrypto session path |
 
 The `ss` built-in-plugin contract is fully per-plugin: `ss-obfs` and
 `ss-v2ray-plugin` joined the four heavier SIP003 transports as opt-in
@@ -50,7 +50,7 @@ cap; `ss-obfs` was later restored to `minimal`, while `ss-v2ray-plugin`
 stays out alongside the heavier plugins). All built-in plugin names
 (including `kcptun` and `ech-tls-tunnel`) stay *reserved* even when
 compiled out — a `plugin:` line naming one keeps the node bound as an
-unavailable placeholder (`meow -t`, boot and provider refresh all read it
+unavailable placeholder (`meowz -t`, boot and provider refresh all read it
 identically), and every dial through it fails with "not compiled into
 this build; rebuild with `--features <name>`" instead of the node
 silently dropping — and the name can never fall through to the external
@@ -63,32 +63,32 @@ plugin binary the operator pruned.
 
 | Feature | Crate | What it gates |
 |---------|-------|---------------|
-| `transport-tls` | `meow-transport` | TLS layer (BoringSSL; `boring-tls` is a no-op alias) |
-| `transport-ws` | `meow-transport` | WebSocket layer |
-| `transport-grpc` | `meow-transport` | gRPC/gun layer |
-| `transport-h2` | `meow-transport` | H2 + HTTP-upgrade layers |
+| `transport-tls` | `meowz-transport` | TLS layer (BoringSSL; `boring-tls` is a no-op alias) |
+| `transport-ws` | `meowz-transport` | WebSocket layer |
+| `transport-grpc` | `meowz-transport` | gRPC/gun layer |
+| `transport-h2` | `meowz-transport` | H2 + HTTP-upgrade layers |
 
 ### Inbound features
 
 | Feature | Crate | What it gates |
 |---------|-------|---------------|
-| `listener-http` | `meow-listener` | HTTP proxy inbound |
-| `listener-socks5` | `meow-listener` | SOCKS5 inbound |
-| `listener-tproxy` | `meow-listener` | TProxy (nftables/pf); Linux/macOS only |
-| `listener-mixed` | `meow-listener` | Mixed (HTTP+SOCKS5) inbound |
-| `listener-wireguard` | `meow-listener` | WireGuard inbound responder (`listeners: - type: wireguard`): static multi-peer table on one UDP port, AnyIP smoltcp TCP termination, per-flow UDP dial; implies `meow-wireguard/wireguard-boring`; in `full`, not `minimal` |
+| `listener-http` | `meowz-listener` | HTTP proxy inbound |
+| `listener-socks5` | `meowz-listener` | SOCKS5 inbound |
+| `listener-tproxy` | `meowz-listener` | TProxy (nftables/pf); Linux/macOS only |
+| `listener-mixed` | `meowz-listener` | Mixed (HTTP+SOCKS5) inbound |
+| `listener-wireguard` | `meowz-listener` | WireGuard inbound responder (`listeners: - type: wireguard`): static multi-peer table on one UDP port, AnyIP smoltcp TCP termination, per-flow UDP dial; implies `meowz-wireguard/wireguard-boring`; in `full`, not `minimal` |
 
 ### DNS features
 
 | Feature | Crate | What it gates |
 |---------|-------|---------------|
-| `dns-server` | `meow-dns` | `hickory-server` DNS server dep (currently unconditional) |
+| `dns-server` | `meowz-dns` | `hickory-server` DNS server dep (currently unconditional) |
 
 ### API features
 
 | Feature | Crate | What it gates |
 |---------|-------|---------------|
-| `api-tls` | `meow-api` | `external-controller-tls` HTTPS endpoint (issue #974): BoringSSL `SslAcceptor` + ephemeral RSA identity + handshake driver, plus axum's `http2` server (enabled only on meow-api's axum edge so `minimal` never links h2 server code). In `full`/`default`, not `minimal` — a configured endpoint there parses as dead config and startup warns it is "not compiled into this build". Unix/pipe endpoints carry no feature |
+| `api-tls` | `meowz-api` | `external-controller-tls` HTTPS endpoint (issue #974): BoringSSL `SslAcceptor` + ephemeral RSA identity + handshake driver, plus axum's `http2` server (enabled only on meowz-api's axum edge so `minimal` never links h2 server code). In `full`/`default`, not `minimal` — a configured endpoint there parses as dead config and startup warns it is "not compiled into this build". Unix/pipe endpoints carry no feature |
 
 ### Convenience bundles (workspace root)
 
@@ -110,8 +110,8 @@ achieve the size budget:
 
 | Dep | Currently in | Proposal |
 |-----|-------------|---------|
-| `shadowsocks` crate | `meow-proxy/Cargo.toml` unconditional | gate on `ss` feature |
-| `hickory-server` | `meow-dns/Cargo.toml` unconditional | gate on `dns-server` feature; `minimal` includes it |
+| `shadowsocks` crate | `meowz-proxy/Cargo.toml` unconditional | gate on `ss` feature |
+| `hickory-server` | `meowz-dns/Cargo.toml` unconditional | gate on `dns-server` feature; `minimal` includes it |
 | Direct + Reject adapters | compiled unconditionally | leave unconditional — they are load-bearing stubs with near-zero size |
 
 Direct and Reject have negligible binary contribution; do not add feature-gating
@@ -149,9 +149,9 @@ Measure with:
 
 ```bash
 cargo zigbuild --release --no-default-features --features minimal \
-  --target aarch64-unknown-linux-musl --bin meow
-llvm-strip target/aarch64-unknown-linux-musl/release/meow
-ls -lh target/aarch64-unknown-linux-musl/release/meow
+  --target aarch64-unknown-linux-musl --bin meowz
+llvm-strip target/aarch64-unknown-linux-musl/release/meowz
+ls -lh target/aarch64-unknown-linux-musl/release/meowz
 ```
 
 Use `cargo bloat --release --crates` to identify the largest contributors if the
@@ -176,22 +176,22 @@ None — new capability.
 2. Stripped minimal binary for `aarch64-musl` is ≤ 8 MiB (hard gate — CI fails if exceeded).
 3. Stripped minimal binary for `mipsel-musl` is ≤ 7 MiB (soft gate — CI emits warning, does not fail).
 4. `cargo test --lib` passes for both `full` (default) and `minimal` feature sets.
-5. `cargo hack --feature-powerset check` passes for `meow-proxy`,
-   `meow-transport`, `meow-listener`, and `meow-dns` (wired in ci-quality-gates.md).
+5. `cargo hack --feature-powerset check` passes for `meowz-proxy`,
+   `meowz-transport`, `meowz-listener`, and `meowz-dns` (wired in ci-quality-gates.md).
 6. Binary sizes documented in `docs/benchmarks/binary-size.md`.
 7. Step 0 prerequisite satisfied: `--no-default-features --features minimal` produces a
    meaningfully smaller binary than default before any CI gate is added.
 
 ## Implementation checklist (engineer-b handoff)
 
-- [ ] Audit `meow-proxy/Cargo.toml`: add feature gates for `ss`, `trojan`, `vless`,
+- [ ] Audit `meowz-proxy/Cargo.toml`: add feature gates for `ss`, `trojan`, `vless`,
       `http-outbound`, `socks5-outbound`, `load-balance`, `relay`.
-- [ ] Audit `meow-transport/Cargo.toml`: add `transport-*` feature gates.
-- [ ] Audit `meow-listener/Cargo.toml`: add `listener-*` feature gates.
-- [ ] Audit `meow-dns/Cargo.toml`: gate `hickory-server` dep on `dns-server` feature.
+- [ ] Audit `meowz-transport/Cargo.toml`: add `transport-*` feature gates.
+- [ ] Audit `meowz-listener/Cargo.toml`: add `listener-*` feature gates.
+- [ ] Audit `meowz-dns/Cargo.toml`: gate `hickory-server` dep on `dns-server` feature.
 - [ ] Define `full` (default) and `minimal` bundle features at workspace root
       (`Cargo.toml` `[features]` table).
-- [ ] Update `meow-app/src/main.rs`: conditionally register only enabled adapters
+- [ ] Update `meowz/src/main.rs`: conditionally register only enabled adapters
       and listeners using `#[cfg(feature = "...")]`.
 - [ ] Add `minimal-size-check` step to `release.yml` (parameterize budget from
       env var so architect-2's numbers can be dropped in without spec edit).

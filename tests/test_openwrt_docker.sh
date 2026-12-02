@@ -129,8 +129,8 @@ else
     command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1 ||
         skip "no MEOW_BINARY and cargo-zigbuild/zig not available"
     echo "=== Building $RUST_TARGET meow binary ==="
-    ( cd "$ROOT_DIR" && cargo zigbuild --release --target "$RUST_TARGET" --bin meow )
-    BINARY="$ROOT_DIR/target/$RUST_TARGET/release/meow"
+    ( cd "$ROOT_DIR" && cargo zigbuild --release --target "$RUST_TARGET" --bin meowz )
+    BINARY="$ROOT_DIR/target/$RUST_TARGET/release/meowz"
 fi
 [ -f "$BINARY" ] || { echo "FAIL: meow binary not found: $BINARY"; exit 1; }
 
@@ -260,6 +260,7 @@ for path in /usr/bin/meow /etc/init.d/meow /etc/config/meow /etc/meow/config.yam
     check "package installs $path" "INSTALLED" rexec "test -e $path && echo INSTALLED"
 done
 check "shipped config validates" "VALID" rexec '/usr/bin/meow -d /etc/meow -f /etc/meow/config.yaml -t && echo VALID'
+check "meowz command resolves to the packaged engine" "MEOWZ" rexec 'test "$(readlink /usr/bin/meowz)" = meow && test -x /usr/bin/meowz && echo MEOWZ'
 
 echo "=== Enable meow + transparent proxy (tproxy) ==="
 rexec '
@@ -295,7 +296,7 @@ echo "=== Assertions ==="
 # Router service + control plane
 check "procd service running"      "MEOW_UP"    bash -c "docker exec $ROUTER sh -c 'pidof meow >/dev/null && echo MEOW_UP'"
 check "REST API /version"          "version"    rexec '/usr/libexec/meow-api GET /version'
-check "built-in panel /ui"         "meow-rs"    rexec 'uclient-fetch -q -O - http://127.0.0.1:9090/ui'
+check "built-in panel /ui"         "MeowZ"    rexec 'uclient-fetch -q -O - http://127.0.0.1:9090/ui'
 check "LuCI Clients asset served"  "meow Clients" bash -c "docker exec $ROUTER cat /www/luci-static/resources/view/meow/clients.js"
 check "LuCI ACL grants arp exec"   "arp-hijack.sh clients" bash -c "docker exec $ROUTER cat /usr/share/rpcd/acl.d/luci-app-meow.json"
 check "LuCI ACL grants host hints" "getHostHints" bash -c "docker exec $ROUTER cat /usr/share/rpcd/acl.d/luci-app-meow.json"

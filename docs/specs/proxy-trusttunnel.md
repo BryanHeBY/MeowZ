@@ -16,19 +16,19 @@ and [pool policy](https://github.com/MetaCubeX/mihomo/blob/Alpha/transport/trust
 
 ## Build and configuration
 
-`trusttunnel` is an opt-in feature in `meow-proxy`, `meow-config` and
-`meow-app`. `trusttunnel-h3` is a second opt-in feature on top of it, for
+`trusttunnel` is an opt-in feature in `meowz-proxy`, `meowz-config` and
+`meowz`. `trusttunnel-h3` is a second opt-in feature on top of it, for
 the HTTP/3 transport: quiche is not in an H2-only build's dependency graph
 at all, so folding it in unconditionally would charge every build for a
 transport most nodes do not select (ADR-0007 binary-size caps). It links no
 second crypto library — quiche rides the same vendored BoringSSL as
-`meow-transport`'s TLS and the hysteria2 outbound. Existing `full` and
+`meowz-transport`'s TLS and the hysteria2 outbound. Existing `full` and
 `minimal` profile contents are unchanged pending upstream's feature/profile
 decision.
 
 ```sh
-cargo run -p meow-app --features trusttunnel -- -f config.yaml -t
-cargo run -p meow-app --features trusttunnel-h3 -- -f config.yaml -t
+cargo run -p meowz --features trusttunnel -- -f config.yaml -t
+cargo run -p meowz --features trusttunnel-h3 -- -f config.yaml -t
 ```
 
 ```yaml
@@ -85,7 +85,7 @@ not be silently dropped: a group that lists the name would otherwise shift
 that traffic onto a sibling member, or — once no member survives — degrade
 to a direct dial, which is the plaintext leak this closes. So the name stays
 bound, to a permanently dead placeholder
-([`UnavailableAdapter`](../../crates/meow-proxy/src/unavailable.rs)) whose
+([`UnavailableAdapter`](../../crates/meowz-proxy/src/unavailable.rs)) whose
 every dial fails naming the node and the reason. Runtime rebuilds and
 provider payloads apply the same rule.
 
@@ -106,7 +106,7 @@ contain — every official `full` release is built without
 `--features trusttunnel`, and no edit the operator can make to their config
 repairs that — and on a third-party provider payload, refetched on a timer,
 it would hand that payload's operator a daemon-wide kill switch. This
-follows the existing `MALFORMED_DIALER_PREFIX` precedent in `meow-config`:
+follows the existing `MALFORMED_DIALER_PREFIX` precedent in `meowz-config`:
 the node loads, the dial fails. `strict` remains the opt-in that *does*
 reject the payload, because there the operator has asked for every defect to
 be fatal.
@@ -353,19 +353,19 @@ adds no package to `Cargo.lock` and does not change the existing version
 range. The empty-DATA interoperability difference in 0.4.19 is discussed
 separately with a standalone h2 reproducer in
 [h2 #964](https://github.com/hyperium/h2/issues/964) and
-[meow-rs #732](https://github.com/meow-rs/meow-rs/issues/732). Tests cover valid interspersed
+[MeowZ #732](https://github.com/meow-rs/meow-rs/issues/732). Tests cover valid interspersed
 empty DATA and an empty-frame flood without disabling flood protection.
 
 ```sh
-cargo test -p meow-proxy --no-default-features --features trusttunnel --lib trusttunnel
-cargo test -p meow-proxy --no-default-features --features trusttunnel --test trusttunnel_integration
-cargo test -p meow-proxy --no-default-features --features trusttunnel --test trusttunnel_e2e
-cargo test -p meow-config --features trusttunnel --test trusttunnel_config_test
-cargo test -p meow-config --no-default-features --test trusttunnel_config_test
-cargo test -p meow-api --features meow-config/trusttunnel --test api_test trusttunnel_provider
-cargo test -p meow-proxy --no-default-features --features trusttunnel-h3 --lib trusttunnel
-cargo test -p meow-proxy --no-default-features --features trusttunnel-h3 --test trusttunnel_e2e
-cargo test -p meow-config --features trusttunnel-h3 --test trusttunnel_config_test
+cargo test -p meowz-proxy --no-default-features --features trusttunnel --lib trusttunnel
+cargo test -p meowz-proxy --no-default-features --features trusttunnel --test trusttunnel_integration
+cargo test -p meowz-proxy --no-default-features --features trusttunnel --test trusttunnel_e2e
+cargo test -p meowz-config --features trusttunnel --test trusttunnel_config_test
+cargo test -p meowz-config --no-default-features --test trusttunnel_config_test
+cargo test -p meowz-api --features meowz-config/trusttunnel --test api_test trusttunnel_provider
+cargo test -p meowz-proxy --no-default-features --features trusttunnel-h3 --lib trusttunnel
+cargo test -p meowz-proxy --no-default-features --features trusttunnel-h3 --test trusttunnel_e2e
+cargo test -p meowz-config --features trusttunnel-h3 --test trusttunnel_config_test
 ```
 
 Tests use in-memory H2 peers and self-signed loopback TLS fixtures. The TLS

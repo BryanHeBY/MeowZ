@@ -26,7 +26,7 @@ concurrency:
 jobs:
   tag:
     name: Tag version bump
-    if: github.repository == 'meow-rs/meow-rs'
+    if: github.repository == 'BryanHeBY/meowz' && github.event.repository.fork == false
     runs-on: ubuntu-latest
     permissions:
       contents: write

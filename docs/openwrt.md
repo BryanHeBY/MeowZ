@@ -1,8 +1,8 @@
-# meow on OpenWrt
+# MeowZ on OpenWrt
 
 Official `.ipk` (opkg) and `.apk` (apk-tools v3, OpenWrt 25.12+) packages for
 aarch64 and x86_64 OpenWrt devices are attached to every
-[GitHub release](https://github.com/madeye/meow-rs/releases) (issues
+[GitHub release](https://github.com/BryanHeBY/meowz/releases) (issues
 [#284](https://github.com/madeye/meow-rs/issues/284) and
 [#466](https://github.com/madeye/meow-rs/issues/466); x86_64 since
 [#725](https://github.com/meow-rs/meow-rs/issues/725)):
@@ -14,6 +14,9 @@ aarch64 and x86_64 OpenWrt devices are attached to every
 | `meow_<ver>-r1_<arch>.apk` | same architectures as the ipk |
 | `luci-app-meow_<ver>-r1_all.apk` | any (LuCI app, architecture-independent) |
 
+The packages retain the existing `meow` and `luci-app-meow` names for in-place
+upgrades. Both formats install `meowz` as a command alias for `/usr/bin/meow`.
+
 OpenWrt 25.12 and later replaced opkg with apk; use the `.apk` files there and
 the `.ipk` files on 24.10 and older. Both formats carry the same payload,
 maintainer scripts and config-file handling. Note the apk version suffix:
@@ -24,19 +27,19 @@ the same `aarch64` binary — only the opkg `Architecture:` label differs so
 that `opkg` accepts the package on your device. The `x86_64` package is for
 OpenWrt's x86/64 target (VMs and mini-PCs).
 
-Rolling alpha `.ipk`s and `.apk`s from `main` are published on the
-[`Prerelease-Alpha`](https://github.com/madeye/meow-rs/releases/tag/Prerelease-Alpha)
+When enabled, the alpha workflow publishes rolling `.ipk` and `.apk` builds on the
+[`Prerelease-Alpha`](https://github.com/BryanHeBY/meowz/releases/tag/Prerelease-Alpha)
 prerelease (unstable). Their version is `<last-release>-alpha.<YYYYMMDDHHMM>.<sha7>-1`,
 which opkg orders above the last stable release and below the next one;
 the `.apk`s use `<last-release>_git<YYYYMMDDHHMM>-r1`, which apk orders the
 same way. They cover the same architectures as above.
 
-Feature note: release binaries use the default meow-app feature set
+Feature note: release binaries use the default meowz feature set
 (`full` + `boring-tls`), so ECH and uTLS fingerprinting are included.
 
 32-bit arm / MIPS OpenWrt `.ipk`/`.apk` packages are not published
 (`openwrt_archs` is empty for those targets in the release matrix). The
-static `meow-<ref>-armv7-unknown-linux-musleabihf.tar.gz` release tarball
+static `meowz-<ref>-armv7-unknown-linux-musleabihf.tar.gz` release tarball
 works on 32-bit arm as-is. MIPS has no release artifact: `boring-sys`,
 which every feature bundle (`full` and `minimal` alike) requires, does not
 build there.
@@ -53,7 +56,7 @@ superset of one that is, the closest smaller package works — the binary
 makes no assumptions beyond the aarch64 baseline. Devices of other
 families (32-bit arm, mips, x86) can use a release tarball or a self-built
 static binary: 32-bit arm has the
-`meow-<ref>-armv7-unknown-linux-musleabihf.tar.gz` static build, and for
+`meowz-<ref>-armv7-unknown-linux-musleabihf.tar.gz` static build, and for
 `x86_64` the `x86_64-unknown-linux-musl` tarball works as-is.
 
 ## Install
@@ -313,9 +316,9 @@ reach the container.
 the OpenWrt SDK:
 
 ```sh
-cargo zigbuild --release --target aarch64-unknown-linux-musl --bin meow
+cargo zigbuild --release --target aarch64-unknown-linux-musl --bin meowz
 openwrt/build-ipk.sh meow \
-    --binary target/aarch64-unknown-linux-musl/release/meow \
+    --binary target/aarch64-unknown-linux-musl/release/meowz \
     --version 0.16.0-1 --arch aarch64_generic --outdir dist
 openwrt/build-ipk.sh luci --version 0.16.0-1 --outdir dist
 ```
@@ -328,7 +331,7 @@ needs apk-tools 3 (`apk mkpkg`) and root, and takes the apk-style
 # one-time: fetch a pinned static apk-tools 3 (Linux x86_64 / aarch64)
 openwrt/install-apk-tools.sh ~/.cache/apk-tools
 sudo APK=$HOME/.cache/apk-tools/apk openwrt/build-apk.sh meow \
-    --binary target/aarch64-unknown-linux-musl/release/meow \
+    --binary target/aarch64-unknown-linux-musl/release/meowz \
     --version 0.16.0-r1 --arch aarch64_generic --outdir dist
 sudo APK=$HOME/.cache/apk-tools/apk openwrt/build-apk.sh luci --version 0.16.0-r1 --outdir dist
 ```

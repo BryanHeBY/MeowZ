@@ -14,11 +14,11 @@ if [ "$DURATION" -lt 3 ]; then
     exit 1
 fi
 
-echo "=== Building meow-rs (release) ==="
-cargo build --release -p meow-app -p meow-bench
+echo "=== Building MeowZ (release) ==="
+cargo build --release -p meowz -p meowz-bench
 
-RUST_BINARY="./target/release/meow"
-BENCH_BINARY="./target/release/meow-bench"
+RUST_BINARY="./target/release/meowz"
+BENCH_BINARY="./target/release/meowz-bench"
 
 # Download Go mihomo if not provided
 if [ -z "$GO_BINARY" ]; then
@@ -82,7 +82,7 @@ if [ -z "$GO_BINARY" ]; then
         fi
     fi
 
-    # Provenance for results.json: meow-bench records $MIHOMO_VERSION.
+    # Provenance for results.json: meowz-bench records $MIHOMO_VERSION.
     # The stamp file only describes the managed binary — a caller-provided
     # GO_BINARY must not inherit it (it may be a different release).
     if [ -z "${MIHOMO_VERSION:-}" ] && [ -f target/bench/mihomo-version ]; then

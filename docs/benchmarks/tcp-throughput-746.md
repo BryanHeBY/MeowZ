@@ -47,7 +47,7 @@ The large-transfer benchmark also now rejects incomplete echoes instead
 of reporting throughput after early EOF. A regression test has a SOCKS
 server accept the entire upload but return only half of the echo.
 
-The new [`throughput_interleaved`](../../crates/meow-bench/examples/throughput_interleaved.rs)
+The new [`throughput_interleaved`](../../crates/meowz-bench/examples/throughput_interleaved.rs)
 example reuses the normal echo server, SOCKS client, and throughput
 functions. It accepts two or three running proxies, warms each once, and
 rotates execution order. Three proxies use all six permutations; two use
@@ -120,8 +120,8 @@ Validation passed:
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets -- -D warnings`
 - `cargo test --lib` (2,241 tests)
-- `cargo test -p meow-bench` (truncated-echo regression)
-- `cargo build --release -p meow-app -p meow-bench`
+- `cargo test -p meowz-bench` (truncated-echo regression)
+- `cargo build --release -p meowz -p meowz-bench`
 - Three complete 60-round comparisons, with exact byte counts in all samples.
 
 At the recorded benchmark source revision `3c27aca`, the rebuilt `meow`
@@ -134,8 +134,8 @@ Only harness behavior changes; no runtime speedup is attributed to this patch.
 Build the application and example:
 
 ```bash
-cargo build --release -p meow-app -p meow-bench
-cargo build --release -p meow-bench --example throughput_interleaved
+cargo build --release -p meowz -p meowz-bench
+cargo build --release -p meowz-bench --example throughput_interleaved
 mkdir -p target/bench/746
 ```
 
@@ -147,7 +147,7 @@ sed 's/mixed-port: 17890/mixed-port: 18391/' config-bench.yaml > target/bench/74
 for trial in 1 2 3; do
   (
     set -e
-    target/release/meow -f target/bench/746/meow.yaml > "target/bench/746/meow-$trial.log" 2>&1 &
+    target/release/meowz -f target/bench/746/meow.yaml > "target/bench/746/meow-$trial.log" 2>&1 &
     meow_pid=$!
     "$MIHOMO" -f target/bench/746/mihomo.yaml > "target/bench/746/mihomo-$trial.log" 2>&1 &
     mihomo_pid=$!

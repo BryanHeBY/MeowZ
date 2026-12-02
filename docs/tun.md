@@ -40,8 +40,8 @@ rules:
 Then:
 
 1. **Windows**: official release zips already contain [`wintun.dll`](https://www.wintun.net/)
-   next to `meow.exe`. From-source builds embed the official signed DLL in
-   `meow.exe` and extract it on first TUN start if no sidecar is found
+   next to `meowz.exe`. From-source builds embed the official signed DLL in
+   `meowz.exe` and extract it on first TUN start if no sidecar is found
    (override the compile-time file with `MEOW_WINTUN_DLL=`). You can still
    fetch a sidecar with `scripts/fetch-wintun.sh --target x86_64-pc-windows-msvc --outdir .`.
    Run the shell elevated ("Run as administrator"). **Linux/macOS**: run as root
@@ -342,7 +342,7 @@ Verification on a Linux host (or VM). Pick targets *off* the local subnet
 (`http_proxy` / `https_proxy` in the environment bypass the TUN):
 
 ```bash
-sudo ./meow -f config.yaml            # global scope active; the log shows
+sudo ./meowz -f config.yaml            # global scope active; the log shows
                                       #   outbound sockets bound to 'eth0'
 ip rule | grep '^92'                  # the policy rules (9200-9202)
 ip route show table 1835364215        # default dev meow-tun
@@ -431,7 +431,7 @@ x86_64, `CAP_NET_ADMIN` only, debug build), with a `tun:` section of just
 The same checks on macOS:
 
 ```bash
-sudo ./meow -f config.yaml
+sudo ./meowz -f config.yaml
 route -n get 1.1.1.1 | grep interface   # → the utun device
 curl 1.1.1.1                            # captured (check meow logs)
 netstat -rn -f inet | grep -c utun      # after stopping meow: 0
@@ -504,7 +504,7 @@ on #375:
 
 ```powershell
 # Windows (elevated)
-.\meow.exe -f config.yaml
+.\meowz.exe -f config.yaml
 Find-NetRoute -RemoteIPAddress 1.1.1.1 | Select-Object InterfaceAlias  # → the tun adapter
 curl.exe 1.1.1.1                       # captured (check meow logs)
 Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meow: none

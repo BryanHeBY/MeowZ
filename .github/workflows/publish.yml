@@ -40,7 +40,7 @@ concurrency:
 
 jobs:
   publish:
-    if: github.event.repository.fork == false
+    if: github.repository == 'BryanHeBY/meowz'
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
@@ -52,7 +52,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # BoringSSL (the TLS backend behind meow-transport's `tls` feature) needs cmake.
+      # BoringSSL (the TLS backend behind meowz-transport's `tls` feature) needs cmake.
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake
 
@@ -81,14 +81,14 @@ jobs:
             echo "Running in DRY-RUN mode (no uploads)."
           fi
 
-          # Dependency-safe order (includes dev-dependency edges, e.g. meow-tunnel
-          # dev-depends on meow-config, so config precedes tunnel). meow-bench is
+          # Dependency-safe order (includes dev-dependency edges, e.g. meowz-tunnel
+          # dev-depends on meowz-config, so config precedes tunnel). meowz-bench is
           # intentionally not published.
           crates=(
-            meow-common meow-trie meow-anytls meow-lwip meow-wireguard
-            meow-wgstack meow-transport meow-rules meow-dns meow-proxy
-            meow-config meow-tunnel meow-listener meow-api
-            meow-app
+            meowz-common meowz-trie meowz-anytls meowz-lwip meowz-wireguard
+            meowz-wgstack meowz-transport meowz-rules meowz-dns meowz-proxy
+            meowz-config meowz-tunnel meowz-listener meowz-api
+            meowz
           )
 
           for c in "${crates[@]}"; do

@@ -31,7 +31,7 @@ jobs:
   prepare:
     name: Compute alpha identifiers
     # Forks must never publish (or even burn minutes on) a Prerelease-Alpha.
-    if: github.repository == 'meow-rs/meow-rs'
+    if: github.repository == 'BryanHeBY/meowz' && github.event.repository.fork == false
     runs-on: ubuntu-latest
     outputs:
       short_sha: ${{ steps.id.outputs.short_sha }}
@@ -150,7 +150,7 @@ jobs:
             echo
             echo "- Commit: [\`${SHORT_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})"
             echo "- Built: ${built}"
-            echo "- \`meow -v\` reports: \`<version>-alpha+${SHORT_SHA}\`"
+            echo "- \`meowz -v\` reports: \`<version>-alpha+${SHORT_SHA}\`"
             echo "- OpenWrt package version: \`${IPK_VERSION}-1\` (ipk), \`${APK_VERSION}-r1\` (apk)"
             echo
             if [ -n "$last" ]; then

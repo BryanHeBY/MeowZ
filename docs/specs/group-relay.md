@@ -31,7 +31,7 @@ with subscription nodes; geographically distributed double-hop for
 censorship circumvention.
 
 Relay groups appear frequently in advanced Clash Meta configs. Without
-them, meow-rs silently drops the group (parse error → group absent
+them, MeowZ silently drops the group (parse error → group absent
 → any rule referencing it matches `DIRECT` or errors, depending on
 tunnel mode).
 
@@ -42,7 +42,7 @@ Upstream Go mihomo implements relay in ~200 LOC at
 
 In scope:
 
-1. `RelayGroup` struct in `crates/meow-proxy/src/group/relay.rs`
+1. `RelayGroup` struct in `crates/meowz-proxy/src/group/relay.rs`
    implementing `ProxyAdapter`.
 2. TCP relay through a chain of ≥2 proxies. Hop 0 dials via
    `ProxyAdapter::dial_tcp` with the *next hop's address* as the
@@ -63,7 +63,7 @@ In scope:
    follow-up (issue #495 item 6).
 4. Minimum chain length: 2 proxies. Single-proxy `relay` is a
    configuration error — hard-error at parse time.
-5. `AdapterType::Relay` added to `meow-common/src/adapter_type.rs`.
+5. `AdapterType::Relay` added to `meowz-common/src/adapter_type.rs`.
 6. YAML config parser for `type: relay` groups.
 
 Out of scope:
@@ -283,7 +283,7 @@ hop is never told to open a real connection past it.
 ### Struct
 
 ```rust
-// crates/meow-proxy/src/group/relay.rs
+// crates/meowz-proxy/src/group/relay.rs
 
 pub struct RelayGroup {
     name: String,
@@ -324,7 +324,7 @@ MeowError::RelayHopFailed { hop: usize, source: Box<MeowError> }
 Error message shape: `"relay chain failed at hop {hop}: {source}"`
 (`RelayHopFailed`'s `Display`; hop is the flattened chain index).
 
-Add `RelayHopFailed` to `MeowError` in `meow-common`. Do NOT use
+Add `RelayHopFailed` to `MeowError` in `meowz-common`. Do NOT use
 `anyhow::Context::context()` at the public boundary — `MeowError`
 is the error type for all `ProxyAdapter` results. Use anyhow only for
 internal plumbing within the relay implementation, not at the return
@@ -414,17 +414,17 @@ the TCP dial — a `handshake_over` split would be needed to terminate on
 a relay-supplied stream). Mux pooling is bypassed on relay-supplied
 streams.
 
-- [ ] Add `AdapterType::Relay` to `meow-common/src/adapter_type.rs`.
+- [ ] Add `AdapterType::Relay` to `meowz-common/src/adapter_type.rs`.
 - [ ] Add `connect_over(&self, stream: Box<dyn ProxyConn>, meta: &Metadata) -> Result<Box<dyn ProxyConn>>`
-      to the `ProxyAdapter` trait in `meow-common`. Required method —
+      to the `ProxyAdapter` trait in `meowz-common`. Required method —
       no default impl. Update ALL existing adapters (Direct, Reject,
       Shadowsocks, Trojan) before implementing RelayGroup.
 - [ ] Add `MeowError::RelayHopFailed { hop: usize, source: Box<MeowError> }`
-      to `meow-common`.
+      to `meowz-common`.
 - [ ] Implement `group/relay.rs`. Comment at top cites upstream:
       `// upstream: adapter/outbound/relay.go`.
       Add `debug_assert!(proxies.len() >= 2)` in `RelayGroup::new`.
-- [ ] Wire `parse_proxy_group` in `meow-config` to recognise
+- [ ] Wire `parse_proxy_group` in `meowz-config` to recognise
       `type: relay`. Hard-errors for `proxies.len() < 2`.
 - [ ] Update `docs/roadmap.md` M1.C-2 row with merged PR link.
 

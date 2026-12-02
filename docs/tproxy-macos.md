@@ -60,7 +60,7 @@ rules:
 ```
 
 ```bash
-sudo ./meow -f config.yaml
+sudo ./meowz -f config.yaml
 # → INFO pf anchor 'com.apple/com.meow.tproxy.<pid>.0' loaded
 # → INFO TProxy listener 'tproxy' started on 127.0.0.1:7893
 ```
@@ -158,7 +158,7 @@ anchor loaded, `curl http://1.1.1.1/` from a non-root shell returns normally
 and meow logs
 
 ```
-INFO meow_listener::tproxy: 192.168.x.x:49219 --> 1.1.1.1:80 match MATCH(DIRECT) using DIRECT
+INFO meowz_listener::tproxy: 192.168.x.x:49219 --> 1.1.1.1:80 match MATCH(DIRECT) using DIRECT
 ```
 
 ## Limitations

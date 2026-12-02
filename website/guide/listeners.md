@@ -1,6 +1,6 @@
 # Listeners
 
-Listeners are meow-rs's inbounds — the local ports it accepts traffic on. There are two
+Listeners are MeowZ's inbounds — the local ports it accepts traffic on. There are two
 ways to declare them: the shorthand top-level ports, and the explicit `listeners` array.
 
 ## Shorthand ports
@@ -93,7 +93,7 @@ own OS-assigned port.
   SS UDP relay (default `true`) and is unrelated to tproxy's `udp`.
   Included in the release binaries (the `listener-shadowsocks` cargo
   feature is in `full`, not in `minimal` — see
-  [ss-listener.md](https://github.com/meow-rs/meow-rs/blob/main/docs/ss-listener.md));
+  [ss-listener.md](https://github.com/BryanHeBY/meowz/blob/main/docs/ss-listener.md));
   a build without it fails `-t`/startup rather than silently skipping the
   port.
 - **`anytls`** — AnyTLS server inbound (mihomo/Clash Meta compatible), TLS
@@ -127,7 +127,7 @@ own OS-assigned port.
   anytls entry is always enabled and always UDP-capable); unsupported
   `client-auth-*`/`ech-key`/`shadow-tls`/`res-tls`/`jls-config` settings
   are rejected rather than silently ignored. See
-  [docs/specs/listener-anytls.md](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/listener-anytls.md)
+  [docs/specs/listener-anytls.md](https://github.com/BryanHeBY/meowz/blob/main/docs/specs/listener-anytls.md)
   for the full contract.
 - **`vless`** — VLESS server inbound for XTLS `xtls-rprx-vision` clients.
   The outer transport is either standard TLS 1.3 (`certificate` +
@@ -169,8 +169,8 @@ own OS-assigned port.
   no automatic v2-to-v1 downgrade. The authenticated username is available to `IN-USER`, and `IN-TYPE,VLESS`
   matches the inbound alongside `IN-NAME`, `IN-PORT`, or a listener
   `proxy:`/`rule:` override. See
-  [docs/specs/listener-vless.md](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/listener-vless.md)
-  and the [migration guide](https://github.com/meow-rs/meow-rs/blob/main/docs/migration-from-go-mihomo.md#vless-vision-server-inbound-listeners-type-vless)
+  [docs/specs/listener-vless.md](https://github.com/BryanHeBY/meowz/blob/main/docs/specs/listener-vless.md)
+  and the [migration guide](https://github.com/BryanHeBY/meowz/blob/main/docs/migration-from-go-mihomo.md#vless-vision-server-inbound-listeners-type-vless)
   for traps such as `reality-config` versus `reality-opts`, empty short IDs,
   `target`/`xver`, and GlobalID.
 - **`tun:`** (top-level, not in this array) — L3 TUN inbound. On Windows this is a

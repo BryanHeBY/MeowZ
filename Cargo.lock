@@ -2445,14 +2445,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-anytls"
+name = "meowz"
+version = "0.30.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "clap",
+ "dashmap",
+ "dhat",
+ "libc",
+ "log",
+ "maxminddb",
+ "meowz-api",
+ "meowz-common",
+ "meowz-config",
+ "meowz-dns",
+ "meowz-listener",
+ "meowz-proxy",
+ "meowz-rules",
+ "meowz-transport",
+ "meowz-trie",
+ "meowz-tunnel",
+ "mimalloc",
+ "parking_lot",
+ "same-file",
+ "serde-saphyr",
+ "serde_json",
+ "smol_str",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "windows-service",
+ "windows-sys 0.61.2",
+ "x25519-dalek",
+ "zstd",
+]
+
+[[package]]
+name = "meowz-anytls"
 version = "0.30.0"
 dependencies = [
  "anyhow",
  "bytes",
  "libc",
  "md5",
- "meow-common",
+ "meowz-common",
  "notify",
  "once_cell",
  "rand 0.9.5",
@@ -2474,7 +2514,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-api"
+name = "meowz-api"
 version = "0.30.0"
 dependencies = [
  "anyhow",
@@ -2490,15 +2530,15 @@ dependencies = [
  "http-body-util",
  "httparse",
  "libc",
- "meow-common",
- "meow-config",
- "meow-dns",
- "meow-listener",
- "meow-proxy",
- "meow-rules",
- "meow-transport",
- "meow-trie",
- "meow-tunnel",
+ "meowz-common",
+ "meowz-config",
+ "meowz-dns",
+ "meowz-listener",
+ "meowz-proxy",
+ "meowz-rules",
+ "meowz-transport",
+ "meowz-trie",
+ "meowz-tunnel",
  "parking_lot",
  "prometheus-client",
  "serde",
@@ -2523,47 +2563,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-app"
-version = "0.30.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.22.1",
- "clap",
- "dashmap",
- "dhat",
- "libc",
- "log",
- "maxminddb",
- "meow-api",
- "meow-common",
- "meow-config",
- "meow-dns",
- "meow-listener",
- "meow-proxy",
- "meow-rules",
- "meow-transport",
- "meow-trie",
- "meow-tunnel",
- "mimalloc",
- "parking_lot",
- "same-file",
- "serde-saphyr",
- "serde_json",
- "smol_str",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "windows-service",
- "windows-sys 0.61.2",
- "x25519-dalek",
- "zstd",
-]
-
-[[package]]
-name = "meow-bench"
+name = "meowz-bench"
 version = "0.30.0"
 dependencies = [
  "anyhow",
@@ -2577,7 +2577,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-cli"
+name = "meowz-cli"
 version = "0.30.0"
 dependencies = [
  "anyhow",
@@ -2588,12 +2588,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "meow-api",
- "meow-common",
- "meow-config",
- "meow-dns",
- "meow-trie",
- "meow-tunnel",
+ "meowz-api",
+ "meowz-common",
+ "meowz-config",
+ "meowz-dns",
+ "meowz-trie",
+ "meowz-tunnel",
  "parking_lot",
  "serde",
  "serde-saphyr",
@@ -2604,7 +2604,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-common"
+name = "meowz-common"
 version = "0.30.0"
 dependencies = [
  "async-trait",
@@ -2631,7 +2631,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-config"
+name = "meowz-config"
 version = "0.30.0"
 dependencies = [
  "anyhow",
@@ -2646,12 +2646,12 @@ dependencies = [
  "ipnet",
  "libc",
  "maxminddb",
- "meow-common",
- "meow-dns",
- "meow-proxy",
- "meow-rules",
- "meow-transport",
- "meow-trie",
+ "meowz-common",
+ "meowz-dns",
+ "meowz-proxy",
+ "meowz-rules",
+ "meowz-transport",
+ "meowz-trie",
  "parking_lot",
  "regex",
  "serde",
@@ -2669,7 +2669,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-dns"
+name = "meowz-dns"
 version = "0.30.0"
 dependencies = [
  "async-trait",
@@ -2683,9 +2683,9 @@ dependencies = [
  "ipnet",
  "lru 0.18.5",
  "maxminddb",
- "meow-common",
- "meow-transport",
- "meow-trie",
+ "meowz-common",
+ "meowz-transport",
+ "meowz-trie",
  "parking_lot",
  "quiche",
  "rand 0.9.5",
@@ -2703,7 +2703,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-listener"
+name = "meowz-listener"
 version = "0.30.0"
 dependencies = [
  "aes-gcm 0.10.3",
@@ -2717,18 +2717,18 @@ dependencies = [
  "hmac",
  "ipnet",
  "libc",
- "meow-anytls",
- "meow-common",
- "meow-config",
- "meow-dns",
- "meow-lwip",
- "meow-proxy",
- "meow-rules",
- "meow-transport",
- "meow-trie",
- "meow-tunnel",
- "meow-wgstack",
- "meow-wireguard",
+ "meowz-anytls",
+ "meowz-common",
+ "meowz-config",
+ "meowz-dns",
+ "meowz-lwip",
+ "meowz-proxy",
+ "meowz-rules",
+ "meowz-transport",
+ "meowz-trie",
+ "meowz-tunnel",
+ "meowz-wgstack",
+ "meowz-wireguard",
  "netlink-packet-core 0.9.0",
  "netlink-packet-route 0.33.0",
  "netlink-sys",
@@ -2756,7 +2756,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-lwip"
+name = "meowz-lwip"
 version = "0.30.0"
 dependencies = [
  "bindgen",
@@ -2770,7 +2770,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-proxy"
+name = "meowz-proxy"
 version = "0.30.0"
 dependencies = [
  "aes 0.8.4",
@@ -2793,13 +2793,13 @@ dependencies = [
  "ipnet",
  "libc",
  "md-5",
- "meow-anytls",
- "meow-common",
- "meow-dns",
- "meow-transport",
- "meow-trie",
- "meow-wgstack",
- "meow-wireguard",
+ "meowz-anytls",
+ "meowz-common",
+ "meowz-dns",
+ "meowz-transport",
+ "meowz-trie",
+ "meowz-wgstack",
+ "meowz-wireguard",
  "ml-kem",
  "parking_lot",
  "psl",
@@ -2827,14 +2827,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-rules"
+name = "meowz-rules"
 version = "0.30.0"
 dependencies = [
  "criterion",
  "ipnet",
  "maxminddb",
- "meow-common",
- "meow-trie",
+ "meowz-common",
+ "meowz-trie",
  "regex",
  "smol_str",
  "tempfile",
@@ -2844,7 +2844,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-transport"
+name = "meowz-transport"
 version = "0.30.0"
 dependencies = [
  "aes 0.9.3",
@@ -2897,7 +2897,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-trie"
+name = "meowz-trie"
 version = "0.30.0"
 dependencies = [
  "criterion",
@@ -2905,7 +2905,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-tunnel"
+name = "meowz-tunnel"
 version = "0.30.0"
 dependencies = [
  "async-trait",
@@ -2914,12 +2914,12 @@ dependencies = [
  "dashmap",
  "ipnet",
  "libc",
- "meow-common",
- "meow-config",
- "meow-dns",
- "meow-proxy",
- "meow-rules",
- "meow-trie",
+ "meowz-common",
+ "meowz-config",
+ "meowz-dns",
+ "meowz-proxy",
+ "meowz-rules",
+ "meowz-trie",
  "parking_lot",
  "regex",
  "serde",
@@ -2937,12 +2937,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-wgstack"
+name = "meowz-wgstack"
 version = "0.30.0"
 dependencies = [
  "bytes",
  "libc",
- "meow-common",
+ "meowz-common",
  "smoltcp",
  "socket2 0.5.10",
  "tokio",
@@ -2950,7 +2950,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "meow-wireguard"
+name = "meowz-wireguard"
 version = "0.30.0"
 dependencies = [
  "aead 0.5.2",

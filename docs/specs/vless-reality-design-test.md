@@ -53,7 +53,7 @@ Downloaded subscription configs should stay under `/tmp`, for example
 - Do not use a third-party Reality / XTLS / VLESS protocol implementation.
 - Do not vendor xray or mihomo code.
 - It is acceptable to reference `/Users/jiawengeng/code/mihomo` for behavior and
-  wire layout, but the implementation must live in meow-rs crates.
+  wire layout, but the implementation must live in MeowZ crates.
 - The Reality TLS state machine, ClientHello construction, TLS 1.3 key schedule,
   TLS record encryption/decryption, Reality certificate authentication, and
   XTLS-Vision DIRECT switching are implemented in this repository.
@@ -85,7 +85,7 @@ Out of scope:
 
 ## Config Entry Point
 
-`meow-config` parses `reality-opts` in the VLESS parser:
+`meowz-config` parses `reality-opts` in the VLESS parser:
 
 - `public-key`: base64 RawURL without padding. The decoded value must be a
   32-byte X25519 public key.
@@ -106,9 +106,9 @@ Data flow:
 
 ```text
 YAML VLESS proxy
-  -> meow-config::parse_vless
-  -> meow_transport::tls::TlsConfig { reality: Some(RealityConfig) }
-  -> meow_transport::tls::TlsLayer::new
+  -> meowz-config::parse_vless
+  -> meowz_transport::tls::TlsConfig { reality: Some(RealityConfig) }
+  -> meowz_transport::tls::TlsLayer::new
   -> RealityTlsLayer
   -> VlessConn
   -> VisionConn when flow = xtls-rprx-vision
@@ -116,7 +116,7 @@ YAML VLESS proxy
 
 ## Reality TLS Implementation
 
-Implementation file: `crates/meow-transport/src/reality_tls.rs`.
+Implementation file: `crates/meowz-transport/src/reality_tls.rs`.
 
 Handshake flow:
 
@@ -164,9 +164,9 @@ read side switches only after the server DIRECT padding frame is fully drained.
 
 Implementation files:
 
-- `crates/meow-proxy/src/vless/conn.rs`
-- `crates/meow-proxy/src/vless/vision.rs`
-- `crates/meow-proxy/src/vless_adapter.rs`
+- `crates/meowz-proxy/src/vless/conn.rs`
+- `crates/meowz-proxy/src/vless/vision.rs`
+- `crates/meowz-proxy/src/vless_adapter.rs`
 
 Key design points:
 
@@ -212,25 +212,25 @@ cargo fmt --check
 Application build:
 
 ```bash
-cargo check -p meow-app --features boring-tls
+cargo check -p meowz --features boring-tls
 ```
 
 Reality TLS transport tests:
 
 ```bash
-cargo test -p meow-transport --features boring-tls
+cargo test -p meowz-transport --features boring-tls
 ```
 
 VLESS Reality config parsing tests:
 
 ```bash
-cargo test -p meow-config --test vless_config_test --features boring-tls
+cargo test -p meowz-config --test vless_config_test --features boring-tls
 ```
 
 Vision DIRECT / ServerHello filter tests:
 
 ```bash
-cargo test -p meow-proxy --features vless-vision vision --lib
+cargo test -p meowz-proxy --features vless-vision vision --lib
 ```
 
 Important coverage:
@@ -254,7 +254,7 @@ Important coverage:
 config validation:
 
 ```bash
-cargo run -p meow-app --features boring-tls -- -f /tmp/meow-reality-one.yml -t
+cargo run -p meowz --features boring-tls -- -f /tmp/meow-reality-one.yml -t
 ```
 
 Expected:
@@ -269,7 +269,7 @@ commit it:
 ```bash
 SUB_URL='<user-provided-subscription-url>'
 curl -fsSL "$SUB_URL" -o /tmp/meow-clash.yml
-cargo run -p meow-app --features boring-tls -- -f /tmp/meow-clash.yml -t
+cargo run -p meowz --features boring-tls -- -f /tmp/meow-clash.yml -t
 ```
 
 The full subscription may contain currently unsupported proxy types such as
@@ -289,8 +289,8 @@ kill a process the user may be observing without confirming it first.
 Start meow:
 
 ```bash
-RUST_LOG=meow=info,meow_config=warn,meow_proxy=debug,meow_tunnel=debug,meow_transport=debug \
-cargo run -p meow-app --features boring-tls -- -f /tmp/meow-reality-one.yml
+RUST_LOG=meowz=info,meowz_config=warn,meowz_proxy=debug,meowz_tunnel=debug,meowz_transport=debug \
+cargo run -p meowz --features boring-tls -- -f /tmp/meow-reality-one.yml
 ```
 
 Default curl, HTTP/2 acceptance:
@@ -340,10 +340,10 @@ Acceptance interpretation:
 Local validation during this branch:
 
 - `cargo fmt --check` passed.
-- `cargo check -p meow-app --features boring-tls` passed.
-- `cargo test -p meow-proxy --features vless-vision vision --lib` passed.
-- `cargo test -p meow-transport --features boring-tls` passed.
-- `cargo test -p meow-config --test vless_config_test --features boring-tls` passed.
+- `cargo check -p meowz --features boring-tls` passed.
+- `cargo test -p meowz-proxy --features vless-vision vision --lib` passed.
+- `cargo test -p meowz-transport --features boring-tls` passed.
+- `cargo test -p meowz-config --test vless_config_test --features boring-tls` passed.
 - `/tmp/meow-reality-one.yml` config validation passed.
 - Running `/tmp/meow-reality-one.yml`, the default curl HTTPS smoke test returned
   `http_code=204 http_version=2`.

@@ -28,7 +28,7 @@ production tproxy gateway against its **live 7,528-rule subscription config**
 A single-source harness restricted to the API surface shared by both
 versions (`CompiledRuleSet::build` / `CompiledRuleSet::match_rules` — the
 same entry points `Tunnel` uses at each version) was compiled as a
-`meow-tunnel` example at each commit with
+`meowz-tunnel` example at each commit with
 `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31`, so each
 binary carries its own version's release codegen. Source is in the appendix.
 
@@ -88,13 +88,13 @@ CIDR-heavy config ever makes this hurt, the per-rule `simplify()` call
 
 ## Appendix: harness source
 
-Compiled as `crates/meow-tunnel/examples/rulebench.rs` at each commit
+Compiled as `crates/meowz-tunnel/examples/rulebench.rs` at each commit
 (not committed to the tree — reproduce by copy-paste):
 
 ```rust
-use meow_common::Metadata;
-use meow_config::load_config_from_str;
-use meow_tunnel::rule_ir::CompiledRuleSet;
+use meowz_common::Metadata;
+use meowz_config::load_config_from_str;
+use meowz_tunnel::rule_ir::CompiledRuleSet;
 use std::net::IpAddr;
 use std::time::Instant;
 

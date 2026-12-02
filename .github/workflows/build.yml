@@ -10,7 +10,7 @@ on:
     inputs:
       ref:
         description: >-
-          Name embedded in archive names: meow-<ref>-<target>.{tar.gz,zip}
+          Name embedded in archive names: meowz-<ref>-<target>.{tar.gz,zip}
           (a tag such as v0.3.0, or alpha-<sha7>).
         required: true
         type: string
@@ -32,7 +32,7 @@ on:
         default: ""
       version_suffix:
         description: >-
-          Appended to the version the binary reports (`meow -v`), e.g.
+          Appended to the version the binary reports (`meowz -v`), e.g.
           "-alpha+abc1234". Empty for tagged releases.
         required: false
         type: string
@@ -46,20 +46,20 @@ jobs:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     env:
-      # Read by crates/meow-app/build.rs; empty for tagged releases.
+      # Read by crates/meowz/build.rs; empty for tagged releases.
       MEOW_VERSION_SUFFIX: ${{ inputs.version_suffix }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Every release target builds with the meow-app default feature set
+          # Every release target builds with the meowz default feature set
           # (`full`; TLS is BoringSSL). Targets that cannot link boring-sys
           # (MIPS, windows-gnu) are not shipped and — since the rustls backend
           # was removed — cannot be built with TLS at all.
-          # `desktop: true` targets also ship meow-cli and its agent skill
-          # (skills/meow-cli/) beside meow; armv7 and riscv64, router and
-          # board targets, ship meow alone. x86_64 and aarch64 musl count as
-          # desktop: Linux GUIs that ship meow as their core take the static
+          # `desktop: true` targets also ship meowz-cli and its agent skill
+          # (skills/meowz-cli/) beside meowz; armv7 and riscv64, router and
+          # board targets, ship meowz alone. x86_64 and aarch64 musl count as
+          # desktop: Linux GUIs that ship MeowZ as their core take the static
           # musl build.
           #
           # 32-bit musl used to be on that list too. The blocker is not the
@@ -227,7 +227,7 @@ jobs:
         if: runner.os == 'Linux' && matrix.toolchain == ''
 
       # Targets with a `toolchain:` image build inside it, with the checkout
-      # bind-mounted at /src. The script writes target/<triple>/release/meow
+      # bind-mounted at /src. The script writes target/<triple>/release/meowz
       # on the host, so the packaging steps below are unchanged — and so
       # rust-cache above keeps caching the expensive part across runs. Only
       # the crate registry is re-fetched inside the container each run
@@ -256,24 +256,24 @@ jobs:
         if: matrix.toolchain == ''
         shell: bash
         run: |
-          # Default features = full (meow-app/Cargo.toml); TLS is BoringSSL.
+          # Default features = full (meowz/Cargo.toml); TLS is BoringSSL.
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cargo zigbuild --release --locked --target ${{ matrix.target }} --bin meow
+            cargo zigbuild --release --locked --target ${{ matrix.target }} --bin meowz
           else
-            cargo build --release --locked --target ${{ matrix.target }} --bin meow
+            cargo build --release --locked --target ${{ matrix.target }} --bin meowz
           fi
 
-      - name: Build meow-cli
+      - name: Build meowz-cli
         if: matrix.desktop
         shell: bash
         run: |
-          # A build of its own: meow-cli links none of the engine, and
-          # building it beside `--bin meow` would unify meow's features
+          # A build of its own: meowz-cli links none of the engine, and
+          # building it beside `--bin meowz` would unify meow's features
           # into its dependencies.
           if [ "${{ runner.os }}" = "Linux" ]; then
-            cargo zigbuild --release --locked --target ${{ matrix.target }} -p meow-cli
+            cargo zigbuild --release --locked --target ${{ matrix.target }} -p meowz-cli
           else
-            cargo build --release --locked --target ${{ matrix.target }} -p meow-cli
+            cargo build --release --locked --target ${{ matrix.target }} -p meowz-cli
           fi
 
       # Runs the produced binary — the `file` assert proves linkage, not
@@ -296,7 +296,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user
-          bin="target/${{ matrix.target }}/release/meow"
+          bin="target/${{ matrix.target }}/release/meowz"
           "${{ matrix.qemu }}" "$bin" -v
           "${{ matrix.qemu }}" "$bin" -t -d "$(mktemp -d)" -f "$PWD/config.example.yaml"
 
@@ -307,19 +307,19 @@ jobs:
         if: matrix.minimal_budget_bytes != 0 && runner.os == 'Linux' && matrix.toolchain == ''
         env:
           # Keep the size-check build separate from the full release artifact.
-          # Cargo otherwise reuses target/<triple>/release/meow and the
+          # Cargo otherwise reuses target/<triple>/release/meowz and the
           # minimal build replaces the binary that is packaged below.
           CARGO_TARGET_DIR: target/minimal
         run: |
           cargo zigbuild --release --locked \
             --no-default-features --features minimal \
             --target ${{ matrix.target }} \
-            --bin meow
+            --bin meowz
 
       - name: Minimal binary size check
         if: matrix.minimal_budget_bytes != 0 && runner.os == 'Linux'
         run: |
-          SIZE=$(stat -c%s "target/minimal/${{ matrix.target }}/release/meow")
+          SIZE=$(stat -c%s "target/minimal/${{ matrix.target }}/release/meowz")
           BUDGET=${{ matrix.minimal_budget_bytes }}
           echo "Minimal binary size: ${SIZE} bytes (budget: ${BUDGET} bytes)"
           if [ "${SIZE}" -gt "${BUDGET}" ]; then
@@ -361,21 +361,21 @@ jobs:
           # `ref` is chosen by the caller (the tag, or the dispatch tag input
           # — GITHUB_REF_NAME would be a branch name that may contain slashes).
           ref="${{ inputs.ref }}"
-          name="meow-${ref}-${{ matrix.target }}"
+          name="meowz-${ref}-${{ matrix.target }}"
           staging="dist/${name}"
           exe=""
           if [ "${{ runner.os }}" = "Windows" ]; then exe=".exe"; fi
           mkdir -p "${staging}"
           if [ "${{ matrix.desktop }}" = "true" ]; then
-            # meow-cli, and its agent skill as a folder an agent's skills
+            # meowz-cli, and its agent skill as a folder an agent's skills
             # directory takes as is.
-            cp "target/${{ matrix.target }}/release/meow-cli${exe}" "${staging}/"
+            cp "target/${{ matrix.target }}/release/meowz-cli${exe}" "${staging}/"
             mkdir -p "${staging}/skills"
-            cp -R crates/meow-cli/skills/meow-cli "${staging}/skills/"
+            cp -R crates/meowz-cli/skills/meowz-cli "${staging}/skills/"
           fi
 
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/release/meow.exe" "${staging}/"
+            cp "target/${{ matrix.target }}/release/meowz.exe" "${staging}/"
             cp dist/wintun/wintun.dll "${staging}/"
             if [ -f dist/wintun/LICENSE.txt ]; then
               cp dist/wintun/LICENSE.txt "${staging}/LICENSE.wintun.txt"
@@ -386,7 +386,7 @@ jobs:
             echo "archive=${name}.zip" >> "$GITHUB_OUTPUT"
             echo "checksum=${name}.zip.sha256" >> "$GITHUB_OUTPUT"
           else
-            cp "target/${{ matrix.target }}/release/meow" "${staging}/"
+            cp "target/${{ matrix.target }}/release/meowz" "${staging}/"
             cp README.md LICENSE "${staging}/" 2>/dev/null || true
             tar -C dist -czf "${name}.tar.gz" "${name}"
             sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
@@ -406,7 +406,7 @@ jobs:
           fi
           for arch in ${{ matrix.openwrt_archs }}; do
             bash openwrt/build-ipk.sh meow \
-              --binary "target/${{ matrix.target }}/release/meow" \
+              --binary "target/${{ matrix.target }}/release/meowz" \
               --version "${version}-1" --arch "${arch}" --outdir dist-ipk
           done
           cd dist-ipk
@@ -447,7 +447,7 @@ jobs:
           for arch in ${{ matrix.openwrt_archs }}; do
             # root so the payload is owned by root:root inside the apk
             sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh meow \
-              --binary "target/${{ matrix.target }}/release/meow" \
+              --binary "target/${{ matrix.target }}/release/meowz" \
               --version "${version}-r1" --arch "${arch}" --outdir dist-apk
           done
           sudo chown -R "$(id -u):$(id -g)" dist-apk
@@ -457,7 +457,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: meow-${{ matrix.target }}
+          name: meowz-${{ matrix.target }}
           path: |
             ${{ steps.pkg.outputs.archive }}
             ${{ steps.pkg.outputs.checksum }}

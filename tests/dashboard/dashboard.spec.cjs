@@ -1,7 +1,7 @@
 const { test: base, expect } = require('@playwright/test');
 const fs = require('node:fs');
 const path = require('node:path');
-const html = fs.readFileSync(path.join(__dirname, '../../crates/meow-api/static/index.html'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '../../crates/meowz-api/static/index.html'), 'utf8');
 const origin = 'http://dashboard.test';
 
 // Load the actual shipped HTML in Chromium. All controller traffic is isolated

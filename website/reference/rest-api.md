@@ -1,6 +1,6 @@
 # REST API Reference
 
-meow-rs exposes an Axum-based REST API for runtime control, compatible with the
+MeowZ exposes an Axum-based REST API for runtime control, compatible with the
 Clash/mihomo external-controller surface that dashboards like metacubexd and yacd expect.
 
 ## Enabling

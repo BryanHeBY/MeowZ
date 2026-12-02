@@ -24,7 +24,7 @@ strip = false
 debug = 1
 opt-level = 1
 
-# crates/meow-app/Cargo.toml
+# crates/meowz/Cargo.toml
 [features]
 dhat-heap = ["dhat"]
 
@@ -33,7 +33,7 @@ dhat = { workspace = true, optional = true }
 ```
 
 ```rust
-// crates/meow-app/src/main.rs
+// crates/meowz/src/main.rs
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;

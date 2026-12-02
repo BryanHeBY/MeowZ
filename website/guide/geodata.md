@@ -27,7 +27,7 @@ geodata:
 
 ## Startup downloads are reference-driven
 
-meow-rs does not fetch databases unconditionally on boot. During the config build it
+MeowZ does not fetch databases unconditionally on boot. During the config build it
 scans the rule set — top-level `rules:`, `sub-rules:` blocks, logic rules, and rule
 provider payloads (inline and prefetched `file:`/`http:`) — plus the DNS side
 (`geosite:` nameserver-policy keys and the fallback filter's geoip gate, both only when
@@ -79,13 +79,13 @@ geox-url:
 
 Precedence is per key: `geodata.url.*` beats `geox-url.*`, which beats the baked-in
 CDN default — `geox-url` alone (no `geodata:` block) is enough. `geox-url.geoip` is
-accepted and ignored with a warning: mihomo maps it to `geoip.dat`, which meow-rs has
+accepted and ignored with a warning: mihomo maps it to `geoip.dat`, which MeowZ has
 no consumer for — put a GeoIP MMDB override under `geox-url.mmdb` or
 `geodata.url.mmdb` instead.
 
 ## Discovery
 
-When a path isn't given explicitly, meow-rs searches a standard chain:
+When a path isn't given explicitly, MeowZ searches a standard chain:
 
 ```
 $XDG_CONFIG_HOME/meow/<file>
@@ -97,7 +97,7 @@ The `-d` / home directory flag also influences where resources are looked up.
 
 The country database is found under any capitalisation of `Country.mmdb`, and `ASN.mmdb`
 stands in for a missing `GeoLite2-ASN.mmdb`, so the copies a mihomo GUI such as Clash Party
-puts in the home directory are used rather than downloaded again. A database meow-rs
+puts in the home directory are used rather than downloaded again. A database MeowZ
 downloads itself is saved as `Country.mmdb` / `GeoLite2-ASN.mmdb`.
 
 ## Auto-update

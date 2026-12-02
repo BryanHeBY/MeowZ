@@ -1,6 +1,6 @@
 # Authentication
 
-There are two independent kinds of authentication in meow-rs: **inbound** auth on the
+There are two independent kinds of authentication in MeowZ: **inbound** auth on the
 HTTP/SOCKS5 listeners, and **API** auth on the REST controller.
 
 ## Inbound proxy auth

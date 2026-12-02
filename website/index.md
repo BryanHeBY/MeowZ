@@ -2,12 +2,12 @@
 layout: home
 
 hero:
-  name: meow-rs
+  name: MeowZ
   text: The manual
   tagline: Every feature and every config key of the Rust proxy kernel that always lands on its feet — protocols, rules, DNS, transparent proxy, and the REST API.
   image:
     src: /logo.png
-    alt: meow-rs
+    alt: MeowZ
   actions:
     - theme: brand
       text: Get Started
@@ -17,7 +17,7 @@ hero:
       link: /guide/configuration
     - theme: alt
       text: View on GitHub
-      link: https://github.com/meow-rs/meow-rs
+      link: https://github.com/BryanHeBY/meowz
 
 features:
   - icon: 🧭

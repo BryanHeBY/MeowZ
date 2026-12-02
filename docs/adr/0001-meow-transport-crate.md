@@ -1,4 +1,4 @@
-# ADR 0001: Introduce a `meow-transport` crate for layered stream transports
+# ADR 0001: Introduce a `meowz-transport` crate for layered stream transports
 
 - **Status:** Accepted
 - **Date:** 2026-04-11
@@ -8,7 +8,7 @@
 
 ## Context
 
-The Rust port currently ships exactly one composite transport — WebSocket-over-TLS — and it lives inside `crates/meow-proxy/src/v2ray_plugin.rs` glued to Shadowsocks. Trojan separately re-implements TLS in `crates/meow-proxy/src/trojan.rs`. There is no shared abstraction.
+The Rust port currently ships exactly one composite transport — WebSocket-over-TLS — and it lives inside `crates/meowz-proxy/src/v2ray_plugin.rs` glued to Shadowsocks. Trojan separately re-implements TLS in `crates/meowz-proxy/src/trojan.rs`. There is no shared abstraction.
 
 Upstream Go mihomo factors transports as a separate concern under `transport/`: `vmess` (the protocol) talks to `tls`, `ws`, `gun` (gRPC), `http2`, `httpupgrade`, `shadowtls`, `restls`, etc., each implemented once and composed by the outbound. We need the same factoring before adding VMess and VLESS, otherwise every new protocol will copy-paste TLS + WS plumbing and the planned gRPC/H2 work will land in the wrong crate.
 
@@ -16,26 +16,26 @@ We also need to keep the binary small. Each transport must be feature-gated so a
 
 ## Decision
 
-### 1. New crate: `crates/meow-transport`
+### 1. New crate: `crates/meowz-transport`
 
-Create a leaf crate (no dependency on `meow-proxy`) that owns all reusable byte-stream transport layers. Workspace dependency direction:
+Create a leaf crate (no dependency on `meowz-proxy`) that owns all reusable byte-stream transport layers. Workspace dependency direction:
 
 ```
-meow-common  (traits)
+meowz-common  (traits)
       ^
       |
-meow-transport  (TLS, WS, gRPC, H2, HTTPUpgrade)
+meowz-transport  (TLS, WS, gRPC, H2, HTTPUpgrade)
       ^
       |
-meow-proxy  (Direct, Reject, SS, Trojan, VMess, VLESS — composes transports)
+meowz-proxy  (Direct, Reject, SS, Trojan, VMess, VLESS — composes transports)
 ```
 
-`meow-transport` depends only on `meow-common` for error types and `tokio`/`rustls`/etc. for the implementations. It does **not** know about `ProxyAdapter` or `Metadata`.
+`meowz-transport` depends only on `meowz-common` for error types and `tokio`/`rustls`/etc. for the implementations. It does **not** know about `ProxyAdapter` or `Metadata`.
 
 ### 2. The `Transport` trait
 
 ```rust
-// crates/meow-transport/src/lib.rs
+// crates/meowz-transport/src/lib.rs
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// A duplex byte stream produced by a transport layer.
@@ -51,7 +51,7 @@ pub trait Transport: Send + Sync {
 ```
 
 **Addendum 2026-04-11 (M1.A-1 review):** the `+ Sync` bound was added
-after the initial ADR draft because `meow-proxy::ProxyConn` requires
+after the initial ADR draft because `meowz-proxy::ProxyConn` requires
 `Sync` for connection-table access. Every concrete stream type we use
 (`TcpStream`, `TlsStream`, `WebSocketStream`) is already `Sync`, so
 the bound is free in practice.
@@ -76,15 +76,15 @@ Why a trait-object boundary at `Box<dyn Stream>` rather than generics:
 
 ### 4. Migration of existing code
 
-- `crates/meow-proxy/src/v2ray_plugin.rs` becomes a thin shim: parse SIP003 opts → build `[Tls, Ws]` chain from `meow-transport` → return the resulting `Box<dyn Stream>` to the SS adapter. Zero protocol logic stays in the file.
-- `crates/meow-proxy/src/trojan.rs` switches its TLS handshake to `meow-transport::tls::TlsLayer`. Trojan keeps its own protocol handshake; only the transport wrapper moves.
-- `meow-proxy` adds `meow-transport = { path = "../meow-transport" }` and re-exports nothing — adapters import directly.
+- `crates/meowz-proxy/src/v2ray_plugin.rs` becomes a thin shim: parse SIP003 opts → build `[Tls, Ws]` chain from `meowz-transport` → return the resulting `Box<dyn Stream>` to the SS adapter. Zero protocol logic stays in the file.
+- `crates/meowz-proxy/src/trojan.rs` switches its TLS handshake to `meowz-transport::tls::TlsLayer`. Trojan keeps its own protocol handshake; only the transport wrapper moves.
+- `meowz-proxy` adds `meowz-transport = { path = "../meowz-transport" }` and re-exports nothing — adapters import directly.
 
 ### 5. Cargo features and the small-footprint promise
 
 Workspace-level feature flags propagate so `cargo build --no-default-features --features "ss,trojan,ws,tls"` excludes `h2`, `tonic`, `quinn`, `boringtun`, and `tokio-tungstenite`'s gzip. The minimal-build size budget (M2 deliverable) is anchored on this factoring.
 
-The default `meow-app` build enables `tls,ws,grpc,h2,httpupgrade` so out-of-the-box behaviour matches a typical Clash Meta install.
+The default `meowz` build enables `tls,ws,grpc,h2,httpupgrade` so out-of-the-box behaviour matches a typical Clash Meta install.
 
 ## Consequences
 

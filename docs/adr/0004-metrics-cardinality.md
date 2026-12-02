@@ -53,7 +53,7 @@ changes don't re-derive it.
 
 ### 1. Cardinality classes
 
-Every label on a meow-rs Prometheus metric falls into exactly one of
+Every label on a MeowZ Prometheus metric falls into exactly one of
 three classes. The class determines what labels are permitted, how they
 are sanitised, and what changes without a new spec.
 
@@ -181,7 +181,7 @@ ratifies and amplifies:
   `AppState`, encodes, returns.
 - **Hot-path counters live in `Statistics`, not in the registry.** The
   tunnel code increments `&'static` keyed counters in
-  `meow-tunnel::Statistics`. The `/metrics` handler *reads* those
+  `meowz-tunnel::Statistics`. The `/metrics` handler *reads* those
   counts and copies them into Counter/Gauge slots on the per-scrape
   registry. This is the critical separation: the scrape path, not the
   packet path, owns the encoder.

@@ -9,14 +9,14 @@ shares the platform-split RSS probe added in M1.G-4.
 Upstream reference: `hub/server.go` (exposes `/debug/vars` + `expvar`);
 note that upstream Go mihomo does NOT expose a native Prometheus `/metrics`
 endpoint — Prometheus scraping is done via `clashtui` or separate exporters.
-This is a meow-rs enhancement, not a parity feature.
+This is a MeowZ enhancement, not a parity feature.
 
 ## Motivation
 
-Operators running meow-rs in server environments want Prometheus scraping
+Operators running MeowZ in server environments want Prometheus scraping
 for traffic, connection, proxy health, and rule-match metrics without running
 a separate exporter. Go mihomo has no native `/metrics` endpoint; this is a
-conscious feature gap that meow-rs can fill as a differentiator.
+conscious feature gap that MeowZ can fill as a differentiator.
 
 The data already exists: `Statistics` tracks upload/download totals and
 active connections; `ProxyHealth` tracks alive state and delay per proxy.
@@ -102,7 +102,7 @@ large subscriptions (500+) should be aware that per-scrape encoding cost scales
 linearly. Per-connection labels are intentionally excluded (unbounded cardinality).
 
 **`meow_rules_matched_total` instrumentation**: requires a new
-`RuleMatchCounters` struct in `meow-tunnel/src/statistics.rs` with a
+`RuleMatchCounters` struct in `meowz-tunnel/src/statistics.rs` with a
 `DashMap<(&'static str, &'static str), u64>`. Keys are `&'static str` (not
 `String`) — `increment()` is on the hot path (called per connection); owned
 `String` keys allocate on every call. Rule type and action strings must be
@@ -123,13 +123,13 @@ Use `prometheus-client = "0.22"` (pure Rust, no global state, async-friendly).
 Do not use the older `prometheus` crate (global static registry, not compatible
 with per-request scraping model).
 
-Add to `crates/meow-api/Cargo.toml`:
+Add to `crates/meowz-api/Cargo.toml`:
 
 ```toml
 prometheus-client = "0.22"
 ```
 
-No workspace-level pin needed — only `meow-api` uses it.
+No workspace-level pin needed — only `meowz-api` uses it.
 
 ### Route and handler
 
@@ -170,7 +170,7 @@ intervals (15–60s) the allocation overhead is negligible.
 ### Rule-match counter instrumentation
 
 ```rust
-// crates/meow-tunnel/src/statistics.rs
+// crates/meowz-tunnel/src/statistics.rs
 
 pub struct RuleMatchCounters {
     /// (&'static str rule_type, &'static str action) → count
@@ -213,7 +213,7 @@ all other REST endpoints). No separate auth handling.
 ## Divergences from upstream
 
 Go mihomo has no native Prometheus endpoint — this entire feature is a
-meow-rs addition. No ADR-0002 classification needed.
+MeowZ addition. No ADR-0002 classification needed.
 
 The metric names follow Prometheus naming conventions (snake_case, `_total`
 suffix for counters, `_bytes`/`_ms` units). They are NOT required to match
@@ -245,7 +245,7 @@ API and define their own metric names.
 - `metrics_endpoint_returns_prometheus_text_format` — call handler with mock
   AppState; parse response with `prometheus_parse` or regex; assert
   `meow_traffic_bytes_total` present.
-  Upstream: N/A (meow-rs enhancement). NOT JSON — must be Prometheus text.
+  Upstream: N/A (MeowZ enhancement). NOT JSON — must be Prometheus text.
 - `metrics_traffic_bytes_match_statistics` — pre-populate statistics with known
   upload/download values; assert metric values match.
 - `metrics_connections_active_reflects_count` — add 3 mock connections to
@@ -254,7 +254,7 @@ API and define their own metric names.
   one dead); assert two series, correct values.
 - `metrics_proxy_delay_absent_when_unknown` — proxy with `last_delay = None`;
   assert NO `meow_proxy_delay_ms` series emitted for that proxy. NOT -1, NOT 0.
-  Upstream: N/A (meow-rs enhancement). Omitting series is correct Prometheus
+  Upstream: N/A (MeowZ enhancement). Omitting series is correct Prometheus
   practice; sentinel values corrupt aggregations.
 - `metrics_info_label_always_one` — assert `meow_info` = 1 with version label.
 - `metrics_auth_required` — no Bearer token → 401. Same as other REST routes.
@@ -274,9 +274,9 @@ API and define their own metric names.
 
 ## Implementation checklist (engineer handoff)
 
-- [ ] Add `prometheus-client = "0.22"` to `crates/meow-api/Cargo.toml`.
-- [ ] Add `RuleMatchCounters` to `meow-tunnel/src/statistics.rs`.
-- [ ] Wire `rule_match.increment(...)` in `meow-tunnel/src/match_engine.rs`.
+- [ ] Add `prometheus-client = "0.22"` to `crates/meowz-api/Cargo.toml`.
+- [ ] Add `RuleMatchCounters` to `meowz-tunnel/src/statistics.rs`.
+- [ ] Wire `rule_match.increment(...)` in `meowz-tunnel/src/match_engine.rs`.
 - [ ] Expose `active_connection_count()` method on `Statistics`.
 - [ ] Implement `get_metrics` handler in `routes.rs`.
 - [ ] Register `/metrics` route in `build_router()`.

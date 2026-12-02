@@ -66,7 +66,7 @@ reloads file-backed identities; meow snapshots them at bind),
   nested keys — mihomo reads them under `tls:` only. meow parses them
   into `extra` and warns *misplaced* with a `tls.*` hint; they never
   feed the listener identity.
-- `meow -t` and `PUT /configs` validate decode + shape only: no socket
+- `meowz -t` and `PUT /configs` validate decode + shape only: no socket
   bind, no socket unlink/create, no PEM file read, no ephemeral cert
   generation. Like upstream, *every* identity failure — one-sided pair,
   malformed inline PEM, unreadable path, invalid cert/key — defers to
@@ -117,7 +117,7 @@ reloads file-backed identities; meow snapshots them at bind),
   against the transport's real scheme — the TLS router clone marks
   requests so a same-origin `https://` dashboard over HTTP/1.1 is not
   rejected as cross-scheme. Over h2 the `:scheme` already says `https`.
-- `publish_controller` (the file `meow-cli` reads) stays HTTP-only: a
+- `publish_controller` (the file `meowz-cli` reads) stays HTTP-only: a
   TLS address or socket path is never published as an `http://`
   endpoint.
 - Headless connection tracking is selected only when *no* servable
@@ -127,8 +127,8 @@ reloads file-backed identities; meow snapshots them at bind),
 
 ### `api-tls` build feature
 
-The HTTPS endpoint alone is a cargo feature — `meow-api/api-tls`,
-forwarded as `meow-app/api-tls` — because its code cost is real: the
+The HTTPS endpoint alone is a cargo feature — `meowz-api/api-tls`,
+forwarded as `meowz/api-tls` — because its code cost is real: the
 BoringSSL `SslAcceptor` + RSA key generation plus axum's `http2` server
 (the `h2` ALPN must actually serve) add ~500 KB to the `minimal` bundle,
 so ADR-0007 keeps it in `full`/`default` and out of `minimal`. The Unix
@@ -141,7 +141,7 @@ out plugin transports: `external-controller-tls`, `tls.certificate` and
 `external-controller-tls '…' ignored — the HTTPS controller is not
 compiled into this build (feature 'api-tls')` and the endpoint never
 binds. The workspace `axum` dependency carries no `http2` — the feature
-enables it only on meow-api's edge, so feature unification cannot leak
+enables it only on meowz-api's edge, so feature unification cannot leak
 the h2 server into a no-TLS build.
 
 ### Deliberate divergences (Unix socket)
@@ -269,15 +269,15 @@ surface the TLS/CORS keys — private key material is never echoed.
 
 ## Files
 
-- `crates/meow-config/src/raw.rs` — `RawCors`, `RawTls`, weak-scalar
+- `crates/meowz-config/src/raw.rs` — `RawCors`, `RawTls`, weak-scalar
   field decoders.
-- `crates/meow-config/src/lib.rs` — `ApiConfig` extension,
+- `crates/meowz-config/src/lib.rs` — `ApiConfig` extension,
   `ApiCorsConfig` resolution, `has_servable_endpoint()`.
-- `crates/meow-config/src/validation.rs` — misplaced/member/platform
+- `crates/meowz-config/src/validation.rs` — misplaced/member/platform
   warnings.
-- `crates/meow-config/src/safe_path.rs` — `resolve_home_contained`.
-- `crates/meow-api/src/cors.rs` — the configured-path CORS middleware.
-- `crates/meow-api/src/endpoint.rs` — `bind_tls` (+ BoringSSL acceptor
+- `crates/meowz-config/src/safe_path.rs` — `resolve_home_contained`.
+- `crates/meowz-api/src/cors.rs` — the configured-path CORS middleware.
+- `crates/meowz-api/src/endpoint.rs` — `bind_tls` (+ BoringSSL acceptor
   builder, handshake driver, ephemeral identity, wildcard-fallback /
   hostname-single-answer resolution) under `api-tls`, `bind_unix` (+
   sun_path preflight, bounded stale probe, kernel-table liveness
@@ -285,21 +285,21 @@ surface the TLS/CORS keys — private key material is never echoed.
   `0600` + atomic no-replace publish, dev+ino cleanup guard),
   `bind_pipe` (+ owner-only SDDL ACL, pending-instance preservation)
   on Windows.
-- `crates/meow-api/src/lib.rs` — `ApiServer` split: shared state,
+- `crates/meowz-api/src/lib.rs` — `ApiServer` split: shared state,
   `router()`, `run_on`, `serve_on`, `serve_tls_on`.
-- `crates/meow-api/src/routes.rs` — CORS layer mount, `TlsTransport`
+- `crates/meowz-api/src/routes.rs` — CORS layer mount, `TlsTransport`
   scheme marker, PUT snapshot warning, h2 extended-CONNECT WebSocket
   recognition/auth and `Allow`-header filtering.
-- `crates/meow-app/src/main.rs` — CLI overrides, multi-endpoint startup,
+- `crates/meowz/src/main.rs` — CLI overrides, multi-endpoint startup,
   Unix cleanup guard, headless gating.
 
 ## Test coverage
 
-- `crates/meow-config/tests/config_test.rs` — parser tests: scalar
+- `crates/meowz-config/tests/config_test.rs` — parser tests: scalar
   weak-decode, container hard errors, TLS shapes, misplaced keys,
   warn-ignored members, CORS defaults/legacy bools, shape-only pairs,
   `has_servable_endpoint` per-transport.
-- `crates/meow-api/tests/api_endpoint_test.rs` — CORS wire shapes (both
+- `crates/meowz-api/tests/api_endpoint_test.rs` — CORS wire shapes (both
   paths, wildcard/empty/glob/denied, HEAD on preflight *and* actual,
   header allowlist denial, PNA, bare-OPTIONS), TLS serving + real
   negotiated-`h2` request + scheme-marker origin guard + h2
@@ -310,6 +310,6 @@ surface the TLS/CORS keys — private key material is never echoed.
   bounded-probe-under-full-backlog with (dev, ino) identity asserts and
   overlong-path named errors, PUT persistence without rebinding,
   GET no-echo.
-- `crates/meow-app/src/main.rs` — `--ext-ctl-*` overrides, including the
+- `crates/meowz/src/main.rs` — `--ext-ctl-*` overrides, including the
   empty-override-keeps-YAML rule; `api_endpoint_servable` applies the
   `api-tls` compile gate to the configured set.

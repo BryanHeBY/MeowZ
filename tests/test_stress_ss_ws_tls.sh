@@ -104,7 +104,7 @@ rules:
 EOF
 
 echo "==> Starting meow on :$PROXY_PORT"
-"$ROOT_DIR/target/release/meow" -f "$MEOW_CONFIG" >"$MEOW_LOG" 2>&1 &
+"$ROOT_DIR/target/release/meowz" -f "$MEOW_CONFIG" >"$MEOW_LOG" 2>&1 &
 MEOW_PID=$!
 PIDS+=($MEOW_PID)
 

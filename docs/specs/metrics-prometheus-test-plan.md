@@ -87,7 +87,7 @@ Unblocks: engineer task #18 (M1.H-2: Prometheus /metrics endpoint)
 
 - `F1` `metrics_concurrent_scrapes_no_race` — two tokio tasks call `GET /metrics` simultaneously; both return 200 with valid content. No panic, no data race.
   NOT a single-threaded test — must exercise concurrent path. Per spec §11.
-- `F2` `metrics_no_global_registry` — structural guard: grep `crates/meow-api` for `lazy_static!` or `static.*Registry` — must return no matches. Registry is constructed per-request.
+- `F2` `metrics_no_global_registry` — structural guard: grep `crates/meowz-api` for `lazy_static!` or `static.*Registry` — must return no matches. Registry is constructed per-request.
 - `F3` `metrics_second_scrape_reflects_updated_state` — upload stat = 100 at first scrape; increment to 200; second scrape returns 200. Per-request construction reads fresh state.
 
 ## §G — Operational counters presence (4 cases)
@@ -108,5 +108,5 @@ Unblocks: engineer task #18 (M1.H-2: Prometheus /metrics endpoint)
 ## Open questions for engineer
 
 1. **`promtool` availability in CI** — do we have `promtool` in the test image, or should §A3 use a pure-Rust parser (`prometheus_parse` crate) to validate format? QA preference: pure-Rust to avoid binary dep.
-2. **`MAX_CLASS_II_LABEL_VALUES` constant location** — ADR-0004 says `named constant` but doesn't specify which crate. Suggest `meow-api/src/metrics.rs`. Confirm with architect before writing §D4.
+2. **`MAX_CLASS_II_LABEL_VALUES` constant location** — ADR-0004 says `named constant` but doesn't specify which crate. Suggest `meowz-api/src/metrics.rs`. Confirm with architect before writing §D4.
 3. **Proxy health accessor** — spec references `proxy.health().last_delay()`. Confirm exact method name/path on `ProxyAdapter` before writing §B7 test setup.

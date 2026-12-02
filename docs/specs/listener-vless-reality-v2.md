@@ -1,6 +1,6 @@
 # VLESS REALITY v2：有界的目标握手记录镜像
 
-状态：待实施。基线：meow-rs `48dd9555`；上游参考：xtls/reality `9234c772ba8f`、Xray-core `d2758a023cd7f4174a5a5fa4ff66e487d4342ba0`。本规格补充 `listener-vless.md` 的 REALITY 入站契约；未改变的行为仍以 v1 规格为准。`vless-reality-design-test.md` 中的出站节点证据不替代本规格的入站门禁。
+状态：待实施。基线：MeowZ `48dd9555`；上游参考：xtls/reality `9234c772ba8f`、Xray-core `d2758a023cd7f4174a5a5fa4ff66e487d4342ba0`。本规格补充 `listener-vless.md` 的 REALITY 入站契约；未改变的行为仍以 v1 规格为准。`vless-reality-design-test.md` 中的出站节点证据不替代本规格的入站门禁。
 
 ## 1. 决策、适用范围与保真承诺
 
@@ -22,12 +22,12 @@
 
 | 所有者 | 职责 |
 |---|---|
-| `meow-transport` | CH 预读与认证、字节模板验证、切桶、TLS transcript 和 key schedule、seal、Finished reader、既有 `RealityTlsStream`；提供接收已连接 stream 的双前缀 cover relay。无 DNS、拨号、路由、监听器配额或配置依赖。 |
-| `meow-listener` | 每个 named listener 的配额、拨号、状态机、截止时间、commit/cover 权限、双端 socket 生命周期和 VLESS 移交。 |
-| `meow-common` | 提供现有解析与受保护直连能力；本 PR 不新增 resolver、作业池或 `meow-transport` 到其他 workspace crate 的依赖。 |
-| `meow-config` / `meow-app` / `meow-api` | 有类型的配置、统一静态校验、启动转换、重启语义及脱敏测试。 |
+| `meowz-transport` | CH 预读与认证、字节模板验证、切桶、TLS transcript 和 key schedule、seal、Finished reader、既有 `RealityTlsStream`；提供接收已连接 stream 的双前缀 cover relay。无 DNS、拨号、路由、监听器配额或配置依赖。 |
+| `meowz-listener` | 每个 named listener 的配额、拨号、状态机、截止时间、commit/cover 权限、双端 socket 生命周期和 VLESS 移交。 |
+| `meowz-common` | 提供现有解析与受保护直连能力；本 PR 不新增 resolver、作业池或 `meowz-transport` 到其他 workspace crate 的依赖。 |
+| `meowz-config` / `meowz` / `meowz-api` | 有类型的配置、统一静态校验、启动转换、重启语义及脱敏测试。 |
 
-遵循 ADR-0001 的传输边界和 `meow-transport` 的叶子约束。传输层导出不透明的 `VerifiedHello`、`PreparedFlight` 或等价状态，不导出私钥、AuthKey 或可绕过认证的生产构造器。共用 TLS key schedule、AEAD、证书生成和 Vision 流；v2 扩展的是握手阶段 API 和带 padding 的 seal。**不新增 TLS 后端、不引入第三方 REALITY 栈、不新增重型依赖。** 保留现有 BoringSSL 原语和 rustls 测试夹具。
+遵循 ADR-0001 的传输边界和 `meowz-transport` 的叶子约束。传输层导出不透明的 `VerifiedHello`、`PreparedFlight` 或等价状态，不导出私钥、AuthKey 或可绕过认证的生产构造器。共用 TLS key schedule、AEAD、证书生成和 Vision 流；v2 扩展的是握手阶段 API 和带 padding 的 seal。**不新增 TLS 后端、不引入第三方 REALITY 栈、不新增重型依赖。** 保留现有 BoringSSL 原语和 rustls 测试夹具。
 
 ### 2.2 `reality-config.mimic`
 
@@ -266,7 +266,7 @@ H × max(Bch, Bupload, Bprobe, Bemit, Bfin) + C × Bcover
 | `T3` 有界 I/O、调度和回落 | Fake dial/IO 和虚拟时钟证明 CH 未完成时拨号能完成，建连计时不含等 CH，未认证 H 占用不消耗 P；H 满不启动工作，P 满且 C 有或无空位分别验证复用或关闭，均不重拨。验证 `probe_start` 不含早拨或等 CH，硬截止和并列优先级正确，满足 §1 虚拟时间 TTFB 条件。覆盖分片、W 和哨兵、逐字节慢速、可行容量后的半记录、明文 Alert、EOF 半关闭、RST、部分写、上传限速、quiet 与硬截止并列、提交前零本地输出、双向 prefix+suffix 精确且只一次；提交后注入写零、部分写错误、目标非 EOF 尾字节、EOF/RST、半开、坏 Finished 和超限，断言无 cover。涵盖各阶段父任务取消及 resolver 迟到不触发 connect，并核对 socket、H/P/C 和开始、commit、hit、cover、close 分类。不设墙钟毫秒关闭断言。 |
 | `T4` 数据面交接 | 一次写入 CCS、分片且带 padding 的客户端 Finished、下一条应用 TLS 记录；精确读后消费首条应用记录并继续 Vision。运行既有 `vless_listener_integration`、`vision_direct_wire`、`vision_server_alloc` 和 `vless_integration`。显式 `off` 在不可达 `dest` 下完成 v1 认证，早拨计数为零；错误 UUID 或 flow 无 VLESS 路由拨号，该计数不是 dial-first 的目标拨号计数。 |
 | `T5` 受控目标与 pinned Docker | 保留 `vless_interop_docker` 的镜像 digest、客户端版本检查、`MEOW_REQUIRE_DOCKER=1` 和隔离拓扑。下列矩阵全部实跑，从线上 CH 确认组、cipher 及与预设相符的广告，不以配置名代替断言。缺服务、少跑矩阵或未验证镜像命中均失败，不因缺少目标组而跳过，也不以新增 retry 获绿。 |
-| `T6` 配置、依赖与体积 | 运行 `vless_listener_config_test`、app `-t` 和 API force/restart/redaction 测试，覆盖边界、缺省归一化、错误类型、未知/重复键及未启用 feature 的拒绝。复用 `cargo fmt --all -- --check`、默认/all/no-default Clippy；显式运行 `cargo test -p meow-transport --features reality --lib` 和 v2 listener 测试，不能只跑 `tls_server_test`。以 `cargo tree` 核对无新增生产 TLS/C++ 依赖或 transport→workspace 边。保持 aarch64-musl stripped minimal ≤ 8 MiB 等既有门禁；以同工具链、同 profile 报告 full 相对 v1 的 stripped 字节差，不将已有 full 观测值冒称硬阈值。 |
+| `T6` 配置、依赖与体积 | 运行 `vless_listener_config_test`、app `-t` 和 API force/restart/redaction 测试，覆盖边界、缺省归一化、错误类型、未知/重复键及未启用 feature 的拒绝。复用 `cargo fmt --all -- --check`、默认/all/no-default Clippy；显式运行 `cargo test -p meowz-transport --features reality --lib` 和 v2 listener 测试，不能只跑 `tls_server_test`。以 `cargo tree` 核对无新增生产 TLS/C++ 依赖或 transport→workspace 边。保持 aarch64-musl stripped minimal ≤ 8 MiB 等既有门禁；以同工具链、同 profile 报告 full 相对 v1 的 stripped 字节差，不将已有 full 观测值冒称硬阈值。 |
 
 ### 9.1 `T5` 靶场与证据
 
@@ -292,6 +292,6 @@ H × max(Bch, Bupload, Bprobe, Bemit, Bfin) + C × Bcover
 ### 9.3 实施切分
 
 1. **Transport**：拆分认证与完成阶段，保持 v1 接口；实现两组模板解析、完整 share 替换、切桶和 seal，完成 `T1/T2`。
-2. **Listener**：接入固定目标早拨、配额、双前缀 cover、所有权屏障、提交后监控和 Finished 移交，完成 `T3/T4`。复用现有 `meow-common` 接口，不对用户开放未完成路径。
+2. **Listener**：接入固定目标早拨、配额、双前缀 cover、所有权屏障、提交后监控和 Finished 移交，完成 `T3/T4`。复用现有 `meowz-common` 接口，不对用户开放未完成路径。
 3. **Config / App / API**：接通默认 `dial-first` 和显式 `off`、统一校验、启动快照、重启及脱敏契约，完成 `T6`。更新 v1 文档中“认证连接不拨号”“认证后不回落”的适用条件及升级说明。
 4. **测试与发布**：补齐 `T5`、固化矩阵证据和分阶段资源测量；全部门禁通过后才合并。真实节点 smoke 仅手工 opt-in，禁止纳入 CI。任何未来默认模式变更须另做可用性和资源评审。

@@ -17,7 +17,7 @@ ASN file-discovery chain used in M1 for IP-ASN rule;
 
 Upstream Go mihomo exposes a `geodata:` (and scattered `geo-*`) config section
 that lets users override DB file paths, set download URLs, and enable periodic
-auto-update. In M1 meow-rs discovers DB files via a XDG-compliant path chain
+auto-update. In M1 MeowZ discovers DB files via a XDG-compliant path chain
 and never downloads them — the user is expected to provision them manually or
 via their package manager.
 
@@ -29,7 +29,7 @@ M2 adds the full config surface so operators can:
 
 ## M1 state (no action required — document only)
 
-In M1 meow-rs discovers each DB file at runtime in order:
+In M1 MeowZ discovers each DB file at runtime in order:
 
 | DB | Discovery chain (tried in order, first found wins) |
 |----|-----------------------------------------------------|
@@ -282,8 +282,8 @@ Class A or B divergence — it is a feature interaction, not a correctness trade
 > Original checklist retained for history; items 4–5 were superseded by the
 > as-shipped design above (single sequential loop, no conditional GET).
 
-- [x] Add `GeoDataConfig` struct to `meow-config` for the `geodata:` subsection.
-- [x] Update `resolve_db_path()` in `meow-rules` and `meow-dns` to accept
+- [x] Add `GeoDataConfig` struct to `meowz-config` for the `geodata:` subsection.
+- [x] Update `resolve_db_path()` in `meowz-rules` and `meowz-dns` to accept
       optional explicit path before discovery chain.
 - [x] Spawn auto-update task in `main.rs` when `auto-update: true`; wrap each
       DB in `Arc<RwLock<_>>` if not already.

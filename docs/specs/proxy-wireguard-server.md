@@ -5,7 +5,7 @@ WG server, the mirror image of the `type: wireguard` outbound (#899).
 Semantically this is "a TUN inbound carried over WireGuard" — the same
 shape as sing-box's `wireguard` inbound.
 
-Status: implemented. Feature: `listener-wireguard` (meow-app `full`,
+Status: implemented. Feature: `listener-wireguard` (meowz `full`,
 never `minimal`).
 
 ## Motivation
@@ -175,24 +175,24 @@ budget, not from the conn count alone.
   endpoint roaming via a raw `Tunn` client, unknown-peer silence,
   `max_connections` backpressure (RST refusal, survivor unaffected),
   SNI sniff → DOMAIN rule, shutdown drain.
-- `meow-config` parser matrix in `wireguard_listener_config_test.rs`
+- `meowz-config` parser matrix in `wireguard_listener_config_test.rs`
   (26 tests): every rejection row, defaults, warns, serde roundtrip,
   key redaction.
 - API: `GET /connections` `metadata.type == "wireguard"` pinned in
   `api_test.rs`; `GET /listeners` `type=wireguard` falls out of
   `type_name()` for free.
 - CI: the `test.yml` WG leg gains the listener clippy/nextest runs plus
-  ring-free dep-tree assertions on the `meow-listener --features
-  listener-wireguard` and `meow-wgstack` trees; the `minimal` assertion
-  adds `meow-wgstack`.
+  ring-free dep-tree assertions on the `meowz-listener --features
+  listener-wireguard` and `meowz-wgstack` trees; the `minimal` assertion
+  adds `meowz-wgstack`.
 
 ## Acceptance (condensed)
 
-`meow -t` and runtime parse the schema with per-field hard errors; all
+`meowz -t` and runtime parse the schema with per-field hard errors; all
 five app feature combos compile; the feature gate reports
 `needs feature 'listener-wireguard'` when absent; loopback handshake →
 data → echo is byte-exact for TCP (v4+v6) and UDP; peers stay isolated
 under `receiver_idx >> 8`; roaming only on authenticated datagrams;
 ACL drops forged sources both families; over-MTU UDP replies drop;
-`minimal` keeps `meow-wireguard`/`meow-wgstack`/`smoltcp` out of its
+`minimal` keeps `meowz-wireguard`/`meowz-wgstack`/`smoltcp` out of its
 dep tree; no key material in Debug or logs.

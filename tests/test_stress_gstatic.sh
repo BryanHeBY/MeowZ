@@ -47,7 +47,7 @@ MEOW_LOG="$(mktemp -t meow-stress.XXXXXX)"
 RSS_LOG="$(mktemp -t meow-stress-rss.XXXXXX)"
 
 echo "==> Starting meow with $CONFIG"
-"$ROOT_DIR/target/release/meow" -f "$CONFIG" >"$MEOW_LOG" 2>&1 &
+"$ROOT_DIR/target/release/meowz" -f "$CONFIG" >"$MEOW_LOG" 2>&1 &
 MEOW_PID=$!
 
 # Wait for the proxy port to come up.

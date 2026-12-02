@@ -72,7 +72,7 @@ LUCI_DUMP="$("$APK" adbdump "$LUCI_APK")"
 dump_has() { grep -qF -- "$2" <<<"$1"; }
 for needle in "name: meow" "version: $VERSION" "arch: $OW_ARCH" "license: MIT" "- libc" \
               "name: meow.conffiles" "name: meow.conffiles_static" "name: meow.list" \
-              "post-install:" "post-upgrade:" "pre-deinstall:" "name: 80_meow" "name: meow-arp"; do
+              "post-install:" "post-upgrade:" "pre-deinstall:" "name: 80_meow" "name: meow-arp" "name: meowz"; do
     if dump_has "$MEOW_DUMP" "$needle"; then ok "meow metadata has '$needle'"; else bad "meow metadata has '$needle'"; fi
 done
 for needle in "name: luci-app-meow" "arch: noarch" "- luci-base" "- meow" "- curl" \
@@ -112,6 +112,7 @@ else
         apkx 'add --allow-untrusted --no-network /tmp/curl.apk /tmp/meow.apk /tmp/luci.apk'
 
     check "/usr/bin/meow installed, executable" dx 'test -x /usr/bin/meow'
+    check "/usr/bin/meowz runs the same binary" dx 'test "$(readlink /usr/bin/meowz)" = meow && /usr/bin/meowz | grep -qx meow-placeholder'
     check "init scripts installed" dx 'test -x /etc/init.d/meow && test -x /etc/init.d/meow-arp'
     check "gateway helper scripts installed" dx 'test -x /usr/share/meow/gateway.sh && test -x /usr/share/meow/arp-hijack.sh'
     check "default config installed" dx 'test -f /etc/meow/config.yaml && test -f /etc/config/meow'
@@ -134,7 +135,7 @@ else
 
     check "apk del luci-app-meow meow" apkx 'del luci-app-meow meow'
     check "pre-deinstall disabled the service" dx '! test -e /etc/rc.d/S95meow && ! test -e /etc/rc.d/S96meow-arp'
-    check "binary and luci files removed" dx '! test -e /usr/bin/meow && ! test -e /usr/libexec/meow-api'
+    check "binary, alias and luci files removed" dx '! test -e /usr/bin/meow && ! test -L /usr/bin/meowz && ! test -e /usr/libexec/meow-api'
     check "conffiles kept on plain del" dx 'test -f /etc/config/meow'
 fi
 

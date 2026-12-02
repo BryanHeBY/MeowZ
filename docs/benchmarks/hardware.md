@@ -24,8 +24,8 @@ why hardware documentation is mandatory for reproducible comparison.
 |-------|-------|
 | Rust toolchain | *(e.g., `1.98.1-x86_64-unknown-linux-gnu` — the checkout's `rust-toolchain.toml` pin)* |
 | zig version | *(e.g., 0.13.0 — used by cargo-zigbuild for musl targets)* |
-| meow-rs commit SHA | *(filled in per-run; also captured in results JSON)* |
-| meow-rs build flags | `cargo build --release --locked` |
+| MeowZ commit SHA | *(filled in per-run; also captured in results JSON)* |
+| MeowZ build flags | `cargo build --release --locked` |
 | Go mihomo version | *(e.g., v1.19.2)* |
 | Go mihomo download | `gh release download` from MetaCubeX/mihomo |
 
@@ -33,7 +33,7 @@ why hardware documentation is mandatory for reproducible comparison.
 
 | Implementation | Allocator |
 |----------------|-----------|
-| meow-rs | system allocator (default; no jemalloc/mimalloc unless changed) |
+| MeowZ | system allocator (default; no jemalloc/mimalloc unless changed) |
 | Go mihomo | Go runtime GC allocator |
 
 Document any change to the Rust allocator (e.g., switching to `tikv-jemallocator`)
@@ -45,7 +45,7 @@ in the commit that changes it, and record the new allocator here.
 - CPU frequency scaling: note governor setting above.
 - Warmup: `bench.sh` runs a 5-second warmup before measurement (if applicable).
 - Repetitions: single run per baseline commit; extend with the `DURATION`
-  env var for `bench.sh` (or `--duration` when invoking `meow-bench` directly).
+  env var for `bench.sh` (or `--duration` when invoking `meowz-bench` directly).
 - Network: loopback only (both upstream proxy and load generator on same host).
 
 ## Per-run fields (captured in baseline JSON, not this file)

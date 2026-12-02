@@ -20,11 +20,11 @@ From the repository root, for the full desktop-style feature bundle:
 
 ```bash
 CARGO_BUILD_JOBS=1 bash scripts/build-performance-profiles.sh target/profile-build full
-CARGO_BUILD_JOBS=1 cargo build --offline --locked --profile performance -p meow-bench --example profile_interleaved
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --profile performance -p meowz-bench --example profile_interleaved
 python3 bench/run_profile.py \
-  --binary target/profile-build/meow-z \
-  --binary target/profile-build/meow-2 \
-  --binary target/profile-build/meow-3 \
+  --binary target/profile-build/meowz-z \
+  --binary target/profile-build/meowz-2 \
+  --binary target/profile-build/meowz-3 \
   --harness target/performance/examples/profile_interleaved \
   --output target/profile-trials --trials 3 --rounds 6 --connections 1000
 python3 bench/profile_summary.py target/profile-trials/trial-{1,2,3}.json > target/profile-trials/summary.json

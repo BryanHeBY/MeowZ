@@ -99,7 +99,7 @@ loopback from the bypass (it would break local tooling).
 ### Credential store
 
 ```rust
-// meow-config/src/lib.rs (or a dedicated auth.rs)
+// meowz-config/src/lib.rs (or a dedicated auth.rs)
 
 pub struct Credentials {
     /// username → password (plain text, not hashed — matches upstream)
@@ -268,7 +268,7 @@ aware listener code after successful credential verification.
       to `RawConfig` in `raw.rs`.
 - [ ] Parse into `AuthConfig` in config parser; add loopback to skip list always.
 - [ ] Add `subtle` crate to workspace for constant-time comparison.
-- [ ] Add `in_user: Option<String>` to `Metadata` in `meow-common`.
+- [ ] Add `in_user: Option<String>` to `Metadata` in `meowz-common`.
 - [ ] Pass `Arc<AuthConfig>` to all four listener constructors.
 - [ ] Implement auth check in `socks5.rs` (before proxy handshake).
 - [ ] Implement auth check in `http_proxy.rs` (after CONNECT line, before tunnel).

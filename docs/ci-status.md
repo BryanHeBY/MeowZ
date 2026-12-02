@@ -55,16 +55,16 @@ Runs on Ubuntu after `lint`:
 
 - Installs `cargo-hack`.
 - Runs feature-powerset checks (`--feature-powerset --depth 2 --no-dev-deps`)
-  for `meow-transport`, `meow-proxy`, `meow-listener`, and `meow-dns`: the
+  for `meowz-transport`, `meowz-proxy`, `meowz-listener`, and `meowz-dns`: the
   empty set, every single feature, and every pair — capped at depth 2 so the
   leg count stays ~n^2 instead of ~2^n per PR.
-- Excludes `boring-tls` from the `meow-transport` powerset because it is a
+- Excludes `boring-tls` from the `meowz-transport` powerset because it is a
   no-op alias of `tls` — the duplicate leg is skipped; the broader transport
   matrix still covers the normal feature combinations.
 - Deeper combinations run nightly in
   `.github/workflows/feature-powerset-daily.yml` instead of on every PR: up to
-  4-feature combos for `meow-proxy` and `meow-transport`, and fully
-  exhaustive powersets for `meow-listener` and `meow-dns` — depths chosen so
+  4-feature combos for `meowz-proxy` and `meowz-transport`, and fully
+  exhaustive powersets for `meowz-listener` and `meowz-dns` — depths chosen so
   each crate fits a hosted runner's 360-minute job cap with margin.
 
 ### `msrv`
@@ -103,17 +103,17 @@ Runs on Ubuntu after `lint`:
 | Clippy default/all/no-default features | `cargo clippy --all-targets ...` | Yes |
 | Rustdoc links/warnings | `cargo doc --workspace --no-deps` with `-D warnings` | Yes |
 | Workspace unit tests | `cargo test --lib` | Yes (Ubuntu + macOS) |
-| Rule matching | `crates/meow-rules/tests/rules_test.rs` | Yes (Ubuntu + macOS) |
-| REST API | `crates/meow-api/tests/api_test.rs` | Yes (Ubuntu + macOS) |
-| Config parsing/persistence | `crates/meow-config/tests/` | Yes |
-| DNS cache/upstream parser | `crates/meow-dns` tests | Yes |
-| Shadowsocks + simple-obfs | `crates/meow-proxy/tests/shadowsocks_integration.rs` | Yes (Ubuntu) |
-| Trojan protocol | `crates/meow-proxy/tests/trojan_integration.rs` | Yes (Ubuntu + macOS) |
-| Hysteria2 Docker integration | `crates/meow-proxy/tests/hysteria2_integration.rs` | Yes (Ubuntu) |
-| Snell Docker integration | `crates/meow-proxy/tests/snell_server_docker_integration.rs` | Yes (Ubuntu) |
-| v2ray-plugin integration | `crates/meow-proxy/tests/v2ray_plugin_integration.rs` | Yes (Ubuntu, pinned official v2ray-plugin peer) |
-| VLESS parser/integration | `crates/meow-config/tests/vless_config_test.rs`, `vless_integration` | Yes |
-| Transport layers | `meow-transport` TLS/WS/gRPC/H2/HTTPUpgrade tests | Yes |
+| Rule matching | `crates/meowz-rules/tests/rules_test.rs` | Yes (Ubuntu + macOS) |
+| REST API | `crates/meowz-api/tests/api_test.rs` | Yes (Ubuntu + macOS) |
+| Config parsing/persistence | `crates/meowz-config/tests/` | Yes |
+| DNS cache/upstream parser | `crates/meowz-dns` tests | Yes |
+| Shadowsocks + simple-obfs | `crates/meowz-proxy/tests/shadowsocks_integration.rs` | Yes (Ubuntu) |
+| Trojan protocol | `crates/meowz-proxy/tests/trojan_integration.rs` | Yes (Ubuntu + macOS) |
+| Hysteria2 Docker integration | `crates/meowz-proxy/tests/hysteria2_integration.rs` | Yes (Ubuntu) |
+| Snell Docker integration | `crates/meowz-proxy/tests/snell_server_docker_integration.rs` | Yes (Ubuntu) |
+| v2ray-plugin integration | `crates/meowz-proxy/tests/v2ray_plugin_integration.rs` | Yes (Ubuntu, pinned official v2ray-plugin peer) |
+| VLESS parser/integration | `crates/meowz-config/tests/vless_config_test.rs`, `vless_integration` | Yes |
+| Transport layers | `meowz-transport` TLS/WS/gRPC/H2/HTTPUpgrade tests | Yes |
 | Feature powersets | `cargo hack check` for transport/proxy/listener crates | Yes |
 | OpenWrt packaging/gateway | `tests/test_openwrt_docker.sh` | Yes (Ubuntu Docker) |
 | LuCI | `tests/test_luci_meow.sh` | Yes |

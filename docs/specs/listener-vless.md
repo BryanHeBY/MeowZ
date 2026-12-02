@@ -3,9 +3,9 @@
 Status: Implemented
 Upstream references: Xray-core v26.3.27 VLESS/Vision/Mux.Cool, mihomo
 `listener/inbound/vless.go` + `listener/inbound/reality.go`.
-Evidence: `crates/meow-listener/tests/vless_interop_docker.rs` and the golden
-vectors under `crates/meow-proxy/src/vless/testdata/` /
-`crates/meow-proxy/src/mux/testdata/`.
+Evidence: `crates/meowz-listener/tests/vless_interop_docker.rs` and the golden
+vectors under `crates/meowz-proxy/src/vless/testdata/` /
+`crates/meowz-proxy/src/mux/testdata/`.
 
 ## Scope
 
@@ -434,7 +434,7 @@ not enable `listener-anytls` or the outbound REALITY feature separately.
 
 ## Interoperability evidence
 
-`crates/meow-listener/tests/vless_listener_integration.rs` exercises the
+`crates/meowz-listener/tests/vless_listener_integration.rs` exercises the
 in-process listener end to end: standard-TLS Vision echo with DIRECT and
 `IN-USER` routing, negative auth/flow/plaintext/TLS 1.2 cases, REALITY
 authenticated echo, transparent REALITY cover relay, and the XUDP matrix
@@ -444,7 +444,7 @@ fatality, `udp: false`, oversize meta/payload, unknown-sid End, and teardown
 scoping). It is fast and hermetic; it is not a substitute for pinned-client
 interop.
 
-`crates/meow-listener/tests/vless_interop_docker.rs` pins both client
+`crates/meowz-listener/tests/vless_interop_docker.rs` pins both client
 images by immutable multi-arch index digest —
 `ghcr.io/xtls/xray-core@sha256:592ec4d1…` (tag 26.3.27) and
 `metacubex/mihomo@sha256:4c2495d7…` (tag v1.19.34) — and asserts the

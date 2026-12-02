@@ -1,4 +1,4 @@
-# meow-rs helper scripts
+# MeowZ helper scripts
 
 Transparent-proxy setup, gateway, and verification helpers. All are plain
 `bash`, take `up` / `down` / `status` (except the `verify-*` pair), and need
@@ -33,7 +33,7 @@ configured, and removes it on exit. These wrappers just run meow and confirm it 
 
 ```bash
 # Quick demo (generated MATCH,DIRECT config — intercepts, but proxies nowhere):
-sudo ./scripts/tproxy-local-linux.sh up --meow ./target/release/meow
+sudo ./scripts/tproxy-local-linux.sh up --meow ./target/release/meowz
 
 sudo ./scripts/tproxy-local-linux.sh status     # meow running? firewall present?
 sudo ./scripts/tproxy-local-linux.sh down        # stop meow; firewall auto-removed
@@ -76,7 +76,7 @@ sudo ./scripts/tproxy-gateway-linux.sh down
 #       listeners:
 #         - { name: tproxy-gw, type: tproxy, listen: '::', port: 7893 }
 #       dns: { listen: 0.0.0.0:1053, ... }
-meow -f /etc/meow/config.yaml
+meowz -f /etc/meow/config.yaml
 
 # 3. Point LAN clients' default route (and DNS) at this host.
 ```
@@ -95,7 +95,7 @@ that proves the host's own traffic is intercepted. Run as a **non-root** user
 needed.
 
 ```bash
-./scripts/verify-tproxy-setup.sh up --meow ./target/release/meow   # bring up the rig
+./scripts/verify-tproxy-setup.sh up --meow ./target/release/meowz   # bring up the rig
 ./scripts/verify-tproxy-test.sh                                     # assert (re-runnable)
 ./scripts/verify-tproxy-setup.sh down                              # tear down
 ```

@@ -1,6 +1,6 @@
 # Rules
 
-The `rules` list is meow-rs's routing table. In `rule` mode, every connection is matched
+The `rules` list is MeowZ's routing table. In `rule` mode, every connection is matched
 against the list **top to bottom, first match wins**, and dispatched to the named target
 (a proxy, a group, or a built-in like `DIRECT` / `REJECT`).
 

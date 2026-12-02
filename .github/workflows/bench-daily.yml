@@ -33,7 +33,7 @@ jobs:
     env:
       # Pinned sing-box version — one source for the download URL and the
       # cache key. Keep in sync with test.yml and SINGBOX_VERSION in
-      # crates/meow-app/tests/smux_singbox_integration.rs.
+      # crates/meowz/tests/smux_singbox_integration.rs.
       SINGBOX_VERSION: "1.14.0"
 
     steps:
@@ -53,7 +53,7 @@ jobs:
           restore-keys: bench-daily-${{ runner.os }}-
 
       - name: Build release binaries
-        run: cargo build --release -p meow-app -p meow-bench
+        run: cargo build --release -p meowz -p meowz-bench
 
       - name: Cache sing-box binary
         id: cache-sing-box
@@ -65,7 +65,7 @@ jobs:
       # Proxied-outbound workload (#558): sing-box is the VLESS server
       # half. The version pin lives in this job's env (see above); keep it
       # in sync with test.yml and SINGBOX_VERSION in
-      # crates/meow-app/tests/smux_singbox_integration.rs.
+      # crates/meowz/tests/smux_singbox_integration.rs.
       - name: Install sing-box (proxied workload server)
         run: |
           set -euo pipefail
@@ -94,13 +94,13 @@ jobs:
             target/bench/steady.json target/bench/criterion.txt
           bash bench.sh | tee target/bench/results.md
 
-      # Criterion micro-benches (#558): meow-trie / meow-rules / meow-tunnel
+      # Criterion micro-benches (#558): meowz-trie / meowz-rules / meowz-tunnel
       # hot paths. Short measurement windows — these feed day-over-day
       # trend signal, not absolute numbers.  Targets are named explicitly:
       # `cargo bench --workspace` alone would pass the criterion args to
       # every lib/bin test harness, which rejects them and aborts.  Note
       # `--bench rules_bench` intentionally matches BOTH
-      # meow-rules/benches/rules_bench.rs and meow-tunnel/benches/rules_bench.rs
+      # meowz-rules/benches/rules_bench.rs and meowz-tunnel/benches/rules_bench.rs
       # (9 binaries total) — the name-pin means a future new bench target
       # must be added to this list deliberately.
       - name: Run criterion micro-benches

@@ -26,7 +26,7 @@ This ADR proposes the syntax, the loop-prevention rules, and the layering for im
 
 ### Syntax
 
-Extend `NameServerUrl` (`crates/meow-dns/src/upstream.rs`) so each variant carries an optional `proxy: Option<String>`:
+Extend `NameServerUrl` (`crates/meowz-dns/src/upstream.rs`) so each variant carries an optional `proxy: Option<String>`:
 
 ```rust
 NameServerUrl::Udp { addr, port, proxy: Option<String> }
@@ -60,7 +60,7 @@ DNS-over-proxy creates one hard loop hazard:
 
 1. **Proxy-server hostnames must never resolve through a `#PROXY` client.** When the resolver dials a proxy adapter, it must use a *bootstrap* resolver that has no `#PROXY` entries. This is the same bootstrap path that already resolves `dns.google` for an encrypted upstream today (`resolver.rs:354–382`).
 
-   *Implemented as a runtime fence rather than a retained bootstrap pool.* Since proxy-server hostnames now resolve through the `meow_common::HostResolver` hook (i.e. through this resolver) on every platform, the cycle is detected where it forms: `resolve_addrs` marks its task while the hook runs, and a dial made under that mark — which is exactly a `#PROXY` upstream dialing its own proxy — is answered by `Resolver::resolve_ips_local` (`hosts:` trie + DNS cache, never an upstream query), falling through to the system resolver when nothing is known. This holds the invariant without keeping the throwaway bootstrap clients alive past construction, and without which the resolver's single-flight `inflight` entry would make the inner lookup wait on the outer one.
+   *Implemented as a runtime fence rather than a retained bootstrap pool.* Since proxy-server hostnames now resolve through the `meowz_common::HostResolver` hook (i.e. through this resolver) on every platform, the cycle is detected where it forms: `resolve_addrs` marks its task while the hook runs, and a dial made under that mark — which is exactly a `#PROXY` upstream dialing its own proxy — is answered by `Resolver::resolve_ips_local` (`hosts:` trie + DNS cache, never an upstream query), falling through to the system resolver when nothing is known. This holds the invariant without keeping the throwaway bootstrap clients alive past construction, and without which the resolver's single-flight `inflight` entry would make the inner lookup wait on the outer one.
 2. **Direct cycle detection**: if proxy `A` declares `dns: <anything>#A`, reject the config at load.
 3. **Indirect cycles** (A→B→A) are detected by walking the proxy `dns:` graph at config load. A cycle is a Class A error.
 
@@ -100,7 +100,7 @@ For DoT/DoH, layer `tokio_rustls` / HTTP/1.1 over the `Box<dyn AsyncRead+AsyncWr
 
 `Resolver` construction (`new_with_bootstrap`) accepts a new `proxy_registry: Arc<HashMap<String, Arc<dyn Proxy>>>` parameter. The resolver resolves `#PROXY-NAME` strings to `Arc<dyn Proxy>` at construction time, failing fast (Class A) if the name is unknown — silent fallback to the global resolver would leak the query.
 
-In `meow-config::build_config`, proxies are constructed before the resolver, so the registry handoff is straightforward.
+In `meowz-config::build_config`, proxies are constructed before the resolver, so the registry handoff is straightforward.
 
 *Addendum (issue #533):* a `dialer-proxy`-chained adapter resolves its front hop
 through a registry cell owned by the route-table generation that built it. A
@@ -119,7 +119,7 @@ resolver before swapping the route table so no query observes a dead cell.
 - One new field per `NameServerUrl` variant, one new `Resolver` constructor parameter, one new optional field on `DnsClient`. The default code path (no `#PROXY`) is unchanged.
 - Two new Class A hard-errors at config load (unknown `#PROXY` name, cycle in `dns:` graph). Both are documented in the config reference.
 - Bootstrap DNS (used to resolve proxy server hostnames) is explicitly a `#PROXY`-free resolver, breaking the loop.
-- Tests need a mock `Proxy` that records the DNS message it was asked to relay; this is straightforward (`crates/meow-dns/tests/proxy_routed_dns_test.rs`).
+- Tests need a mock `Proxy` that records the DNS message it was asked to relay; this is straightforward (`crates/meowz-dns/tests/proxy_routed_dns_test.rs`).
 
 ## Implementation order
 
@@ -187,7 +187,7 @@ hostname entries). `default-nameserver` still rejects every proxy
 spelling: it is the bootstrap path itself.
 
 Recursion protection is a tokio task-local fence: `proxy_dial` marks
-the task (`meow_common::dns_via_proxy_dial_scope`), and a
+the task (`meowz_common::dns_via_proxy_dial_scope`), and a
 `Resolver::resolve_ips` re-entry under that mark short-circuits to
 hosts/cache/system instead of re-running the upstream pipeline — the
 pipeline may be waiting on the very dial the inner lookup feeds.

@@ -133,19 +133,20 @@ awk -v heading="## [$new] - $date" '
 mv CHANGELOG.md.tmp CHANGELOG.md
 
 # --- Versions. Every crate inherits `version.workspace = true` except the
-# vendored meow-anytls, which spells it out; internal path deps repeat the
+# vendored meowz-anytls, which spells it out; internal path deps repeat the
 # version because crates.io requires one.
 cur_re=${cur//./\\.}
+internal_path='path = "([^"]*/)?meowz(-[a-z0-9-]+)?"'
 sed_inplace "/^\[workspace\.package\]/,/^\[/ s/^version = \"$cur_re\"/version = \"$new\"/" Cargo.toml
 for manifest in Cargo.toml crates/*/Cargo.toml; do
-  sed_inplace "/path = \"[^\"]*meow-[a-z0-9-]+\"/ s/version = \"$cur_re\"/version = \"$new\"/" "$manifest"
+  sed_inplace "/${internal_path//\//\\/}/ s/version = \"$cur_re\"/version = \"$new\"/" "$manifest"
   if [ "$manifest" != Cargo.toml ]; then
     sed_inplace "/^\[package\]/,/^\[/ s/^version = \"$cur_re\"/version = \"$new\"/" "$manifest"
   fi
 done
 
 [ "$(workspace_version)" = "$new" ] || die "failed to bump [workspace.package] version"
-if stale=$(grep -nE "path = \"[^\"]*meow-[a-z0-9-]+\".*version = \"$cur_re\"|^version = \"$cur_re\"" \
+if stale=$(grep -nE "$internal_path.*version = \"$cur_re\"|^version = \"$cur_re\"" \
   Cargo.toml crates/*/Cargo.toml); then
   die "manifest lines still at $cur:"$'\n'"$stale"
 fi

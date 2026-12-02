@@ -27,7 +27,7 @@
 #   fix to take. Re-evaluate when rust-netlink migrates (e.g. to `pastey`).
 #   Tracked in issue #349.
 #
-# One is pulled transitively through the kcptun FEC path (`meow-transport`'s
+# One is pulled transitively through the kcptun FEC path (`meowz-transport`'s
 # `kcptun` feature, in the `full` release bundle → `reed-solomon-erasure
 # 6.0.0` → `lru 0.7.8`):
 #

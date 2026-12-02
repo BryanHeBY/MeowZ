@@ -1,7 +1,7 @@
 # Transparent Proxy
 
 A transparent proxy intercepts traffic at the kernel and routes it through
-meow-rs **without** any per-app proxy settings. The backend is platform-specific:
+MeowZ **without** any per-app proxy settings. The backend is platform-specific:
 
 | Platform | Mechanism | Config |
 | --- | --- | --- |
@@ -10,7 +10,7 @@ meow-rs **without** any per-app proxy settings. The backend is platform-specific
 | macOS | pf redirect (experimental) or utun | `tproxy-port` or `tun:` |
 
 On Windows there is no nftables/pf equivalent, so **Wintun is the transparent-proxy
-path**. Official Windows release zips ship `wintun.dll` next to `meow.exe`.
+path**. Official Windows release zips ship `wintun.dll` next to `meowz.exe`.
 
 ## Windows (Wintun)
 
@@ -32,7 +32,7 @@ tun:
 ```
 
 1. Use a build with the `listener-tun` feature (included in `full`, so release
-   binaries have it). Official zips ship `wintun.dll` next to `meow.exe`. If
+   binaries have it). Official zips ship `wintun.dll` next to `meowz.exe`. If
    the sidecar is missing, meow extracts the official signed DLL embedded in
    the binary (next to the exe, or under `%LOCALAPPDATA%\meow\`). From-source
    Windows builds fetch that DLL at compile time.
@@ -45,11 +45,11 @@ v1 captures **domain-based** traffic only (the fake-IP range). Outbound dials
 always go to real IPs, so they cannot loop back into the adapter. IP-literal
 connections are not captured. Full field reference and the loop-freedom
 argument are in
-[docs/tun.md](https://github.com/meow-rs/meow-rs/blob/main/docs/tun.md).
+[docs/tun.md](https://github.com/BryanHeBY/meowz/blob/main/docs/tun.md).
 
 ## Linux / macOS tproxy
 
-meow-rs implements host tproxy with a `REDIRECT` strategy plus firewall rules
+MeowZ implements host tproxy with a `REDIRECT` strategy plus firewall rules
 it installs and tears down automatically.
 
 ```yaml
@@ -65,7 +65,7 @@ routing-mark: 9527     # Linux: SO_MARK for loop avoidance
   With `firewall: false` + `udp: true`, Linux UDP TPROXY is an opt-in for
   IPv4 and unscoped, non-link-local IPv6 listens (see below); otherwise UDP is
   not intercepted.
-- **Loop avoidance.** meow-rs's own outbound (the `DIRECT` adapter) is marked so the
+- **Loop avoidance.** MeowZ's own outbound (the `DIRECT` adapter) is marked so the
   firewall skips it — on Linux via `SO_MARK` (`routing-mark`), on macOS via a UID bypass.
 - **Proxy-server bypass.** The IPs of your configured upstream proxy servers are
   bypassed automatically, so the tunnel's own traffic isn't re-captured.
@@ -73,7 +73,7 @@ routing-mark: 9527     # Linux: SO_MARK for loop avoidance
 
 ### Linux (nftables)
 
-meow-rs creates a per-listener-instance `inet meow_tproxy_<pid>_<seq>`
+MeowZ creates a per-listener-instance `inet meow_tproxy_<pid>_<seq>`
 table hooking the **output** chain:
 
 - bypass the `routing-mark` mark,
@@ -129,7 +129,7 @@ The deployer's responsibilities, all of them:
 On macOS the `DIOCNATLOOK` lookup is keyed on the listener's **bound** address:
 `listen: 0.0.0.0` pairs badly with `rdr` rules targeting `127.0.0.1` (the lookup
 misses and connections drop after accept). Keep the `rdr` target equal to the
-`listen` address — see [tproxy-macos.md](https://github.com/meow-rs/meow-rs/blob/main/docs/tproxy-macos.md)
+`listen` address — see [tproxy-macos.md](https://github.com/BryanHeBY/meowz/blob/main/docs/tproxy-macos.md)
 for the full pf contract.
 
 Out of scope: `firewall: false` does **not** add an iptables backend or change
@@ -159,7 +159,7 @@ deployer-specific setup that re-enters the `prerouting` path; `udp-timeout`
 Reply sockets bind the original destination verbatim — ports below 1024
 additionally need `CAP_NET_BIND_SERVICE`, and reply sockets carry no
 `routing-mark`. See
-[docs/tproxy-gateway.md](https://github.com/meow-rs/meow-rs/blob/main/docs/tproxy-gateway.md)
+[docs/tproxy-gateway.md](https://github.com/BryanHeBY/meowz/blob/main/docs/tproxy-gateway.md)
 for the full external rule recipe.
 
 ## Host-only vs. LAN gateway
@@ -189,12 +189,12 @@ The repo ships `scripts/tproxy-gateway-linux.sh` (nftables) and
 `scripts/tproxy-gateway-macos.sh` (pf, experimental) to automate the gateway plumbing.
 The complete walkthrough — prerouting rules, DNS-mode trade-offs, and systemd wiring —
 is in
-[docs/tproxy-gateway.md](https://github.com/meow-rs/meow-rs/blob/main/docs/tproxy-gateway.md).
+[docs/tproxy-gateway.md](https://github.com/BryanHeBY/meowz/blob/main/docs/tproxy-gateway.md).
 :::
 
 ## Recovering domains
 
-Because TProxy hands meow-rs an IP destination, domain rules need a way to learn the
+Because TProxy hands MeowZ an IP destination, domain rules need a way to learn the
 hostname. Two mechanisms cover this:
 
 - The [sniffer](./sniffer) extracts SNI / `Host` from the connection itself.

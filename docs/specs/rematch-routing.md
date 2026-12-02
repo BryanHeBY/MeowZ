@@ -151,33 +151,33 @@ The raw payload text is preserved for `/rules` display and round-trip.
 
 | Layer | Where |
 |---|---|
-| `RuleType::RematchName`, `AdapterType::Rematch`, `TargetCheck::Rematch`, `RematchAction`, `Metadata.rematch_name` | `crates/meow-common/src/{rule,adapter_type,adapter,metadata}.rs` |
-| `RematchNameRule` + parser dispatch / `line_mentions_rematch_name` | `crates/meow-rules/src/{rematch_name,parser}.rs` |
-| `RematchAdapter` (control leaf, fail-closed dials) | `crates/meow-proxy/src/rematch.rs` |
-| Node dispatch, `check_rematch_node`, key inventory, dialer-front gate | `crates/meow-config/src/{proxy_parser,validation,lib}.rs` |
-| `RuleOp::RematchName` + probe verdicts in both match engines | `crates/meow-tunnel/src/{rule_ir,match_engine}.rs` |
-| `rule_route` transition loop, `RouteTargetProbe::rematch_leaf`, `RematchCandidate`, UDP/front-hop accounting | `crates/meow-tunnel/src/{tunnel,udp}.rs` |
-| `PUT /configs` verbatim guard extension | `crates/meow-api/src/routes.rs` |
+| `RuleType::RematchName`, `AdapterType::Rematch`, `TargetCheck::Rematch`, `RematchAction`, `Metadata.rematch_name` | `crates/meowz-common/src/{rule,adapter_type,adapter,metadata}.rs` |
+| `RematchNameRule` + parser dispatch / `line_mentions_rematch_name` | `crates/meowz-rules/src/{rematch_name,parser}.rs` |
+| `RematchAdapter` (control leaf, fail-closed dials) | `crates/meowz-proxy/src/rematch.rs` |
+| Node dispatch, `check_rematch_node`, key inventory, dialer-front gate | `crates/meowz-config/src/{proxy_parser,validation,lib}.rs` |
+| `RuleOp::RematchName` + probe verdicts in both match engines | `crates/meowz-tunnel/src/{rule_ir,match_engine}.rs` |
+| `rule_route` transition loop, `RouteTargetProbe::rematch_leaf`, `RematchCandidate`, UDP/front-hop accounting | `crates/meowz-tunnel/src/{tunnel,udp}.rs` |
+| `PUT /configs` verbatim guard extension | `crates/meowz-api/src/routes.rs` |
 
 ## Test coverage
 
-- `meow-rules`: `rematch_name.rs` unit cases (exact/slash/trim/empty/unset/
+- `meowz-rules`: `rematch_name.rs` unit cases (exact/slash/trim/empty/unset/
   literal bytes, no demands, raw payload) and `parser.rs` cases (all
   spellings, missing target, ignored suffixes, logic legs, condition
   leaves, the mentions gate).
-- `meow-config`: `check_rematch_node` gate table (missing name, no
+- `meowz-config`: `check_rematch_node` gate table (missing name, no
   targets, non-string, `dialer-proxy`), verbatim field pass-through,
   `udp: false` ignored.
-- `meow-proxy`: leaf invariants (no addr, `AdapterType::Rematch`,
+- `meowz-proxy`: leaf invariants (no addr, `AdapterType::Rematch`,
   `support_udp`, verbatim action, every dial path fails closed).
-- `meow-common`: `rematchName` JSON round-trip including missing-key
+- `meowz-common`: `rematchName` JSON round-trip including missing-key
   defaults, verbatim setter, `pure()` carry-over.
-- `meow-tunnel`: `tunnel.rs` `mod rematch` end-to-end cases — the spec
+- `meowz-tunnel`: `tunnel.rs` `mod rematch` end-to-end cases — the spec
   example, name-only/block-only transitions, explicit clear, cycle and
   32-cap guards, unknown-block fallback, group pick vs membership, UDP
   flows, hit counts, `resolve_udp_dst` marker isolation, `SUB-RULE`
   member restart, and one-lookup-across-passes memoization.
-- `meow-api`: `/proxies` + `/rules` display, delay 503, and the
+- `meowz-api`: `/proxies` + `/rules` display, delay 503, and the
   force-verbatim gate for malformed nodes/predicates vs. sound commits.
 
 ## Out of scope

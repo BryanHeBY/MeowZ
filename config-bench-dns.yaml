@@ -1,4 +1,4 @@
-# W4 DNS benchmark config — used by meow-bench --dns-config.
+# W4 DNS benchmark config — used by meowz-bench --dns-config.
 #
 # fake-ip mode is deliberate: every A query is answered locally from the
 # pool (allocation + reverse mapping), so the workload needs no external

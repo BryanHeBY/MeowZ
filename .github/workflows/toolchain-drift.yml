@@ -70,10 +70,10 @@ jobs:
         run: cargo clippy --all-targets --no-default-features -- -D warnings
 
       # `minimal` leaves out `logbook`, but every workspace run above turns it
-      # on (meow-api's dev-dependency enables it), so the stub that stands in
-      # for it (`meow-common/src/logbook/disabled.rs`) needs its own run.
-      - name: Clippy (meow-common without logbook)
-        run: cargo clippy -p meow-common --all-targets -- -D warnings
+      # on (meowz-api's dev-dependency enables it), so the stub that stands in
+      # for it (`meowz-common/src/logbook/disabled.rs`) needs its own run.
+      - name: Clippy (meowz-common without logbook)
+        run: cargo clippy -p meowz-common --all-targets -- -D warnings
 
       - name: Doc check
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

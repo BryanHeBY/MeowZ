@@ -1,13 +1,12 @@
-# Releasing meow-rs
+# Releasing MeowZ
 
-meow-rs ships as **15 crates** published together to [crates.io](https://crates.io)
+MeowZ ships as **15 crates** published together to [crates.io](https://crates.io)
 at a single workspace version. This is the checklist for cutting a release.
 
 > [!IMPORTANT]
 > **crates.io is append-only.** A published version can never be deleted, only
-> *yanked*. You can never re-publish the same version number. Every release must
-> bump the version. `0.15.0` is already taken — the next release is `0.15.1` (or
-> `0.16.0`).
+> *yanked*. Each release under the same crate name needs a new version. The
+> first MeowZ release uses the new `meowz` and `meowz-*` names on crates.io.
 
 ## One-time setup
 
@@ -16,30 +15,33 @@ at a single workspace version. This is the checklist for cutting a release.
 2. Add it to the repo as the **`CARGO_REGISTRY_TOKEN`** Actions secret
    (`Settings → Secrets and variables → Actions`). The
    [`publish.yml`](../.github/workflows/publish.yml) workflow reads it.
-3. Confirm you own all 15 crate names on crates.io.
+3. Confirm all 15 names are available to register or already owned by the
+   project on crates.io.
 
 ## The crates & publish order
 
 All crates share the workspace version (`[workspace.package] version` in the root
-`Cargo.toml`). `meow-bench` is **not** published. The publish order is dictated by
+`Cargo.toml`). `meowz-bench` and `meowz-cli` are built from source and shipped
+outside crates.io. The publish order is dictated by
 dependencies — including **dev-dependencies**, which crates.io validates at publish
-time (e.g. `meow-tunnel` dev-depends on `meow-config`, so config goes first):
+time (e.g. `meowz-tunnel` dev-depends on `meowz-config`, so config goes first):
 
 ```
-meow-common  meow-trie  meow-anytls  meow-lwip  meow-wireguard  meow-transport   (leaves)
-meow-rules   meow-dns   meow-wgstack           (→ common, trie)
-meow-proxy                                   (→ common, dns, transport, anytls, wireguard, wgstack)
-meow-config                                  (→ common, trie, dns, rules, proxy)
-meow-tunnel                                  (→ …, + dev-dep on config)
-meow-listener  meow-api                      (→ tunnel, config)
-meow-app                                     (→ everything)
+meowz-common  meowz-trie  meowz-anytls  meowz-lwip  meowz-wireguard  meowz-transport   (leaves)
+meowz-rules   meowz-dns   meowz-wgstack           (→ common, trie)
+meowz-proxy                                   (→ common, dns, transport, anytls, wireguard, wgstack)
+meowz-config                                  (→ common, trie, dns, rules, proxy)
+meowz-tunnel                                  (→ …, + dev-dep on config)
+meowz-listener  meowz-api                      (→ tunnel, config)
+meowz                                         (→ everything)
 ```
 
 ## Release steps
 
-A release is two clicks: dispatch **Prepare release**, then merge the PR it
-prepares. Tagging, crates.io and the GitHub Release follow from the merge. No
-secret beyond `CARGO_REGISTRY_TOKEN` is involved.
+Dispatch **Prepare release**, then merge the PR it prepares. On a standalone
+repository, the merge triggers tagging, crates.io publication and a GitHub
+Release. While GitHub marks the repository as a fork, an authorized maintainer
+creates the release tag explicitly after CI passes.
 
 1. **Green CI on `main`, complete `[Unreleased]`.** The release does not run
    the test suite; make sure [`test.yml`](../.github/workflows/test.yml) is
@@ -54,8 +56,8 @@ secret beyond `CARGO_REGISTRY_TOKEN` is involved.
    the minor while we are on 0.x, anything else the patch — or enter `X.Y.Z`.
    [`scripts/release/prepare.sh`](../scripts/release/prepare.sh) then:
    - bumps `[workspace.package] version` and every internal
-     `version = "…"` pin (root `[workspace.dependencies]`, `lwip`, and the
-     vendored `crates/meow-anytls`, which spells its version out);
+     `version = "…"` pin in root `[workspace.dependencies]` and the explicit
+     package version in vendored `crates/meowz-anytls`;
    - runs `cargo update -w` to move the workspace members in `Cargo.lock`;
    - opens `## [X.Y.Z] - YYYY-MM-DD` directly under `## [Unreleased]`, which
      stays as an empty heading.
@@ -100,8 +102,9 @@ secret beyond `CARGO_REGISTRY_TOKEN` is involved.
    version and the notes (push fixes to the branch if needed), wait for CI,
    squash-merge.
 
-4. **Tag + publish (automatic).** The merge changes the workspace version on
-   `main`, which triggers [`tag-release.yml`](../.github/workflows/tag-release.yml).
+4. **Tag and publish.** For a GitHub fork, follow [Tagging by hand](#tagging-by-hand).
+   For a standalone repository, the merge changes the workspace version on
+   `main` and triggers [`tag-release.yml`](../.github/workflows/tag-release.yml).
    It checks that `CHANGELOG.md` has the `## [X.Y.Z]` section, creates the
    annotated tag `vX.Y.Z` on the merge commit, and then calls:
    - [`publish.yml`](../.github/workflows/publish.yml) — verifies the tag
@@ -116,8 +119,8 @@ secret beyond `CARGO_REGISTRY_TOKEN` is involved.
    jobs sees that the tag exists and does nothing. `publish.yml` skips
    versions already on the registry, so a partial publish resumes.
 
-5. **Post-release.** Verify `cargo install meow-app` (or `cargo info
-   meow-app`) and the Release page.
+5. **Post-release.** Verify `cargo install meowz` (or `cargo info
+   meowz`) and the Release page.
 
 `crate_publish_metadata_test` (part of CI) asserts that every workspace crate
 is at one version and every internal dependency pins it, so a hand-edited bump
@@ -132,8 +135,8 @@ merged release commit.
 
 ```bash
 git fetch origin && git checkout --detach <merged chore(release) commit>
-git tag -a v0.15.1 -m v0.15.1
-git push origin v0.15.1
+git tag -a vX.Y.Z -m vX.Y.Z
+git push origin vX.Y.Z
 ```
 
 A tag pushed by a person (not `GITHUB_TOKEN`) triggers `publish.yml` and
@@ -143,8 +146,9 @@ wins; the other sees the tag and stands down.
 ### Rehearsal
 
 - **crates.io:** `Actions → Publish to crates.io → Run workflow` with
-  **dry-run** left ticked packages and verifies all 15 crates without
-  uploading.
+  **dry-run** left ticked packages and verifies crates without uploading.
+  For the first release, a crate can only be verified against its MeowZ
+  dependencies after those versions are on the registry.
 - **Binaries:** `Actions → Release → Run workflow` with a tag builds the full
   artifact matrix without publishing a Release.
 
@@ -158,27 +162,28 @@ part of cutting a stable release; it needs no manual steps.
 - **Shared build.** Both `release.yml` and `alpha.yml` call the reusable
   [`build.yml`](../.github/workflows/build.yml) (target matrix, packaging, OpenWrt
   ipks). Change targets/packaging there, once.
-- **Assets.** `meow-alpha-<sha7>-<target>.{tar.gz,zip}` plus `.sha256`, and the
+- **Assets.** `meowz-alpha-<sha7>-<target>.{tar.gz,zip}` plus `.sha256`, and the
   OpenWrt `.ipk`s. Each run moves the tag to the built commit, uploads the new
   assets, then deletes stale ones. The release is `prerelease` and never
   `latest`; notes list the commit, build time and commits since the last `v*` tag.
-- **Version.** `meow -v` prints `<version>-alpha+<sha7>`
-  (`MEOW_VERSION_SUFFIX`, read by `crates/meow-app/build.rs`). `.ipk` versions are
+- **Version.** `meowz -v` prints `<version>-alpha+<sha7>`
+  (`MEOW_VERSION_SUFFIX`, read by `crates/meowz/build.rs`). `.ipk` versions are
   `<workspace version>-alpha.<YYYYMMDDHHMM>.<sha7>-1`: because `main` stays at the last
   released version between releases, this sorts above `<ver>-1` and below the next
   release under opkg's Debian-style ordering.
 - **No cross-triggering.** `release.yml` and `publish.yml` fire only on `v*` tags;
   `Prerelease-Alpha` does not match, and tags pushed by `GITHUB_TOKEN` do not
   trigger workflows anyway. Never create a `v*` tag by hand for alphas.
-- **Upstream only.** Jobs are gated on `github.repository == 'meow-rs/meow-rs'`.
+- **Activation.** The job runs for `BryanHeBY/meowz` when GitHub marks it as a
+  standalone repository.
 - **Concurrency.** A newer push cancels an in-flight alpha run; the publish job also
   skips itself if `main` has already moved on.
 
 ## Rate limits
 
-- **New crate names:** burst of ~5, then ~1 per 10 minutes. This only bit the
-  *first* publish (0.15.0). It does **not** apply to new versions of existing
-  crates.
+- **New crate names.** crates.io applies a separate limit to first-time
+  registrations. If publication stops at that limit, resume the failed
+  publish job once crates.io allows more new crates.
 - **New versions of existing crates:** a much higher limit, so a normal release
   publishes all 15 crates back-to-back without throttling.
 
@@ -187,17 +192,16 @@ part of cutting a stable release; it needs no manual steps.
 **crates.io forbids `git` dependencies in a published manifest — even optional,
 non-default ones.** A `git =` entry anywhere in `[workspace.dependencies]` makes
 every crate that reaches it unpublishable. This bit the `0.20.2` release: a git
-pin on the `lwip` fork (added with TUN inbound, #326) aborted the publish job
-after nine crates had already uploaded, stranding `meow-listener`, `meow-api`
-and `meow-app` at `0.20.1`.
+pin on the `lwip` fork (added with TUN inbound, #326) aborted the upstream
+publish job after nine crates had already uploaded.
 
 So a fork has to be **vendored in-tree** or **published to the registry** before
 anything can depend on it:
 
 | Fork | Route | Notes |
 |------|-------|-------|
-| `anytls-rs` | Vendored as `crates/meow-anytls` (lib name `anytls_rs`), published with the workspace | Upstream lacks `Stream::close()`. Opt-in via `meow-proxy`'s `anytls` feature. |
-| `lwip` | Vendored as `crates/meow-lwip` (lib name `lwip`), published with the workspace at the shared version | Upstream `lwip` is **not** a substitute: the fork rewrites the Rust layer (single-owner core) and carries the `poll_next` UAF, `poll_flush` deadlock, FIN_WAIT_2 leak and livelock fixes. Required by `listener-tun`, which is in `meow-app`'s default `full` bundle. Only the files build.rs consumes are vendored (`old-src/`, `src/api/err.c`, `rust/`) — re-check that list when syncing a newer fork commit. `meow-lwip 0.3.15`, published once from the fork repo before vendoring, is superseded by the workspace-versioned releases. |
+| `anytls-rs` | Vendored as `crates/meowz-anytls` (lib name `meowz_anytls`), published with the workspace | Upstream lacks `Stream::close()`. Opt-in via `meowz-proxy`'s `anytls` feature. |
+| `lwip` | Vendored as `crates/meowz-lwip` (lib name `meowz_lwip`), published with the workspace at the shared version | This fork uses a single-owner Rust core and carries fixes for `poll_next`, `poll_flush`, FIN_WAIT_2 and a timer livelock. The default `full` bundle requires it through `listener-tun`. The vendored build uses `old-src/`, `src/api/err.c` and `rust/`. |
 
 If you need a newer fork change, publish it to crates.io first, then bump the
 version here — never point `[workspace.dependencies]` at a git rev.
@@ -207,10 +211,10 @@ version here — never point `[workspace.dependencies]` at a git rev.
 If the publish workflow is unavailable, publish locally (logged in via `cargo login`):
 
 ```bash
-for c in meow-common meow-trie meow-anytls meow-lwip meow-wireguard \
-         meow-wgstack meow-transport meow-rules meow-dns meow-proxy \
-         meow-config meow-tunnel meow-listener meow-api \
-         meow-app; do
+for c in meowz-common meowz-trie meowz-anytls meowz-lwip meowz-wireguard \
+         meowz-wgstack meowz-transport meowz-rules meowz-dns meowz-proxy \
+         meowz-config meowz-tunnel meowz-listener meowz-api \
+         meowz; do
   cargo publish -p "$c" || break   # waits for index propagation between crates
 done
 ```

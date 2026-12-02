@@ -19,7 +19,7 @@
 # <ver> uses apk syntax, which OpenWrt spells X.Y.Z-rN (not opkg's X.Y.Z-N).
 #
 # Examples:
-#   build-apk.sh meow --binary target/aarch64-unknown-linux-musl/release/meow \
+#   build-apk.sh meow --binary target/aarch64-unknown-linux-musl/release/meowz \
 #       --version 0.22.0-r1 --arch aarch64_generic --outdir dist
 #   build-apk.sh luci --version 0.22.0-r1 --outdir dist
 
@@ -139,6 +139,7 @@ build_meow() {
              "$d/etc/uci-defaults" "$d/usr/share/meow"
 
     install -m 755 "$binary" "$d/usr/bin/meow"
+    ln -s meow "$d/usr/bin/meowz"
     install -m 755 "$SCRIPT_DIR/meow/files/meow.init" "$d/etc/init.d/meow"
     install -m 600 "$SCRIPT_DIR/meow/files/meow.config" "$d/etc/config/meow"
     install -m 600 "$SCRIPT_DIR/meow/files/config.yaml" "$d/etc/meow/config.yaml"

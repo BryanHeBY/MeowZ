@@ -1,11 +1,11 @@
-# Migration guide: Go mihomo → meow-rs
+# Migration guide: Go mihomo → MeowZ
 
 Last updated: 2026-06-19. Tracks the current default app feature set.
 Owner: pm. Tracks roadmap item: **M1.H-3**.
 Review cadence: updated at each milestone exit.
 
 This document is for operators migrating a working Go mihomo (Clash Meta)
-deployment to meow-rs. It covers:
+deployment to MeowZ. It covers:
 
 - What config surface is supported, partially supported, or not yet supported.
 - Behavioral divergences and what to do about them.
@@ -14,7 +14,7 @@ deployment to meow-rs. It covers:
 
 If you are starting fresh (not migrating), read the main README instead.
 
-**Scope note:** This guide describes the default `meow-app` build unless a
+**Scope note:** This guide describes the default `meowz` build unless a
 feature flag is called out explicitly. Features marked *M2* or later are planned
 but not yet shipped.
 
@@ -22,10 +22,10 @@ but not yet shipped.
 
 ## Quick compatibility check
 
-Run meow-rs with `-t` to validate your config without starting:
+Run MeowZ with `-t` to validate your config without starting:
 
 ```bash
-meow -f config.yaml -t
+meowz -f config.yaml -t
 ```
 
 Hard errors (Class A divergences) print the upstream field name and the
@@ -79,7 +79,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `rules:` — GEOSITE | ✓ | mrs format only — see §Rules. |
 | `rules:` — RULE-SET | ✓ | M1.D-5, mrs + yaml formats. |
 | `rules:` — PROCESS-NAME | ✓ | Platform lookup wired. `find-process-mode` selects when it runs (below). |
-| `rules:` — PROCESS-PATH | ✓ | Same lookup as PROCESS-NAME; plus a `/`-prefix directory match and `*` glob (meow-rs extensions over upstream's filename match). |
+| `rules:` — PROCESS-PATH | ✓ | Same lookup as PROCESS-NAME; plus a `/`-prefix directory match and `*` glob (MeowZ extensions over upstream's filename match). |
 | `rules:` — PROCESS-NAME-REGEX, PROCESS-PATH-REGEX | ✓ | Case-insensitive search semantics; comma-protected payloads like DOMAIN-REGEX. |
 | `rules:` — PROCESS-NAME-WILDCARD, PROCESS-PATH-WILDCARD | ✓ | Whole-field `*`/`?` glob (`,`-unprotected fixed fields; a fourth field is parsed as upstream params and ignored). |
 | `rules:` — IN-NAME, IN-TYPE, IN-PORT, IN-USER | ✓ | Named listeners and auth metadata are wired. |
@@ -94,11 +94,11 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `dns:` — DoH (`https://`) | ✓ | See §DNS. |
 | `dns:` — DoT (`tls://`) | ✓ | See §DNS. |
 | `dns:` — DoQ (`quic://`) | ✓ | RFC 9250 on quiche, behind the `dns-quic` feature (in `full`). Without the feature it is a hard error naming it. |
-| `dns:` — `prefer-h3` / `?h3=` | ✓ | Global flag = h3 with HTTP/1.1 fallback; `?h3=true` = HTTP/3 only (mihomo's meaning); `?h3=prefer` / `?h3=false` are meow-rs's per-entry opt-in/opt-out. |
+| `dns:` — `prefer-h3` / `?h3=` | ✓ | Global flag = h3 with HTTP/1.1 fallback; `?h3=true` = HTTP/3 only (mihomo's meaning); `?h3=prefer` / `?h3=false` are MeowZ's per-entry opt-in/opt-out. |
 | `dns:` — `default-nameserver` | ✓ | Bootstrap resolver for encrypted upstream hostnames. |
 | `dns:` — `nameserver-policy` | ✓ | Exact, `+.`/`*.`/`.` wildcard, `geosite:`/`rule-set:` policy keys. Key order is the lookup priority (document order = first match wins); a matcher key shadows domain keys written after it, and same-slot collisions resolve to the document-last key. |
 | `dns:` — `proxy-server-nameserver-policy` | ✓ with safeguards | Dedicated node-domain policy; active only with nonempty `proxy-server-nameserver`. Same ordered keys/values; uses `nameserver-policy-exclusive`. HTTP condition providers and hostname/group/chained proxy dependencies are rejected before policy construction; see [bootstrap requirements](specs/proxy-server-dns-policy.md). |
-| `dns:` — `nameserver-policy-exclusive` | ✓ | meow-rs opt-in for upstream's ordering: a policy match is terminal — no `fallback-filter` domain/IP gate, no main/`fallback:` tiers. Off by default (meow's default tiers defer to `fallback-filter`). |
+| `dns:` — `nameserver-policy-exclusive` | ✓ | MeowZ opt-in for upstream's ordering: a policy match is terminal — no `fallback-filter` domain/IP gate, no main/`fallback:` tiers. Off by default (meow's default tiers defer to `fallback-filter`). |
 | `dns:` — `fallback-filter` | ✓ | GeoIP/IP-CIDR/domain gates. |
 | `hosts:` (top level) + `dns:` `use-system-hosts` | ✓ | M1.E-5, wildcards supported. |
 | `dns:` — `fake-ip` mode | ✓ | v4/v6 pools, `fake-ip-filter`, `fake-ip-filter-mode`, `store-fake-ip` JSON persistence. See §fake-ip mode. |
@@ -111,8 +111,8 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `geodata:` | ✓ | Path overrides, auto-update, interval, and download URL overrides. |
 | `geo-auto-update`, `geo-update-interval` (flat) | ✓ | Aliases of `geodata.auto-update` / `geodata.auto-update-interval`; the nested keys win when both are set. The schedule is a startup snapshot — a committed `PUT /configs` change warns that a restart applies it. `geodata-mode`, `geodata-loader`, `geosite-matcher` are accepted and warned on (unsupported selectors), even under `strict: true`. |
 | `find-process-mode` | ✓ | `always` looks up every eligible new inbound flow's owner before mode dispatch (and shows it in `/connections`); `strict` (the default) runs the lookup once, only when the first reached rule predicate needs it; `off` never looks up — process rules still evaluate whatever identity the inbound supplied. `PATCH /configs` flips it live; `GET` reports the running mode. |
-| `tcp-concurrent` | ✓ | `false` dials each destination's filtered, ordered candidate list strictly sequentially under one shared deadline; `true` keeps the candidate race. **Divergence:** unset defaults to `true` — meow-rs keeps its historical race where upstream defaults `false`. `PATCH /configs` flips it live; a race already in progress keeps its policy. |
-| `/metrics` Prometheus endpoint | ✓ | meow-rs enhancement (no Go upstream equiv). |
+| `tcp-concurrent` | ✓ | `false` dials each destination's filtered, ordered candidate list strictly sequentially under one shared deadline; `true` keeps the candidate race. **Divergence:** unset defaults to `true` — MeowZ keeps its historical race where upstream defaults `false`. `PATCH /configs` flips it live; a race already in progress keeps its policy. |
+| `/metrics` Prometheus endpoint | ✓ | MeowZ enhancement (no Go upstream equiv). |
 
 ---
 
@@ -122,7 +122,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 
 These fields parse without error but behave differently from Go mihomo:
 
-| Field | Go mihomo | meow-rs | Class |
+| Field | Go mihomo | MeowZ | Class |
 |-------|-----------|-------------|-------|
 | `secret` not set | API unprotected | API unprotected (warns at startup) | Same |
 | `authentication: ["user:pass"]` | Accepted | Malformed entry (no colon) is hard error | A |
@@ -130,7 +130,7 @@ These fields parse without error but behave differently from Go mihomo:
 | `skip-auth-prefixes` | Defaults to `[]` | Always includes `127.0.0.1/32` + `::1/128` | A |
 | `skip-auth-prefixes` with invalid CIDR | Silently dropped | Hard parse error | A |
 | `dns.nameserver: quic://...` | Supported | Supported (same scheme, same 853 default) when built with `dns-quic`; otherwise a hard error naming the feature | — |
-| `dns.nameserver: https://…#h3=true` (params in the fragment) | Supported | Hard error with the fix spelled out — `#` is SNI in meow-rs, so parameters belong in `?h3=true` | A |
+| `dns.nameserver: https://…#h3=true` (params in the fragment) | Supported | Hard error with the fix spelled out — `#` is SNI in MeowZ, so parameters belong in `?h3=true` | A |
 | `dns.prefer-h3` on a build without `dns-quic` | n/a | Hard load error, never a silent downgrade to HTTP/1.1 | A |
 | `dns.nameserver: sdns://...` | Warn-drop (silent) | Hard error | A |
 | `dns.nameserver: tls://…#NAME` / `https://…#NAME` | `#` is SNI | Same — `#` is SNI. When `NAME` matches a configured proxy, a warning points out the routing intent was probably `?proxy=NAME` (lowercase `proxy` only), the spelling that tunnels the exchange through that adapter (`tls://8.8.8.8#dns.google?proxy=JP` for SNI + proxy together). | — |
@@ -148,7 +148,7 @@ These fields parse without error but behave differently from Go mihomo:
 | `PUT /configs` payload with raw YAML (not base64) | Accepted in some versions | 400 with helpful message | B |
 | `GET /configs` response includes null Option fields | Full struct with nulls | Only non-null fields returned | B |
 | `geodata-mode`, `geodata-loader`, `geoip-matcher`, `geosite-matcher` (flat or nested) | Valid fields | Accepted and merged onto the `geodata:` machinery; the unsupported selectors warn-once (nested wins over flat), even under `strict: true` | B |
-| `tcp-concurrent` unset | Upstream default `false` (sequential dials) | meow-rs default `true` — the existing candidate race is preserved unless the operator opts out | B |
+| `tcp-concurrent` unset | Upstream default `false` (sequential dials) | MeowZ default `true` — the existing candidate race is preserved unless the operator opts out | B |
 | `find-process-mode` | `always`/`strict`/`off` | Same modes; `strict` scans only at the first *reached* process-demanding rule (never for a flow an earlier rule already decided, never per packet on established UDP flows). `off` also suppresses the traffic ledger's app lookup | — |
 | `dns.listen` / `external-controller` bind failure at startup | Logs error, daemon keeps running | Hard startup error (process exits non-zero) — no prior listener exists to fall back to (a failed runtime `PUT /configs` DNS rebind returns 503 and keeps the active configuration and listener; `external-controller` has no runtime rebind). The *new* `external-controller-{tls,unix,pipe}` endpoints keep upstream's log-and-skip tolerance — only the plain bind is fatal | A |
 | `external-controller*` / `external-controller-cors` / `tls:` in `PUT /configs` | Live-rebinds the controller listeners | Committed to the document for the next boot; listeners/CORS are startup snapshots, so a change warns that a restart applies it. The PUT never binds, unlinks, reads PEMs or touches the running listeners | A |
@@ -160,13 +160,13 @@ These fields parse without error but behave differently from Go mihomo:
 | `smux.statistic` | Tracks mux carrier statistics | Parsed and warn-ignored: physical carrier tracking is unavailable; use `/connections`/`/traffic` for per-flow accounting | B |
 | `smux.brutal-opts` | TCP Brutal rate cap negotiated per mux carrier (sing-mux `_BrutalBwExchange`) | Implemented: parse leniency mirrored (`up`/`down` weak-decode numbers to text, unparseable → 0, eager shape errors), the exchange runs on every platform and pins the pool to one carrier, `protocol: muxcool` is rejected. The carrier-socket rate cap itself applies only on Linux (tcp-brutal module); non-Linux still negotiates and warns | B |
 
-### Fields that are silently ignored in Go mihomo but error in meow-rs
+### Fields that are silently ignored in Go mihomo but error in MeowZ
 
-Go mihomo ignores many config mistakes without any feedback. meow-rs
+Go mihomo ignores many config mistakes without any feedback. MeowZ
 follows the policy in [ADR-0002](adr/0002-upstream-divergence-policy.md):
 security gaps and typo-likely mistakes become hard errors (Class A).
 
-| Mistake | Go mihomo | meow-rs |
+| Mistake | Go mihomo | MeowZ |
 |---------|-----------|-------------|
 | Duplicate listener port | Silently overwrites last | Hard parse error naming both conflicting listeners |
 | Duplicate listener name | Silently overwrites last | Hard parse error |
@@ -286,7 +286,7 @@ proxies:
 
 **Divergences from Go mihomo:**
 
-| Field / behaviour | Go mihomo | meow-rs |
+| Field / behaviour | Go mihomo | MeowZ |
 |-------------------|-----------|-------------|
 | `flow: xtls-rprx-direct` / `xtls-rprx-splice` | Accepted (deprecated upstream) | Hard parse error — use `xtls-rprx-vision` instead. |
 | `encryption: mlkem768x25519plus…` (post-quantum Encryption) | Accepted | Supported with the `vless-encryption` feature (in `full`); otherwise a hard parse error naming the feature. |
@@ -362,7 +362,7 @@ Migration traps:
 - REALITY self-loops are rejected statically where possible and filtered at
   runtime after address resolution; a target with no non-looping candidate
   fails closed.
-- `meow -t` shares startup's TLS/REALITY security construction: unreadable
+- `meowz -t` shares startup's TLS/REALITY security construction: unreadable
   certificates, certificate/key mismatches and invalid REALITY parameters
   are `-t` errors, not deferred startup failures. The one boundary `-t`
   keeps is that it binds nothing and never resolves or dials `dest`.
@@ -427,7 +427,7 @@ proxies:
 
 **Divergences from Go mihomo:**
 
-| Behaviour | Go mihomo | meow-rs |
+| Behaviour | Go mihomo | MeowZ |
 |-----------|-----------|-------------|
 | Only `username` set (no `password`) | Undefined | Hard parse error — orphaned credential is almost certainly a typo (ADR-0002 Class A). |
 | Proxy auth schemes other than Basic (Digest, NTLM) | Supported | M1 supports Basic only. Unknown auth challenge → `Err(ProxyAuthFailed)`. |
@@ -453,7 +453,7 @@ proxies:
 
 **Divergences from Go mihomo:**
 
-| Behaviour | Go mihomo | meow-rs |
+| Behaviour | Go mihomo | MeowZ |
 |-----------|-----------|-------------|
 | `udp: true` | UDP ASSOCIATE supported | Accepted; warn-once at parse time. `dial_udp()` returns `UdpNotSupported`. UDP ASSOCIATE deferred to M1.x. |
 | Only `username` set (no `password`) | Undefined | Hard parse error (ADR-0002 Class A). |
@@ -486,7 +486,7 @@ proxies:
 
 **Divergences from Go mihomo:**
 
-| Field / behaviour | Go mihomo | meow-rs |
+| Field / behaviour | Go mihomo | MeowZ |
 |-------------------|-----------|-------------|
 | `amnezia-wg-option` | AmneziaWG obfuscation fields | Hard parse error — Phase-1 is standard WireGuard only (Phase-3 planned). |
 | `dialer-proxy` on the node | Field accepted by the outbound schema | Supported — the endpoint's UDP transport rides the front's UDP association (UDP-capable fronts only; a TCP-only front fails the bind at dial time — closed, never a silent direct egress). |
@@ -556,7 +556,7 @@ proxy-groups:
 
 **Divergences from Go mihomo:**
 
-| Behaviour | Go mihomo | meow-rs |
+| Behaviour | Go mihomo | MeowZ |
 |-----------|-----------|-------------|
 | Unknown `strategy` value | Falls back to round-robin silently | Hard parse error — wrong strategy means wrong distribution (ADR-0002 Class A). |
 | All proxies dead | Returns a dead proxy slot; dial fails | Returns `NoProxyAvailable` immediately — fast, named failure (Class B). |
@@ -593,7 +593,7 @@ proxy-groups:
 
 **Divergences from Go mihomo:**
 
-| Behaviour | Go mihomo | meow-rs |
+| Behaviour | Go mihomo | MeowZ |
 |-----------|-----------|-------------|
 | Single-proxy relay (`proxies` length 1) | Silently acts as passthrough | Hard parse error — likely misconfiguration (ADR-0002 Class A). |
 | Empty `proxies` list | Panics | Hard parse error (Class A). |
@@ -676,7 +676,7 @@ metacubex convert-geo geosite.dat -o geosite.mrs
 
 Discovery chain: same pattern as GEOIP but for `geosite.mrs`.
 
-Go mihomo supports both `.dat` and `.mrs`. meow-rs supports mrs only
+Go mihomo supports both `.dat` and `.mrs`. MeowZ supports mrs only
 (Class A divergence, ADR-0002).
 
 ### rule-providers
@@ -778,7 +778,7 @@ they normalize onto the same slot as `x.com`. The check covers config
 `hosts:` keys only — the system hosts file merged in by `use-system-hosts`
 is out of scope: it is parsed leniently line-by-line and its entries never
 pass through the dead-key validation. Before turning on `strict: true`,
-run `meow -t` once in lenient mode — the warnings name every dead key the
+run `meowz -t` once in lenient mode — the warnings name every dead key the
 strict load would refuse, so you can fix the list first.
 
 The same dead-key concept reaches the `rules:` list per rule type, judged
@@ -843,7 +843,7 @@ skip-auth-prefixes:
 
 ## Removed features
 
-These Go mihomo features are intentionally excluded from meow-rs. Configs
+These Go mihomo features are intentionally excluded from MeowZ. Configs
 using them will produce a clear error at startup.
 
 | Feature | Reason | Alternative |
@@ -856,11 +856,11 @@ using them will produce a clear error at startup.
 ## Top-level knobs (`profile:`, `ntp:`, `keep-alive-*`)
 
 Three sections Go mihomo users already have in their configs resolve to
-slightly different machinery in meow-rs.
+slightly different machinery in MeowZ.
 
 **Selection persistence.** `profile.store-selected` (default `true`,
 matching upstream) restores `select`-group choices at load and records
-successful `PUT /proxies/{name}` selections — but meow-rs stores the map
+successful `PUT /proxies/{name}` selections — but MeowZ stores the map
 as JSON next to the config file, while mihomo uses BoltDB `cache.db`.
 The files are not interchangeable: migrating means keeping the directory
 contents and letting meow write its own store (nothing crashes; the old
@@ -884,13 +884,13 @@ clock: **TLS/QUIC certificate verification is unchanged**, so a host
 whose clock is badly skewed still fails certificate checks until the OS
 time is fixed (the NTP offset only ever *adds* skew-tolerance to the two
 protocol fields it owns; it cannot repair TLS). `write-to-system: true`
-is parsed for config compatibility and warn-ignored — meow-rs never
+is parsed for config compatibility and warn-ignored — MeowZ never
 invokes a clock-setting syscall, even under root. `dialer-proxy` names
 an existing top-level proxy/group (or `DIRECT`) the poll dials through;
 the name must exist whenever the section is enabled.
 
 **Two keepalive families.** mihomo's flat `keep-alive-*` keys tune both
-accept-side and dial-side sockets; meow-rs splits them. `tcp-keepalive`,
+accept-side and dial-side sockets; MeowZ splits them. `tcp-keepalive`,
 `tcp-keepalive-idle`, `-interval`, `-probes` stay the *inbound* family
 (defaults 300 s/30 s/5, listener-startup scope, applied to accepted
 sockets). `keep-alive-idle`, `keep-alive-interval`,
@@ -908,7 +908,7 @@ shipped defaults are `4/4/4` from a single source (`MuxOptions::default`).
 
 ## meow-rs-only features
 
-These exist in meow-rs but have no equivalent in Go mihomo. Dashboard
+These exist in MeowZ but have no equivalent in Go mihomo. Dashboard
 tools built for Go mihomo will ignore them.
 
 | Feature | Path / Field | Notes |
@@ -928,25 +928,25 @@ Clash-compatible paths.
 
 ## Feature flags (Cargo features)
 
-meow-rs uses Cargo feature flags where Go mihomo uses build tags:
+MeowZ uses Cargo feature flags where Go mihomo uses build tags:
 
-| Go mihomo build tag / upstream | meow-rs Cargo feature | Default |
+| Go mihomo build tag / upstream | MeowZ Cargo feature | Default |
 |-------------------------------|--------------------------|:-------:|
-| Encrypted DNS (DoH, DoT) | `meow-dns/encrypted` | on |
-| BoringSSL-backed uTLS/ECH paths | `meow-app/boring-tls` | on for `meow-app` |
-| Full app bundle | `meow-app/full` | on |
-| Minimal app bundle | `meow-app/minimal` | off |
-| AnyTLS outbound | `meow-app/anytls` (in `full`, not in `minimal`) | on |
-| WireGuard outbound | `meow-proxy/wireguard` (in `full`, not in `minimal`) | on |
-| Logbook (bundles SQLite) | `meow-app/logbook` (in `full`, not in `minimal`) | on |
-| Traffic ledger (SQLite + public-suffix list) | `meow-app/traffic-ledger` (in `full`, not in `minimal`) | on |
-| Shadowsocks inbound (`listeners:` `type: shadowsocks`) | `meow-app/listener-shadowsocks` (in `full`, not in `minimal`) | on |
-| VLESS Vision inbound (`listeners:` `type: vless`) | `meow-app/listener-vless` (in `full`, not in `minimal`) | on |
+| Encrypted DNS (DoH, DoT) | `meowz-dns/encrypted` | on |
+| BoringSSL-backed uTLS/ECH paths | `meowz/boring-tls` | on for `meowz` |
+| Full app bundle | `meowz/full` | on |
+| Minimal app bundle | `meowz/minimal` | off |
+| AnyTLS outbound | `meowz/anytls` (in `full`, not in `minimal`) | on |
+| WireGuard outbound | `meowz-proxy/wireguard` (in `full`, not in `minimal`) | on |
+| Logbook (bundles SQLite) | `meowz/logbook` (in `full`, not in `minimal`) | on |
+| Traffic ledger (SQLite + public-suffix list) | `meowz/traffic-ledger` (in `full`, not in `minimal`) | on |
+| Shadowsocks inbound (`listeners:` `type: shadowsocks`) | `meowz/listener-shadowsocks` (in `full`, not in `minimal`) | on |
+| VLESS Vision inbound (`listeners:` `type: vless`) | `meowz/listener-vless` (in `full`, not in `minimal`) | on |
 
 To build without encrypted DNS (smaller binary):
 
 ```bash
-cargo build --release --no-default-features -p meow-dns
+cargo build --release --no-default-features -p meowz-dns
 ```
 
 ---
@@ -963,7 +963,7 @@ Most common format from public providers. Typical issues:
    `minimal` build needs `--features anytls` for AnyTLS and the `wireguard`
    feature for WireGuard.
 2. **`enhanced-mode: fake-ip`** — supported. Migration from a prior
-   meow-rs release that warned-and-fell-back to `normal` is automatic;
+   MeowZ release that warned-and-fell-back to `normal` is automatic;
    no config change required.
 3. **`fake-ip-range` / `fake-ip-filter`** — honoured. Defaults to
    `198.18.0.1/16` when range is omitted; filter defaults to empty
@@ -974,7 +974,7 @@ Most common format from public providers. Typical issues:
    ```
 5. **`quic://` nameservers** — replace with `tls://` or `https://` equivalents.
    `quic://` is a hard parse error with a message pointing at the roadmap.
-6. Run `-t` to validate: `meow -f config.yaml -t`
+6. Run `-t` to validate: `meowz -f config.yaml -t`
 
 ### Type 2: Enterprise split-tunnel (nameserver-policy, IN-NAME rules)
 
@@ -991,7 +991,7 @@ Most common format from public providers. Typical issues:
 
 ### Type 3: Transparent proxy (tproxy, Linux)
 
-1. **TUN users** — meow-rs has a `tun:` section (feature `listener-tun`;
+1. **TUN users** — MeowZ has a `tun:` section (feature `listener-tun`;
    `auto-route: true` captures all traffic and `dns-hijack` defaults on, no
    `auto-redirect` / `strict-route` needed; see `docs/tun.md`), or use
    `tproxy-port` with nftables `TPROXY`/`REDIRECT` rules.
@@ -1009,12 +1009,12 @@ Most common format from public providers. Typical issues:
 3. **PROCESS-NAME / PROCESS-PATH rules** — platform lookup wired (Linux netlink,
    macOS libproc) via M1.D-1. Elsewhere (Android, iOS) they stay dead unless
    the embedder's inbound names each flow's owner itself and calls
-   `meow_common::process_lookup::enable_inbound_process_info()` before the
+   `meowz_common::process_lookup::enable_inbound_process_info()` before the
    first config load; an Android VPN can then match package names
    (`PROCESS-NAME,com.example.app,…`) and app uids (`UID,10123,…`).
 4. **Firewall-management polarity is reversed.** In Go mihomo the top-level
    `iptables:` block defaults **off** (the deployer owns redirect rules
-   unless they opt in); in meow-rs the equivalent `firewall:` key lives on a
+   unless they opt in); in MeowZ the equivalent `firewall:` key lives on a
    `listeners:` tproxy entry and defaults **on** (managed nftables/pf table),
    and the `tproxy-port` shorthand is always managed. A config that ran
    externally-managed rules upstream must set `firewall: false` explicitly on
@@ -1024,7 +1024,7 @@ Most common format from public providers. Typical issues:
    `iptables:` block itself (`enable`/`inbound-interface`/`bypass`/
    `dns-redirect`) is likewise ignored.
 5. **UDP TPROXY is opt-in and externally managed.** Upstream's
-   `tproxy-port` intercepts TCP **and** UDP; meow-rs's shorthand is TCP-only —
+   `tproxy-port` intercepts TCP **and** UDP; MeowZ's shorthand is TCP-only —
    a migrated deployer steering UDP at it silently blackholes the datagrams
    (they never reach a socket meow owns). To serve UDP, declare a
    `listeners:` tproxy entry with `udp: true`, which requires
@@ -1049,7 +1049,7 @@ Most common format from public providers. Typical issues:
 3. **`use:` in proxy groups** — wired for proxy providers. Provider filters and
    `include-all` shorthands are applied when groups are resolved.
 4. **HTTPS trust store** — Go mihomo's HTTP client uses
-   `x509.SystemCertPool()` (disable with `DISABLE_SYSTEM_CA`). meow-rs
+   `x509.SystemCertPool()` (disable with `DISABLE_SYSTEM_CA`). MeowZ
    now matches that default for provider, subscription, geodata and
    external-UI HTTPS: Mozilla roots plus the OS store. Set
    `MEOW_HTTP_SYSTEM_CA=false` (exact) to restore Mozilla-only. There is

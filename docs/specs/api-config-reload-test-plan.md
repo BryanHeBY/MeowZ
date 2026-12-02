@@ -10,7 +10,7 @@ routing/registration boundary, not listener teardown or five-second draining.
 reconciliation/M3; the ArcSwap-specific cases were superseded by #327. The
 historical case list below does not override these amendments.
 
-Current regressions run in the existing `meow-tunnel --lib`, `api_test`, and
+Current regressions run in the existing `meowz-tunnel --lib`, `api_test`, and
 `http_connection_close` suites, which are already included in CI:
 
 | Case | Evidence |
@@ -60,11 +60,11 @@ divergence. ADR-0002 Class cite (A or B) per `feedback_adr_0002_class_cite.md`.
 ## File layout expected
 
 ```
-crates/meow-api/src/
+crates/meowz-api/src/
   routes.rs            # MODIFIED: put_configs, get_configs handlers + routes
   state.rs             # MODIFIED: ArcSwap<Tunnel>, reload() method
 Cargo.toml             # MODIFIED: arc-swap = "1", base64 = "0.22"
-crates/meow-api/tests/
+crates/meowz-api/tests/
   config_reload_test.rs  # NEW: handler unit tests (axum test client)
   config_reload_integration_test.rs  # NEW: full restart-reload integration test
 ```
@@ -84,7 +84,7 @@ Following ADR-0002 classification format:
 
 ## Case list
 
-### A. `PUT /configs` handler unit tests (`crates/meow-api/tests/config_reload_test.rs`)
+### A. `PUT /configs` handler unit tests (`crates/meowz-api/tests/config_reload_test.rs`)
 
 All cases use an axum test client with a mock `AppState` that records reload
 calls. No real listeners spawned. Use `#[tokio::test]`.
@@ -148,7 +148,7 @@ controlled connection count.
 
 ### F. Integration test — full restart-reload cycle (`config_reload_integration_test.rs`)
 
-`#[tokio::test]`, spawns a real meow-rs process in-process via
+`#[tokio::test]`, spawns a real MeowZ process in-process via
 `AppState` + real listeners on loopback. Linux and macOS.
 
 | # | Case | Asserts |
@@ -191,9 +191,9 @@ controlled connection count.
 
 Add to `.github/workflows/test.yml`:
 
-1. `cargo test -p meow-api --test config_reload_test` — §A–D, §G cases.
+1. `cargo test -p meowz-api --test config_reload_test` — §A–D, §G cases.
    Add to both `ubuntu-latest` and `macos-latest` jobs.
-2. `cargo test -p meow-api --test config_reload_integration_test` — §E–F
+2. `cargo test -p meowz-api --test config_reload_integration_test` — §E–F
    integration cases. Linux only for TProxy-adjacent cases; F1–F3 run on both.
 
 ## Open questions for engineer

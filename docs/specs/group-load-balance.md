@@ -11,7 +11,7 @@ exists, no group impl".
 
 > **Implementation status (2026-09, issue #485):** load-balance groups now join
 > the same periodic health-check sweep as `url-test`/`fallback`.
-> `meow_config::extract_health_check_specs` emits a `HealthCheckSpec` for a
+> `meowz_config::extract_health_check_specs` emits a `HealthCheckSpec` for a
 > `load-balance` group, so its members are probed against `url` every
 > `interval` seconds (default 300, `0` disables); `lazy: true` defers probing
 > until the group next carries traffic. The `url`, `interval`, and `lazy`
@@ -52,7 +52,7 @@ selection with a counter or a hash. Estimate ~200 LOC total.
 
 In scope:
 
-1. `LoadBalanceGroup` struct in `crates/meow-proxy/src/group/load_balance.rs`
+1. `LoadBalanceGroup` struct in `crates/meowz-proxy/src/group/load_balance.rs`
    implementing `ProxyAdapter`.
 2. Strategy `round-robin` (default): AtomicUsize counter, mod alive-
    proxy count. Per-request, not per-connection (so long-lived
@@ -68,10 +68,10 @@ In scope:
 4. Periodic health-check using the same `url` + `interval` probe
    mechanism as URLTest. Unhealthy proxies are skipped by both
    strategies.
-5. YAML config parser in `meow-config` for the
+5. YAML config parser in `meowz-config` for the
    `proxies: [{ type: load-balance }]` group variant.
 6. `AdapterType::LoadBalance` variant added to
-   `crates/meow-common/src/adapter_type.rs`.
+   `crates/meowz-common/src/adapter_type.rs`.
 7. Integration with `ProxyHealth` and the api-delay-endpoints probe
    path.
 
@@ -137,7 +137,7 @@ Field reference:
 ### Struct
 
 ```rust
-// crates/meow-proxy/src/group/load_balance.rs
+// crates/meowz-proxy/src/group/load_balance.rs
 
 pub enum LbStrategy {
     RoundRobin,
@@ -223,9 +223,9 @@ the public-suffix list is not something to hand-maintain.)
 
 `LoadBalanceGroup` participates in the same periodic health-check sweep as
 `url-test`/`fallback`, driven by the `HealthCheckSupervisor` in
-`crates/meow-tunnel/src/health_check.rs`:
+`crates/meowz-tunnel/src/health_check.rs`:
 
-- `meow_config::extract_health_check_specs` reads the raw group config and
+- `meowz_config::extract_health_check_specs` reads the raw group config and
   emits a `HealthCheckSpec` (`group_name`, `url`, `interval_secs`, `lazy`)
   for every `load-balance` group, using the shared defaults (`url` →
   `https://www.gstatic.com/generate_204`, `interval` → 300 s, `lazy` →
@@ -235,7 +235,7 @@ the public-suffix list is not something to hand-maintain.)
 - The per-group task ticks every `interval` seconds. Each tick resolves the
   group's `member_proxies()` — statics and provider-slot members alike —
   and probes them via
-  `meow_proxy::health::probe_many_bounded(members, &spec.url, …)`, which
+  `meowz_proxy::health::probe_many_bounded(members, &spec.url, …)`, which
   records each result into that member's shared `ProxyHealth`
   (`record_delay`; `alive = delay > 0`). Dial-failure escalation marks a
   failing member dead between ticks; a successful sweep probe revives it.
@@ -364,10 +364,10 @@ that subset.
 
 ## Implementation checklist (for engineer handoff)
 
-- [ ] Add `AdapterType::LoadBalance` to `meow-common/src/adapter_type.rs`.
+- [ ] Add `AdapterType::LoadBalance` to `meowz-common/src/adapter_type.rs`.
 - [ ] Implement `group/load_balance.rs` with both strategies. Inline
       FNV-1a 64-bit (no crate dep). Comment cites upstream file.
-- [ ] Wire `parse_proxy_group` in `meow-config` to recognise
+- [ ] Wire `parse_proxy_group` in `meowz-config` to recognise
       `type: load-balance` and produce a `LoadBalanceGroup`.
 - [ ] Spawn health-check sweep task in `main.rs` for each
       load-balance group with `interval > 0`.

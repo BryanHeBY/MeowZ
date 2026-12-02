@@ -1,6 +1,6 @@
-# Contributing to meow-rs
+# Contributing to MeowZ
 
-感谢你考虑为 meow-rs 做出贡献！本文档提供了参与项目开发的指南。
+感谢你考虑为 MeowZ 做出贡献！本文档提供了参与项目开发的指南。
 
 ## 目录
 
@@ -24,8 +24,8 @@
 ### 克隆仓库
 
 ```bash
-git clone https://github.com/madeye/meow-rs.git
-cd meow-rs
+git clone https://github.com/BryanHeBY/meowz.git
+cd meowz
 ```
 
 ### 构建与测试
@@ -49,7 +49,7 @@ cargo test --test trojan_integration
 
 ## 分支策略
 
-meow-rs 采用 **Trunk-Based Development (主干开发)** 模式：
+MeowZ 采用 **Trunk-Based Development (主干开发)** 模式：
 
 ### 核心原则
 
@@ -220,15 +220,15 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 如果你的 PR 修改了以下类型，**必须**在提交消息中附上 `-Zprint-type-sizes` 的输出（参见 [ADR-0011](./adr/0011-m2-footprint-targets.md)）：
 
-- `Metadata` (`crates/meow-common/src/metadata.rs`) — M2 baseline: 272 B
-- `ConnectionInfo` (`crates/meow-tunnel/src/statistics.rs`) — M2 target: 120 B
-- `UdpSession` (`crates/meow-tunnel/src/udp.rs`) — M2 target: 40 B
-- `CacheEntry` / `ReverseEntry` (`crates/meow-dns/src/cache.rs`) — M2 target: 72 B
+- `Metadata` (`crates/meowz-common/src/metadata.rs`) — M2 baseline: 272 B
+- `ConnectionInfo` (`crates/meowz-tunnel/src/statistics.rs`) — M2 target: 120 B
+- `UdpSession` (`crates/meowz-tunnel/src/udp.rs`) — M2 target: 40 B
+- `CacheEntry` / `ReverseEntry` (`crates/meowz-dns/src/cache.rs`) — M2 target: 72 B
 
 **检查命令**：
 
 ```bash
-cargo +nightly rustc -p meow-common -- -Zprint-type-sizes | grep Metadata
+cargo +nightly rustc -p meowz-common -- -Zprint-type-sizes | grep Metadata
 ```
 
 ---
@@ -255,7 +255,7 @@ echo "==> 文档构建"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 echo "==> 单元测试 + 集成测试"
-cargo test --lib --bin meow \
+cargo test --lib --bin meowz \
   --test common_test --test dns_cache_test --test config_test \
   --test statistics_test --test rules_test --test api_test \
   --test config_persistence_test --test systemd_config_test \
@@ -283,7 +283,7 @@ cargo install shadowsocks-rust --features "stream-cipher aead-cipher-2022"
 cargo test --test shadowsocks_integration
 
 # Snell 集成测试（需要 Docker）
-cargo test -p meow-proxy --features snell --test snell_server_docker_integration
+cargo test -p meowz-proxy --features snell --test snell_server_docker_integration
 
 # TProxy 测试（需要 Docker）
 bash tests/test_tproxy_docker.sh
@@ -361,7 +361,7 @@ gh pr create --reviewer @username
 
 ```bash
 # 运行单个基准测试
-cargo run -p meow-bench --release -- --only throughput
+cargo run -p meowz-bench --release -- --only throughput
 
 # 完整套件（含 Go mihomo 对比、footprint 与 reload legs）：
 DURATION=30 bash bench.sh
@@ -396,4 +396,4 @@ DURATION=30 bash bench.sh
 ---
 
 **最后更新**: 2026-08-27  
-**维护者**: @meow-rs/core
+**维护者**: @MeowZ/core

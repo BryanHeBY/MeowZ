@@ -1,8 +1,8 @@
 # Spec: Domain Trie Matching Engine
 
 Status: Implemented (2026-05)
-Crate: `meow-trie`
-File: `crates/meow-trie/src/trie.rs`
+Crate: `meowz-trie`
+File: `crates/meowz-trie/src/trie.rs`
 
 ## History
 
@@ -124,7 +124,7 @@ The `remaining == 1` check enforces single-label star semantics:
 
 ### DomainRuleSet
 
-`DomainRuleSet` (`crates/meow-rules/src/rule_set.rs`) wraps a
+`DomainRuleSet` (`crates/meowz-rules/src/rule_set.rs`) wraps a
 `DomainTrie<()>`. When a domain rule-set is loaded from a rule-provider:
 
 ```
@@ -139,24 +139,24 @@ subdomains, per mihomo semantics.
 
 ### GeositeDB
 
-`GeositeDB` (`crates/meow-rules/src/geosite.rs`) holds one
+`GeositeDB` (`crates/meowz-rules/src/geosite.rs`) holds one
 `DomainTrie<()>` per geosite category (cn, google, telegram, etc.). Each
 category gets its own independently-sized trie. Supports both MRS
 (MetaCubeX binary format) and DAT (V2Ray protobuf) inputs.
 
 ### Other consumers
 
-- **DomainIndex** (`meow-tunnel/src/match_engine.rs`) -- `DomainTrie<usize>`, uses BloomMap path
-- **NameserverPolicy** (`meow-dns/src/resolver.rs`) -- `DomainTrie<PolicyEntry>`, uses BloomMap path
-- **FallbackFilter** (`meow-dns/src/resolver.rs`) -- `DomainTrie<()>`, uses TrieCheck path
-- **Fake-IP Skipper** (`meow-dns/src/fakeip.rs`) -- `DomainTrie<()>`, uses TrieCheck path
-- **SNI Sniffer** (`meow-listener/src/sniffer.rs`) -- `DomainTrie<()>`, uses TrieCheck path
+- **DomainIndex** (`meowz-tunnel/src/match_engine.rs`) -- `DomainTrie<usize>`, uses BloomMap path
+- **NameserverPolicy** (`meowz-dns/src/resolver.rs`) -- `DomainTrie<PolicyEntry>`, uses BloomMap path
+- **FallbackFilter** (`meowz-dns/src/resolver.rs`) -- `DomainTrie<()>`, uses TrieCheck path
+- **Fake-IP Skipper** (`meowz-dns/src/fakeip.rs`) -- `DomainTrie<()>`, uses TrieCheck path
+- **SNI Sniffer** (`meowz-listener/src/sniffer.rs`) -- `DomainTrie<()>`, uses TrieCheck path
 
 ## Test coverage
 
 ### Mismatch rate tests
 
-Integration tests in `crates/meow-trie/tests/bloom_mismatch_test.rs`
+Integration tests in `crates/meowz-trie/tests/bloom_mismatch_test.rs`
 verify correctness with realistic domain rule-sets. With the prefix trie,
 FPR is exactly 0% (all tests pass trivially).
 

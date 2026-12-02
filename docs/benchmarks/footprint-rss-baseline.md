@@ -60,7 +60,7 @@ struct overhead component but will not substantially move the headline bytes/con
 
 ### Idle Connections (M-idle — N=10000)
 
-Measurement infrastructure: `bench_idle_conns` (added in M2 baseline sprint, `crates/meow-bench/src/bench_idle_conns.rs`).
+Measurement infrastructure: `bench_idle_conns` (added in M2 baseline sprint, `crates/meowz-bench/src/bench_idle_conns.rs`).
 **Not run at baseline** — requires the bench harness to be wired into `main.rs` fully and a live benchmark run.
 Expected to produce ~8–16 KB/idle-conn (primarily kernel socket buffer per connection held open).
 
@@ -83,7 +83,7 @@ The primary M2 levers are:
 
 ## Benchmark Infrastructure Added (M2 baseline sprint)
 
-Two new measurement functions were added to `crates/meow-bench/`:
+Two new measurement functions were added to `crates/meowz-bench/`:
 
 | Function | File | Purpose |
 |----------|------|---------|

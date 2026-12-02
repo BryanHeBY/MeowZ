@@ -238,7 +238,7 @@ stays, records nothing, and `GET /logbook` reports `enabled: false`.
 
 iOS and tvOS ship libsqlite3, and there the engine runs in a Network
 Extension that has a binary size cap of its own, so on those targets
-meow-common does not enable `bundled` and links the system library: the
+meowz-common does not enable `bundled` and links the system library: the
 whole logbook grew the meow-ios PacketTunnel by about 0.26 MB. The
 schema and queries use nothing that those OS releases' SQLite lacks.
 
@@ -276,21 +276,21 @@ logbook:
 ```
 
 The section is read at start and on every config commit; turning it off
-closes the logbook and keeps its database. `meow -t` never opens it.
+closes the logbook and keeps its database. `meowz -t` never opens it.
 
 ### Embedders
 
-`meow_common::logbook::apply(enable)` opens or closes the logbook under the
+`meowz_common::logbook::apply(enable)` opens or closes the logbook under the
 resolved home dir, `engine_started(config)` (once the engine is up) and
 `engine_stopped(Stop)` mark the run. Until `apply` runs, config commits do
 not open a logbook, so tests and benches that build an `AppState` never
 write into the real home. `install(dir, options)` opens one at an explicit
 directory. `query(query)` and `clear()` serve the API in the engine's
 process; `read(dir, query)` serves other processes (see Storage). An
-embedder that runs a config from `meow_config::load_config` calls
+embedder that runs a config from `meowz_config::load_config` calls
 `config.dropped_providers.record()` once it runs it, after committing its
 rule providers. An
-embedder that wants the logbook enables `meow-common/logbook`; the `full`
+embedder that wants the logbook enables `meowz-common/logbook`; the `full`
 bundle of `meow` does. On iOS and tvOS the logbook links the system
 libsqlite3, so an embedder that builds meow into a static library adds
 `-lsqlite3` to its app's link.
@@ -313,6 +313,6 @@ libsqlite3, so an embedder that builds meow into a static library adds
   for the chained server shows up as aggregated failure and stall events
   rather than one entry per connection.
 - Logbook pages in meow-android and meow-ios, which enable
-  `meow-common/logbook` and call `apply`, `engine_started`,
+  `meowz-common/logbook` and call `apply`, `engine_started`,
   `engine_stopped` and `Config::dropped_providers.record()` from their
   FFI.

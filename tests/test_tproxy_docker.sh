@@ -87,9 +87,9 @@ docker run --rm \
         set -eu
         cd /src
         # TProxy does not need TUN/lwIP; retain the transport coverage without it.
-        cargo build --locked -p meow-app --no-default-features \
+        cargo build --locked -p meowz --no-default-features \
             --features="$MEOW_FEATURES"
-        strip -o /target/meow-tproxy /target/debug/meow
+        strip -o /target/meow-tproxy /target/debug/meowz
         rustc --edition=2021 -O -C debuginfo=0 \
             -o /target/tproxy-e2e-helper \
             /src/tests/tproxy-docker/udp-e2e-helper.rs

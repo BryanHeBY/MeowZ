@@ -7,7 +7,7 @@ test — no external node, no Docker.
 
 ## C1 — configuration compatibility & validation
 
-`crates/meow-config/src/lib.rs` (`listener_surface_tests::anytls_*`):
+`crates/meowz-config/src/lib.rs` (`listener_surface_tests::anytls_*`):
 
 | Case | Test |
 | --- | --- |
@@ -27,17 +27,17 @@ test — no external node, no Docker.
 
 | Case | Test | Where |
 | --- | --- | --- |
-| multi-address `listen`, same port on two addresses legal, first address → `NamedListener` pair | `anytls_multi_address_listen_and_port_registry` | meow-config |
-| per-segment ports (`port: 0` + `host:port` segments), `listen:port` vs `port` conflict error | same | meow-config |
-| secondary address port joins the duplicate-port registry; empty segment error | same | meow-config |
-| `GET /listeners` reports `addresses[]`, first `listen`/`port`, no secrets | `listeners_reports_every_anytls_address_and_no_secrets` | meow-api |
-| single-address omits `addresses` key | `listeners_single_address_anytls_omits_addresses_key` | meow-api |
-| feature gate maps `Anytls` → `listener-anytls`; uncompiled build fails `ensure_inbounds_supported` | `listener_gate_matches_spawn_arms`, `ensure_rejects_uncompiled_anytls_listener` | meow-app |
-| `IN-TYPE,ANYTLS` matches only `ConnType::Anytls` | `in_type_anytls_matches_only_anytls` | meow-rules |
+| multi-address `listen`, same port on two addresses legal, first address → `NamedListener` pair | `anytls_multi_address_listen_and_port_registry` | meowz-config |
+| per-segment ports (`port: 0` + `host:port` segments), `listen:port` vs `port` conflict error | same | meowz-config |
+| secondary address port joins the duplicate-port registry; empty segment error | same | meowz-config |
+| `GET /listeners` reports `addresses[]`, first `listen`/`port`, no secrets | `listeners_reports_every_anytls_address_and_no_secrets` | meowz-api |
+| single-address omits `addresses` key | `listeners_single_address_anytls_omits_addresses_key` | meowz-api |
+| feature gate maps `Anytls` → `listener-anytls`; uncompiled build fails `ensure_inbounds_supported` | `listener_gate_matches_spawn_arms`, `ensure_rejects_uncompiled_anytls_listener` | meowz |
+| `IN-TYPE,ANYTLS` matches only `ConnType::Anytls` | `in_type_anytls_matches_only_anytls` | meowz-rules |
 
 ## W1/W2 — session protocol (v1 silence / v2 ordering / violations)
 
-`crates/meow-anytls/src/session/session.rs` (`server_protocol_tests`) —
+`crates/meowz-anytls/src/session/session.rs` (`server_protocol_tests`) —
 real frames over `Session::new_inbound` + `run_server`:
 
 | Case | Test |
@@ -52,7 +52,7 @@ real frames over `Session::new_inbound` + `run_server`:
 
 | Case | Test | Where |
 | --- | --- | --- |
-| per-stream pending overflow evicts only that stream | `per_stream_pending_overflow_evicts_only_that_stream` | meow-anytls |
+| per-stream pending overflow evicts only that stream | `per_stream_pending_overflow_evicts_only_that_stream` | meowz-anytls |
 | SOCKS address decode all families + errors | `socks_addr_decodes_every_family` | `uot.rs` |
 | exact `sp.v2.udp-over-tcp.arpa:0` marker; legacy name & non-zero port rejected | `uot_marker_is_exact_and_rejects_never_route` | `uot.rs` |
 | uot family table ≠ SOCKS5 table; IPv4-mapped unmap | `uot_family_table_differs_from_socks` | `uot.rs` |
@@ -61,7 +61,7 @@ real frames over `Session::new_inbound` + `run_server`:
 
 ## W4 — production entry (listener → tunnel)
 
-`crates/meow-listener/src/anytls.rs` (`tests`) — a REAL `run_on` accept
+`crates/meowz-listener/src/anytls.rs` (`tests`) — a REAL `run_on` accept
 loop + TCP socket + `allow-insecure` plaintext + recording proxy:
 
 | Case | Test |
@@ -69,14 +69,14 @@ loop + TCP socket + `allow-insecure` plaintext + recording proxy:
 | auth preface → v2 ServerSettings → SYN → SynAck → echo data → refused marker (bare FIN, no ACK, no dial) → peer-FIN closeLocal + recycled-sid stream still ACKs | `production_entry_auth_stream_ack_fin_and_refusal` |
 | wrong digest → zero response bytes, socket closes | `production_entry_bad_auth_closes_silently` |
 
-`crates/meow-listener/src/anytls_uot.rs` (`tests`):
+`crates/meowz-listener/src/anytls_uot.rs` (`tests`):
 
 | Case | Test |
 | --- | --- |
 | reply-side death retires session + closes conn (no JoinHandle double-await) | `reply_side_death_retires_session_and_closes_conn` |
 | aborted session task still closes its conn (association ownership) | `aborted_session_task_still_closes_conn` |
 
-`crates/meow-app/src/main.rs` (`tests`):
+`crates/meowz/src/main.rs` (`tests`):
 
 | Case | Test |
 | --- | --- |

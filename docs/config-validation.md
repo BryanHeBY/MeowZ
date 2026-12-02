@@ -1,6 +1,6 @@
 # Config validation
 
-meow-rs parses a mihomo/Clash Meta `config.yaml` into typed structs, then
+MeowZ parses a mihomo/Clash Meta `config.yaml` into typed structs, then
 validates and builds the runtime config. This page documents how config
 defects are classified and reported.
 
@@ -16,7 +16,7 @@ fall into two classes:
   `rules:` entries, provider definitions, `file:`/`inline:` payloads —
   from warn-and-skip to hard errors. Remote payload bytes stay
   warn-and-skip so a third-party feed cannot veto the daemon.
-- **Class B — warn and ignore.** The config asks for something meow-rs
+- **Class B — warn and ignore.** The config asks for something MeowZ
   does not implement or honor, but the load can proceed meaningfully.
   These surface as `WARN` log lines, never errors — a verbatim mihomo
   config keeps loading.
@@ -38,7 +38,7 @@ Warnings are classified into three shapes:
   `unknown keys in top-level config: tcp-idl-timeout (not recognized; check spelling or see https://github.com/madeye/meow-rs/issues/974)`.
   A known misspelling names the correct key inline, e.g.
   `test-timeout (not recognized; mihomo uses 'timeout' (not modeled here))`.
-- **Unsupported** — mihomo supports the key but meow-rs does not:
+- **Unsupported** — mihomo supports the key but MeowZ does not:
   `unsupported key in top-level config: ntp (issue #974) — NTP time sync not implemented`.
   Every `brutal-*` key lands here (open-ended experimental surface).
 - **Misplaced** — the key is real but honored only on another surface:
@@ -65,7 +65,7 @@ Rules:
 - `dns.response-rules[]` keeps `deny_unknown_fields` — a hard error by
   design.
 - `strict: true` does not promote unknown-key warnings to errors.
-- Warnings re-emit on every config rebuild — `meow -t`, startup load,
+- Warnings re-emit on every config rebuild — `meowz -t`, startup load,
   and `PUT`/`PATCH /configs` — for keys in the document itself.
   Provider-node warns fire only at provider ingest/refresh: a provider
   reused without re-parse does not re-warn on rebuild, while an

@@ -1,24 +1,24 @@
 name: Bug report
-description: Something in meow-rs behaves incorrectly
+description: Something in MeowZ behaves incorrectly
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. Before filing, please check that this is a **client-side** issue: meow-rs is a client-only kernel and does not run as a proxy server. See [CONTRIBUTING.md](https://github.com/meow-rs/meow-rs/blob/main/CONTRIBUTING.md).
+        Thanks for the report. Before filing, please check that this is a **client-side** issue: MeowZ is a client-only kernel and does not run as a proxy server. See [CONTRIBUTING.md](https://github.com/BryanHeBY/meowz/blob/main/CONTRIBUTING.md).
   - type: input
     id: version
     attributes:
-      label: meow-rs version
-      description: Output of `meow --version`. Official release binaries are built with the `full` feature set; say so if you built from source with different features.
-      placeholder: meow 0.21.2
+      label: MeowZ version
+      description: Output of `meowz --version`. Official release binaries are built with the `full` feature set; say so if you built from source with different features.
+      placeholder: MeowZ 0.30.0
     validations:
       required: true
   - type: input
     id: platform
     attributes:
       label: Platform
-      description: OS, architecture, and how meow-rs runs (CLI, systemd, Android/iOS embedding, tproxy gateway, TUN).
+      description: OS, architecture, and how MeowZ runs (CLI, systemd, Android/iOS embedding, tproxy gateway, TUN).
       placeholder: Linux aarch64 (Raspberry Pi), systemd, tproxy gateway
     validations:
       required: true
@@ -35,7 +35,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Start `meow -f config.yaml`
+        1. Start `meowz -f config.yaml`
         2. `curl -x socks5h://127.0.0.1:7890 https://example.com`
         3. …
     validations:
@@ -58,7 +58,7 @@ body:
     id: mihomo
     attributes:
       label: Does the same config work in mihomo?
-      description: meow-rs targets config compatibility with mihomo. Knowing whether upstream behaves differently helps classify the bug (see ADR-0002).
+      description: MeowZ targets config compatibility with mihomo. Knowing whether upstream behaves differently helps classify the bug (see ADR-0002).
       options:
         - "Yes, mihomo works with the same config"
         - "No, mihomo has the same problem"

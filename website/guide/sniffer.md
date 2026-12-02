@@ -46,7 +46,7 @@ QUIC and other protocols are parsed but ignored (warning).
 
 ## How matching uses it
 
-1. A connection arrives; meow-rs peeks up to `timeout` ms for the handshake/request.
+1. A connection arrives; MeowZ peeks up to `timeout` ms for the handshake/request.
 2. If a domain is found and isn't in `skip-domain`, the sniffed name may be adopted —
    see the adoption priority below.
 3. With `override-destination: true`, that domain also becomes the destination, so

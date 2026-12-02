@@ -43,20 +43,20 @@ divergence. ADR-0002 Class cite (A or B) per `feedback_adr_0002_class_cite.md`.
 ## File layout expected
 
 ```
-crates/meow-config/src/
+crates/meowz-config/src/
   auth.rs              # NEW: Credentials, AuthConfig structs
   raw.rs               # MODIFIED: authentication, skip_auth_prefixes fields
   config_parser.rs     # MODIFIED: parse auth fields, build AuthConfig
-crates/meow-common/src/
+crates/meowz-common/src/
   metadata.rs          # MODIFIED: in_user: Option<String> field
-crates/meow-listener/src/
+crates/meowz-listener/src/
   socks5.rs            # MODIFIED: auth check before handshake
   http_proxy.rs        # MODIFIED: auth check after CONNECT line
   mixed.rs             # MODIFIED: Arc<AuthConfig> plumbed through
   tproxy/mod.rs        # MODIFIED: Arc<AuthConfig> accepted but not used (TProxy bypass)
-crates/meow-config/tests/
+crates/meowz-config/tests/
   config_test.rs       # MODIFIED: auth config parse cases
-crates/meow-listener/tests/
+crates/meowz-listener/tests/
   auth_integration_test.rs  # NEW: listener auth integration tests
 ```
 
@@ -75,7 +75,7 @@ Following ADR-0002 classification format:
 
 ## Case list
 
-### A. `Credentials` unit tests (`crates/meow-config/src/auth.rs`)
+### A. `Credentials` unit tests (`crates/meowz-config/src/auth.rs`)
 
 Pure unit tests, no network, no tokio.
 
@@ -91,7 +91,7 @@ Pure unit tests, no network, no tokio.
 | A8 | `credentials_verify_uses_constant_time_comparison` **[guard-rail]** | Structural test: grep the implementation of `verify()` for `subtle::ConstantTimeEq` or equivalent. Assert it is NOT a bare `==` or `!=` comparison on `String`/`&str`. This is a code-review gate, not a timing test. Document the grep pattern in the PR checklist. |
 | A9 | `credentials_multiple_users_independent` **[guard-rail]** | Store `alice:pass1`, `bob:pass2`. `verify("alice", "pass2")` → `false`. `verify("bob", "pass1")` → `false`. Guards that credential pairs are not cross-matched. |
 
-### B. `AuthConfig::should_skip` unit tests (`crates/meow-config/src/auth.rs`)
+### B. `AuthConfig::should_skip` unit tests (`crates/meowz-config/src/auth.rs`)
 
 | # | Case | Asserts |
 |---|------|---------|
@@ -104,7 +104,7 @@ Pure unit tests, no network, no tokio.
 | B7 | `should_skip_explicit_empty_list_still_skips_loopback` | `skip-auth-prefixes: []` explicitly. `should_skip("127.0.0.1")` → `true`. Loopback is unconditional regardless of explicit empty. |
 | B8 | `should_skip_false_for_public_ip` | No `skip-auth-prefixes`. `should_skip("8.8.8.8")` → `false`. |
 
-### C. SOCKS5 listener auth integration tests (`crates/meow-listener/tests/auth_integration_test.rs`)
+### C. SOCKS5 listener auth integration tests (`crates/meowz-listener/tests/auth_integration_test.rs`)
 
 All `#[tokio::test]`, loopback connections only.
 
@@ -121,7 +121,7 @@ All `#[tokio::test]`, loopback connections only.
 | C9 | `socks5_in_user_populated_on_success` | Verify `Metadata.in_user` contains the exact username string from the credential that authenticated. Assert case-sensitive match. |
 | C10 | `socks5_in_user_none_on_skip_prefix` | Connection from skip-prefix IP. Assert `Metadata.in_user == None` (not `Some("")`). |
 
-### D. HTTP listener auth integration tests (`crates/meow-listener/tests/auth_integration_test.rs`)
+### D. HTTP listener auth integration tests (`crates/meowz-listener/tests/auth_integration_test.rs`)
 
 All `#[tokio::test]`, loopback, real HTTP framing.
 
@@ -139,14 +139,14 @@ All `#[tokio::test]`, loopback, real HTTP framing.
 | D10 | `http_407_closes_connection_after_failure` **[guard-rail]** | After a `407` response, assert the server does not leave the connection open for re-use. Prevents auth bypass via persistent connection reuse. |
 | D11 | `http_in_user_populated_correct_username` | Verify `Metadata.in_user == Some("alice")` not `Some("alice:hunter2")` (password not leaked into in_user). |
 
-### E. TProxy bypass tests (`crates/meow-listener/tests/auth_integration_test.rs`)
+### E. TProxy bypass tests (`crates/meowz-listener/tests/auth_integration_test.rs`)
 
 | # | Case | Asserts |
 |---|------|---------|
 | E1 | `tproxy_auth_never_applied` | TProxy listener constructed with `authentication: [alice:hunter2]`. Accept a transparent connection. Assert connection proceeds without auth challenge. `Metadata.in_user == None`. <br/> Upstream: `listener/tproxy/` — no auth in TProxy path. We match by explicit design (§TProxy connections bypass auth unconditionally). |
 | E2 | `tproxy_in_user_always_none` | Any TProxy connection regardless of source IP. Assert `Metadata.in_user == None`, not `Some(...)`. |
 
-### F. Config parser tests (`crates/meow-config/tests/config_test.rs`)
+### F. Config parser tests (`crates/meowz-config/tests/config_test.rs`)
 
 | # | Case | Asserts |
 |---|------|---------|
@@ -189,24 +189,24 @@ All `#[tokio::test]`, loopback, real HTTP framing.
 - §A8 constant-time comparison guard documented in PR checklist (code review,
   not a timing test).
 - No regression in existing SOCKS5 and HTTP integration tests.
-- `Metadata.in_user` field present in `meow-common` before any listener
+- `Metadata.in_user` field present in `meowz-common` before any listener
   changes land — field addition is a separate, additive commit.
 
 ## CI wiring required
 
 Add to `.github/workflows/test.yml`:
 
-1. `cargo test -p meow-config --test config_test` — picks up §F cases.
-2. `cargo test -p meow-listener --test auth_integration_test` — new binary for
+1. `cargo test -p meowz-config --test config_test` — picks up §F cases.
+2. `cargo test -p meowz-listener --test auth_integration_test` — new binary for
    §C–E cases. Add to both `ubuntu-latest` and `macos-latest` jobs.
-3. `cargo test -p meow-common --lib` — picks up §G1 regression guard
+3. `cargo test -p meowz-common --lib` — picks up §G1 regression guard
    (already wired if common lib tests run; new field addition is additive).
 
 ## Open questions for engineer
 
 1. **`subtle` crate placement.** The spec recommends adding `subtle` to the
    workspace. Confirm whether it should be a direct dependency of
-   `meow-config` (where `Credentials` lives) or `meow-common`. Add to
+   `meowz-config` (where `Credentials` lives) or `meowz-common`. Add to
    `Cargo.toml` workspace members only, not re-exported.
 2. **407 connection handling.** After sending a 407, confirm whether the
    server closes the TCP connection immediately or leaves it open for a retry

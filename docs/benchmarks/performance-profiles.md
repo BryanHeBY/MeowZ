@@ -33,7 +33,7 @@ following entry point once each with `LEVEL=z`, `2`, then `3`:
 ```sh
 CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$PWD/target" \
   CARGO_PROFILE_PERFORMANCE_OPT_LEVEL=LEVEL \
-  cargo build --offline --locked --profile performance -p meow-app --bin meow \
+  cargo build --offline --locked --profile performance -p meowz --bin meowz \
   --no-default-features --features full
 ```
 
@@ -43,13 +43,13 @@ SHA-256 hashes are written to the output directory. Copying each binary before
 the next build preserves the three artifacts. Missing cached crates or a
 toolchain are errors: provision them separately, then rerun into a new output
 directory. `CARGO_BUILD_JOBS=2` is also allowed when host capacity permits.
-Check configuration and run the copied binary using the same `meow -f FILE -t`
-and `meow -f FILE` entry points as an ordinary deployment.
+Check configuration and run the copied binary using the same `meowz -f FILE -t`
+and `meowz -f FILE` entry points as an ordinary deployment.
 
 To build the opt-in variant outside the comparison:
 
 ```sh
-CARGO_BUILD_JOBS=1 cargo build --offline --locked --profile performance -p meow-app --bin meow
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --profile performance -p meowz --bin meowz
 ```
 
 The comparison script builds and measures the native host binary; its output

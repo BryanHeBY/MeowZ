@@ -70,9 +70,9 @@ lookup. Section E3 guards this.
 ## Test helpers
 
 All unit tests for `GeoSiteRule` live in `#[cfg(test)] mod tests` inside
-`crates/meow-rules/src/geosite_rule.rs`.
+`crates/meowz-rules/src/geosite_rule.rs`.
 
-Unit tests for the DB loader live in `crates/meow-rules/src/geosite.rs`.
+Unit tests for the DB loader live in `crates/meowz-rules/src/geosite.rs`.
 
 ### In-process `GeositeDB` fixture
 

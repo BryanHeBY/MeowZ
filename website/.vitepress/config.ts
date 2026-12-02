@@ -1,16 +1,16 @@
 import { defineConfig } from 'vitepress'
 
 // The landing page (docs/index.html) is served at the Pages site root
-// (https://meow-rs.github.io/meow-rs/). This VitePress site is built into
-// docs/guide/ and therefore lives one level down, at /meow-rs/guide/.
-const base = '/meow-rs/guide/'
+// (https://bryanheby.github.io/meowz/). This VitePress site is built into
+// docs/guide/ and therefore lives one level down, at /meowz/guide/.
+const base = '/meowz/guide/'
 
 export default defineConfig({
   base,
   lang: 'en-US',
-  title: 'meow-rs',
+  title: 'MeowZ',
   description:
-    'Documentation for meow-rs — a high-performance, rule-based tunneling proxy kernel in Rust. Every feature, every config key.',
+    'Documentation for MeowZ — a high-performance, rule-based tunneling proxy kernel in Rust. Every feature, every config key.',
   cleanUrls: true,
   lastUpdated: true,
   outDir: '../docs/guide',
@@ -21,16 +21,16 @@ export default defineConfig({
     ['link', { rel: 'icon', type: 'image/png', href: `${base}logo.png` }],
     ['link', {
       rel: 'apple-touch-icon',
-      href: 'https://meow-rs.github.io/meow-rs/appicon.png',
+      href: 'https://bryanheby.github.io/meowz/appicon.png',
     }],
     ['meta', { name: 'theme-color', content: '#ED7E2B' }],
     ['meta', { property: 'og:type', content: 'website' }],
-    ['meta', { property: 'og:title', content: 'meow-rs documentation' }],
+    ['meta', { property: 'og:title', content: 'MeowZ documentation' }],
     [
       'meta',
       {
         property: 'og:image',
-        content: 'https://meow-rs.github.io/meow-rs/appicon.png',
+        content: 'https://bryanheby.github.io/meowz/appicon.png',
       },
     ],
     [
@@ -38,29 +38,29 @@ export default defineConfig({
       {
         property: 'og:description',
         content:
-          'Every feature and config key of meow-rs, the Rust proxy kernel — protocols, rules, DNS, transparent proxy, and the REST API.',
+          'Every feature and config key of MeowZ, the Rust proxy kernel — protocols, rules, DNS, transparent proxy, and the REST API.',
       },
     ],
   ],
   themeConfig: {
     logo: '/logo.png',
-    siteTitle: 'meow-rs',
+    siteTitle: 'MeowZ',
     outline: { level: [2, 3], label: 'On this page' },
     nav: [
       // The landing page lives at the Pages site root, one level above this
       // VitePress base — an absolute URL is the only reliable way back to it.
-      { text: '← Landing', link: 'https://meow-rs.github.io/meow-rs/' },
-      { text: 'Guide', link: '/guide/what-is-meow-rs' },
+      { text: '← Landing', link: 'https://bryanheby.github.io/meowz/' },
+      { text: 'Guide', link: '/guide/what-is-meowz' },
       { text: 'Configuration', link: '/guide/configuration' },
       { text: 'Rules', link: '/guide/rules' },
       { text: 'REST API', link: '/reference/rest-api' },
       {
         text: 'Links',
         items: [
-          { text: 'GitHub', link: 'https://github.com/meow-rs/meow-rs' },
+          { text: 'GitHub', link: 'https://github.com/BryanHeBY/meowz' },
           {
             text: 'Releases',
-            link: 'https://github.com/meow-rs/meow-rs/releases/latest',
+            link: 'https://github.com/BryanHeBY/meowz/releases/latest',
           },
           {
             text: 'mihomo (upstream)',
@@ -74,7 +74,7 @@ export default defineConfig({
         text: 'Introduction',
         collapsed: false,
         items: [
-          { text: 'What is meow-rs?', link: '/guide/what-is-meow-rs' },
+          { text: 'What is MeowZ?', link: '/guide/what-is-meowz' },
           { text: 'Getting Started', link: '/guide/getting-started' },
           { text: 'Architecture', link: '/guide/architecture' },
         ],
@@ -101,17 +101,17 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'CLI & Service', link: '/guide/cli' },
-          { text: 'meow-cli', link: '/guide/meow-cli' },
+          { text: 'meowz-cli', link: '/guide/meowz-cli' },
           { text: 'REST API Reference', link: '/reference/rest-api' },
         ],
       },
     ],
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/meow-rs/meow-rs' },
+      { icon: 'github', link: 'https://github.com/BryanHeBY/meowz' },
     ],
     editLink: {
       pattern:
-        'https://github.com/meow-rs/meow-rs/edit/main/website/:path',
+        'https://github.com/BryanHeBY/meowz/edit/main/website/:path',
       text: 'Edit this page on GitHub',
     },
     search: { provider: 'local' },

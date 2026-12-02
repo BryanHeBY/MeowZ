@@ -241,8 +241,8 @@ with the profile's values; the mobile FFIs also call `set_interface` and
 
 ### Builds
 
-Behind meow-common's `traffic-ledger` feature (SQLite plus `psl`), in
-meow-app's `full` and not in `minimal` (ADR-0007), where a stub keeps the
+Behind meowz-common's `traffic-ledger` feature (SQLite plus `psl`), in
+meowz's `full` and not in `minimal` (ADR-0007), where a stub keeps the
 API and records nothing.
 
 ## Consequences
@@ -280,7 +280,7 @@ API and records nothing.
 ## Follow-ups
 
 - An in-app switch and per-host deletion in the mobile apps.
-- `meow-cli` support.
+- `meowz-cli` support.
 - A row limit on reports (the largest rows and a count of the rest), so
   a month by host stays small for a phone's UI.
 - The standalone `meow` reads the system time zone (UTC today).

@@ -151,7 +151,7 @@ blindly from this spec; the upstream source is the authoritative format spec.
 > reproducible UAF/data-race reports
 > ([arc-swap#200](https://github.com/vorner/arc-swap/issues/200)). Use
 > `parking_lot::RwLock<Arc<RuleSet>>` where the read path clones the `Arc`
-> and drops the guard immediately (see `meow-tunnel/src/tunnel.rs`
+> and drops the guard immediately (see `meowz-tunnel/src/tunnel.rs`
 > `TunnelInner::route`). The original rationale below is kept for the record.
 
 Use `ArcSwap<RuleSet>` (not `Arc<RwLock<Arc<RuleSet>>>`). The double-Arc+RwLock
@@ -287,16 +287,16 @@ M0-9 and adds mrs + inline. Do not merge M0-9 partial work; incorporate it here.
 
 - [ ] Add `zstd = "0.13"` and `arc-swap = "1"` to workspace `Cargo.toml`
       (arc-swap shared with M1.G-10 config reload).
-- [ ] Implement mrs binary parser in `meow-rules/src/mrs_parser.rs`.
+- [ ] Implement mrs binary parser in `meowz-rules/src/mrs_parser.rs`.
       Read upstream `rules/provider/rule_set_mrs.go::Decode(reader io.Reader) (*RuleSet, error)` and
       the geosite sibling variant first. Byte-for-byte verification required.
 - [ ] Implement `RuleProvider` struct with `Arc<ArcSwap<RuleSet>>`.
 - [ ] Wire `interval` background task in `main.rs` for HTTP providers.
-- [ ] Add `type: inline` parsing in `meow-config`.
+- [ ] Add `type: inline` parsing in `meowz-config`.
 - [ ] Add auto-format detection: check magic bytes `[0x4D,0x52,0x53,0x21]` first,
       or explicit `format: mrs` → mrs parser; everything else → YAML attempt.
       Do NOT rely on URL suffix or Content-Type as primary signal.
 - [ ] Implement `GET /providers/rules`, `GET /providers/rules/:name`,
-      `POST /providers/rules/:name` in `meow-api`.
+      `POST /providers/rules/:name` in `meowz-api`.
       `POST` on inline provider returns 400 with specific message.
 - [ ] Update `docs/roadmap.md` M1.D-5, M1.G-5 rows with merged PR link.

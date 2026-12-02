@@ -6,7 +6,7 @@ Related: `docs/specs/rule-engine-micro-opt.md`, ADR-0008 rule matching work
 
 ## Purpose
 
-`meow-tunnel` routes each connection by matching `Metadata` against the ordered
+`meowz-tunnel` routes each connection by matching `Metadata` against the ordered
 `rules:` list from the active config. The public rule representation is
 `Vec<Box<dyn Rule>>`, which is flexible but expensive on the hot path: a match
 can require repeated virtual calls for the predicate, adapter name, rule type,
@@ -53,7 +53,7 @@ The IR is not:
 ## Runtime Ownership
 
 `Tunnel::update_rules()` receives the parsed `Vec<Box<dyn Rule>>` from
-`meow-config`. It builds three rule artifacts for one route snapshot:
+`meowz-config`. It builds three rule artifacts for one route snapshot:
 
 1. `rules: Arc<Vec<Box<dyn Rule>>>` is the original ordered rule list.
 2. `domain_index: Arc<DomainIndex>` is retained for compatibility and tests.
@@ -100,7 +100,7 @@ scan re-reads it from `rules[rule_index]` only when a match is produced.
 
 ## IR Coding Spec
 
-This section is normative for `crates/meow-tunnel/src/rule_ir.rs`.
+This section is normative for `crates/meowz-tunnel/src/rule_ir.rs`.
 
 ### Construction
 
@@ -643,11 +643,11 @@ does not perform DNS or process lookups itself.
 
 ## Benchmark Coverage
 
-`crates/meow-tunnel/benches/rules_bench.rs` uses the complex fixture
-`crates/meow-tunnel/tests/fixtures/memleak_ech_pressure_config.yaml`.
+`crates/meowz-tunnel/benches/rules_bench.rs` uses the complex fixture
+`crates/meowz-tunnel/tests/fixtures/memleak_ech_pressure_config.yaml`.
 It also includes synthetic 10k-rule groups for large-rule scaling.
 
-The bench parses that fixture through `meow-config`'s raw config rebuild path,
+The bench parses that fixture through `meowz-config`'s raw config rebuild path,
 builds `DomainIndex` and `CompiledRuleSet`, and asserts that linear, indexed,
 and IR execution return the same match for each measured case before timing.
 
@@ -667,7 +667,7 @@ The synthetic cases cover:
 Use:
 
 ```bash
-cargo bench -p meow-tunnel --bench rules_bench -- --noplot --sample-size 10 --measurement-time 2 --warm-up-time 1
+cargo bench -p meowz-tunnel --bench rules_bench -- --noplot --sample-size 10 --measurement-time 2 --warm-up-time 1
 ```
 
 The fixture is intentionally smaller than synthetic 10k-rule stress tests. It
@@ -676,7 +676,7 @@ benches remain useful for worst-case scan pressure.
 
 ## Memory Footprint Coverage
 
-`crates/meow-tunnel/tests/rule_ir_footprint.rs` is an opt-in measurement test for
+`crates/meowz-tunnel/tests/rule_ir_footprint.rs` is an opt-in measurement test for
 the same fixture. It installs a counting allocator for that integration-test
 binary, resets counters around each measured phase, and prints:
 
@@ -689,7 +689,7 @@ binary, resets counters around each measured phase, and prints:
 Use:
 
 ```bash
-cargo test -p meow-tunnel --test rule_ir_footprint --release -- --ignored --nocapture
+cargo test -p meowz-tunnel --test rule_ir_footprint --release -- --ignored --nocapture
 ```
 
 RSS is page-granular and includes loaded geodata, runtime state, and allocator

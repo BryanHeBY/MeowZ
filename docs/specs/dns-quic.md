@@ -1,16 +1,16 @@
 # Spec: DNS over QUIC and DoH over HTTP/3
 
 Status: Implemented on `feat/dns-quic` (behind the `dns-quic` feature)
-Tracks: the two DNS transports mihomo has and meow-rs did not
+Tracks: the two DNS transports mihomo has and MeowZ did not
 Upstream reference: `dns/doq.go` (RFC 9250 client), `dns/doh.go` (`PreferH3`,
 `&h3=true`, the h3 transport), `config/config.go::parseNameServer` (`quic://`),
 `dns/util.go::transform`.
-Depends on: `meow-dns`'s `encrypted` feature (shared certificate decision and the
+Depends on: `meowz-dns`'s `encrypted` feature (shared certificate decision and the
 DoH fallback path — HTTP/2 or HTTP/1.1 as ALPN negotiates).
 
 ## Motivation
 
-meow-rs parsed `quic://` as a hard error ("roadmap M1.E-6") and had no HTTP/3
+MeowZ parsed `quic://` as a hard error ("roadmap M1.E-6") and had no HTTP/3
 DoH at all, so a mihomo config that uses either transport could not be migrated
 without rewriting the `dns:` block:
 
@@ -35,7 +35,7 @@ In scope:
   IP-literal server address — see the divergence table.
 5. One connection per upstream, multiplexed, re-dialed transparently.
 
-Out of scope (unchanged by this work): DoQ/DoH3 as *server* listeners (meow-rs is
+Out of scope (unchanged by this work): DoQ/DoH3 as *server* listeners (MeowZ is
 a client kernel), ECH-over-QUIC-specific tuning, 0-RTT resumption, connection
 migration.
 
@@ -78,29 +78,29 @@ not *require*:
 `?h3=true` and the exact fragment `#h3=true` select HTTP/3 only, with no fallback.
 The fragment alias occupies the SNI slot; use `?h3=true#sni` for an explicit SNI.
 Duplicate h3 settings are errors;
-`?h3=prefer` and `?h3=false` are meow-rs spellings for per-entry opt-in/opt-out.
+`?h3=prefer` and `?h3=false` are MeowZ spellings for per-entry opt-in/opt-out.
 
 ### Certificate handling
 
 `quiche::Config::with_boring_ssl_ctx_builder` with an `SslContextBuilder` seeded
 from the same `webpki-root-certs` bundle and the same
-`meow_transport::tls::distrust::verify_callback` the DoT/DoH path uses. quiche
+`meowz_transport::tls::distrust::verify_callback` the DoT/DoH path uses. quiche
 installs the SNI as the verify hostname, so hostname validation is unchanged.
 Nothing here links a second crypto library: quiche runs on the vendored
 BoringSSL the workspace already pins.
 
 ### Feature gating
 
-`meow-dns/quic-dns` (implied by `meow-app`'s `dns-quic`, which is part of `full`
+`meowz-dns/quic-dns` (implied by `meowz`'s `dns-quic`, which is part of `full`
 and absent from `minimal` for the ADR-0007 size caps). Without it:
 
 - `quic://` is a hard parse error naming the feature;
-- `?h3=` / `prefer-h3` is a hard *load* error from `meow-config` (Class A per
+- `?h3=` / `prefer-h3` is a hard *load* error from `meowz-config` (Class A per
   ADR-0002) — never a silent downgrade to the DoH fallback.
 
 ## Divergences (ADR-0002)
 
-| Config | mihomo | meow-rs | Class |
+| Config | mihomo | MeowZ | Class |
 | --- | --- | --- | --- |
 | `quic://` without a build that has it | n/a (Go always has DoQ) | Hard error naming `dns-quic` | A |
 | `?h3=true` | HTTP/3 only | Same | — |
@@ -111,16 +111,16 @@ and absent from `minimal` for the ADR-0007 size caps). Without it:
 
 ## Testing
 
-- `crates/meow-dns/tests/quic_dns_integration.rs` — an in-process `quiche` DoQ
+- `crates/meowz-dns/tests/quic_dns_integration.rs` — an in-process `quiche` DoQ
   server and an in-process HTTP/3 DoH server (self-signed rcgen chain trusted
   through the debug-build `with_tls_additional_roots` hook). Covers: DoQ framing
   and ID-0 on the wire, connection reuse, redial after `reset_connections`,
   NXDOMAIN relay, certificate rejection, the h3 POST shape, the DoH
   fallback with h3 parked, and force-only mode reporting the QUIC failure.
-- `crates/meow-dns/src/upstream.rs` — `?h3=` parsing/validation, `quic://`
+- `crates/meowz-dns/src/upstream.rs` — `?h3=` parsing/validation, `quic://`
   parsing with SNI and proxy tags, Display round-trip, feature-gated rejection.
-- `crates/meow-config` — `prefer-h3` rewriting (URL strings and
+- `crates/meowz-config` — `prefer-h3` rewriting (URL strings and
   `nameserver-policy` values) and the feature-gate load error.
-- `crates/meow-config/tests/config_test.rs` — end-to-end: labels carry
+- `crates/meowz-config/tests/config_test.rs` — end-to-end: labels carry
   `h3=prefer`, an explicit `?h3=false` wins, and a build without the feature
   refuses the config.

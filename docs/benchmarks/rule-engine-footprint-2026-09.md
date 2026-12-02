@@ -1,7 +1,7 @@
 # Rule engine retained-heap reduction (2026-09)
 
-Memory-footprint pass over the rule matching module (`meow-trie`,
-`meow-rules`, and the compiled rule IR in `meow-tunnel`). Goal: minimise
+Memory-footprint pass over the rule matching module (`meowz-trie`,
+`meowz-rules`, and the compiled rule IR in `meowz-tunnel`). Goal: minimise
 the heap the rule engine *retains* after config load, and the transient
 peak while loading, without regressing lookup latency.
 
@@ -13,12 +13,12 @@ overhead per live allocation, so the allocation-count column matters as
 much as the byte column):
 
 ```bash
-# meow-rules structures (+ a real config / GeoIP DB when the env vars are set)
+# meowz-rules structures (+ a real config / GeoIP DB when the env vars are set)
 MEOW_RULES_FIXTURE=config.yaml MEOW_GEOIP_MMDB=Country.mmdb \
-  cargo test -p meow-rules --test footprint_test --release -- --ignored --nocapture
+  cargo test -p meowz-rules --test footprint_test --release -- --ignored --nocapture
 
 # compiled rule IR over a synthetic 7.5k-rule config
-cargo test -p meow-tunnel --test rule_ir_synthetic_footprint --release -- --ignored --nocapture
+cargo test -p meowz-tunnel --test rule_ir_synthetic_footprint --release -- --ignored --nocapture
 ```
 
 `before` = commit `6185369` (0.21.2); `after` = this change set. Release
@@ -46,7 +46,7 @@ profile, aarch64 Linux.
 | `CountryIndex` CN + US | 12,615 KiB | 4,593 KiB |
 | `DomainTrie<usize>` index, 7.5k rules | 4,200 KiB | 1,635 KiB |
 
-## Lookup latency (criterion medians, `meow-trie` `trie_bench`)
+## Lookup latency (criterion medians, `meowz-trie` `trie_bench`)
 
 | Case | Before | After |
 |---|---|---|
@@ -55,7 +55,7 @@ profile, aarch64 Linux.
 | unsealed hit, 10k patterns | 135 ns | 140 ns |
 | seal, 10k patterns | 2.74 ms | 2.79 ms |
 
-## Lookup latency (criterion medians, `meow-rules` `ipcidr_ruleset_bench`)
+## Lookup latency (criterion medians, `meowz-rules` `ipcidr_ruleset_bench`)
 
 | Case | Before (`iprange` trie) | After (`IpRangeSet`) |
 |---|---|---|
@@ -65,7 +65,7 @@ profile, aarch64 Linux.
 
 ## What changed
 
-1. **Sealed `DomainTrie` layout** (`crates/meow-trie/src/trie.rs`). The
+1. **Sealed `DomainTrie` layout** (`crates/meowz-trie/src/trie.rs`). The
    sealed form is a breadth-first node array (8 B per node: label offset +
    first-child index with a 3-bit value mask), one contiguous label-sorted
    child run per node, one deduplicated `.`-terminated label arena, and a
@@ -74,7 +74,7 @@ profile, aarch64 Linux.
    vector plus one `(parent, label-id) → child` hash map and a label
    interner, replacing a `HashMap` per node; unsealed tries still answer
    searches.
-2. **`IpRangeSet`** (`crates/meow-rules/src/ip_set.rs`) replaces the
+2. **`IpRangeSet`** (`crates/meowz-rules/src/ip_set.rs`) replaces the
    `iprange` Patricia tries for GEOIP / SRC-GEOIP / IP-ASN rules, ipcidr
    rule-sets, and the IR's CIDR coverage oracle: sorted, coalesced
    inclusive intervals in parallel `starts` / `ends` arrays (8 B per IPv4
@@ -82,11 +82,11 @@ profile, aarch64 Linux.
    Sorted input (an MMDB walk) merges on insert, so the build peak is
    about the finished set. The `iprange` dependency is gone.
 3. **Rule structs.** Adapter names are interned into shared `Arc<str>`
-   (`crates/meow-rules/src/adapter.rs`; one block per distinct name
+   (`crates/meowz-rules/src/adapter.rs`; one block per distinct name
    instead of one `String` per rule) and payloads are inline `SmolStr`
    (97% of real-config payloads fit inline), so a parsed rule is one heap
    block. Port lists are `Box<[(u16, u16)]>`.
-4. **Compiled IR slot** (`crates/meow-tunnel/src/rule_ir.rs`) is 40 B
+4. **Compiled IR slot** (`crates/meowz-tunnel/src/rule_ir.rs`) is 40 B
    instead of 80 B: `u32` indices, no per-slot payload copy (a hit borrows
    the payload from the source rule), string ops as `Box<str>`, rare fat
    ops boxed. A unit test pins `CompiledRuleSlot ≤ 40 B`, `RuleOp ≤ 24 B`.
