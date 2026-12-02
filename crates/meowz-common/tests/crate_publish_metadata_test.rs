@@ -296,7 +296,7 @@ fn workspace_crates_release_in_lockstep() {
         for dep in pkg["dependencies"].as_array().expect("dependencies") {
             let dep_name = dep["name"].as_str().expect("dependency name");
             assert!(
-                !dep_name.starts_with("meowz-"),
+                dep_name != "meow" && !dep_name.starts_with("meow-"),
                 "{name} depends on {dep_name} from the upstream package namespace"
             );
             if !members.contains(dep_name) {

@@ -968,6 +968,8 @@ mod tests {
         // pid 0 is never a real owner (`kill(0,0)` would probe our own
         // process group) — treated as stale.
         assert!(stale_table("meowz_tproxy_0_0", live, 0));
+        assert!(stale_table("meow_tproxy_0_0", live, 0));
+        assert!(!stale_table("meow_tproxy_1_0", live, 0));
         // Own-pid tables: seq >= the just-reserved one predates this boot
         // (a dead process recycled our pid) → stale; below it → a sibling
         // created earlier this boot → keep.
@@ -1024,6 +1026,8 @@ mod tests {
             0
         ));
         assert!(stale_anchor("com.meowz.tproxy.0.0", live, 0));
+        assert!(stale_anchor("com.meow.tproxy.0.0", live, 0));
+        assert!(!stale_anchor("com.meow.tproxy.1.0", live, 0));
         // Own-pid seq boundary — same rule as tables.
         assert!(stale_anchor(&format!("com.meowz.tproxy.{live}.0"), live, 0));
         assert!(!stale_anchor(
