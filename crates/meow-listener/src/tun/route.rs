@@ -175,8 +175,8 @@ pub(super) struct LinuxDefaultRoute {
     pub(super) ifindex: u32,
 }
 
-/// Distinguish normal absence during DHCP startup from failure to read
-/// the kernel's routing table. Only the former is eligible for retry.
+/// Distinguish normal absence during DHCP from errors reading the route table.
+/// An interrupted dump is retried by the startup waiter.
 #[cfg(target_os = "linux")]
 pub(super) fn linux_default_route() -> std::io::Result<Option<LinuxDefaultRoute>> {
     super::policy_route::main_default_route()

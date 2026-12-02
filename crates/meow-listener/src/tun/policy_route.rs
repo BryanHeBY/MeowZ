@@ -498,6 +498,8 @@ fn main_default_candidate(
     if header.address_family != family
         || header.destination_prefix_length != 0
         || header.source_prefix_length != 0
+        // A single interface must serve ordinary sockets regardless of ToS.
+        || header.tos != 0
         || header.kind != RouteType::Unicast
         || header
             .flags
@@ -1135,6 +1137,26 @@ mod tests {
                 .unwrap()
                 .ifindex,
             8
+        );
+    }
+
+    #[test]
+    fn main_default_ignores_routes_for_specific_traffic_classes() {
+        let family = AddressFamily::Inet;
+        let ordinary = main_default(family, 7, 300);
+        let mut traffic_class = main_default(family, 8, 10);
+        traffic_class.header.tos = 0x10;
+
+        assert_eq!(
+            select_main_default(family, [&traffic_class], fixture_name).unwrap(),
+            None
+        );
+        assert_eq!(
+            select_main_default(family, [&traffic_class, &ordinary], fixture_name)
+                .unwrap()
+                .unwrap()
+                .ifindex,
+            7
         );
     }
 

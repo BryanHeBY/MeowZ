@@ -138,17 +138,16 @@ impl OutboundBinding {
         ))
     }
 
-    /// Wait only for Linux's automatically detected default route.
-    /// An unreadable route table, an invalid explicit interface or a bind
-    /// failure is returned immediately. Dropping the future cancels the
-    /// wait; it owns no task and changes no routing state while waiting.
+    /// Wait for Linux's automatically detected default route, retrying
+    /// inconsistent snapshots. Permanent read, interface, and bind errors
+    /// fail immediately. Dropping the future cancels the wait.
     #[cfg(target_os = "linux")]
     pub async fn install_for_startup(outbound_interface: Option<&str>) -> io::Result<Self> {
         Self::install_for_startup_with_wait(outbound_interface, StartupRouteWait::Limited).await
     }
 
     /// Linux startup only: select how long a missing automatic default may remain pending.
-    /// Explicit interface and route read/bind errors still return immediately.
+    /// Explicit interface, permanent route read, and bind errors fail immediately.
     #[cfg(target_os = "linux")]
     pub async fn install_for_startup_with_wait(
         outbound_interface: Option<&str>,
@@ -337,7 +336,18 @@ async fn wait_for_linux_default_controlled<T: PartialEq>(
                 StartupRoutePending { _private: () },
             ));
         }
-        let observed = read()?;
+        let observed = match read() {
+            Ok(observed) => observed,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                // An inconsistent dump is neither an absent route nor a
+                // confirmation of the previous candidate.
+                candidate = None;
+                let next = Instant::now() + TICK;
+                sleep_until(deadline.map_or(next, |deadline| next.min(deadline))).await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         // A received one-shot command survives a route that only looked usable
         // during the resample. Only a confirmed route can take precedence.
         if cancel_requested && observed.is_none() {
@@ -365,10 +375,7 @@ async fn wait_for_linux_default_controlled<T: PartialEq>(
                 () = &mut cancel => {
                     // Routes can change between polling intervals. If one has
                     // already returned, do not let a buffered command stop it.
-                    let Some(iface) = read()? else { return Ok(None) };
                     cancel_requested = true;
-                    candidate = Some(iface);
-                    sleep_until(Instant::now() + TICK).await;
                     continue;
                 }
             }
@@ -488,6 +495,16 @@ mod startup_tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.get_ref().unwrap().is::<StartupRoutePending>());
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+
+        let start = Instant::now();
+        let err = wait_for_linux_default::<String>(
+            || Err(io::ErrorKind::Interrupted.into()),
+            StartupRouteWait::Limited,
+        )
+        .await
+        .unwrap_err();
         assert!(err.get_ref().unwrap().is::<StartupRoutePending>());
         assert_eq!(start.elapsed(), Duration::from_secs(10));
 
@@ -648,6 +665,42 @@ mod startup_tests {
             assert_eq!(result.as_deref(), expected, "{samples:?}");
             assert_eq!(reads.get(), samples.len(), "{samples:?}");
             assert_eq!(offers.get(), 1, "{samples:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_dump_preserves_cancel_and_breaks_route_confirmation() {
+        use super::wait_for_linux_default_controlled;
+
+        let interrupted = || Err(io::ErrorKind::Interrupted.into());
+        for (samples, expected) in [
+            (vec![Ok(None), interrupted(), Ok(None)], None),
+            (
+                vec![Ok(None), Ok(Some("uplink")), interrupted(), Ok(None)],
+                None,
+            ),
+            (
+                vec![
+                    Ok(None),
+                    Ok(Some("uplink")),
+                    interrupted(),
+                    Ok(Some("uplink")),
+                    Ok(Some("uplink")),
+                ],
+                Some("uplink"),
+            ),
+        ] {
+            let mut samples = samples.into_iter();
+            let result = wait_for_linux_default_controlled(
+                || samples.next().expect("route wait exhausted its samples"),
+                StartupRouteWait::UntilAvailable,
+                || Ok(()),
+                std::future::ready(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, expected);
+            assert!(samples.next().is_none());
         }
     }
 

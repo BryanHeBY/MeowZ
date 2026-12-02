@@ -167,12 +167,15 @@ sleep 12
 kill -0 "$child"
 assert_no_capture
 test "$(cat "$work/frames")" = waiting
-ip route add default via 192.0.2.1 dev uplink
+# A lower-metric route for one traffic class cannot carry ordinary dials.
+ip route add default tos 0x10 dev peer metric 10
+ip route add default via 192.0.2.1 dev uplink metric 100
 for ((n=0; n<80; n++)); do
     kill -0 "$child" || { cat "$work/core.log" >&2; exit 1; }
     if ip link show dev meow-wait >/dev/null 2>&1 &&
         curl -fsS --noproxy '*' --max-time 1 --unix-socket "$work/control.sock" http://localhost/version >"$work/version.json" 2>/dev/null; then
         grep -q '"version"' "$work/version.json"
+        grep -Fq "outbound sockets bound to 'uplink'" "$work/core.log"
         # EOF is part of the progress contract. Poll the reader's exit rather
         # than block forever if a future core accidentally retains the writer.
         for ((frame_wait=0; frame_wait<20; frame_wait++)); do
