@@ -24,7 +24,7 @@ use axum::{
     middleware::Next,
 };
 
-use crate::routes::AppState;
+use crate::routes::{AppState, CONFIG_RELOAD_TUN_HEADER};
 
 /// The configured-path method set — upstream's `AllowedMethods`. `HEAD`
 /// is deliberately absent: a preflight asking for it is denied and an
@@ -146,6 +146,12 @@ pub async fn handle(
                         HeaderValue::from_str(&origin).unwrap_or(STAR)
                     },
                 );
+                if h.contains_key(CONFIG_RELOAD_TUN_HEADER) {
+                    h.append(
+                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                        HeaderValue::from_static(CONFIG_RELOAD_TUN_HEADER),
+                    );
+                }
             }
         }
         h.append(header::VARY, VARY_ORIGIN);

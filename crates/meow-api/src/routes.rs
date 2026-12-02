@@ -4628,6 +4628,8 @@ enum RouteInstall {
     CancelTrackedTcp { mode: Option<TunnelMode> },
 }
 
+pub(crate) const CONFIG_RELOAD_TUN_HEADER: &str = "x-meow-config-reload-tun";
+
 /// What a [`swap_config_and_reconcile_tun`] call settled.
 struct PublishReceipt {
     /// Tracked TCP flows the routing publish closed — 0 on lanes that
@@ -4636,7 +4638,7 @@ struct PublishReceipt {
     /// The TUN reconcile outcome — `Err` means the candidate's
     /// `tun.enable` was rolled back inside the committed document.
     tun: Result<(), String>,
-    /// A failed cleanup barrier rejected the entire candidate before publication.
+    /// A prerequisite failed, rejecting the entire candidate before publication.
     blocked: Option<String>,
 }
 
@@ -6199,7 +6201,7 @@ async fn put_configs(
         )
         .field("error", forced.join("; "))
         .record();
-        return StatusCode::NO_CONTENT.into_response();
+        return committed_reload_response(&receipt.tun);
     };
     let meow_config::RebuildResult {
         proxies,
@@ -6437,7 +6439,20 @@ async fn put_configs(
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
 
-    StatusCode::NO_CONTENT.into_response()
+    committed_reload_response(&receipt.tun)
+}
+
+/// Preserve the 204 contract for committed config, but tell newer clients
+/// that TUN could not be started and was turned off by the reload.
+fn committed_reload_response(tun: &Result<(), String>) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if tun.is_err() {
+        response.headers_mut().insert(
+            CONFIG_RELOAD_TUN_HEADER,
+            axum::http::HeaderValue::from_static("rolled-back"),
+        );
+    }
+    response
 }
 
 /// Answer a rejected `PUT /configs`, recording the failure in the logbook.

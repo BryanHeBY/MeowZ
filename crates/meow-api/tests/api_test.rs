@@ -8604,7 +8604,9 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
     let yaml_a = format!(
         "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_a}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
     );
-    assert_eq!(put(&yaml_a).await.unwrap().status(), StatusCode::NO_CONTENT);
+    let response = put(&yaml_a).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!response.headers().contains_key("x-meow-config-reload-tun"));
     assert!(
         state
             .dns_server
@@ -9315,7 +9317,8 @@ async fn put_configs_tun_param_change_reconciles_running_listener() {
     use base64::Engine as _;
     let mut raw = test_raw_config();
     raw.tun = Some(serde_saphyr::from_str("enable: true\nmtu: 1500").unwrap());
-    let state = test_state(raw);
+    let mut state = test_state(raw);
+    Arc::get_mut(&mut state).unwrap().secret = Some("test-token".into());
     let (handle, stopped) = fake_tun_handle();
     state.tunnel.set_tun_handle(handle).await;
     assert!(state.tunnel.has_tun());
@@ -9335,6 +9338,8 @@ async fn put_configs_tun_param_change_reconciles_running_listener() {
                 .method("PUT")
                 .uri("/configs")
                 .header("content-type", "application/json")
+                .header("authorization", "Bearer test-token")
+                .header("origin", "https://dashboard.example")
                 .body(axum::body::Body::from(
                     serde_json::json!({"payload": payload}).to_string(),
                 ))
@@ -9343,6 +9348,16 @@ async fn put_configs_tun_param_change_reconciles_running_listener() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers()["x-meow-config-reload-tun"],
+        "rolled-back",
+        "a committed config with TUN off must report the partial result"
+    );
+    assert_eq!(
+        resp.headers()["access-control-expose-headers"],
+        "x-meow-config-reload-tun",
+        "an allowed dashboard origin must be able to read the result"
+    );
     assert!(
         state
             .raw_config
