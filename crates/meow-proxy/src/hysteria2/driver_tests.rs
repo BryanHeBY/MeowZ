@@ -37,34 +37,47 @@ impl SocketIo for FakeSend {
 }
 
 #[tokio::test(start_paused = true)]
-async fn injected_datagram_stall_returns_at_write_deadline() {
+async fn send_budget_covers_all_datagrams_in_a_batch() {
     let peer = "127.0.0.1:1".parse().unwrap();
     let mut socket = DriverSocket::Io {
-        io: Box::new(FakeSend(None)),
+        io: Box::new(FakeSend(Some(Ok(8)))),
         peer,
     };
     let started = tokio::time::Instant::now();
-    let err = socket.send_to(b"datagram", peer).await.unwrap_err();
+    let err = with_send_budget(async {
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(socket.send_to(b"datagram", peer).await?, 8);
+        socket.send_to(b"datagram", peer).await
+    })
+    .await
+    .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-    assert_eq!(started.elapsed(), INJECTED_SEND_TIMEOUT);
+    assert_eq!(started.elapsed(), SEND_BATCH_TIMEOUT);
 }
 
 #[tokio::test(start_paused = true)]
-async fn injected_datagram_preserves_ready_value_and_native_error() {
+async fn send_budget_preserves_ready_value_and_native_error() {
     let peer = "127.0.0.1:1".parse().unwrap();
-    // Idle time before the driver has a datagram is not a transport stall.
-    sleep(INJECTED_SEND_TIMEOUT * 2).await;
+    // Time before the driver has a datagram is not a transport stall.
+    sleep(SEND_BATCH_TIMEOUT * 2).await;
     let started = tokio::time::Instant::now();
     let mut ready = DriverSocket::Io {
         io: Box::new(FakeSend(Some(Ok(8)))),
         peer,
     };
-    assert_eq!(ready.send_to(b"datagram", peer).await.unwrap(), 8);
+    assert_eq!(
+        with_send_budget(ready.send_to(b"datagram", peer))
+            .await
+            .unwrap(),
+        8
+    );
     let mut failed = DriverSocket::Io {
         io: Box::new(FakeSend(Some(Err(std::io::Error::from_raw_os_error(12))))),
         peer,
     };
-    let err = failed.send_to(b"datagram", peer).await.unwrap_err();
+    let err = with_send_budget(failed.send_to(b"datagram", peer))
+        .await
+        .unwrap_err();
     assert_eq!(err.raw_os_error(), Some(12));
     assert_eq!(started.elapsed(), Duration::ZERO);
 }

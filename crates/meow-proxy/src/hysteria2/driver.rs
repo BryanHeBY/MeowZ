@@ -294,28 +294,30 @@ impl DriverSocket {
                     *peer, dest,
                     "injected endpoint must only send to its bound peer"
                 );
-                send_injected_datagram(&mut **io, buf).await
+                std::future::poll_fn(|cx| io.poll_send(cx, buf)).await
             }
         }
     }
 }
 
-// A stalled front association must return control to the driver before its
-// 10-second connect budget expires. No deadline runs while UDP is idle.
-const INJECTED_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+// Bound the work between polls of the other driver events. One quantum
+// permits complete QUIC packets, including all wire fragments of each.
+const SEND_BATCH: usize = 32;
+const SEND_BATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn send_injected_datagram(io: &mut dyn SocketIo, buf: &[u8]) -> std::io::Result<usize> {
-    tokio::time::timeout(
-        INJECTED_SEND_TIMEOUT,
-        std::future::poll_fn(|cx| io.poll_send(cx, buf)),
-    )
-    .await
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "hysteria2 front association stalled on send",
-        )
-    })?
+async fn with_send_budget<T>(
+    batch: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    // Expiration terminates the driver; it never retries a partially
+    // transmitted batch whose packets quiche already accounted for.
+    tokio::time::timeout(SEND_BATCH_TIMEOUT, batch)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "hysteria2 flush stalled on send",
+            )
+        })?
 }
 
 /// Driver state that is NOT the `quiche::Connection`, so helpers can borrow it
@@ -455,14 +457,9 @@ async fn run(
     // `None` means no application command yet — the app counts as quiet.
     let mut last_app_cmd: Option<tokio::time::Instant> = None;
 
-    if let Err(e) = flush_send(&mut st, &mut conn, &mut send_buf).await {
-        // `Io` carries the socket errno through `hy2_error` →
-        // `MeowError::Io` so local exhaustion (ENOBUFS/ENOMEM on the
-        // send) stays exempt from group dead-marking; a `Quic` string
-        // would erase it (issue #668).
-        fail(&mut ready_tx, &mut st, Error::Io(e));
-        return;
-    }
+    // The initial flight and any unfinished batch are runnable even
+    // without a receive, command or timer wakeup.
+    let mut flush_due = true;
 
     let mut exit = Error::Closed;
     loop {
@@ -477,6 +474,7 @@ async fn run(
         let mut woke_on_cmd = false;
         let mut woke_on_notify = false;
         tokio::select! {
+            () = std::future::ready(()), if flush_due => {}
             r = st.socket.recv_from(&mut buf) => {
                 match r {
                     Ok((n, from)) => {
@@ -592,6 +590,7 @@ async fn run(
             if let Some(since) = ack_since {
                 if (delivered_payload || woke_on_notify)
                     && !queued
+                    && !flush_due
                     && !conn.is_closed()
                     && !conn.is_draining()
                     && ack_pending < st.coalesce.pkts
@@ -609,16 +608,22 @@ async fn run(
                 .reset(tokio::time::Instant::now() + ACK_TIMER_PARKED);
         }
 
-        if let Err(e) = flush_send(&mut st, &mut conn, &mut send_buf).await {
-            tracing::debug!("hysteria2 quiche send failed: {e}");
-            // Pre-auth this still reaches `ready_tx` below — carry the
-            // socket errno (ENOBUFS/ENOMEM under local pressure) instead
-            // of reporting a context-free `Closed` (issue #668).
-            exit = Error::Io(e);
-            break;
-        }
+        flush_due = match with_send_budget(flush_send(&mut st, &mut conn, &mut send_buf)).await {
+            Ok(more) => more,
+            Err(e) => {
+                tracing::debug!("hysteria2 quiche send failed: {e}");
+                // Preserve native socket errno, including local backpressure
+                // (ENOBUFS/ENOMEM), through the pre-auth readiness result.
+                exit = Error::Io(e);
+                break;
+            }
+        };
         if conn.is_closed() {
             break;
+        }
+        if flush_due {
+            // Ready writes may not consume any Tokio I/O budget.
+            tokio::task::consume_budget().await;
         }
     }
 
@@ -1036,11 +1041,11 @@ async fn flush_send(
     st: &mut State,
     conn: &mut quiche::Connection,
     out: &mut [u8],
-) -> std::io::Result<()> {
-    loop {
+) -> std::io::Result<bool> {
+    for _ in 0..SEND_BATCH {
         let (write, info) = match conn.send(out) {
             Ok(v) => v,
-            Err(quiche::Error::Done) => return Ok(()),
+            Err(quiche::Error::Done) => return Ok(false),
             Err(e) => {
                 return Err(std::io::Error::other(format!("quiche send: {e}")));
             }
@@ -1066,6 +1071,7 @@ async fn flush_send(
             }
         }
     }
+    Ok(true)
 }
 
 /// Drain the datagrams still queued on the socket after the select arm's
