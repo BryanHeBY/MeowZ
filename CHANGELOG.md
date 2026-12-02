@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-02
+
 ### Changed
 
 - Release MeowZ as an independent fork of meow-rs, with a focus on stability,
