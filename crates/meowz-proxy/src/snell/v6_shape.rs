@@ -696,7 +696,8 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     fn profiles() -> impl Iterator<Item = ShapeProfile> {
-        (0..400).map(|i| ShapeProfile::new(format!("meowz-shape-{i}").as_bytes()))
+        // These are fixed test-vector inputs for the fingerprint below.
+        (0..400).map(|i| ShapeProfile::new(format!("meow-shape-{i}").as_bytes()))
     }
 
     #[test]
