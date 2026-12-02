@@ -108,9 +108,11 @@ jobs:
       - name: Verify checksums and assemble SHA256SUMS
         run: bash .release-tools/scripts/release/stage-assets.sh incoming dist "$RELEASE_TAG"
 
-      - name: Prepare curated release notes
+      - name: Prepare release notes and version marker
         if: needs.verify.outputs.publish == 'true'
-        run: bash .release-tools/scripts/release/changelog-section.sh "$VERSION" CHANGELOG.md > dist/RELEASE-NOTES.md
+        run: |
+          bash .release-tools/scripts/release/changelog-section.sh "$VERSION" CHANGELOG.md > dist/RELEASE-NOTES.md
+          printf '%s\n' "$VERSION" > dist/version.txt
 
       - uses: actions/upload-artifact@v4
         with:
@@ -172,6 +174,7 @@ jobs:
             dist/*.apk
             dist/*.sha256
             dist/SHA256SUMS
+            dist/version.txt
           generate_release_notes: true
           fail_on_unmatched_files: true
 

@@ -21,8 +21,8 @@ All publishable crates share a workspace version. `meowz-cli` is included in des
 ## Cut a stable release
 
 1. **Prepare from `main`.** Bring the intended changes onto `main`, review `[Unreleased]` in `CHANGELOG.md`, and dispatch **Prepare release** on `main`. Enter the intended version, for example `1.0.0`. The [prepare script](../scripts/release/prepare.sh) updates the workspace, internal crate version pins and `Cargo.lock`, and cuts the changelog section. If the lockfile changes `boring`, check that the ARMv7 musl [toolchain script](../scripts/build-armv7-musl.sh) still applies its patch.
-2. **Review the release PR and verify its final SHA.** Open the PR from the run summary and merge it into `main`. The release gate requires a complete successful [`Test`](../.github/workflows/test.yml) run for that exact SHA. A full `dev` run qualifies if `main` received the same commit. Run **Test** manually on `main` when a change falls outside the workflow's path filters.
-3. **Push an annotated tag from the verified commit.** Check that the selected SHA matches the release commit on `main` before pushing:
+2. **Review the release PR and verify its final SHA.** Open the PR from the run summary and merge it into `main`. The release gate requires a complete successful [`Test`](../.github/workflows/test.yml) run for that exact SHA. Run **Test** manually on `main` when a change falls outside the workflow's path filters.
+3. **Wait for the verified tag.** After **Test** succeeds on the current `main` tip, [`Tag release`](../.github/workflows/tag-release.yml) checks the complete run and the prepared changelog section. For a workspace version newer than the existing stable tags, it pushes the annotated tag and explicitly starts **Release** from it. As a manual fallback, a full `dev` run qualifies if `main` received the same commit. Confirm its SHA before tagging:
 
    ```bash
    git fetch origin main
@@ -30,7 +30,7 @@ All publishable crates share a workspace version. `meowz-cli` is included in des
    git push origin refs/tags/vX.Y.Z
    ```
 
-   The [Release workflow](../.github/workflows/release.yml) checks the version, `main` ancestry and full Test evidence. All artifacts are built from the resolved commit. The complete asset set includes platform archives with `config.example.yaml`, OpenWrt and LuCI packages, individual checksums, and `SHA256SUMS`.
+   The [Release workflow](../.github/workflows/release.yml) checks the version, `main` ancestry and full Test evidence. All artifacts are built from the resolved commit. The release also attaches `version.txt`, containing the stable workspace version as one line such as `1.0.1`. The [latest version marker](https://github.com/BryanHeBY/MeowZ/releases/latest/download/version.txt) can be read directly by update tools. Platform archives, OpenWrt and LuCI packages are covered by the individual checksums and `SHA256SUMS`.
 4. **Review the draft and approve crates.io.** Read the release notes and check the assets on the draft GitHub Release. For the first release, [register the crates locally](#first-publication) before approving. Approve the `crates-io` deployment to run the registry job with the release lockfile. The job confirms that each version is visible in the registry before moving to its dependents.
 5. **Make the release public.** Confirm the registry job finished and smoke-test `cargo install --locked meowz`. Publish the draft in GitHub.
 

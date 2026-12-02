@@ -54,16 +54,43 @@ class ReleaseScripts(unittest.TestCase):
         self.env['TEST_JOBS'] = json.dumps({'jobs': [dict(name=job, conclusion='success')
                                                     for job in JOBS]})
         self.write_tool('gh', '''import os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['workflow', 'run']:
+    if os.environ.get('FAIL_DISPATCH'):
+        sys.exit('dispatch failed')
+    with Path(os.environ['DISPATCH_LOG']).open('a') as log:
+        print(' '.join(sys.argv[3:]), file=log)
+    sys.exit(0)
 if sys.argv[1:4] != ['api', '--method', 'GET']:
     sys.exit('unexpected gh command')
 path = sys.argv[4]
 if path.endswith('/workflows/test.yml/runs'):
     print(os.environ['TEST_RUNS'])
+elif path.endswith('/workflows/release.yml/runs'):
+    print(os.environ['RELEASE_RUNS'])
 elif path.endswith('/runs/10/attempts/2/jobs'):
     print(os.environ['TEST_JOBS'])
 else:
     sys.exit('unexpected API path: ' + path)
 ''')
+
+    def make_automatic_candidate(self):
+        self.make_tag()
+        origin = self.root / 'origin.git'
+        self.git('init', '--bare', str(origin))
+        self.git('remote', 'add', 'origin', str(origin))
+        self.git('push', 'origin', 'refs/tags/v1.0.0')
+        (self.repo / 'Cargo.toml').write_text('[workspace.package]\nversion = "1.0.1"\n')
+        (self.repo / 'CHANGELOG.md').write_text('## [1.0.1]\n\nFixes a regression.\n')
+        self.git('add', 'Cargo.toml', 'CHANGELOG.md')
+        self.git('commit', '-m', 'Prepare 1.0.1')
+        self.git('push', 'origin', 'HEAD:refs/heads/main')
+        sha = self.git('rev-parse', 'HEAD')
+        runs = json.loads(self.env['TEST_RUNS'])
+        runs['workflow_runs'][0].update(head_sha=sha, head_branch='main')
+        self.env.update(TEST_RUNS=json.dumps(runs), RELEASE_RUNS='{"workflow_runs":[]}',
+                        DISPATCH_LOG=str(self.root / 'dispatch'))
+        return sha
 
     def run_script(self, name, *args, error=None):
         result = subprocess.run(['bash', str(SCRIPTS / name), *map(str, args)],
@@ -109,6 +136,47 @@ else:
         self.git('tag', 'v1.0.1')
         self.env['GITHUB_REF'] = 'refs/tags/v1.0.1'
         self.run_script('verify-release.sh', error='does not match workspace version')
+
+    def test_automatic_tagging_uses_verified_main_and_dispatches_once(self):
+        sha = self.make_automatic_candidate()
+        self.run_script('tag-release.sh', sha)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v1.0.1^{}').split()[0], sha)
+        log = Path(self.env['DISPATCH_LOG'])
+        self.assertEqual(log.read_text().splitlines(), [
+            'release.yml --repo test/meowz --ref v1.0.1 -f tag=v1.0.1 -F publish_crates=true'])
+
+        self.env['RELEASE_RUNS'] = '{"workflow_runs":[{"head_branch":"v1.0.1"}]}'
+        self.run_script('tag-release.sh', sha)
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+
+    def test_automatic_tagging_skips_stale_commits_and_rejects_incomplete_ci(self):
+        sha = self.make_automatic_candidate()
+        self.run_script('tag-release.sh', self.sha)
+        jobs = json.loads(self.env['TEST_JOBS'])
+        jobs['jobs'][-1]['conclusion'] = 'skipped'
+        self.env['TEST_JOBS'] = json.dumps(jobs)
+        self.run_script('tag-release.sh', sha, error='No full Test run succeeded')
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v1.0.1'), '')
+        self.assertFalse(Path(self.env['DISPATCH_LOG']).exists())
+
+    def test_automatic_tagging_resumes_a_failed_dispatch(self):
+        sha = self.make_automatic_candidate()
+        self.env['FAIL_DISPATCH'] = 'true'
+        self.run_script('tag-release.sh', sha, error='dispatch failed')
+        tag = self.git('ls-remote', 'origin', 'refs/tags/v1.0.1')
+        self.assertTrue(tag)
+
+        del self.env['FAIL_DISPATCH']
+        self.run_script('tag-release.sh', sha)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v1.0.1'), tag)
+        self.assertTrue(Path(self.env['DISPATCH_LOG']).exists())
+
+    def test_automatic_tagging_keeps_existing_maintainer_tag(self):
+        sha = self.make_automatic_candidate()
+        self.git('tag', '-am', 'Maintainer release', 'v1.0.1')
+        self.git('push', 'origin', 'refs/tags/v1.0.1')
+        self.run_script('tag-release.sh', sha)
+        self.assertFalse(Path(self.env['DISPATCH_LOG']).exists())
 
     def test_asset_manifest_covers_nested_archives_and_detects_tampering(self):
         incoming = self.root / 'incoming'
