@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/logo.png" alt="MeowZ logo" width="160">
+  <img src="docs/appicon.png" alt="MeowZ logo with an orange cat and a yellow Z" width="160">
 </div>
 
 # MeowZ
