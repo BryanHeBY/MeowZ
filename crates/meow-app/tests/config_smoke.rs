@@ -7,6 +7,9 @@
 const MINIMAL_YAML: &str = include_str!("fixtures/minimal.yaml");
 const REALWORLD_YAML: &str = include_str!("fixtures/realworld_clash_meta.yaml");
 const REALWORLD_VERBATIM_YAML: &str = include_str!("fixtures/realworld_clash_meta_verbatim.yaml");
+// Same synthetic database as the fallback-GeoIP API tests. Keep a local
+// copy so the app's tests can also run from a packaged source tree.
+const COUNTRY_DB: &[u8] = include_bytes!("fixtures/synthetic-fallback-country.mmdb");
 
 #[tokio::test]
 async fn load_minimal_config_parses_without_error() {
@@ -52,14 +55,53 @@ async fn load_minimal_config_parses_without_error() {
 /// auto-group, fake-IP DNS, and the GEOIP/GEOSITE rule set. Guards against
 /// parser regressions that would break a typical end-user config.
 ///
-/// See the fixture header for the three patches against the original.
+/// See the fixture header for the patches against the original.
 #[tokio::test]
 async fn load_realworld_config_parses_without_error() {
-    let config = meow_config::load_config_from_str(REALWORLD_YAML)
+    use meow_rules::mrs_parser::{write_geosite_mrs, GeositePayload};
+
+    let root = tempfile::tempdir().unwrap();
+    let country = root.path().join("Country.mmdb");
+    let geosite = root.path().join("geosite.mrs");
+    std::fs::write(&country, COUNTRY_DB).unwrap();
+    let categories = [
+        "github",
+        "twitter",
+        "youtube",
+        "google",
+        "telegram",
+        "netflix",
+        "bilibili",
+        "bahamut",
+        "spotify",
+        "cn",
+        "geolocation-!cn",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, category)| (category.to_owned(), vec![format!("site-{i}.example")]))
+    .collect();
+    std::fs::write(
+        &geosite,
+        write_geosite_mrs(&GeositePayload { categories }).unwrap(),
+    )
+    .unwrap();
+
+    let mut raw = meow_config::parse_raw_yaml(REALWORLD_YAML)
+        .expect("realworld_clash_meta.yaml must deserialize");
+    let geo = raw.geodata.get_or_insert_with(Default::default);
+    geo.mmdb_path = Some(country.to_str().unwrap().to_owned());
+    geo.geosite_path = Some(geosite.to_str().unwrap().to_owned());
+    // Keep the DoH parse path while avoiding public DNS bootstrap in this
+    // config build. No resolver queries are sent by the smoke test.
+    raw.dns.as_mut().unwrap().nameserver = Some(vec![
+        "https://127.0.0.1/dns-query".into(),
+        "https://127.0.0.2/dns-query".into(),
+    ]);
+    let config = meow_config::build_config(raw, Some(root.path()))
         .await
         .expect("realworld_clash_meta.yaml must parse cleanly");
 
-    // 1 direct adapter + 3 built-ins + 20 proxy-groups = 24 entries.
     assert!(
         config.proxies.contains_key("直连"),
         "named direct proxy '直连' must be parsed"
@@ -96,13 +138,20 @@ async fn load_realworld_config_parses_without_error() {
     // Mixed listener on 7890.
     assert_eq!(config.listeners.mixed_port, Some(7890));
 
-    // All 18 rules parsed (12 GEOSITE + 5 GEOIP + 1 MATCH).
+    // All 18 rules parsed (11 GEOSITE + 6 GEOIP + 1 MATCH).
     assert_eq!(
         config.rules.len(),
         18,
         "expected 18 parsed rules, got {}",
         config.rules.len()
     );
+    let geosite_rules: Vec<_> = config
+        .rules
+        .iter()
+        .filter(|rule| rule.rule_type() == meow_common::RuleType::GeoSite)
+        .collect();
+    assert_eq!(geosite_rules.len(), 11);
+    assert!(geosite_rules.iter().all(|rule| !rule.never_matches()));
 }
 
 /// Verbatim community config — all three previously unsupported forms now parse:

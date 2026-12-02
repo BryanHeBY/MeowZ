@@ -502,6 +502,7 @@ fn reload_failed(labels: &[&'static str], error: &str) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Issue #543 — after the geo DB files change, the resolver must be
     /// republished even though the raw config is unchanged
@@ -1076,45 +1077,13 @@ mod tests {
     /// before the tick and answers it afterwards.
     #[tokio::test]
     async fn auto_update_tick_republishes_resolver_with_new_geosite() {
+        let asn = HttpOrigin::spawn("503 Service Unavailable", b"").await;
         // Origin serving the v2 geosite containing the probe domain.
         let v2 = meow_rules::mrs_parser::GeositePayload {
             categories: vec![("testcat".to_string(), vec!["hit.example".to_string()])],
         };
         let body = meow_rules::mrs_parser::write_geosite_mrs(&v2).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        std::thread::spawn({
-            let stop = Arc::clone(&stop);
-            move || {
-                use std::io::{Read, Write};
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !stop.load(std::sync::atomic::Ordering::SeqCst)
-                    && std::time::Instant::now() < deadline
-                {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let _ =
-                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                            let mut buf = [0_u8; 2048];
-                            let _ = stream.read(&mut buf);
-                            let _ = write!(
-                                stream,
-                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(&body);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        });
+        let geosite = HttpOrigin::spawn("200 OK", &body).await;
 
         let dir = tempfile::tempdir().unwrap();
         let geosite_path = dir.path().join("geosite.mrs");
@@ -1162,9 +1131,8 @@ mod tests {
         );
 
         let geo = GeoDataConfig {
-            geosite_url: format!("http://{addr}/geosite.mrs"),
-            // Unreachable — tolerated: a partial update still commits.
-            asn_url: "http://127.0.0.1:1/asn.mmdb".to_string(),
+            geosite_url: format!("http://{}/geosite.mrs", geosite.addr),
+            asn_url: format!("http://{}/asn.mmdb", asn.addr),
             ..GeoDataConfig::default()
         };
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
@@ -1172,9 +1140,7 @@ mod tests {
 
         auto_update_tick(
             &geo,
-            // The raw's nameserver-policy references geosite — and the
-            // unreachable ASN URL is exercised as a tolerated partial
-            // failure, so mark both.
+            // A failed ASN request must still allow the geosite update to commit.
             meow_config::GeoDataNeeds {
                 asn: true,
                 geosite: true,
@@ -1192,9 +1158,13 @@ mod tests {
         )
         .await;
 
-        assert!(
-            geosite_path.exists(),
-            "the tick must have written the downloaded DB"
+        assert_eq!(asn.hits.load(Ordering::Relaxed), 1);
+        assert!(!asn_target.exists(), "failed ASN download wrote a file");
+        assert_eq!(geosite.hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            std::fs::read(&geosite_path).unwrap(),
+            body,
+            "the tick must replace the old database"
         );
         assert!(
             !Arc::ptr_eq(&before, &tunnel.resolver()),
@@ -1208,56 +1178,53 @@ mod tests {
             "after the tick the geosite policy must answer via its upstream"
         );
         meow_common::clear_host_resolver();
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Serve `body` to every accepted connection until `stop` flips —
-    /// returns the bound address plus a hit counter so "the tick did NOT
-    /// dial this URL" is directly observable.
-    fn spawn_body_server(
-        body: &'static [u8],
-    ) -> (
-        std::net::SocketAddr,
-        Arc<std::sync::atomic::AtomicUsize>,
-        Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        std::thread::spawn({
-            let hits = Arc::clone(&hits);
-            let stop = Arc::clone(&stop);
-            move || {
-                use std::io::{Read, Write};
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !stop.load(std::sync::atomic::Ordering::SeqCst)
-                    && std::time::Instant::now() < deadline
-                {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let _ =
-                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                            let mut buf = [0_u8; 2048];
-                            let _ = stream.read(&mut buf);
-                            let _ = write!(
-                                stream,
-                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(body);
+    struct HttpOrigin {
+        addr: std::net::SocketAddr,
+        hits: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl HttpOrigin {
+        async fn spawn(status: &str, body: &[u8]) -> Self {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let mut response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            let task = tokio::spawn({
+                let hits = Arc::clone(&hits);
+                async move {
+                    loop {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let mut stream = BufReader::new(stream);
+                        let mut line = String::new();
+                        while stream.read_line(&mut line).await.unwrap() != 0 {
+                            if line == "\r\n" {
+                                stream.get_mut().write_all(&response).await.unwrap();
+                                break;
+                            }
+                            line.clear();
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Err(_) => break,
                     }
                 }
-            }
-        });
-        (addr, hits, stop)
+            });
+            Self { addr, hits, task }
+        }
+    }
+
+    impl Drop for HttpOrigin {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
     }
 
     /// The tick refreshes only the DBs the startup `needs` snapshot marks
@@ -1266,13 +1233,13 @@ mod tests {
     /// referenced sibling is downloaded and replaced.
     #[tokio::test]
     async fn auto_update_tick_downloads_only_referenced_dbs() {
-        let (asn_addr, asn_hits, asn_stop) = spawn_body_server(b"asn");
+        let asn = HttpOrigin::spawn("200 OK", b"asn").await;
         let v2 =
             meow_rules::mrs_parser::write_geosite_mrs(&meow_rules::mrs_parser::GeositePayload {
                 categories: vec![("testcat".to_string(), vec!["hit.example".to_string()])],
             })
             .unwrap();
-        let (geosite_addr, geosite_hits, geosite_stop) = spawn_body_server(v2.clone().leak());
+        let geosite = HttpOrigin::spawn("200 OK", &v2).await;
         let dir = tempfile::tempdir().unwrap();
         let asn_target = dir.path().join("asn.mmdb");
         let geosite_path = dir.path().join("geosite.mrs");
@@ -1301,8 +1268,8 @@ mod tests {
         ));
         let tunnel = Tunnel::new(resolver);
         let geo = GeoDataConfig {
-            asn_url: format!("http://{asn_addr}/asn.mmdb"),
-            geosite_url: format!("http://{geosite_addr}/geosite.mrs"),
+            asn_url: format!("http://{}/asn.mmdb", asn.addr),
+            geosite_url: format!("http://{}/geosite.mrs", geosite.addr),
             geosite_path: Some(geosite_path.clone()),
             ..GeoDataConfig::default()
         };
@@ -1329,13 +1296,13 @@ mod tests {
         .await;
 
         assert_eq!(
-            asn_hits.load(std::sync::atomic::Ordering::SeqCst),
+            asn.hits.load(Ordering::Relaxed),
             0,
             "an unreferenced DB's URL must not be dialed"
         );
         assert!(!asn_target.exists(), "no ASN file may be written");
         assert_eq!(
-            geosite_hits.load(std::sync::atomic::Ordering::SeqCst),
+            geosite.hits.load(Ordering::Relaxed),
             1,
             "the referenced DB is fetched once"
         );
@@ -1344,8 +1311,6 @@ mod tests {
             v2,
             "the referenced DB is replaced with the served generation"
         );
-        asn_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        geosite_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A referenced geosite DB missing after startup is retried in the
@@ -1358,7 +1323,7 @@ mod tests {
                 categories: vec![("testcat".to_string(), vec!["hit.example".to_string()])],
             })
             .unwrap();
-        let (addr, hits, stop) = spawn_body_server(body.clone().leak());
+        let origin = HttpOrigin::spawn("200 OK", &body).await;
         let dir = tempfile::tempdir().unwrap();
         let geosite_path = dir.path().join("geosite.mrs");
         let raw: RawConfig = serde_saphyr::from_str("rules:\n  - MATCH,DIRECT\n").unwrap();
@@ -1372,7 +1337,7 @@ mod tests {
         ));
         let tunnel = Tunnel::new(resolver);
         let geo = GeoDataConfig {
-            geosite_url: format!("http://{addr}/geosite.mrs"),
+            geosite_url: format!("http://{}/geosite.mrs", origin.addr),
             geosite_path: Some(geosite_path.clone()),
             ..GeoDataConfig::default()
         };
@@ -1399,9 +1364,8 @@ mod tests {
             .expect("the loop ends once the DB is on disk")
             .unwrap();
 
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(origin.hits.load(Ordering::Relaxed), 1);
         assert_eq!(std::fs::read(&geosite_path).unwrap(), body);
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// An all-false `needs` snapshot (e.g. a GEOIP-only config — the tick
@@ -1409,7 +1373,7 @@ mod tests {
     /// before the rebuild/warn path.
     #[tokio::test]
     async fn auto_update_tick_all_false_needs_is_a_noop() {
-        let (addr, hits, stop) = spawn_body_server(b"x");
+        let origin = HttpOrigin::spawn("200 OK", b"x").await;
         let dir = tempfile::tempdir().unwrap();
         let asn_target = dir.path().join("asn.mmdb");
         let geosite_target = dir.path().join("geosite.mrs");
@@ -1426,8 +1390,8 @@ mod tests {
         let tunnel = Tunnel::new(resolver);
         let before = tunnel.resolver();
         let geo = GeoDataConfig {
-            asn_url: format!("http://{addr}/asn.mmdb"),
-            geosite_url: format!("http://{addr}/geosite.mrs"),
+            asn_url: format!("http://{}/asn.mmdb", origin.addr),
+            geosite_url: format!("http://{}/geosite.mrs", origin.addr),
             ..GeoDataConfig::default()
         };
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
@@ -1449,7 +1413,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            hits.load(std::sync::atomic::Ordering::SeqCst),
+            origin.hits.load(Ordering::Relaxed),
             0,
             "all-false needs must return before any download"
         );
@@ -1458,6 +1422,5 @@ mod tests {
             Arc::ptr_eq(&before, &tunnel.resolver()),
             "no rebuild → resolver generation unchanged"
         );
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
