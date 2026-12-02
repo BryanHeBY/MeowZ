@@ -98,7 +98,7 @@ docker run --rm \
 
 rm -rf "$BUILD_CTX"
 mkdir -p "$BUILD_CTX"
-cp "$TARGET_DIR/meow-tproxy" "$BUILD_CTX/meow"
+cp "$TARGET_DIR/meow-tproxy" "$BUILD_CTX/meowz"
 cp "$TARGET_DIR/tproxy-e2e-helper" "$BUILD_CTX/tproxy-e2e-helper"
 cp \
     "$ROOT_DIR/tests/tproxy-docker/meow-tproxy.yaml" \
@@ -115,7 +115,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     nftables iproute2 netcat-traditional bash ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
-COPY meow /usr/local/bin/meow
+COPY meowz /usr/local/bin/meowz
 COPY tproxy-e2e-helper /usr/local/bin/tproxy-e2e-helper
 COPY meow-tproxy.yaml /etc/meow-tproxy.yaml
 COPY meow-tproxy-ext.yaml /etc/meow-tproxy-ext.yaml
@@ -123,7 +123,7 @@ COPY meow-tproxy-udp.yaml /etc/meow-tproxy-udp.yaml
 COPY meow-tproxy-udp6-only.yaml /etc/meow-tproxy-udp6-only.yaml
 COPY meow-tproxy-multi.yaml /etc/meow-tproxy-multi.yaml
 COPY guest-init.sh /run-tests.sh
-RUN chmod +x /run-tests.sh /usr/local/bin/meow /usr/local/bin/tproxy-e2e-helper
+RUN chmod +x /run-tests.sh /usr/local/bin/meowz /usr/local/bin/tproxy-e2e-helper
 DOCKERFILE
 
 echo ""

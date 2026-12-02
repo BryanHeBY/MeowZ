@@ -547,7 +547,7 @@ fn build_linux_artifacts() -> Result<LinuxArtifacts, String> {
             "--features",
             "listener-vless",
             "--bin",
-            "meow",
+            "meowz",
         ])?;
         cargo_output(&[
             "build",
@@ -578,7 +578,7 @@ fn build_linux_artifacts() -> Result<LinuxArtifacts, String> {
             "--features",
             "listener-vless",
             "--bin",
-            "meow",
+            "meowz",
             "--target",
             triple,
         ])?;
