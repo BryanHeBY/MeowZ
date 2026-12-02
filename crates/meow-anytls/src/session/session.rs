@@ -25,7 +25,7 @@ use tokio_util::codec::Decoder;
 /// per-stream timeout (issue #625).
 const SYN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Server-side admission caps on inbound PSH bytes still unconsumed by
+/// Client and server admission caps on inbound PSH bytes still unconsumed by
 /// the stream handler — the "stall a stream, starve the session" bound.
 /// Per-stream saturation evicts that stream; session saturation kills
 /// the session.
@@ -57,6 +57,35 @@ pub struct PendingBudget {
     session: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiveLimit {
+    Stream,
+    Session,
+}
+
+impl PendingBudget {
+    // Admission is exclusive to the receive loop; readers only give back capacity.
+    fn admit(self: &Arc<Self>, bytes: Bytes) -> std::result::Result<PendingBytes, ReceiveLimit> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let len = bytes.len();
+        if self.stream.load(Relaxed) + len > MAX_STREAM_PENDING
+            || self.frames.load(Relaxed) + 1 > MAX_STREAM_PENDING_FRAMES
+        {
+            return Err(ReceiveLimit::Stream);
+        }
+        if self.session.load(Relaxed) + len > MAX_SESSION_PENDING {
+            return Err(ReceiveLimit::Session);
+        }
+        self.stream.fetch_add(len, Relaxed);
+        self.frames.fetch_add(1, Relaxed);
+        self.session.fetch_add(len, Relaxed);
+        Ok(PendingBytes {
+            bytes,
+            budget: Some(Arc::clone(self)),
+        })
+    }
+}
+
 /// One inbound PSH payload in a stream's receive channel. Carries its
 /// byte share of the per-stream and per-session budgets; when the item
 /// drops — consumed, evicted, or torn down with the session — the
@@ -68,8 +97,7 @@ pub struct PendingBytes {
 }
 
 impl PendingBytes {
-    /// Unmetered payload — client-side receive paths admit no inbound
-    /// cap, so they carry no budget.
+    /// Bare payload for readers constructed without a session receive slot.
     fn unmetered(bytes: Bytes) -> Self {
         Self {
             bytes,
@@ -79,7 +107,7 @@ impl PendingBytes {
 }
 
 impl From<Bytes> for PendingBytes {
-    /// Bare payload → unmetered item (client paths, tests).
+    /// Bare payload without a session receive slot.
     fn from(bytes: Bytes) -> Self {
         Self::unmetered(bytes)
     }
@@ -109,11 +137,25 @@ impl Drop for PendingBytes {
 }
 
 /// A live stream's receive-slot: the channel plus this stream's budget.
-/// Budget presence distinguishes server sessions (admission-enforced)
-/// from client ones.
 struct StreamRx {
     tx: mpsc::UnboundedSender<PendingBytes>,
-    budget: Option<Arc<PendingBudget>>,
+    budget: Arc<PendingBudget>,
+}
+
+impl StreamRx {
+    fn new(
+        tx: mpsc::UnboundedSender<PendingBytes>,
+        session: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            tx,
+            budget: Arc::new(PendingBudget {
+                stream: std::sync::atomic::AtomicUsize::new(0),
+                frames: std::sync::atomic::AtomicUsize::new(0),
+                session: Arc::clone(session),
+            }),
+        }
+    }
 }
 
 /// Type alias for new stream callback channel — BOUNDED: the accept
@@ -199,7 +241,7 @@ pub struct Session {
     // Sync mutex — held only across abort/store, never across an await.
     syn_watchdog: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 
-    // Server side: total inbound PSH bytes still pending consumption
+    // Total inbound PSH bytes still pending consumption
     // across every stream (the shared half of each `PendingBudget`).
     pending_in: Arc<std::sync::atomic::AtomicUsize>,
 
@@ -614,33 +656,10 @@ impl Session {
                 let receive_map = self.stream_receive_tx.read().await;
 
                 if let Some(rx) = receive_map.get(&frame.stream_id) {
-                    // Server-side admission: count the bytes AND the
-                    // queue entry against the stream and session budgets
-                    // BEFORE enqueueing. Only recv_loop mutates the
-                    // counters upward, so the check-then-add is
-                    // race-free; `PendingBytes::Drop` gives the counts
-                    // back on every downstream path.
-                    let budget = if self.is_client {
-                        None
-                    } else {
-                        let len = frame.data.len();
-                        let pending_stream = rx
-                            .budget
-                            .as_ref()
-                            .map(|b| b.stream.load(std::sync::atomic::Ordering::Relaxed))
-                            .unwrap_or(0)
-                            + len;
-                        let pending_frames = rx
-                            .budget
-                            .as_ref()
-                            .map(|b| b.frames.load(std::sync::atomic::Ordering::Relaxed))
-                            .unwrap_or(0)
-                            + 1;
-                        let pending_session =
-                            self.pending_in.load(std::sync::atomic::Ordering::Relaxed) + len;
-                        if pending_stream > MAX_STREAM_PENDING
-                            || pending_frames > MAX_STREAM_PENDING_FRAMES
-                        {
+                    // Admission never waits for a reader of this stream.
+                    let pending = match rx.budget.admit(frame.data) {
+                        Ok(pending) => pending,
+                        Err(ReceiveLimit::Stream) => {
                             drop(receive_map);
                             tracing::warn!(
                                 session_id = session_id,
@@ -666,7 +685,7 @@ impl Session {
                             }
                             return Ok(());
                         }
-                        if pending_session > MAX_SESSION_PENDING {
+                        Err(ReceiveLimit::Session) => {
                             drop(receive_map);
                             tracing::warn!(
                                 session_id = session_id,
@@ -678,21 +697,8 @@ impl Session {
                                 "session pending data limit exceeded".into(),
                             ));
                         }
-                        let budget = rx.budget.as_ref().expect("server slots are metered");
-                        budget
-                            .stream
-                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                        budget
-                            .frames
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.pending_in
-                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                        Some(Arc::clone(budget))
                     };
-                    if let Err(e) = rx.tx.send(PendingBytes {
-                        bytes: frame.data,
-                        budget,
-                    }) {
+                    if let Err(e) = rx.tx.send(pending) {
                         tracing::error!(
                             session_id = session_id,
                             "[Session] handle_frame: Failed to send {} bytes to stream {} via channel: {}",
@@ -759,11 +765,6 @@ impl Session {
                     }
 
                     let (receive_tx, receive_rx) = mpsc::unbounded_channel();
-                    let budget = Arc::new(PendingBudget {
-                        stream: std::sync::atomic::AtomicUsize::new(0),
-                        frames: std::sync::atomic::AtomicUsize::new(0),
-                        session: Arc::clone(&self.pending_in),
-                    });
 
                     // 创建 StreamReader
                     let reader = crate::session::StreamReader::new(stream_id, receive_rx);
@@ -819,13 +820,7 @@ impl Session {
                                 .await?;
                             return Ok(());
                         }
-                        receive_map.insert(
-                            stream_id,
-                            StreamRx {
-                                tx: receive_tx,
-                                budget: Some(budget),
-                            },
-                        );
+                        receive_map.insert(stream_id, StreamRx::new(receive_tx, &self.pending_in));
                         streams.insert(stream_id, stream.clone());
                     }
 
@@ -1228,23 +1223,7 @@ impl Session {
             if self.is_closed() {
                 return Err(AnyTlsError::SessionClosed);
             }
-            receive_map.insert(
-                stream_id,
-                StreamRx {
-                    tx: receive_tx,
-                    // A server session that opens streams itself (the dev
-                    // fixture does) must meter inbound data on them too —
-                    // the Push path's `expect` assumes every server slot
-                    // carries a budget. Client sessions stay unmetered.
-                    budget: (!self.is_client).then(|| {
-                        Arc::new(PendingBudget {
-                            stream: std::sync::atomic::AtomicUsize::new(0),
-                            frames: std::sync::atomic::AtomicUsize::new(0),
-                            session: Arc::clone(&self.pending_in),
-                        })
-                    }),
-                },
-            );
+            receive_map.insert(stream_id, StreamRx::new(receive_tx, &self.pending_in));
             streams.insert(stream_id, stream.clone());
         }
         let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
@@ -4190,5 +4169,58 @@ mod server_protocol_tests {
 
         drop(peer);
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod receive_budget_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[test]
+    fn receive_accounting_releases_both_budgets_on_drop() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let slot = StreamRx::new(tx, &total);
+        let data = slot.budget.admit(Bytes::from_static(b"abc")).ok().unwrap();
+        slot.tx.send(data).ok().unwrap();
+        assert_eq!(slot.budget.stream.load(Relaxed), 3);
+        assert_eq!(slot.budget.frames.load(Relaxed), 1);
+        assert_eq!(total.load(Relaxed), 3);
+        drop(rx.try_recv().unwrap());
+        assert_eq!(slot.budget.stream.load(Relaxed), 0);
+        assert_eq!(slot.budget.frames.load(Relaxed), 0);
+        assert_eq!(total.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn receive_budget_distinguishes_stream_and_shared_limits() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let local = StreamRx::new(mpsc::unbounded_channel().0, &total);
+        let sibling = StreamRx::new(mpsc::unbounded_channel().0, &total);
+        local
+            .budget
+            .frames
+            .store(MAX_STREAM_PENDING_FRAMES, Relaxed);
+        let payload = Bytes::from_static(b"a");
+        assert_eq!(
+            local.budget.admit(payload.clone()).err(),
+            Some(ReceiveLimit::Stream)
+        );
+        assert!(sibling.budget.admit(payload.clone()).is_ok());
+        assert_eq!(total.load(Relaxed), 0);
+
+        local.budget.frames.store(0, Relaxed);
+        local.budget.stream.store(MAX_STREAM_PENDING, Relaxed);
+        assert_eq!(
+            local.budget.admit(payload.clone()).err(),
+            Some(ReceiveLimit::Stream)
+        );
+        total.store(MAX_SESSION_PENDING, Relaxed);
+        assert_eq!(
+            sibling.budget.admit(payload).err(),
+            Some(ReceiveLimit::Session)
+        );
+        assert_eq!(total.load(Relaxed), MAX_SESSION_PENDING);
     }
 }
