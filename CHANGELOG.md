@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-02
+
 ### Changed
 
 - Use MeowZ naming throughout the project, including services, default data
