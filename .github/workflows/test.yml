@@ -2,15 +2,13 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh"]
   pull_request:
     paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh"]
 
-# One active run per ref: a superseded push to the same PR/branch cancels the
-# in-flight run instead of racing it to completion. `push` is limited to
-# `main` above, so a PR branch is tested exactly once per push (via the
-# pull_request event) instead of twice.
+# A superseded dev push or PR update cancels the in-flight run for its ref.
+# Keep main runs so every candidate release commit can be checked separately.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
