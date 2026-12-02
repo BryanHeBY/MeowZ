@@ -3255,12 +3255,9 @@ enum DnsListenPlan {
     /// The rebind's socket was bound pre-commit: spawn it and replace
     /// the handle, detaching the old listener's teardown.
     Bound(meow_dns::BoundDnsServer, meow_dns::ResolverSlot),
-    /// A rebind was wanted (`dns.enabled` + `listen`) but the socket
-    /// bind failed: keep the old listener (a live-but-stale listener
-    /// beats none; the config is already committed — issue #514 review).
-    /// Its resolver slot still follows — `install_resolver_everywhere`
-    /// moved it.
-    BindFailed,
+    /// The candidate socket failed to bind. Reject document mutations;
+    /// resolver-only republishes can retain the previously configured socket.
+    BindFailed(String),
     /// Server off or no `listen` — drop the handle; teardown detached.
     Remove,
 }
@@ -3303,8 +3300,7 @@ async fn plan_dns_listen(
             match server.bind().await {
                 Ok(bound) => DnsListenPlan::Bound(bound, slot),
                 Err(e) => {
-                    warn!("dns.listen {addr} bind failed after config reload: {e}");
-                    DnsListenPlan::BindFailed
+                    DnsListenPlan::BindFailed(format!("could not bind dns.listen {addr}: {e}"))
                 }
             }
         }
@@ -3330,7 +3326,8 @@ fn install_dns_publish(
         DnsListenPlan::Keep => {
             info!("DNS resolver hot-swapped on unchanged listen socket");
         }
-        DnsListenPlan::BindFailed => {
+        DnsListenPlan::BindFailed(error) => {
+            warn!("{error}");
             let mut guard = dns_server.write();
             match guard.as_ref() {
                 Some(h) if !h.task.is_finished() => {
@@ -4826,6 +4823,15 @@ async fn swap_config_and_reconcile_tun(
         Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
         None => None,
     };
+    // A failed bind cannot realize the candidate document. Keep the old
+    // document, resolver and listener, and do not begin TUN retirement.
+    if let Some(DnsListenPlan::BindFailed(error)) = &dns_plan {
+        return PublishReceipt {
+            dropped: 0,
+            tun: Ok(()),
+            blocked: Some(error.clone()),
+        };
+    }
     // The TUN listener snapshots both fake-IP pool prefixes, the v4 gateway
     // and DnsGuard when the stack is built; after a resolver swap those are
     // stale — restart it so either fake-ip range or enhanced-mode changes
@@ -8142,7 +8148,7 @@ mod dns_tun_handoff_tests {
         // Keep/BindFailed/absent plans do not retire the socket at all.
         for plan in [
             &Some(DnsListenPlan::Keep),
-            &Some(DnsListenPlan::BindFailed),
+            &Some(DnsListenPlan::BindFailed("test bind error".into())),
             &None,
         ] {
             assert!(
