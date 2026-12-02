@@ -7,6 +7,7 @@ description = "DNS resolver, cache, snooping (IP to domain), and FakeIP for the 
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
 
 [features]
 default = ["encrypted", "doh-h2", "dns-server"]

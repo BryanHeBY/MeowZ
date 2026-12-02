@@ -1,3 +1,5 @@
+# meowz-lwip
+
 > **Vendored in MeowZ.** This is `meowz-lwip`, a vendored copy of the
 > [madeye/lwip](https://github.com/madeye/lwip) fork of
 > [`lwip`](https://crates.io/crates/lwip) (ssrlive/lwip), published as part of
@@ -13,12 +15,10 @@
 >
 > Dependents add `meowz-lwip` in Cargo and import it as `meowz_lwip`.
 
-lwip - A Rust wrapper for lwIP
-==============================
+See the [Rust API documentation](https://docs.rs/meowz-lwip) and the
+[MeowZ repository](https://github.com/BryanHeBY/MeowZ).
 
-[![Version](https://img.shields.io/crates/v/lwip.svg?style=flat)](https://crates.io/crates/lwip)
-[![Documentation](https://img.shields.io/badge/docs-release-brightgreen.svg?style=flat)](https://docs.rs/lwip)
-[![Download](https://img.shields.io/crates/d/lwip.svg)](https://crates.io/crates/lwip)
+## Usage
 
 A netstack for the special purpose of turning packets from/to a TUN interface into TCP streams and UDP packets.
 It uses `lwIP` as the backend netstack.

@@ -7,6 +7,7 @@ description = "Domain trie for efficient pattern matching in the MeowZ proxy ker
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
 
 [dependencies]
 

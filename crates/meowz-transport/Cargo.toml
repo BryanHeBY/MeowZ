@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
 license.workspace = true
 description = "Reusable composable stream-transport layers (TLS, WS, gRPC, H2, HTTPUpgrade) for MeowZ"
 

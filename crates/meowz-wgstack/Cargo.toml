@@ -12,6 +12,7 @@ description = "Shared smoltcp/tokio plumbing for the MeowZ WireGuard outbound pu
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
 
 [features]
 # Opt-out escape hatch: `endpoint.rs` uses Darwin's private

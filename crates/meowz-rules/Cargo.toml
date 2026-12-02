@@ -7,6 +7,7 @@ description = "Rule matching engine and parser (domain, IP-CIDR, GeoIP, process,
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
 
 [dependencies]
 meowz-common = { workspace = true }

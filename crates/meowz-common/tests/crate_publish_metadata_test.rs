@@ -215,6 +215,19 @@ fn publishable_crates_advertise_org_urls() {
             Some(EXPECTED_HOMEPAGE),
             "{name} homepage"
         );
+        let readme = pkg["readme"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name} must declare a package README"));
+        let manifest = Path::new(pkg["manifest_path"].as_str().expect("manifest_path"));
+        let readme = manifest.parent().expect("manifest directory").join(readme);
+        let text = fs::read_to_string(&readme)
+            .unwrap_or_else(|error| panic!("read {}: {error}", readme.display()));
+        assert!(
+            text.lines()
+                .next()
+                .is_some_and(|title| title.eq_ignore_ascii_case(&format!("# {name}"))),
+            "{name} README must start with its crate name"
+        );
         seen_publishable.insert(name);
     }
 
