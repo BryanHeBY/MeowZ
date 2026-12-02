@@ -167,14 +167,15 @@ jobs:
             desktop: true
             minimal_budget_bytes: 0
             minimal_soft_gate: true
-          # macOS
+          # Build both macOS archives natively. macos-latest is ARM64, so
+          # using it for x86_64 would also consume an ARM64 runner.
           - target: x86_64-apple-darwin
-            runner: macos-latest
+            runner: macos-15-intel
             desktop: true
             minimal_budget_bytes: 0
             minimal_soft_gate: true
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15
             desktop: true
             minimal_budget_bytes: 0
             minimal_soft_gate: true
