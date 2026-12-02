@@ -130,17 +130,8 @@ impl Drop for RouteGuard {
 /// while the old global-scope listener's routes still exist (issue #695),
 /// and the kernel lists `0.0.0.0/1` *before* the real default — so the
 /// mask must be `/0`, not just the destination.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(super) fn default_interface() -> std::io::Result<String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux_default_interface()?.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no eligible IPv4 or IPv6 default route found",
-            )
-        })
-    }
     #[cfg(target_os = "macos")]
     {
         let routes = RouteManager::new()?.list()?;
@@ -178,21 +169,42 @@ pub(super) fn windows_default_route() -> std::io::Result<(String, Option<u32>)> 
         })
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LinuxDefaultRoute {
+    pub(super) name: String,
+    pub(super) ifindex: u32,
+}
+
 /// Distinguish normal absence during DHCP startup from failure to read
 /// the kernel's routing table. Only the former is eligible for retry.
 #[cfg(target_os = "linux")]
-pub(super) fn linux_default_interface() -> std::io::Result<Option<String>> {
+pub(super) fn linux_default_route() -> std::io::Result<Option<LinuxDefaultRoute>> {
     let table = std::fs::read_to_string("/proc/net/route")?;
-    prefer_ipv4_default(&table, super::policy_route::main_ipv6_default_interface)
+    prefer_ipv4_default(
+        &table,
+        |name| {
+            let c_name = std::ffi::CString::new(name.as_str())?;
+            // SAFETY: c_name is a valid NUL-terminated string for this call.
+            let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+            Ok((ifindex != 0).then_some(LinuxDefaultRoute { name, ifindex }))
+        },
+        super::policy_route::main_ipv6_default_route,
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn prefer_ipv4_default(
+fn prefer_ipv4_default<T>(
     ipv4_table: &str,
-    ipv6: impl FnOnce() -> std::io::Result<Option<String>>,
-) -> std::io::Result<Option<String>> {
-    match parse_default_interface(ipv4_table) {
-        Some(iface) => Ok(Some(iface)),
+    resolve: impl FnOnce(String) -> std::io::Result<Option<T>>,
+    ipv6: impl FnOnce() -> std::io::Result<Option<T>>,
+) -> std::io::Result<Option<T>> {
+    match parse_default_interface(ipv4_table)
+        .map(resolve)
+        .transpose()?
+        .flatten()
+    {
+        Some(candidate) => Ok(Some(candidate)),
         None => ipv6(),
     }
 }
@@ -412,12 +424,16 @@ fn pick_macos_ipv4_default(routes: impl IntoIterator<Item = DefaultCandidate>) -
 /// Pure parser behind [`default_interface`], split out for unit testing on
 /// every host (hence `test` in the cfg — only Linux uses it at runtime).
 /// `/proc/net/route` columns: Iface, Destination (hex LE),
-/// Gateway, Flags (hex; bit 0 = RTF_UP), RefCnt, Use, Metric, Mask, … A
+/// Gateway, Flags (hex), RefCnt, Use, Metric, Mask, … A
 /// default route has destination `00000000`, mask `00000000` (a split
 /// `0.0.0.0/1` shares the destination but has mask `00000080`) and the UP
-/// flag set.
+/// flag set, without RTF_REJECT.
 #[cfg(any(target_os = "linux", test))]
 fn parse_default_interface(table: &str) -> Option<String> {
+    // Values from Linux uapi/linux/route.h; kept portable for parser tests.
+    const RTF_UP: u32 = 0x0001;
+    const RTF_REJECT: u32 = 0x0200;
+
     table
         .lines()
         .skip(1)
@@ -428,7 +444,10 @@ fn parse_default_interface(table: &str) -> Option<String> {
             let flags = u32::from_str_radix(cols.nth(1)?, 16).ok()?; // skip Gateway
             let metric = cols.nth(2)?.parse::<u32>().ok()?; // skip RefCnt, Use
             let mask = cols.next()?;
-            (dest == "00000000" && mask == "00000000" && flags & 0x1 != 0)
+            (dest == "00000000"
+                && mask == "00000000"
+                && flags & RTF_UP != 0
+                && flags & RTF_REJECT == 0)
                 .then_some((metric, iface))
         })
         // Stable for equal metrics, as on the route_manager platforms.
@@ -444,12 +463,30 @@ mod tests {
     fn default_lookup_uses_ipv6_only_if_ipv4_is_absent() {
         let v4 = "header\neth0 00000000 010200C0 0003 0 0 600 00000000";
         assert_eq!(
-            super::prefer_ipv4_default(v4, || panic!("IPv6 lookup should be skipped")).unwrap(),
+            super::prefer_ipv4_default(
+                v4,
+                |name| Ok(Some(name)),
+                || panic!("IPv6 lookup should be skipped")
+            )
+            .unwrap(),
             Some("eth0".into())
         );
         assert_eq!(
-            super::prefer_ipv4_default("header", || Ok(Some("eth6".into()))).unwrap(),
+            super::prefer_ipv4_default(v4, |_| Ok(None), || Ok(Some("eth6".to_owned()))).unwrap(),
             Some("eth6".into())
+        );
+    }
+
+    #[test]
+    fn linux_reject_route_is_not_eligible() {
+        let reject = "header\nreject0 00000000 00000000 0201 0 0 0 00000000";
+        let table = format!("{reject}\neth0 00000000 010200C0 0003 0 0 600 00000000");
+        assert_eq!(parse_default_interface(&table).as_deref(), Some("eth0"));
+        assert_eq!(
+            super::prefer_ipv4_default(reject, |name| Ok(Some(name)), || Ok(Some("eth6".into())))
+                .unwrap()
+                .as_deref(),
+            Some("eth6"),
         );
     }
 

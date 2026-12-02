@@ -405,7 +405,7 @@ impl Drop for PolicyRoutes {
 /// Read only the main-table IPv6 default as a fallback for an absent IPv4
 /// default. /proc/net/ipv6_route does not expose the table id; using it here
 /// could pick our own TUN policy default or an unrelated policy-table route.
-pub(super) fn main_ipv6_default_interface() -> io::Result<Option<String>> {
+pub(super) fn main_ipv6_default_route() -> io::Result<Option<super::route::LinuxDefaultRoute>> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_millis(100);
     let mut query = RouteMessage::default();
@@ -433,10 +433,18 @@ pub(super) fn main_ipv6_default_interface() -> io::Result<Option<String>> {
             let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
                 .to_str()
                 .ok()?;
-            (name != "lo").then(|| (metric, name.to_owned()))
+            (name != "lo").then(|| {
+                (
+                    metric,
+                    super::route::LinuxDefaultRoute {
+                        name: name.to_owned(),
+                        ifindex: index,
+                    },
+                )
+            })
         })
         .min_by_key(|(metric, _)| *metric)
-        .map(|(_, name)| name))
+        .map(|(_, candidate)| candidate))
 }
 
 fn main_ipv6_default_candidate(route: &RouteMessage) -> Option<(u32, u32)> {

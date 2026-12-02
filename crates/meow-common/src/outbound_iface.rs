@@ -196,9 +196,9 @@ pub fn install_outbound_interface(name: &str) -> io::Result<OutboundIfaceGuard> 
 }
 
 /// Auto-selection observed the native index with the winning route.
-/// Reject an alias rebound to another interface before publishing a new
-/// owner. A provider without index evidence keeps the legacy alias path.
-#[cfg(target_os = "windows")]
+/// Reject a name rebound to another interface before publishing a new
+/// owner. A Windows provider without index evidence keeps the legacy alias path.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn install_outbound_interface_matching_index(
     name: &str,
     expected_index: Option<u32>,
