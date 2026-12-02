@@ -56,6 +56,7 @@ pub struct SessionPool {
 
     // Cleanup task handle
     cleanup_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    runtime: tokio::runtime::Handle,
 
     // Bound eviction to one finite detached batch per pool, including if a
     // cleanup caller or the automatic scheduler is cancelled mid-close.
@@ -86,6 +87,7 @@ impl SessionPool {
             next_seq: Arc::new(AtomicU::new(1)),
             config,
             cleanup_task: Arc::new(Mutex::new(None)),
+            runtime: tokio::runtime::Handle::current(),
             cleanup_flight: Arc::new(Mutex::new(())),
             reset_running: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU::new(0)),
@@ -469,6 +471,29 @@ impl Drop for SessionPool {
         {
             handle.abort();
         }
+        let sessions = Arc::clone(&self.idle_sessions);
+        let flight = Arc::clone(&self.cleanup_flight);
+        let generation = self.generation();
+        // The runtime is captured at creation, so dropping a client from
+        // another thread can still retire its independently running sessions.
+        self.runtime.spawn(async move {
+            let _flight = flight.lock().await;
+            let sessions = std::mem::take(&mut *sessions.write().await);
+            for pooled in sessions.into_values() {
+                let result = if pooled.generation == generation {
+                    pooled.session.retire_from_pool().await
+                } else {
+                    // A previously requested network reset remains forceful.
+                    pooled.session.close().await
+                };
+                if let Err(error) = result {
+                    tracing::warn!(
+                        "[SessionPool] Failed to retire session {}: {error}",
+                        pooled.seq
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -574,6 +599,75 @@ mod tests {
                 Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_pool_retires_idle_sessions_from_another_thread() {
+        let pool = SessionPool::new();
+        let session = test_session(1);
+        pool.add_idle_session(Arc::clone(&session)).await;
+        std::thread::spawn(move || drop(pool)).join().unwrap();
+        wait_for_closed(&session).await;
+    }
+
+    async fn wait_for_closed(session: &Session) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !session.is_closed() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_pool_keeps_active_stream_until_it_finishes() {
+        let pool = SessionPool::new();
+        let (transport, mut peer) = tokio::io::duplex(16 * 1024);
+        let (read, write) = tokio::io::split(transport);
+        let session = Arc::new(Session::new_client(
+            read,
+            write,
+            crate::padding::PaddingFactory::default().into_shared(),
+            None,
+        ));
+        session.set_seq(1);
+        Arc::clone(&session).start_client().await.unwrap();
+        pool.add_idle_session(Arc::clone(&session)).await;
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let sessions = Arc::clone(&pool.idle_sessions);
+        let flight = Arc::clone(&pool.cleanup_flight);
+        drop(pool);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sessions.read().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let guard = flight.lock().await;
+        assert!(!session.is_closed(), "a live stream must not be cut off");
+        assert!(
+            session.open_stream().await.is_err(),
+            "retired sessions must refuse opens"
+        );
+        drop(guard);
+        let payload = bytes::Bytes::from_static(b"active-stream-payload");
+        stream.send_data(payload.clone()).await.unwrap();
+        stream.close();
+        wait_for_closed(&session).await;
+
+        // The peer receives the active stream's last write and then EOF.
+        use tokio::io::AsyncReadExt as _;
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            wire.windows(payload.len())
+                .any(|window| window == payload.as_ref())
+        );
     }
 
     #[tokio::test(start_paused = true)]

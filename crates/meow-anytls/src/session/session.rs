@@ -197,6 +197,7 @@ pub struct Session {
 
     // Session state
     is_closed: Arc<std::sync::atomic::AtomicBool>,
+    pool_retired: std::sync::atomic::AtomicBool,
 
     // Teardown supervision (F07): `is_closed` is the persistent cancel
     // signal; `close_lock` serializes the destructive half so exactly
@@ -307,6 +308,7 @@ impl Session {
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pool_retired: std::sync::atomic::AtomicBool::new(false),
             close_lock: tokio::sync::Mutex::new(()),
             teardown_done: std::sync::atomic::AtomicBool::new(false),
             padding,
@@ -352,6 +354,7 @@ impl Session {
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pool_retired: std::sync::atomic::AtomicBool::new(false),
             close_lock: tokio::sync::Mutex::new(()),
             teardown_done: std::sync::atomic::AtomicBool::new(false),
             padding: padding.into_shared(),
@@ -399,6 +402,32 @@ impl Session {
             .store(true, std::sync::atomic::Ordering::Release);
         self.stream_data_tx.close();
         self.close_notify.notify_waiters();
+    }
+
+    /// The pool is gone, but any streams it handed out still own their traffic.
+    pub(crate) async fn retire_from_pool(&self) -> Result<()> {
+        let idle = {
+            let streams = self.streams.write().await;
+            self.pool_retired
+                .store(true, std::sync::atomic::Ordering::Release);
+            streams.is_empty()
+        };
+        if idle {
+            self.close().await?;
+        }
+        Ok(())
+    }
+
+    fn is_pool_retired(&self) -> bool {
+        self.pool_retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // Must run under the stream-map lock, after removal. The client receive
+    // task observes this close signal and performs the async teardown itself.
+    fn close_retired_if_idle(&self, streams: &HashMap<u32, Arc<Stream>>) {
+        if streams.is_empty() && self.is_pool_retired() {
+            self.initiate_close();
+        }
     }
 
     /// Whether the session currently carries any open streams.
@@ -911,6 +940,7 @@ impl Session {
                             let mut receive_map = self.stream_receive_tx.write().await;
                             let removed = streams.remove(&frame.stream_id);
                             receive_map.remove(&frame.stream_id);
+                            self.close_retired_if_idle(&streams);
                             removed
                         };
                         if let Some(stream) = removed {
@@ -970,6 +1000,7 @@ impl Session {
                     let mut receive_map = self.stream_receive_tx.write().await;
                     let removed = streams.remove(&frame.stream_id);
                     receive_map.remove(&frame.stream_id);
+                    self.close_retired_if_idle(&streams);
                     removed
                 };
                 // A FIN can arrive before the SynAck — the peer refusing
@@ -1169,7 +1200,9 @@ impl Session {
                 .is_some_and(|cur| Arc::ptr_eq(cur, expected));
             if matches {
                 receive_map.remove(&stream_id);
-                streams.remove(&stream_id)
+                let removed = streams.remove(&stream_id);
+                self.close_retired_if_idle(&streams);
+                removed
             } else {
                 None
             }
@@ -1191,7 +1224,7 @@ impl Session {
     pub async fn open_stream(
         self: &Arc<Self>,
     ) -> Result<(Arc<Stream>, tokio::sync::oneshot::Receiver<Result<()>>)> {
-        if self.is_closed() {
+        if self.is_closed() || self.is_pool_retired() {
             tracing::warn!("[Session] Attempted to open stream on closed session");
             return Err(AnyTlsError::SessionClosed);
         }
@@ -1220,7 +1253,7 @@ impl Session {
         {
             let mut streams = self.streams.write().await;
             let mut receive_map = self.stream_receive_tx.write().await;
-            if self.is_closed() {
+            if self.is_closed() || self.is_pool_retired() {
                 return Err(AnyTlsError::SessionClosed);
             }
             receive_map.insert(stream_id, StreamRx::new(receive_tx, &self.pending_in));
@@ -2092,6 +2125,7 @@ impl Session {
                     stream.notify_synack(Err(AnyTlsError::StreamClosed));
                 }
             }
+            self.close_retired_if_idle(&streams);
         }
 
         for mut frame in frames.drain(..) {
