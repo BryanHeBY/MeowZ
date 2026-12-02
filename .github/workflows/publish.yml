@@ -7,7 +7,7 @@ name: Publish to crates.io
 #   - workflow_call        -> real publish of `release_tag`, from tag-release.yml
 #                             (which creates the tag with GITHUB_TOKEN, and such
 #                             a tag push triggers no workflows)
-#   - workflow_dispatch    -> dry-run by default; untick "dry-run" to publish
+#   - workflow_dispatch    -> verify by default; publish requires a matching tag
 #
 # Requires the repository secret CARGO_REGISTRY_TOKEN (a crates.io API token
 # with publish-update + publish-new scope). See docs/RELEASING.md.
@@ -47,6 +47,7 @@ jobs:
       # The tag being released: the workflow_call input, else the pushed tag.
       # Empty for a workflow_dispatch from a branch.
       RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+      PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
     steps:
       - uses: actions/checkout@v5
 
@@ -57,8 +58,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake
 
       - name: Verify tag matches workspace version
-        if: env.RELEASE_TAG != ''
+        if: env.PREVIEW != 'true'
         run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Publishing requires a release tag of the form vX.Y.Z"
+            exit 1
+          fi
           tag="${RELEASE_TAG#v}"
           ver="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
           echo "tag=$tag workspace version=$ver"
@@ -67,19 +72,18 @@ jobs:
             exit 1
           fi
 
+      - name: Package and verify the workspace
+        if: env.PREVIEW == 'true'
+        # Cargo stages the workspace dependencies together, so this also
+        # verifies the first release before the names exist on crates.io.
+        run: cargo package --workspace --exclude meowz-cli --exclude meowz-bench
+
       - name: Publish crates in dependency order
+        if: env.PREVIEW != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -uo pipefail
-
-          # Dry-run for manual runs unless explicitly disabled; always real on a
-          # tag (pushed, or passed in by tag-release.yml).
-          args=""
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry-run }}" = "true" ]; then
-            args="--dry-run"
-            echo "Running in DRY-RUN mode (no uploads)."
-          fi
 
           # Dependency-safe order (includes dev-dependency edges, e.g. meowz-tunnel
           # dev-depends on meowz-config, so config precedes tunnel). meowz-bench is
@@ -93,7 +97,7 @@ jobs:
 
           for c in "${crates[@]}"; do
             echo "::group::publish $c"
-            if out=$(cargo publish -p "$c" $args 2>&1); then
+            if out=$(cargo publish -p "$c" 2>&1); then
               echo "$out"
             else
               echo "$out"

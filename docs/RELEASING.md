@@ -146,11 +146,13 @@ wins; the other sees the tag and stands down.
 ### Rehearsal
 
 - **crates.io:** `Actions → Publish to crates.io → Run workflow` with
-  **dry-run** left ticked packages and verifies crates without uploading.
-  For the first release, a crate can only be verified against its MeowZ
-  dependencies after those versions are on the registry.
-- **Binaries:** `Actions → Release → Run workflow` with a tag builds the full
-  artifact matrix without publishing a Release.
+  **dry-run** left ticked packages and verifies the workspace against a local
+  staging registry, including dependencies awaiting their first publication.
+  To resume an actual publish, select the matching release tag and untick
+  **dry-run**.
+- **Binaries:** `Actions → Release → Run workflow` builds the selected ref.
+  The tag input labels the artifacts. A manual run leaves the archive files
+  in Actions for inspection.
 
 ## Alpha prereleases
 
