@@ -2017,14 +2017,14 @@ mod tests {
         let old_owner: Arc<dyn Send + Sync> = Arc::new(());
         let old_weak = Arc::downgrade(&old_owner);
         let old_resolver = Arc::new(empty_resolver());
-        old_resolver.attach_upstream_generation(old_weak.clone());
+        old_resolver.attach_upstream_generation(std::sync::Weak::clone(&old_weak));
         let slot = new_resolver_slot(Arc::clone(&old_resolver));
         let in_flight = slot.read().snapshot_query();
 
         let new_owner: Arc<dyn Send + Sync> = Arc::new(());
         let new_weak = Arc::downgrade(&new_owner);
         let new_resolver = Arc::new(empty_resolver());
-        new_resolver.attach_upstream_generation(new_weak.clone());
+        new_resolver.attach_upstream_generation(std::sync::Weak::clone(&new_weak));
         *slot.write() = ResolverGen {
             resolver: new_resolver,
             enabled: true,
