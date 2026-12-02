@@ -402,96 +402,153 @@ impl Drop for PolicyRoutes {
     }
 }
 
-/// Read only the main-table IPv6 default as a fallback for an absent IPv4
-/// default. /proc/net/ipv6_route does not expose the table id; using it here
-/// could pick our own TUN policy default or an unrelated policy-table route.
-pub(super) fn main_ipv6_default_route() -> io::Result<Option<super::route::LinuxDefaultRoute>> {
+/// Auto-select a main-table uplink, preferring IPv4 over IPv6. The owner
+/// binds both families to one interface; it cannot model per-flow policy
+/// routing or infer a VRF. Set tun.outbound-interface for those cases.
+pub(super) fn main_default_route() -> io::Result<Option<super::route::LinuxDefaultRoute>> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_millis(100);
-    let mut query = RouteMessage::default();
-    query.header.address_family = AddressFamily::Inet6;
     let mut nl = Netlink::open()?;
-    Ok(nl
-        .request_until(
+    prefer_ipv4(|family| {
+        let mut query = RouteMessage::default();
+        query.header.address_family = family;
+        let replies = nl.request_until(
             RouteNetlinkMessage::GetRoute(query),
             NLM_F_DUMP,
             Some(deadline),
-        )?
-        .iter()
-        .filter_map(|message| match message {
-            RouteNetlinkMessage::NewRoute(route) => main_ipv6_default_candidate(route),
-            _ => None,
-        })
-        .filter_map(|(metric, index)| {
-            let mut name = [0; libc::IF_NAMESIZE];
-            // SAFETY: the writable buffer has the IF_NAMESIZE bytes required
-            // by if_indextoname, which null-terminates any successful result.
-            if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
-                return None; // Interface disappeared during the read.
-            }
-            // SAFETY: a successful if_indextoname null-terminated the buffer.
-            let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
-                .to_str()
-                .ok()?;
-            (name != "lo").then(|| {
-                (
-                    metric,
-                    super::route::LinuxDefaultRoute {
-                        name: name.to_owned(),
-                        ifindex: index,
-                    },
-                )
-            })
-        })
-        .min_by_key(|(metric, _)| *metric)
-        .map(|(_, candidate)| candidate))
+        )?;
+        select_main_default(
+            family,
+            replies.iter().filter_map(|message| match message {
+                RouteNetlinkMessage::NewRoute(route) => Some(route),
+                _ => None,
+            }),
+            default_interface_name,
+        )
+    })
 }
 
-fn main_ipv6_default_candidate(route: &RouteMessage) -> Option<(u32, u32)> {
+fn prefer_ipv4<T>(
+    mut lookup: impl FnMut(AddressFamily) -> io::Result<Option<T>>,
+) -> io::Result<Option<T>> {
+    match lookup(AddressFamily::Inet)? {
+        Some(route) => Ok(Some(route)),
+        None => lookup(AddressFamily::Inet6),
+    }
+}
+
+fn default_interface_name(ifindex: u32) -> Option<String> {
+    let mut name = [0; libc::IF_NAMESIZE];
+    // SAFETY: if_indextoname fills the IF_NAMESIZE-byte buffer and
+    // null-terminates it on success.
+    if unsafe { libc::if_indextoname(ifindex, name.as_mut_ptr()) }.is_null() {
+        return None; // The interface disappeared after the route dump.
+    }
+    // SAFETY: if_indextoname succeeded and the name is null-terminated.
+    unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DefaultEgress {
+    Interface(u32),
+    Ambiguous,
+}
+
+fn select_main_default<'a>(
+    family: AddressFamily,
+    routes: impl IntoIterator<Item = &'a RouteMessage>,
+    mut name_for_index: impl FnMut(u32) -> Option<String>,
+) -> io::Result<Option<super::route::LinuxDefaultRoute>> {
+    let best = routes
+        .into_iter()
+        .filter_map(|route| main_default_candidate(family, route))
+        .filter_map(|(metric, egress)| match egress {
+            DefaultEgress::Interface(ifindex) => name_for_index(ifindex)
+                .filter(|name| name != "lo")
+                .map(|name| {
+                    (
+                        metric,
+                        Some(super::route::LinuxDefaultRoute { name, ifindex }),
+                    )
+                }),
+            DefaultEgress::Ambiguous => Some((metric, None)),
+        })
+        // Keep the kernel's order for metric ties between simple rows.
+        // Do not silently prefer a simple row over an equally ranked
+        // ambiguous one just because it happened to arrive first.
+        .min_by_key(|(metric, route)| (*metric, route.is_some()));
+    match best {
+        Some((_, None)) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot infer one interface for the main-table multipath/nexthop default; set tun.outbound-interface",
+        )),
+        Some((_, route)) => Ok(route),
+        None => Ok(None),
+    }
+}
+
+fn main_default_candidate(
+    family: AddressFamily,
+    route: &RouteMessage,
+) -> Option<(u32, DefaultEgress)> {
     let header = &route.header;
-    if header.address_family != AddressFamily::Inet6
+    if header.address_family != family
         || header.destination_prefix_length != 0
         || header.source_prefix_length != 0
         || header.kind != RouteType::Unicast
-        || header.flags.contains(RouteFlags::Dead)
+        || header
+            .flags
+            .intersects(RouteFlags::Dead | RouteFlags::Linkdown)
     {
         return None;
     }
     let mut table = u32::from(header.table);
     let mut metric = 0;
     let mut index = None;
+    let mut multipath = false;
+    let mut nexthop_id = false;
     for attr in &route.attributes {
         match attr {
             RouteAttribute::Table(value) => table = *value,
             RouteAttribute::Priority(value) => metric = *value,
             RouteAttribute::Oif(value) => index = Some(*value),
+            RouteAttribute::MultiPath(_) => multipath = true,
+            RouteAttribute::NhId(_) => nexthop_id = true,
             _ => {}
         }
     }
-    (table == u32::from(RT_TABLE_MAIN))
-        .then_some(index)
-        .flatten()
-        .filter(|index| *index != 0)
-        .map(|index| (metric, index))
+    if table != u32::from(RT_TABLE_MAIN) {
+        return None;
+    }
+    let index = index.filter(|index| *index != 0);
+    // A kernel compatibility dump can provide a direct OIF with NH_ID.
+    // Do not guess when it supplies only the ID or a multipath group.
+    if multipath || (nexthop_id && index.is_none()) {
+        return Some((metric, DefaultEgress::Ambiguous));
+    }
+    index.map(|index| (metric, DefaultEgress::Interface(index)))
 }
 
 fn bounded_dump_datagram_len(len: usize, capacity: usize) -> io::Result<usize> {
     if len > capacity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "netlink IPv6 route dump datagram was truncated",
+            "netlink route dump datagram was truncated",
         ));
     }
     Ok(len)
 }
 
-fn validate_ipv6_dump_message(
+fn validate_route_dump_message(
     flags: u16,
     payload: &NetlinkPayload<RouteNetlinkMessage>,
     matching_sequence: bool,
 ) -> io::Result<()> {
     if matches!(payload, NetlinkPayload::Overrun(_)) {
-        return Err(io::Error::other("netlink IPv6 route dump overrun"));
+        return Err(io::Error::other("netlink route dump overrun"));
     }
     if !matching_sequence {
         return Ok(());
@@ -499,13 +556,13 @@ fn validate_ipv6_dump_message(
     if flags & NLM_F_DUMP_INTR != 0 {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "netlink IPv6 route dump interrupted",
+            "netlink route dump interrupted",
         ));
     }
     if let NetlinkPayload::Done(done) = payload {
         if done.code != 0 {
             return Err(io::Error::other(format!(
-                "netlink IPv6 route dump terminated with status {}",
+                "netlink route dump terminated with status {}",
                 done.code
             )));
         }
@@ -843,7 +900,7 @@ impl Netlink {
                 offset += (msg_len + 3) & !3;
                 let matching_sequence = msg.header.sequence_number == self.sequence;
                 if deadline.is_some() {
-                    validate_ipv6_dump_message(msg.header.flags, &msg.payload, matching_sequence)?;
+                    validate_route_dump_message(msg.header.flags, &msg.payload, matching_sequence)?;
                 }
                 if !matching_sequence {
                     continue;
@@ -994,38 +1051,169 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ipv6_default_candidate_excludes_policy_table_and_non_default_routes() {
-        let mut route = default_route(true, 7);
-        assert_eq!(main_ipv6_default_candidate(&route), None);
+    fn main_default(family: AddressFamily, index: u32, metric: u32) -> RouteMessage {
+        let mut route = default_route(family == AddressFamily::Inet6, index);
         route.header.table = RT_TABLE_MAIN;
         route
             .attributes
             .retain(|attr| !matches!(attr, RouteAttribute::Table(_)));
-        route.attributes.push(RouteAttribute::Priority(600));
-        assert_eq!(main_ipv6_default_candidate(&route), Some((600, 7)));
-        let mut dead = route.clone();
-        dead.header.flags.insert(RouteFlags::Dead);
-        dead.attributes.push(RouteAttribute::Priority(100));
-        assert_eq!(
-            [&dead, &route]
-                .into_iter()
-                .filter_map(main_ipv6_default_candidate)
-                .min_by_key(|(metric, _)| *metric),
-            Some((600, 7))
-        );
-        route.header.destination_prefix_length = 1;
-        assert_eq!(main_ipv6_default_candidate(&route), None);
-        route.header.destination_prefix_length = 0;
-        route.header.source_prefix_length = 64;
-        assert_eq!(main_ipv6_default_candidate(&route), None);
-        route.header.source_prefix_length = 0;
-        route.header.kind = RouteType::Unreachable;
-        assert_eq!(main_ipv6_default_candidate(&route), None);
+        route.attributes.push(RouteAttribute::Priority(metric));
+        route
+    }
+
+    fn fixture_name(index: u32) -> Option<String> {
+        (index != 0).then(|| format!("uplink{index}"))
     }
 
     #[test]
-    fn bounded_ipv6_dump_rejects_a_truncated_datagram_before_parsing() {
+    fn main_default_excludes_other_tables_and_ineligible_defaults() {
+        for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+            let valid = main_default(family, 7, 600);
+            let mut wrong_table = main_default(family, 8, 0);
+            wrong_table.attributes.push(RouteAttribute::Table(TABLE));
+            let mut split = main_default(family, 8, 0);
+            split.header.destination_prefix_length = 1;
+            let mut sourced = main_default(family, 8, 0);
+            sourced.header.source_prefix_length = 1;
+            let mut reject = main_default(family, 8, 0);
+            reject.header.kind = RouteType::Unreachable;
+            let mut throw = main_default(family, 8, 0);
+            throw.header.kind = RouteType::Throw;
+            let mut dead = main_default(family, 8, 0);
+            dead.header.flags.insert(RouteFlags::Dead);
+            let mut linkdown = main_default(family, 8, 0);
+            linkdown.header.flags.insert(RouteFlags::Linkdown);
+            let mut no_oif = main_default(family, 8, 0);
+            no_oif
+                .attributes
+                .retain(|attr| !matches!(attr, RouteAttribute::Oif(_)));
+            let invalid = [
+                &wrong_table,
+                &split,
+                &sourced,
+                &reject,
+                &throw,
+                &dead,
+                &linkdown,
+                &no_oif,
+            ];
+            assert_eq!(
+                select_main_default(family, invalid, fixture_name).unwrap(),
+                None
+            );
+            assert_eq!(
+                select_main_default(family, invalid.into_iter().chain([&valid]), fixture_name)
+                    .unwrap()
+                    .unwrap()
+                    .ifindex,
+                7,
+            );
+        }
+    }
+
+    #[test]
+    fn main_default_picks_best_live_interface_and_keeps_tie_order() {
+        let family = AddressFamily::Inet;
+        let gone = main_default(family, 5, 10);
+        let wired = main_default(family, 7, 100);
+        let tie = main_default(family, 8, 100);
+        let wireless = main_default(family, 9, 600);
+        for rows in [
+            [&gone, &wired, &tie, &wireless],
+            [&wireless, &gone, &wired, &tie],
+        ] {
+            let route = select_main_default(family, rows, |index| {
+                (index != 5).then(|| format!("uplink{index}"))
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(route.ifindex, 7);
+        }
+        assert_eq!(
+            select_main_default(family, [&tie, &wired], fixture_name)
+                .unwrap()
+                .unwrap()
+                .ifindex,
+            8
+        );
+    }
+
+    #[test]
+    fn prefers_ipv4_and_falls_back_only_on_absence() {
+        let ipv4 = main_default(AddressFamily::Inet, 7, 200);
+        let ipv6 = main_default(AddressFamily::Inet6, 8, 10);
+        assert_eq!(
+            prefer_ipv4(|family| {
+                assert_eq!(family, AddressFamily::Inet);
+                select_main_default(family, [&ipv4], fixture_name)
+            })
+            .unwrap()
+            .unwrap()
+            .ifindex,
+            7
+        );
+        assert_eq!(
+            prefer_ipv4(|family| select_main_default(family, [&ipv6], fixture_name))
+                .unwrap()
+                .unwrap()
+                .ifindex,
+            8
+        );
+        assert!(
+            prefer_ipv4::<super::super::route::LinuxDefaultRoute>(|family| {
+                assert_eq!(family, AddressFamily::Inet);
+                Err(io::ErrorKind::Interrupted.into())
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn main_default_does_not_guess_ambiguous_best_egress() {
+        let family = AddressFamily::Inet;
+        let normal = main_default(family, 7, 100);
+        for attr in [
+            RouteAttribute::MultiPath(Vec::new()),
+            RouteAttribute::NhId(4),
+        ] {
+            let mut ambiguous = main_default(family, 8, 100);
+            ambiguous
+                .attributes
+                .retain(|attr| !matches!(attr, RouteAttribute::Oif(_)));
+            ambiguous.attributes.push(attr);
+            let err = select_main_default(family, [&normal, &ambiguous], fixture_name).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert!(err.to_string().contains("tun.outbound-interface"));
+            ambiguous
+                .attributes
+                .retain(|attr| !matches!(attr, RouteAttribute::Priority(_)));
+            ambiguous.attributes.push(RouteAttribute::Priority(200));
+            assert_eq!(
+                select_main_default(family, [&ambiguous, &normal], fixture_name)
+                    .unwrap()
+                    .unwrap()
+                    .ifindex,
+                7
+            );
+        }
+    }
+
+    #[test]
+    fn main_default_accepts_nexthop_id_with_resolved_direct_interface() {
+        let family = AddressFamily::Inet6;
+        let mut route = main_default(family, 7, 100);
+        route.attributes.push(RouteAttribute::NhId(4));
+        assert_eq!(
+            select_main_default(family, [&route], fixture_name)
+                .unwrap()
+                .unwrap()
+                .ifindex,
+            7,
+        );
+    }
+
+    #[test]
+    fn bounded_route_dump_rejects_a_truncated_datagram_before_parsing() {
         assert_eq!(bounded_dump_datagram_len(4096, 4096).unwrap(), 4096);
         assert_eq!(
             bounded_dump_datagram_len(4097, 4096).unwrap_err().kind(),
@@ -1034,22 +1222,22 @@ mod tests {
     }
 
     #[test]
-    fn bounded_ipv6_dump_rejects_incomplete_results() {
+    fn bounded_route_dump_rejects_incomplete_results() {
         let mut done = netlink_packet_core::DoneMessage::default();
-        assert!(validate_ipv6_dump_message(0, &NetlinkPayload::Done(done.clone()), true).is_ok());
+        assert!(validate_route_dump_message(0, &NetlinkPayload::Done(done.clone()), true).is_ok());
         let route =
             NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(default_route(true, 7)));
         assert_eq!(
-            validate_ipv6_dump_message(NLM_F_DUMP_INTR, &route, true)
+            validate_route_dump_message(NLM_F_DUMP_INTR, &route, true)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Interrupted
         );
-        assert!(validate_ipv6_dump_message(NLM_F_DUMP_INTR, &route, false).is_ok());
+        assert!(validate_route_dump_message(NLM_F_DUMP_INTR, &route, false).is_ok());
         done.code = -libc::EINTR;
-        assert!(validate_ipv6_dump_message(0, &NetlinkPayload::Done(done), true).is_err());
+        assert!(validate_route_dump_message(0, &NetlinkPayload::Done(done), true).is_err());
         assert!(
-            validate_ipv6_dump_message(0, &NetlinkPayload::Overrun(Vec::new()), false).is_err()
+            validate_route_dump_message(0, &NetlinkPayload::Overrun(Vec::new()), false).is_err()
         );
     }
 

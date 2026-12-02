@@ -115,9 +115,8 @@ impl Drop for RouteGuard {
 /// Detect the physical interface carrying the default route, for
 /// global route scope's outbound-socket binding (#375).
 ///
-/// - Linux reads `/proc/net/route` and returns the interface of the first
-///   lowest-metric UP `0.0.0.0/0` entry, falling back to an ordinary
-///   main-table IPv6 default only if IPv4 is absent.
+/// - Linux uses native main-table route rows (see `linux_default_route`),
+///   preferring an eligible IPv4 default to an IPv6 default.
 /// - macOS prefers the legacy unscoped IPv4 default, then falls back to
 ///   an unscoped, forwarding IPv6 default.
 /// - Windows lists both families (`route_manager`) and prefer
@@ -180,33 +179,7 @@ pub(super) struct LinuxDefaultRoute {
 /// the kernel's routing table. Only the former is eligible for retry.
 #[cfg(target_os = "linux")]
 pub(super) fn linux_default_route() -> std::io::Result<Option<LinuxDefaultRoute>> {
-    let table = std::fs::read_to_string("/proc/net/route")?;
-    prefer_ipv4_default(
-        &table,
-        |name| {
-            let c_name = std::ffi::CString::new(name.as_str())?;
-            // SAFETY: c_name is a valid NUL-terminated string for this call.
-            let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-            Ok((ifindex != 0).then_some(LinuxDefaultRoute { name, ifindex }))
-        },
-        super::policy_route::main_ipv6_default_route,
-    )
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn prefer_ipv4_default<T>(
-    ipv4_table: &str,
-    resolve: impl FnOnce(String) -> std::io::Result<Option<T>>,
-    ipv6: impl FnOnce() -> std::io::Result<Option<T>>,
-) -> std::io::Result<Option<T>> {
-    match parse_default_interface(ipv4_table)
-        .map(resolve)
-        .transpose()?
-        .flatten()
-    {
-        Some(candidate) => Ok(Some(candidate)),
-        None => ipv6(),
-    }
+    super::policy_route::main_default_route()
 }
 
 /// The fields of a routing-table entry that decide default-interface
@@ -421,74 +394,9 @@ fn pick_macos_ipv4_default(routes: impl IntoIterator<Item = DefaultCandidate>) -
         .map(|(_, name)| name)
 }
 
-/// Pure parser behind [`default_interface`], split out for unit testing on
-/// every host (hence `test` in the cfg — only Linux uses it at runtime).
-/// `/proc/net/route` columns: Iface, Destination (hex LE),
-/// Gateway, Flags (hex), RefCnt, Use, Metric, Mask, … A
-/// default route has destination `00000000`, mask `00000000` (a split
-/// `0.0.0.0/1` shares the destination but has mask `00000080`) and the UP
-/// flag set, without RTF_REJECT.
-#[cfg(any(target_os = "linux", test))]
-fn parse_default_interface(table: &str) -> Option<String> {
-    // Values from Linux uapi/linux/route.h; kept portable for parser tests.
-    const RTF_UP: u32 = 0x0001;
-    const RTF_REJECT: u32 = 0x0200;
-
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let mut cols = line.split_whitespace();
-            let iface = cols.next()?;
-            let dest = cols.next()?;
-            let flags = u32::from_str_radix(cols.nth(1)?, 16).ok()?; // skip Gateway
-            let metric = cols.nth(2)?.parse::<u32>().ok()?; // skip RefCnt, Use
-            let mask = cols.next()?;
-            (dest == "00000000"
-                && mask == "00000000"
-                && flags & RTF_UP != 0
-                && flags & RTF_REJECT == 0)
-                .then_some((metric, iface))
-        })
-        // Stable for equal metrics, as on the route_manager platforms.
-        .min_by_key(|(metric, _)| *metric)
-        .map(|(_, iface)| iface.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{parse_default_interface, pick_default_interface, DefaultCandidate};
-
-    #[test]
-    fn default_lookup_uses_ipv6_only_if_ipv4_is_absent() {
-        let v4 = "header\neth0 00000000 010200C0 0003 0 0 600 00000000";
-        assert_eq!(
-            super::prefer_ipv4_default(
-                v4,
-                |name| Ok(Some(name)),
-                || panic!("IPv6 lookup should be skipped")
-            )
-            .unwrap(),
-            Some("eth0".into())
-        );
-        assert_eq!(
-            super::prefer_ipv4_default(v4, |_| Ok(None), || Ok(Some("eth6".to_owned()))).unwrap(),
-            Some("eth6".into())
-        );
-    }
-
-    #[test]
-    fn linux_reject_route_is_not_eligible() {
-        let reject = "header\nreject0 00000000 00000000 0201 0 0 0 00000000";
-        let table = format!("{reject}\neth0 00000000 010200C0 0003 0 0 600 00000000");
-        assert_eq!(parse_default_interface(&table).as_deref(), Some("eth0"));
-        assert_eq!(
-            super::prefer_ipv4_default(reject, |name| Ok(Some(name)), || Ok(Some("eth6".into())))
-                .unwrap()
-                .as_deref(),
-            Some("eth6"),
-        );
-    }
+    use super::{pick_default_interface, DefaultCandidate};
 
     fn candidate(net: &str, if_name: &str, scoped: bool, metric: u32) -> DefaultCandidate {
         let net: ipnet::IpNet = net.parse().unwrap();
@@ -501,24 +409,6 @@ mod tests {
             eligible: true,
             metric,
         }
-    }
-
-    #[test]
-    fn linux_picks_the_lowest_valid_default_metric_independent_of_order() {
-        let wifi = "wlan0 00000000 010200C0 0003 0 0 600 00000000";
-        let wired = "eth0 00000000 0100000A 0003 0 0 100 00000000";
-        let tie = "eth1 00000000 0100000A 0003 0 0 100 00000000";
-        let split = "meow0 00000000 00000000 0001 0 0 0 00000080";
-        let down = "down0 00000000 0100000A 0002 0 0 0 00000000";
-        let invalid = "invalid0 00000000 0100000A 0003 0 0 invalid 00000000";
-        for ordered in [[wifi, wired], [wired, wifi]] {
-            let table = ["HEADER", split, down, invalid, ordered[0], ordered[1]].join("\n");
-            assert_eq!(parse_default_interface(&table).as_deref(), Some("eth0"));
-        }
-        let table = ["HEADER", tie, wired].join("\n");
-        assert_eq!(parse_default_interface(&table).as_deref(), Some("eth1"));
-        let table = ["HEADER", split, down, invalid].join("\n");
-        assert_eq!(parse_default_interface(&table), None);
     }
 
     /// A macOS table with two uplinks: the primary's default is unscoped,
@@ -794,49 +684,5 @@ mod tests {
             }
             Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
         }
-    }
-
-    const SAMPLE: &str = "\
-Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
-docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
-eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
-eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
-";
-
-    #[test]
-    fn picks_the_up_default_route_interface() {
-        assert_eq!(parse_default_interface(SAMPLE).as_deref(), Some("eth0"));
-    }
-
-    #[test]
-    fn ignores_down_defaults_and_empty_tables() {
-        // Same default entry but with the UP bit clear → not a candidate.
-        let down = SAMPLE.replace("00000000\t0101A8C0\t0003", "00000000\t0101A8C0\t0002");
-        assert_eq!(parse_default_interface(&down), None);
-        assert_eq!(parse_default_interface("Iface\tDestination\n"), None);
-        assert_eq!(parse_default_interface(""), None);
-    }
-
-    /// Issue #695: a reload detects the interface while the running global
-    /// listener's split defaults are installed, and the kernel lists
-    /// `0.0.0.0/1` ahead of the real default (captured from a live table
-    /// with `0.0.0.0/1` + `128.0.0.0/1` on the TUN).
-    #[test]
-    fn skips_the_tun_split_default_routes() {
-        let table = "\
-Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
-meow-tun\t00000000\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0
-eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\t0\t0\t0
-meow-tun\t00000080\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0
-eth0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
-";
-        assert_eq!(parse_default_interface(table).as_deref(), Some("eth0"));
-        // Only the split routes left (no real default): nothing to bind to.
-        let only_split: String = table
-            .lines()
-            .filter(|l| !l.starts_with("eth0"))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        assert_eq!(parse_default_interface(&only_split), None);
     }
 }
