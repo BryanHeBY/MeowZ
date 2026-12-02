@@ -61,6 +61,8 @@ pub mod restls_plugin;
 pub mod shadow_tls_plugin;
 #[cfg(feature = "ss")]
 pub mod shadowsocks_adapter;
+#[cfg(feature = "ss")]
+pub mod shadowsocks_fast;
 #[cfg(feature = "ss-v2ray-plugin")]
 pub mod v2ray_plugin;
 
@@ -126,10 +128,13 @@ pub use stream_conn::StreamConn;
 pub use transport_chain::TransportChain;
 #[cfg(feature = "trojan")]
 pub use trojan::TrojanAdapter;
-pub use unavailable::UnavailableAdapter;
+pub use unavailable::{UnavailableAdapter, UnavailableCause};
 
 #[cfg(feature = "vless")]
 pub use vless_adapter::{VlessAdapter, VlessFlow};
+
+#[cfg(feature = "vless")]
+pub use vless::encryption_format::validate_client_encryption_format as validate_vless_client_encryption_format;
 
 /// Inbound (server-side) VLESS Vision protocol surface: bounded request
 /// decoder, constant response header and the role-separated server padding

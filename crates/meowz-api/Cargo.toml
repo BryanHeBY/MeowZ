@@ -81,7 +81,7 @@ tokio = { workspace = true, features = ["test-util"] }
 meowz-common = { workspace = true, features = ["logbook", "traffic-ledger"] }
 # api_test PUTs a VLESS REALITY node to prove `global-client-fingerprint`
 # inheritance reaches the tunnel — the production dep stays feature-less.
-meowz-config = { workspace = true, features = ["vless"] }
+meowz-config = { workspace = true, features = ["vless", "gost-plugin"] }
 meowz-trie = { workspace = true }
 tower = { workspace = true }
 http-body-util = "0.1"

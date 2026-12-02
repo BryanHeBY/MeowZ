@@ -75,7 +75,14 @@ impl ResolverHostHook {
                 )
             });
         }
-        resolver.resolve_ips(host).await
+        // A dedicated bootstrap resolver can safely use its upstreams
+        // during a DNS-via-proxy dial. The main resolver may already be
+        // serving that query, so retain its recursion fence.
+        if self.proxy_resolver.is_some() {
+            resolver.resolve_ips_for_proxy_server(host).await
+        } else {
+            resolver.resolve_ips(host).await
+        }
     }
 }
 
@@ -192,5 +199,122 @@ mod tests {
 
         assert!(hook.resolve("node.example").await.is_err());
         assert!(hook.resolve_all_local("node.example").is_none());
+    }
+
+    /// Inside a DNS-via-proxy dial the *main* resolver must stay on the
+    /// fenced path: running its upstream pipeline re-enters the very lookup
+    /// whose exchange is dialing (single-flight self-wait until timeout).
+    /// Only a dedicated proxy-server resolver — a disjoint object that can
+    /// never serve the main lookup — may use the exemption.
+    #[tokio::test]
+    async fn in_fence_only_a_dedicated_resolver_runs_the_pipeline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Counting mock: every `dial_tcp` is one upstream exchange attempt
+        /// — observable proof the pipeline ran. Fails the dial instantly.
+        struct Counting {
+            health: meowz_common::ProxyHealth,
+            dials: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl meowz_common::ProxyAdapter for Counting {
+            fn name(&self) -> &str {
+                "counting"
+            }
+            fn addr(&self) -> &str {
+                ""
+            }
+            fn adapter_type(&self) -> meowz_common::AdapterType {
+                meowz_common::AdapterType::Direct
+            }
+            fn health(&self) -> &meowz_common::ProxyHealth {
+                &self.health
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(
+                &self,
+                _m: &meowz_common::Metadata,
+            ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                Err(meowz_common::MeowError::Proxy("no upstream".into()))
+            }
+            async fn dial_udp(
+                &self,
+                _m: &meowz_common::Metadata,
+            ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                Err(meowz_common::MeowError::Proxy("no upstream".into()))
+            }
+        }
+        impl meowz_common::Proxy for Counting {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<meowz_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        fn pipeline_counting_resolver(dials: Arc<AtomicUsize>) -> Arc<Resolver> {
+            let mut resolver = Resolver::new(
+                vec![],
+                vec![],
+                DnsMode::Normal,
+                DomainTrie::new(),
+                true,
+                true,
+            );
+            resolver.replace_main_for_test(vec![Arc::new(
+                crate::client::DnsClient::udp("192.0.2.53:53".parse().unwrap()).with_proxy(
+                    Arc::new(Counting {
+                        health: meowz_common::ProxyHealth::new(),
+                        dials,
+                    }),
+                ),
+            )]);
+            Arc::new(resolver)
+        }
+
+        // No dedicated resolver: the hook is the main resolver — inside the
+        // fence it must NOT run the pipeline (hosts/cache/system only), so
+        // the counting upstream is never dialed.
+        let dials = Arc::new(AtomicUsize::new(0));
+        let main = pipeline_counting_resolver(Arc::clone(&dials));
+        let hook = ResolverHostHook::new(main);
+        meowz_common::socket_protect::dns_via_proxy_dial_scope(async {
+            let _ = hook.resolve_all("not-in-hosts.invalid").await;
+        })
+        .await;
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            0,
+            "the main resolver must stay fenced inside a dns-via-proxy dial"
+        );
+
+        // A dedicated proxy-server resolver is a disjoint object — the
+        // exemption applies and its pipeline does run.
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dedicated = pipeline_counting_resolver(Arc::clone(&dials));
+        let hook =
+            ResolverHostHook::new_with_proxy_resolver(hosts_only_resolver(&[]), Some(dedicated));
+        meowz_common::socket_protect::dns_via_proxy_dial_scope(async {
+            let _ = hook.resolve_all("not-in-hosts.invalid").await;
+        })
+        .await;
+        assert!(
+            dials.load(Ordering::SeqCst) > 0,
+            "the dedicated proxy-server resolver keeps the exemption"
+        );
     }
 }

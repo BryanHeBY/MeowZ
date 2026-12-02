@@ -60,7 +60,7 @@ meowz-trie = { workspace = true }
 criterion = { workspace = true }
 dashmap = { workspace = true }
 ipnet = { workspace = true }
-meowz-config = { workspace = true }
+meowz-config = { workspace = true, features = ["gost-plugin"] }
 meowz-rules = { workspace = true }
 serde-saphyr = { workspace = true }
 tempfile = { workspace = true }

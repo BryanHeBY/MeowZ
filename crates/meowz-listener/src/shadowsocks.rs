@@ -5,23 +5,32 @@
 //! the decrypted stream to the tunnel via [`route_inbound_tcp`]. Mirrors
 //! upstream mihomo's `type: shadowsocks` listener.
 //!
-//! The cipher / AEAD decryption is delegated to the `shadowsocks` crate's
-//! server-side [`ProxyListener`] / [`ProxyServerStream`] (the same crate the
-//! outbound `ss` adapter uses on the client side), so this module contains no
-//! crypto of its own — only accept-loop orchestration, target-address →
-//! `Metadata` mapping, and the optional simple-obfs wrapper injection.
+//! The cipher codec is chosen per listener by the configured cipher:
+//! AEAD v1 ciphers (`aes-*-gcm`, `chacha20-ietf-poly1305`) take the
+//! in-tree fast codec `meowz_proxy::shadowsocks_fast::SsFastServerStream`,
+//! while every other cipher (AEAD-2022, `none`, stream ciphers) is
+//! delegated to the `shadowsocks` crate's server-side [`ProxyListener`] /
+//! [`ProxyServerStream`] (the same crate the outbound `ss` adapter uses
+//! on the client side). This module owns no crypto of its own — only
+//! accept-loop orchestration, target-address → `Metadata` mapping, and
+//! the optional simple-obfs wrapper injection.
 //!
 //! # obfs injection
 //!
 //! `simple-obfs` wraps the *raw* TCP stream before SS decryption (it is the
-//! outer layer). [`ProxyListener::accept_map`] lets us hand the accepted
-//! `TcpStream` to a closure that applies the obfs codec before
-//! `ProxyServerStream` reads the SS header — exactly the right order. The
-//! obfs mode is fixed per listener, so the accept loop is monomorphised per
-//! concrete stream type (`TcpStream` / `HttpObfsServer` / `TlsObfsServer`)
-//! rather than type-erased, keeping the relay hot path dispatch-free.
+//! outer layer). On the upstream path [`ProxyListener::accept_map`] lets
+//! us hand the accepted `TcpStream` to a closure that applies the obfs
+//! codec before `ProxyServerStream` reads the SS header — exactly the
+//! right order. The `FastV1` acceptor replicates that sequence manually:
+//! `SsTcpListener::accept` yields the raw socket and the same closure
+//! (keepalive → obfs wrap) runs before `SsFastServerStream` sees the
+//! stream. The obfs mode is fixed per listener, so the accept loop is
+//! monomorphised per concrete stream type (`TcpStream` /
+//! `HttpObfsServer` / `TlsObfsServer`) rather than type-erased, keeping
+//! the relay hot path dispatch-free.
 
 use meowz_common::{metadata_ip_literal, ConnType, Metadata, Network, TcpKeepaliveConfig};
+use meowz_proxy::shadowsocks_fast::{is_aead_v1, SsFastServerStream};
 use meowz_transport::simple_obfs::server::{HttpObfsServer, TlsObfsServer};
 use meowz_tunnel::{route_inbound_tcp, ResolvedTarget, Tunnel};
 use shadowsocks::config::{ServerConfig, ServerType};
@@ -85,6 +94,42 @@ pub struct ShadowsocksListener {
     routing_mark: Option<u32>,
 }
 
+type ListenerBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn parse_listener_cipher(cipher: &str) -> ListenerBuildResult<CipherKind> {
+    cipher.parse::<CipherKind>().map_err(|_| {
+        Box::new(meowz_common::MeowError::Config(
+            "ss listener: unknown cipher".to_string(),
+        )) as Box<dyn std::error::Error + Send + Sync>
+    })
+}
+
+fn build_server_config(
+    listen_addr: SocketAddr,
+    password: &str,
+    cipher: &str,
+) -> ListenerBuildResult<(CipherKind, ServerConfig)> {
+    let method = parse_listener_cipher(cipher)?;
+    let svr_cfg = ServerConfig::new(listen_addr, password, method).map_err(|e| {
+        // The upstream error's base64 byte/offset detail is key material —
+        // the sanitized rendering keeps the field and the publishable
+        // reason only (the same hygiene the outbound adapter applies).
+        Box::new(meowz_common::MeowError::Config(format!(
+            "ss listener: invalid config: {}",
+            meowz_proxy::shadowsocks_adapter::sanitize_server_config_error(&e)
+        ))) as Box<dyn std::error::Error + Send + Sync>
+    })?;
+    Ok((method, svr_cfg))
+}
+
+/// Validate the offline-checkable Shadowsocks listener construction
+/// preconditions with the exact cipher/key path [`ShadowsocksListener::new`]
+/// uses. No socket is bound and no network access occurs.
+pub fn validate_listener_material(cipher: &str, password: &str) -> ListenerBuildResult<()> {
+    let probe_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    build_server_config(probe_addr, password, cipher).map(|_| ())
+}
+
 impl ShadowsocksListener {
     /// Build a listener. `cipher` must be a string the `shadowsocks` crate
     /// recognises (e.g. `aes-256-gcm`, `2022-blake3-aes-256-gcm`, `chacha20-ietf-poly1305`).
@@ -98,12 +143,7 @@ impl ShadowsocksListener {
         udp: bool,
         obfs: ObfsKind,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let method = cipher.parse::<CipherKind>().map_err(|_| {
-            meowz_common::MeowError::Config(format!("ss listener: unknown cipher '{cipher}'"))
-        })?;
-        let svr_cfg = ServerConfig::new(listen_addr, password, method).map_err(|e| {
-            meowz_common::MeowError::Config(format!("ss listener: invalid config: {e}"))
-        })?;
+        let (method, svr_cfg) = build_server_config(listen_addr, password, cipher)?;
         let ctx = Context::new_shared(ServerType::Server);
         Ok(Self {
             tunnel,
@@ -228,16 +268,28 @@ impl ShadowsocksListener {
             self.obfs,
         );
 
-        let proxy_listener = {
-            // Convert the already-bound tokio listener into the shadowsocks
-            // crate's listener wrapper (preserves the OS-assigned port for
-            // `port: 0` ephemeral listeners). AcceptOpts::default() keeps the
-            // system TCP defaults (no TFO/MPTCP forcing) — with TFO off the
-            // only fallible step in `from_listener` is unreachable, so this
-            // `?` cannot fire today.
-            let ss_listener =
-                SsTcpListener::from_listener(listener, shadowsocks::net::AcceptOpts::default())?;
-            ProxyListener::from_listener(Arc::clone(&self.ctx), ss_listener, self.svr_cfg.as_ref())
+        // Convert the already-bound tokio listener into the shadowsocks
+        // crate's listener wrapper (preserves the OS-assigned port for
+        // `port: 0` ephemeral listeners). AcceptOpts::default() keeps the
+        // system TCP defaults (no TFO/MPTCP forcing) — with TFO off the
+        // only fallible step in `from_listener` is unreachable, so this
+        // `?` cannot fire today.
+        let ss_listener =
+            SsTcpListener::from_listener(listener, shadowsocks::net::AcceptOpts::default())?;
+
+        // AEAD v1 takes the fast codec: raw accepts wrapped in
+        // `SsFastServerStream`, bypassing the crate's one-record-per-poll
+        // `ProxyServerStream` — the same batching/write-coalescing win the
+        // outbound fast path has on the client side.
+        // Other ciphers keep the upstream accept path.
+        let acceptor = if is_aead_v1(self.method) {
+            SsAcceptor::FastV1(ss_listener)
+        } else {
+            SsAcceptor::Upstream(ProxyListener::from_listener(
+                Arc::clone(&self.ctx),
+                ss_listener,
+                self.svr_cfg.as_ref(),
+            ))
         };
 
         // The UDP relay task shares the TCP accept loop's lifetime — both
@@ -279,12 +331,12 @@ impl ShadowsocksListener {
         match self.obfs {
             None => {
                 // No obfs: the accepted stream is a bare TcpStream.
-                self.accept_loop::<TcpStream, _>(proxy_listener, |t| t, sem, in_port)
+                self.accept_loop::<TcpStream, _>(acceptor, |t| t, sem, in_port)
                     .await
             }
             Some(SsObfsMode::Http) => {
                 self.accept_loop::<HttpObfsServer<TcpStream>, _>(
-                    proxy_listener,
+                    acceptor,
                     HttpObfsServer::new,
                     sem,
                     in_port,
@@ -293,7 +345,7 @@ impl ShadowsocksListener {
             }
             Some(SsObfsMode::Tls) => {
                 self.accept_loop::<TlsObfsServer<TcpStream>, _>(
-                    proxy_listener,
+                    acceptor,
                     TlsObfsServer::new,
                     sem,
                     in_port,
@@ -304,13 +356,12 @@ impl ShadowsocksListener {
     }
 
     /// Generic accept loop. `map` wraps each accepted `TcpStream` (e.g. in an
-    /// obfs codec) before `ProxyServerStream` decrypts the SS header. The
-    /// closure is `Fn + Clone` so it can be handed to `accept_map` per
-    /// iteration; it captures nothing for the obfs modes we support, so the
-    /// clone is free.
+    /// obfs codec) before SS decryption. The closure is `Fn + Clone` so it
+    /// can be handed to `accept_map` per iteration; it captures nothing for
+    /// the obfs modes we support, so the clone is free.
     async fn accept_loop<S, F>(
         &self,
-        pl: ProxyListener,
+        acceptor: SsAcceptor,
         map: F,
         sem: Option<Arc<Semaphore>>,
         in_port: u16,
@@ -363,7 +414,24 @@ impl ShadowsocksListener {
                 None
             };
 
-            let (ss, peer) = match pl.accept_map(map.clone()).await {
+            let accepted = match &acceptor {
+                SsAcceptor::Upstream(pl) => pl
+                    .accept_map(map.clone())
+                    .await
+                    .map(|(ss, peer)| (AcceptedStream::Upstream(ss), peer)),
+                SsAcceptor::FastV1(l) => l.accept().await.map(|(t, peer)| {
+                    (
+                        AcceptedStream::FastV1(SsFastServerStream::new(
+                            map(t),
+                            self.method,
+                            self.svr_cfg.key(),
+                            Arc::clone(&self.ctx),
+                        )),
+                        peer,
+                    )
+                }),
+            };
+            let (ss, peer) = match accepted {
                 Ok(v) => {
                     accept_backoff.succeeded();
                     v
@@ -385,26 +453,75 @@ impl ShadowsocksListener {
             let name = self.name.clone();
             let route_override = self.route_override.clone();
             tokio::spawn(async move {
-                handle_ss_conn(ss, peer, tunnel, name, in_port, route_override).await;
+                match ss {
+                    AcceptedStream::Upstream(ss) => {
+                        handle_ss_conn(ss, peer, tunnel, name, in_port, route_override).await;
+                    }
+                    AcceptedStream::FastV1(ss) => {
+                        handle_ss_conn(ss, peer, tunnel, name, in_port, route_override).await;
+                    }
+                }
                 drop(permit);
             });
         }
     }
 }
 
+/// Which SS server codec an accepted socket gets, fixed at construction
+/// by the listener's cipher.
+enum SsAcceptor {
+    /// Upstream `ProxyListener`/`ProxyServerStream` — every non-v1 cipher.
+    Upstream(ProxyListener),
+    /// Raw accepts wrapped in the fast AEAD-v1 server codec.
+    FastV1(SsTcpListener),
+}
+
+/// An accepted SS connection, still pre-handshake.
+enum AcceptedStream<S> {
+    Upstream(ProxyServerStream<S>),
+    FastV1(SsFastServerStream<S>),
+}
+
+/// `handshake()` shared by the upstream and fast server streams — both
+/// return the decrypted target `Address` once, before data I/O is legal.
+trait SsHandshake {
+    fn handshake(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<Address>> + Send + '_;
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> SsHandshake for ProxyServerStream<S> {
+    fn handshake(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<Address>> + Send + '_ {
+        ProxyServerStream::handshake(self)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> SsHandshake for SsFastServerStream<S> {
+    fn handshake(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<Address>> + Send + '_ {
+        SsFastServerStream::handshake(self)
+    }
+}
+
 /// Per-connection handler: SS handshake (decrypt + read target address) then
 /// route+relay. Generic over the inner stream type `S` (bare `TcpStream` or
 /// an obfs wrapper) so the relay is monomorphised per concrete type.
-async fn handle_ss_conn<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static>(
-    mut ss: ProxyServerStream<S>,
+async fn handle_ss_conn<S>(
+    mut ss: S,
     peer: SocketAddr,
     tunnel: Tunnel,
     in_name: String,
     in_port: u16,
     route_override: Option<meowz_common::InboundRouteOverride>,
-) {
-    // ProxyServerStream::handshake decrypts the SS header and returns the
-    // SOCKS target address. Bound the wait so a silent peer can't hold a
+) where
+    S: SsHandshake + AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    // `handshake()` — same contract on `ProxyServerStream` and
+    // `SsFastServerStream` — decrypts the SS header and returns the SOCKS
+    // target address. Bound the wait so a silent peer can't hold a
     // concurrency slot forever.
     let target = match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, ss.handshake()).await {
         Ok(Ok(addr)) => addr,

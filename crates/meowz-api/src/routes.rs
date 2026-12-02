@@ -2339,7 +2339,7 @@ async fn apply_raw_to_tunnel(
         state.managed_fallback_geoip.clone(),
     )
     .await
-    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let meowz_config::RebuildResult {
         proxies,
         rules,
@@ -3171,6 +3171,26 @@ pub async fn reconcile_dns_config_with_fallback_geoip(
     })
 }
 
+/// Publish a generation's `dns.respect-rules` dialer into its cell.
+///
+/// Deliberately **not** part of [`install_resolver_everywhere`]: the resolver
+/// swap must precede the route publish (a retained `#name` upstream would
+/// fail closed otherwise), while the rule-routed dialer must come *after* it —
+/// a dial landing between the two would otherwise route the new upstreams
+/// through the old rule table. Until this runs the cell is empty and such a
+/// dial fails closed, which is the contract the cell exists for.
+///
+/// Callers must hold the `CONFIG_MUTATION` lane, like the installs.
+pub fn publish_respect_rules(dns: &meowz_config::DnsConfig, tunnel: &Tunnel) {
+    debug_assert!(
+        CONFIG_MUTATION.try_lock().is_err(),
+        "caller must hold the CONFIG_MUTATION lane"
+    );
+    if let Some(cell) = &dns.respect_rules_cell {
+        meowz_tunnel::rules_dialer::publish(cell, tunnel, dns.respect_rules_bootstrap.clone());
+    }
+}
+
 /// Publish `dns.resolver` to every consumer that must not lag a route
 /// swap: the tunnel slot, the process-wide host-resolver hook, and a live
 /// standalone `dns.listen` server's resolver slot.
@@ -3407,7 +3427,10 @@ async fn rebuild_from_raw_runtime_async(
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meowz_dns::DnsOutboundCell,
     managed_fallback_geoip: Option<meowz_config::PreparedFallbackGeoIp>,
-) -> Result<meowz_config::RebuildResult, String> {
+) -> Result<meowz_config::RebuildResult, anyhow::Error> {
+    // The error stays typed across the boundary: the PUT handler downcasts
+    // the built-map `ntp.dialer-proxy` rejection — a verdict the forced
+    // verbatim fallback's dry-run mirror cannot re-judge (codex r3).
     // Carry the caller's tracing dispatcher into the rebuild thread — the
     // same propagation `spawn_blocking_with_current_dispatcher` applies
     // inside meowz-config — so warnings emitted there reach the subscriber
@@ -3428,8 +3451,7 @@ async fn rebuild_from_raw_runtime_async(
         })
     })
     .await
-    .map_err(|e| format!("config rebuild task failed: {e}"))?
-    .map_err(|e| e.to_string())
+    .map_err(|e| anyhow::anyhow!("config rebuild task failed: {e}"))?
 }
 
 // ── Subscriptions ────────────────────────────────────────────────────
@@ -5069,6 +5091,17 @@ async fn swap_config_and_reconcile_tun(
         if let Some(ka) = keepalive {
             meowz_common::set_outbound_tcp_keepalive(ka);
         }
+        // DNS install stays ahead of the route swap (a retained `#name`
+        // upstream must not outlive its registry cell), but the generation is
+        // kept: `dns.respect-rules` is published only *after* the route swap
+        // (`publish_respect_rules`), so a dial in between fails closed instead
+        // of dialling the new upstreams through the old rule table.
+        let dns = if let Some((dns, plan)) = dns {
+            install_dns_publish(&state.tunnel, &state.dns_server, &dns, plan);
+            Some(dns)
+        } else {
+            None
+        };
         if let Some(routing) = routing {
             // Selection-persistence commit BEFORE the route swap exposes
             // the candidate's groups (issue #974 review): the epoch flip
@@ -5093,9 +5126,6 @@ async fn swap_config_and_reconcile_tun(
             // verdict (enabled bit included) must still land or a
             // verbatim `dns.enable: false` commit leaves the old enabled
             // generation answering (issue #974 review).
-            if let Some((dns, plan)) = dns {
-                install_dns_publish(&state.tunnel, &state.dns_server, &dns, plan);
-            }
             dropped = match routing.install {
                 RouteInstall::KeepTrackedTcp => {
                     state.tunnel.update_routing(
@@ -5123,6 +5153,11 @@ async fn swap_config_and_reconcile_tun(
                     n
                 }
             };
+            // Route table published: the rule-routed dialer can now read a
+            // generation that matches the resolver that was just installed.
+            if let Some(dns) = &dns {
+                publish_respect_rules(dns, &state.tunnel);
+            }
             state.tunnel.set_connection_notes(routing.connection_notes);
             meowz_tunnel::nftset::install(&state.tunnel, routing.nftset);
             state.tunnel.set_tcp_idle_timeout(routing.tcp_idle_timeout);
@@ -5144,8 +5179,9 @@ async fn swap_config_and_reconcile_tun(
                 &state.proxy_provider_refresh,
             );
             routing.dropped_providers.record();
-        } else if let Some((dns, plan)) = dns {
-            install_dns_publish(&state.tunnel, &state.dns_server, &dns, plan);
+        } else if let Some(dns) = &dns {
+            // No route swap: the live table already matches this generation.
+            publish_respect_rules(dns, &state.tunnel);
         }
         // The (re)spawned listener's device already runs — its handle
         // joins the published runtime; a replaced straggler tears down
@@ -5686,7 +5722,7 @@ async fn put_configs(
     // bad block is a node-level defect, so only `strict` rejects the
     // document — and under `?force` it degrades leniently like every
     // other strict defect class (the ECH retry just below): the lenient
-    // rebuild warn-drops the node and the PUT commits.
+    // rebuild binds the node dead and the PUT commits.
     if let Err(e) = meowz_config::proxy_parser::check_mux_shape(
         &raw_config,
         raw_config.strict.unwrap_or(false) && !force,
@@ -5812,7 +5848,31 @@ async fn put_configs(
                         tracing::error!(
                             "forced config reload still failed: {e2}; keeping previous routing"
                         );
-                        forced.push(e2);
+                        // The lenient build is the most permissive one the
+                        // next startup can run, so when its failure IS the
+                        // built-map `ntp.dialer-proxy` gate the verdict is
+                        // authoritative: the document can never boot as
+                        // written. The verbatim fallback cannot re-judge it —
+                        // its mirror parses with external plugin spawns
+                        // suppressed, so a node dead only because its plugin
+                        // never started constructs fine there and the gate
+                        // would pass a startup-fatal document (codex r3).
+                        if e2.chain().any(
+                            <dyn std::error::Error + 'static>::is::<
+                                meowz_config::NtpDialerTargetRejection,
+                            >,
+                        ) {
+                            return reload_rejected(
+                                StatusCode::BAD_REQUEST,
+                                &format!(
+                                    "config validation failed under force, and the failure \
+                                     is the candidate's ntp.dialer-proxy gate — a document \
+                                     the build itself rejected there cannot be committed \
+                                     verbatim: {e2}"
+                                ),
+                            );
+                        }
+                        forced.push(e2.to_string());
                         None
                     }
                 }
@@ -6077,6 +6137,15 @@ async fn put_configs(
                 );
             }
         }
+        // The leaf/group duplicate-name gate is the same hard defect the
+        // build reports: a failed static leaf still occupies its name as a
+        // placeholder, so a same-named group collides with it at startup
+        // exactly as a live leaf does. With no built candidate the mirror
+        // predicts occupancy from the candidate's own declarations — a
+        // document it rejects can never start up cleanly (codex review r1:
+        // the fallback committed it, and the next config-save persisted a
+        // startup-fatal document). Same blocking-pool discipline as the
+        // NTP mirror below: the prediction runs constructor dry-runs.
         // An unchanged `ntp:` block escapes the diff gate even when
         // the candidate deleted the dialer target itself — committing
         // it verbatim would persist a reference the next startup's
@@ -6086,11 +6155,15 @@ async fn put_configs(
         // provider mirror canonicalizes safe paths — real filesystem
         // reads — so it runs on the blocking pool, after the raw read
         // guard above has dropped.
-        if let Some(ntp) = ntp_candidate {
+        {
             let raw = raw_config.clone();
             let dir = cache_dir.clone();
             let checked = tokio::task::spawn_blocking(move || {
-                meowz_config::check_ntp_dialer_target_declared(&ntp, &raw, dir.as_deref())
+                meowz_config::check_declared_group_name_conflicts(&raw)?;
+                if let Some(ntp) = ntp_candidate {
+                    meowz_config::check_ntp_dialer_target_declared(&ntp, &raw, dir.as_deref())?;
+                }
+                Ok::<(), anyhow::Error>(())
             })
             .await;
             match checked {
@@ -6101,7 +6174,7 @@ async fn put_configs(
                 Err(e) => {
                     return reload_rejected(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("ntp dialer check failed: {e}"),
+                        &format!("declared document checks failed: {e}"),
                     );
                 }
             }
@@ -7525,6 +7598,69 @@ mod tests {
         assert!(!dns_inputs_equal(&raw_a, &raw_ab));
     }
 
+    /// `dns.respect-rules` binds the resolver to the route generation at dial
+    /// time, so `dns_uses_proxy_refs` must report it: a commit that swaps the
+    /// generation has to rebuild the resolver, and flipping the key itself is
+    /// a DNS-input change.
+    #[test]
+    fn dns_inputs_equal_sees_respect_rules() {
+        let off: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n  proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let on: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  nameserver: [1.1.1.1]\n  proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        assert!(!dns_inputs_equal(&off, &on));
+        assert!(!dns_inputs_equal(&on, &off));
+        // Deliberately NOT a runtime ref: the resolver's nameserver holds a
+        // forwarding cell whose dialer re-reads the live route table per dial
+        // (`meowz_tunnel::rules_dialer`), so a retained resolver stays correct
+        // across a `rules:`/`proxies:` swap. Reporting it here would rebuild
+        // DNS (and re-run the bootstrap lookups) on every commit.
+        assert!(!dns_uses_proxy_refs(&off));
+        assert!(!dns_uses_proxy_refs(&on));
+    }
+
+    /// The runtime contract the flag depends on: installing a DNS generation
+    /// fills its cell before the generation becomes reachable.
+    #[tokio::test]
+    async fn install_resolver_everywhere_publishes_the_respect_rules_dialer() {
+        use parking_lot::RwLock as PlRwLock;
+        let raw: RawConfig = meowz_config::parse_raw_yaml(
+            "mode: rule\nrules:\n  - MATCH,DIRECT\ndns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: [1.1.1.1]\n  proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let dns = meowz_config::parse_dns_from_raw(
+            &raw,
+            None,
+            &std::collections::HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("dns build");
+        let cell = dns
+            .respect_rules_cell
+            .clone()
+            .expect("cell for respect-rules");
+        let tunnel = Tunnel::new(std::sync::Arc::clone(&dns.resolver));
+        let dns_server = PlRwLock::new(None);
+        let _mutation = CONFIG_MUTATION.lock().await;
+        install_resolver_everywhere(&tunnel, &dns_server, &dns);
+        assert!(
+            cell.read().is_none(),
+            "the install must not publish: the dialer lands after the route swap"
+        );
+        publish_respect_rules(&dns, &tunnel);
+        let published = cell.read().clone().expect("cell must be published");
+        assert_eq!(published.name(), meowz_dns::RESPECT_RULES_PROXY);
+    }
+
     /// Issue #533 review: `swap_config_and_reconcile_tun` compares the TUN
     /// listener's fake-IP inputs against the resolver generation being
     /// REPLACED — captured before the caller's early `set_resolver`. Reading
@@ -8205,6 +8341,8 @@ mod dns_tun_handoff_tests {
             listen_addr: Some(listen),
             enabled: true,
             proxy_resolver: None,
+            respect_rules_cell: None,
+            respect_rules_bootstrap: None,
         };
         assert!(matches!(plan_dns_listen(&dns_server, &dns).await,
             DnsListenPlan::BindFailed(_, error) if error.kind() == std::io::ErrorKind::AddrInUse));
@@ -8418,15 +8556,18 @@ mod global_route_binding_tests {
     /// preinstall, so a malformed entry (the old `udp: true` + managed
     /// firewall) is refused before the binding ever installs and this
     /// test could no longer observe it. `proxy: ghost` is document-shape
-    /// *valid* — `ghost` is declared in `proxies:` — yet the leaf fails
-    /// to build (`type: bogus` parses in no feature build, and `strict:
-    /// false` pins the lenient warn-drop a strict default would turn
-    /// into a pre-fetch bail), so `validate_listener_proxy_targets`
-    /// inside the rebuild refuses it after the rule-provider prefetch.
-    /// The only later listeners gate, `ensure_listeners_supported`, is
-    /// unreachable here: tests get the permissive `listener_gate`.
+    /// *valid* because a group declares the name, yet the group itself
+    /// keeps the lenient warn-drop contract (`type: bogus` builds in no
+    /// feature build, and `strict: false` pins the lenient path a strict
+    /// document would turn into a pre-fetch bail), so the rebuilt map has
+    /// no `ghost` and `validate_listener_proxy_targets` refuses it after
+    /// the rule-provider prefetch. A completely undeclared name cannot
+    /// exercise this path: PUT's shape gate rejects it before the
+    /// preinstall and before any fetch. The only later listeners gate,
+    /// `ensure_listeners_supported`, is unreachable here: tests get the
+    /// permissive `listener_gate`.
     const BAD_LISTENERS: &str = "strict: false\n\
-         proxies:\n  - name: ghost\n    type: bogus\n\
+         proxy-groups:\n  - name: ghost\n    type: bogus\n\
          listeners:\n  - name: tp\n    type: mixed\n    port: 7895\n    proxy: ghost\n";
 
     const GLOBAL_LO: &str =
@@ -8724,6 +8865,162 @@ mod global_route_binding_tests {
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         assert_eq!(origin.take_seen(), vec![None]);
         assert_eq!(iface(), None);
+    }
+}
+
+/// Lenient static-leaf placeholders are valid forced listener targets:
+/// the reference resolves, and the flow dies on the named dead node.
+#[cfg(test)]
+mod listener_dead_target_tests {
+    use super::*;
+    use meowz_common::{Metadata, Network};
+    use tower::ServiceExt as _;
+
+    fn test_state() -> Arc<AppState> {
+        let resolver = Arc::new(meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::Normal,
+            meowz_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let raw = meowz_config::parse_raw_yaml("mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        let meowz_config::RebuildResult {
+            proxies,
+            rules,
+            sub_rules,
+            dialer_registry,
+            ..
+        } = meowz_config::rebuild_from_raw(&raw).unwrap();
+        tunnel.update_routing(proxies, rules, sub_rules, dialer_registry);
+        Arc::new(AppState {
+            tunnel,
+            secret: None,
+            config_path: None,
+            raw_config: Arc::new(RwLock::new(raw)),
+            log_tx: broadcast::channel(16).0,
+            proxy_providers: Arc::new(DashMap::new()),
+            provider_dialer_registry: Default::default(),
+            ntp_reconcile: None,
+            rule_providers: Arc::new(RwLock::new(HashMap::new())),
+            rule_provider_refresh: Default::default(),
+            proxy_provider_refresh: Default::default(),
+            listeners: vec![],
+            external_ui: None,
+            traffic_feed: TrafficFeed::default(),
+            dns_server: Default::default(),
+            ui_storage: Default::default(),
+            listener_gate: None,
+            cors: Default::default(),
+            managed_effective_config: false,
+            managed_fallback_geoip: None,
+        })
+    }
+
+    async fn put(state: &Arc<AppState>, yaml: &str) -> (StatusCode, String) {
+        use base64::Engine as _;
+        use http_body_util::BodyExt as _;
+        let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
+        let resp = create_router(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/configs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "payload": payload }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn lenient_put_accepts_listener_bound_to_dead_leaf_and_fails_its_flows_closed() {
+        let state = test_state();
+        let yaml = concat!(
+            "strict: false\n",
+            "mode: rule\n",
+            "proxies:\n",
+            "  - name: ghost\n",
+            "    type: bogus\n",
+            "listeners:\n",
+            "  - name: forced\n",
+            "    type: mixed\n",
+            "    port: 17895\n",
+            "    proxy: ghost\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        );
+
+        let (status, body) = put(&state, yaml).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        // A declared leaf that cannot build is not dangling: lenient mode
+        // binds its name dead so references cannot slide to another egress.
+        // Listener forced targets therefore follow the same acceptance
+        // contract as rule targets — rejecting the whole reload would let
+        // one bad node veto every still-valid listener and route. The
+        // fail-closed half is the dials below, not admission.
+        let ghost = state
+            .tunnel
+            .proxy("ghost")
+            .expect("the failed static leaf must stay bound");
+        assert!(!ghost.alive());
+        assert_eq!(ghost.adapter_type(), meowz_common::AdapterType::Unavailable);
+        assert!(ghost.support_udp());
+
+        let listeners = meowz_config::resolve_named_listeners(&state.raw_config.read()).unwrap();
+        let route_override = listeners
+            .iter()
+            .find(|l| l.name == "forced")
+            .and_then(|l| l.route_override.as_ref())
+            .expect("the committed listener must carry its forced proxy override");
+        for network in [Network::Tcp, Network::Udp] {
+            let mut metadata = Metadata {
+                host: "198.51.100.10".into(),
+                dst_port: 443,
+                network,
+                ..Default::default()
+            };
+            route_override.apply(&mut metadata);
+            let target = state
+                .tunnel
+                .inner()
+                .resolve_proxy_flow(&mut metadata)
+                .await
+                .expect("a forced listener route always resolves");
+            assert_eq!(target.rule_name, "ListenerProxy");
+            assert_eq!(
+                target.adapter.name(),
+                "ghost",
+                "{network}: the forced route must stay on the dead node"
+            );
+            let err = match network {
+                Network::Tcp => target
+                    .adapter
+                    .dial_tcp(&metadata)
+                    .await
+                    .err()
+                    .expect("the dead leaf must refuse TCP")
+                    .to_string(),
+                Network::Udp => target
+                    .adapter
+                    .dial_udp(&metadata)
+                    .await
+                    .err()
+                    .expect("the dead leaf must refuse UDP")
+                    .to_string(),
+            };
+            assert!(err.contains("ghost"), "{network}: {err}");
+            assert!(err.contains("unavailable"), "{network}: {err}");
+        }
     }
 }
 
