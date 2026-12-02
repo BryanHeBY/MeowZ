@@ -39,9 +39,18 @@ fi
 
 for name in "${assets[@]}"; do
   hash=$(sha256sum -- "$name")
-  if [[ ! -f "$name.sha256" || $(<"$name.sha256") != "$hash" ]]; then
-    echo "Release checksum is missing or incorrect: $name.sha256" >&2
+  if [[ ! -f "$name.sha256" ]]; then
+    echo "Missing release checksum: $name.sha256" >&2
     exit 1
   fi
+  record=$(<"$name.sha256")
+  record=${record%$'\r'}
+  # Git for Windows emits the binary-mode marker. Check the original digest
+  # and basename, then write portable sidecars and manifest entries.
+  if [[ $record != "$hash" && $record != "${hash%% *} *$name" ]]; then
+    echo "Release checksum is incorrect: $name.sha256" >&2
+    exit 1
+  fi
+  printf '%s\n' "$hash" > "$name.sha256"
   printf '%s\n' "$hash"
 done | sort -k2 >SHA256SUMS

@@ -118,11 +118,15 @@ else:
             nested.mkdir()
             payload = name.encode()
             (nested / name).write_bytes(payload)
-            (nested / (name + '.sha256')).write_text(f'{hashlib.sha256(payload).hexdigest()}  {name}\n')
+            digest = hashlib.sha256(payload).hexdigest()
+            line = f'{digest} *{name}\r\n' if name == 'win.zip' else f'{digest}  {name}\n'
+            (nested / (name + '.sha256')).write_bytes(line.encode())
         dist = self.root / 'dist'
         self.run_script('stage-assets.sh', incoming, dist)
         subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=dist,
                        check=True, capture_output=True)
+        checksum = (dist / 'win.zip.sha256').read_bytes()
+        self.assertEqual(checksum, f'{hashlib.sha256(b"win.zip").hexdigest()}  win.zip\n'.encode())
         (incoming / '0/linux.tar.gz').write_bytes(b'modified')
         self.run_script('stage-assets.sh', incoming, self.root / 'bad', error='incorrect')
 
