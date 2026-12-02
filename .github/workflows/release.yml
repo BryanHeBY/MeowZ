@@ -178,6 +178,9 @@ jobs:
     name: Publish crates.io packages
     needs: [verify, draft]
     if: needs.verify.outputs.publish == 'true' && github.repository == 'BryanHeBY/meowz'
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/publish.yml
     with:
       release_tag: ${{ needs.verify.outputs.tag }}

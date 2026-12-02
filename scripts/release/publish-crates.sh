@@ -3,17 +3,25 @@
 set -euo pipefail
 
 tag=${1:?usage: publish-crates.sh RELEASE_TAG}
+if [[ ! $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "Expected a vX.Y.Z release tag, got $tag" >&2
+  exit 1
+fi
+cd "$(git rev-parse --show-toplevel)"
+tag_sha=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+head_sha=$(git rev-parse HEAD)
+changes=$(git status --porcelain)
+if [[ $head_sha != "$tag_sha" || -n $changes ]]; then
+  echo "Check out $tag in a clean worktree before publishing" >&2
+  exit 1
+fi
+
 version=${tag#v}
 workspace_id=$(cargo pkgid --locked -p meowz)
 if [[ $tag != "v${workspace_id##*[#@]}" ]]; then
   echo "Release tag $tag does not match $workspace_id" >&2
   exit 1
 fi
-if [[ -z ${CARGO_REGISTRY_TOKEN:-} ]]; then
-  echo 'Configure CARGO_REGISTRY_TOKEN in the crates-io environment' >&2
-  exit 1
-fi
-
 crates=(
   meowz-common meowz-trie meowz-anytls meowz-lwip meowz-wireguard
   meowz-wgstack meowz-transport meowz-rules meowz-dns meowz-proxy

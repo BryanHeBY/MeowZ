@@ -10,9 +10,11 @@ at a single workspace version. This is the checklist for cutting a release.
 
 ## One-time setup
 
-1. Configure a `crates-io` GitHub Actions environment under **Settings → Environments**. Require a maintainer's approval and restrict deployments to release tags. A sole maintainer needs to be allowed to approve their own deployment.
-2. For the first upload, create a short-lived [crates.io token](https://crates.io/settings/tokens) with **publish-new** and **publish-update**. Save it in the `crates-io` environment as `CARGO_REGISTRY_TOKEN`. Confirm the 15 crate names are available to register or already owned by the project.
-3. After the first publication, each crate can register this repository and environment for [Trusted Publishing](https://crates.io/docs/trusted-publishing). The CI authentication step can then switch to OIDC.
+Configure a `crates-io` GitHub Actions environment under **Settings → Environments**.
+Require a maintainer's approval and restrict deployments to release tags. A sole
+maintainer needs to be allowed to approve their own deployment. The CI job uses
+[Trusted Publishing](https://crates.io/docs/trusted-publishing) to obtain a
+short-lived token at runtime.
 
 All publishable crates share a workspace version. `meowz-cli` is included in desktop archives, and `meowz-bench` is a development tool. The [Cargo publish script](../scripts/release/publish-crates.sh) lists the crates in dependency order and checks the crates.io index between uploads.
 
@@ -29,10 +31,45 @@ All publishable crates share a workspace version. `meowz-cli` is included in des
    ```
 
    The [Release workflow](../.github/workflows/release.yml) checks the version, `main` ancestry and full Test evidence. All artifacts are built from the resolved commit. The complete asset set includes platform archives with `config.example.yaml`, OpenWrt and LuCI packages, individual checksums, and `SHA256SUMS`.
-4. **Review the draft and approve crates.io.** Read the release notes and check the assets on the draft GitHub Release. Approve the `crates-io` deployment to upload the 15 crates with the release lockfile. The job confirms that each version is visible in the registry before moving to its dependents.
+4. **Review the draft and approve crates.io.** Read the release notes and check the assets on the draft GitHub Release. For the first release, [register the crates locally](#first-publication) before approving. Approve the `crates-io` deployment to run the registry job with the release lockfile. The job confirms that each version is visible in the registry before moving to its dependents.
 5. **Make the release public.** Confirm the registry job finished and smoke-test `cargo install --locked meowz`. Publish the draft in GitHub.
 
-The `crate_publish_metadata_test` CI test checks that publishable crates share the workspace version and internal dependencies pin it.
+The `crate_publish_metadata_test` CI test checks that publishable crates supply
+package READMEs, share the workspace version and pin their internal dependencies.
+
+## First publication
+
+crates.io requires one API-token upload for each new crate name before it can
+register a Trusted Publisher. Confirm the crate names are available or already
+owned by the project. Wait for the verified `vX.Y.Z` draft and leave the
+`crates-io` deployment pending. From a clean checkout of that same tag, use a
+short-lived [crates.io API token](https://crates.io/settings/tokens) with
+**publish-new** and **publish-update** for the local bootstrap:
+
+```bash
+git switch --detach vX.Y.Z
+cargo login --registry crates-io
+bash scripts/release/publish-crates.sh vX.Y.Z
+cargo logout --registry crates-io
+```
+
+The script uses `cargo publish --locked` and skips versions already visible in
+the registry. If crates.io rate-limits new names, rerun it from the same tag
+after the registry's retry time.
+
+In each crate's **Settings → Trusted Publishing**, register:
+
+| Field | Value |
+|-------|-------|
+| Repository owner | `BryanHeBY` |
+| Repository | `MeowZ` |
+| Workflow filename | `release.yml` |
+| Environment | `crates-io` |
+
+Approve the pending deployment after all 15 registrations. CI exchanges its
+GitHub identity for a temporary token, confirms the versions already uploaded,
+and uses the same authentication for later releases. Revoke the bootstrap
+token after the local upload.
 
 ## Preview or retry
 
@@ -65,14 +102,6 @@ part of cutting a stable release; it needs no manual steps.
 - **Concurrency.** A newer push cancels an in-flight alpha run; the publish job also
   skips itself if `main` has already moved on.
 
-## Rate limits
-
-- **New crate names.** crates.io applies a separate limit to first-time
-  registrations. If publication stops at that limit, resume the failed
-  publish job once crates.io allows more new crates.
-- **New versions of existing crates:** a much higher limit, so a normal release
-  publishes all 15 crates back-to-back without throttling.
-
 ## Forked dependencies
 
 **crates.io forbids `git` dependencies in a published manifest — even optional,
@@ -91,7 +120,3 @@ anything can depend on it:
 
 If you need a newer fork change, publish it to crates.io first, then bump the
 version here — never point `[workspace.dependencies]` at a git rev.
-
-## Publishing locally
-
-For registry recovery, check out the same verified release tag and set `CARGO_REGISTRY_TOKEN` in the shell. Run `bash scripts/release/publish-crates.sh vX.Y.Z` to resume in the same dependency order as CI. Clear the local token after use.

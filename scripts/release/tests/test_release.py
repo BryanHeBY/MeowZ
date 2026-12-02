@@ -18,6 +18,8 @@ class ReleaseScripts(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.repo = self.root / 'source'
+        self.repo.mkdir()
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.output = self.root / 'output'
@@ -33,14 +35,14 @@ class ReleaseScripts(unittest.TestCase):
         tool.chmod(0o755)
 
     def git(self, *args):
-        return subprocess.check_output(['git', *args], cwd=self.root, text=True,
+        return subprocess.check_output(['git', *args], cwd=self.repo, text=True,
                                        stderr=subprocess.PIPE).strip()
 
     def make_tag(self):
         self.git('init', '-b', 'main')
         self.git('config', 'user.email', 'ci@example.invalid')
         self.git('config', 'user.name', 'Release Tests')
-        (self.root / 'Cargo.toml').write_text('[workspace.package]\nversion = "1.0.0"\n')
+        (self.repo / 'Cargo.toml').write_text('[workspace.package]\nversion = "1.0.0"\n')
         self.git('add', 'Cargo.toml')
         self.git('commit', '-m', 'Release candidate')
         self.sha = self.git('rev-parse', 'HEAD')
@@ -65,7 +67,7 @@ else:
 
     def run_script(self, name, *args, error=None):
         result = subprocess.run(['bash', str(SCRIPTS / name), *map(str, args)],
-                                cwd=self.root, env=self.env, capture_output=True,
+                                cwd=self.repo, env=self.env, capture_output=True,
                                 text=True, timeout=10)
         if error is None:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -125,7 +127,8 @@ else:
         self.run_script('stage-assets.sh', incoming, self.root / 'bad', error='incorrect')
 
     def test_publish_skips_registry_versions_and_uses_locked_publish(self):
-        self.env.update(CARGO_REGISTRY_TOKEN='test-only', PUBLISH_LOG=str(self.root / 'published'))
+        self.make_tag()
+        self.env['PUBLISH_LOG'] = str(self.root / 'published')
         order = ('meowz-common meowz-trie meowz-anytls meowz-lwip meowz-wireguard '
                  'meowz-wgstack meowz-transport meowz-rules meowz-dns meowz-proxy '
                  'meowz-config meowz-tunnel meowz-listener meowz-api meowz').split()
@@ -160,6 +163,14 @@ else:
         self.run_script('publish-crates.sh', 'v1.0.0')
         self.run_script('publish-crates.sh', 'v1.0.0')
         self.assertEqual(log.read_text().splitlines(), order[1:])
+
+    def test_publish_needs_a_clean_checkout_of_the_tag(self):
+        self.make_tag()
+        (self.repo / 'new-file').write_text('local change')
+        self.run_script('publish-crates.sh', 'v1.0.0', error='clean worktree')
+        (self.repo / 'new-file').unlink()
+        self.git('commit', '--allow-empty', '-m', 'Ahead of release')
+        self.run_script('publish-crates.sh', 'v1.0.0', error='clean worktree')
 
 
 if __name__ == '__main__':
