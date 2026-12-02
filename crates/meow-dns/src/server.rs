@@ -64,6 +64,30 @@ pub struct ResolverGen {
 /// rebind, no in-flight query disruption (issue #514).
 pub type ResolverSlot = Arc<parking_lot::RwLock<ResolverGen>>;
 
+/// Keep named upstreams available for the DNS request that selected this
+/// resolver. Pin while the slot read still excludes publishing its successor.
+struct QueryResolver {
+    resolver: Arc<Resolver>,
+    _upstream_generation: Option<Arc<dyn Send + Sync>>,
+}
+
+impl ResolverGen {
+    fn snapshot_query(&self) -> QueryResolver {
+        QueryResolver {
+            resolver: Arc::clone(&self.resolver),
+            _upstream_generation: self.resolver.pin_upstream_generation(),
+        }
+    }
+}
+
+impl std::ops::Deref for QueryResolver {
+    type Target = Resolver;
+
+    fn deref(&self) -> &Resolver {
+        &self.resolver
+    }
+}
+
 /// Build a fresh slot holding `resolver` as an enabled generation. Every
 /// component that should observe resolver hot-swaps (DNS servers, the
 /// built-in DIRECT adapter, the TUN loopback DNS) must share the *same*
@@ -1444,7 +1468,7 @@ impl BoundDnsServer {
                 // Snapshot the current resolver generation per query —
                 // a `PUT /configs` DNS reload swaps the slot (issue #514).
                 // The read guard must drop before `.await`: it is !Send.
-                let resolver = Arc::clone(&resolver_slot.read().resolver);
+                let resolver = resolver_slot.read().snapshot_query();
                 // Panic guard: a panicked task would drop the query, so keep
                 // the panic scoped to this one request and log it loudly.
                 let outcome = AssertUnwindSafe(DnsServer::handle_query_charged(
@@ -1545,7 +1569,7 @@ pub async fn serve_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 stream.shutdown().await?;
                 return Ok(false);
             };
-            let current = Arc::clone(&resolver.read().resolver);
+            let current = resolver.read().snapshot_query();
             let Some(response) = answer_wire(&query, &current, &budget).await? else {
                 return Ok(false);
             };
@@ -1576,21 +1600,21 @@ const OUTBOUND_TCP_FRAME_MAX: usize = 16 * 1024;
 /// (issue #974).
 enum OutboundView {
     /// Serve through the current generation's resolver.
-    Resolver(Arc<Resolver>),
+    Resolver(QueryResolver),
     /// No slot installed yet, or the published generation's `dns:` section
     /// is disabled — answer SERVFAIL, never an OS/public fallback.
     Disabled,
 }
 
 /// Snapshot the [`DnsOutboundCell`]'s view for one query. Both locks are
-/// released before the returned `Arc` is awaited on: the cell guard drops
+/// released before processing the query: the cell guard drops
 /// once the slot is cloned, and the slot guard ends with the read.
 fn outbound_resolver_view(cell: &DnsOutboundCell) -> OutboundView {
     let slot = cell.read().clone();
     slot.and_then(|slot| {
         let gen = slot.read();
         gen.enabled
-            .then(|| OutboundView::Resolver(Arc::clone(&gen.resolver)))
+            .then(|| OutboundView::Resolver(gen.snapshot_query()))
     })
     .unwrap_or(OutboundView::Disabled)
 }
@@ -1987,6 +2011,46 @@ mod tests {
     use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, DecodeError};
     use meow_common::DnsMode;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn query_snapshot_pins_only_its_own_upstream_generation() {
+        let old_owner: Arc<dyn Send + Sync> = Arc::new(());
+        let old_weak = Arc::downgrade(&old_owner);
+        let old_resolver = Arc::new(empty_resolver());
+        old_resolver.attach_upstream_generation(old_weak.clone());
+        let slot = new_resolver_slot(Arc::clone(&old_resolver));
+        let in_flight = slot.read().snapshot_query();
+
+        let new_owner: Arc<dyn Send + Sync> = Arc::new(());
+        let new_weak = Arc::downgrade(&new_owner);
+        let new_resolver = Arc::new(empty_resolver());
+        new_resolver.attach_upstream_generation(new_weak.clone());
+        *slot.write() = ResolverGen {
+            resolver: new_resolver,
+            enabled: true,
+        };
+        drop(old_owner);
+
+        assert!(
+            old_weak.upgrade().is_some(),
+            "the old query still owns its dial generation"
+        );
+        let new_query = slot.read().snapshot_query();
+        assert!(Arc::ptr_eq(
+            new_query._upstream_generation.as_ref().unwrap(),
+            &new_owner,
+        ));
+        drop(in_flight);
+        assert!(
+            old_weak.upgrade().is_none(),
+            "an idle resolver must not pin a route"
+        );
+        drop(old_resolver);
+        drop(new_owner);
+        assert!(new_weak.upgrade().is_some());
+        drop(new_query);
+        assert!(new_weak.upgrade().is_none());
+    }
 
     /// Build a minimal valid DNS query: header + single QNAME (`example.com`)
     /// + QTYPE A + QCLASS IN.

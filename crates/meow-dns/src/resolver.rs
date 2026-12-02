@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tracing::debug;
 
@@ -367,9 +367,20 @@ pub struct Resolver {
     /// Cache peer for this configuration's proxy server hostnames. Ordinary
     /// lookups do not use it; manual clearing follows the same DNS generation.
     proxy_server_cache_peer: Option<Arc<Resolver>>,
+    upstream_generation: OnceLock<Weak<dyn Send + Sync>>,
 }
 
 impl Resolver {
+    /// Associate the resolver with the route generation used by its named
+    /// upstreams. A weak edge avoids a registry -> DIRECT -> resolver cycle.
+    pub fn attach_upstream_generation(&self, generation: Weak<dyn Send + Sync>) {
+        let _ = self.upstream_generation.set(generation);
+    }
+
+    pub(crate) fn pin_upstream_generation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.upstream_generation.get().and_then(Weak::upgrade)
+    }
+
     /// Install wire-response rules after configuring the fake-IP pools.
     pub fn set_response_rules(&mut self, rules: Vec<ResponseRule>) -> Result<(), &'static str> {
         if rules
@@ -919,6 +930,7 @@ impl Resolver {
             dns_ipv6: None,
             direct: None,
             proxy_server_cache_peer: None,
+            upstream_generation: OnceLock::new(),
         }
     }
 
@@ -1215,6 +1227,7 @@ impl Resolver {
             dns_ipv6: None,
             direct: None,
             proxy_server_cache_peer: None,
+            upstream_generation: OnceLock::new(),
         })
     }
 
