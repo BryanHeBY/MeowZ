@@ -167,15 +167,16 @@ jobs:
             desktop: true
             minimal_budget_bytes: 0
             minimal_soft_gate: true
-          # Build both macOS archives natively. macos-latest is ARM64, so
-          # using it for x86_64 would also consume an ARM64 runner.
+          # Hosted ARM64 runners repeatedly timed out before being assigned
+          # to release jobs. The Intel runner's macOS SDK supports both
+          # targets, and Test runs the native macOS ARM64 suite separately.
           - target: x86_64-apple-darwin
             runner: macos-15-intel
             desktop: true
             minimal_budget_bytes: 0
             minimal_soft_gate: true
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
             desktop: true
             minimal_budget_bytes: 0
             minimal_soft_gate: true
@@ -283,6 +284,22 @@ jobs:
           else
             cargo build --release --locked --target ${{ matrix.target }} -p meowz-cli
           fi
+
+      - name: Verify macOS binary architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.target == 'aarch64-apple-darwin' && 'arm64' || 'x86_64' }}
+        run: |
+          set -euo pipefail
+          for binary in meowz meowz-cli; do
+            actual=$(xcrun lipo -archs "target/$TARGET/release/$binary")
+            if [[ "$actual" != "$ARCH" ]]; then
+              echo "::error::$binary targets $actual; expected $ARCH for $TARGET"
+              exit 1
+            fi
+          done
 
       # Runs the produced binary — the `file` assert proves linkage, not
       # that it executes. Legs opt in via `qemu:` (the qemu-user binary
