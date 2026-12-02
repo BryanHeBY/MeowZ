@@ -301,7 +301,7 @@ async fn wait_for_linux_default_controlled(
     let mut tick = TICK;
     let mut candidate = None;
     let mut offer = Some(offer);
-    let mut command_consumed = false;
+    let mut cancel_requested = false;
     tokio::pin!(cancel);
 
     loop {
@@ -313,6 +313,11 @@ async fn wait_for_linux_default_controlled(
             ));
         }
         let observed = read()?;
+        // A received one-shot command survives a route that only looked usable
+        // during the resample. Only a confirmed route can take precedence.
+        if cancel_requested && observed.is_none() {
+            return Ok(None);
+        }
         if let Some(iface) = observed.as_ref() {
             if deadline.is_some() || candidate.as_ref() == Some(iface) {
                 return Ok(Some(iface.clone()));
@@ -323,7 +328,7 @@ async fn wait_for_linux_default_controlled(
         candidate = observed;
         let next = now + if candidate.is_some() { TICK } else { tick };
         let wait = sleep_until(deadline.map_or(next, |deadline| next.min(deadline)));
-        if candidate.is_none() && !command_consumed {
+        if candidate.is_none() && !cancel_requested {
             if let Some(offer) = offer.take() {
                 offer()?;
             }
@@ -336,7 +341,7 @@ async fn wait_for_linux_default_controlled(
                     // Routes can change between polling intervals. If one has
                     // already returned, do not let a buffered command stop it.
                     let Some(iface) = read()? else { return Ok(None) };
-                    command_consumed = true;
+                    cancel_requested = true;
                     candidate = Some(iface);
                     sleep_until(Instant::now() + TICK).await;
                     continue;
@@ -556,6 +561,47 @@ mod startup_tests {
             .unwrap();
             assert_eq!(result.as_deref(), expected);
             assert_eq!(offered.get(), was_offered);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scoped_cancel_survives_route_flaps_until_a_route_is_confirmed() {
+        use super::wait_for_linux_default_controlled;
+        use tokio::time::timeout;
+
+        for (samples, expected) in [
+            (&[None, Some("wifi"), None][..], None),
+            (&[None, Some("wifi"), Some("ethernet"), None][..], None),
+            (
+                &[None, Some("wifi"), Some("ethernet"), Some("ethernet")][..],
+                Some("ethernet"),
+            ),
+            (&[None, Some("wifi"), Some("wifi")][..], Some("wifi")),
+        ] {
+            let reads = Cell::new(0);
+            let offers = Cell::new(0);
+            let result = timeout(
+                Duration::from_secs(2),
+                wait_for_linux_default_controlled(
+                    || {
+                        let n = reads.replace(reads.get() + 1);
+                        Ok(samples.get(n).copied().flatten().map(str::to_owned))
+                    },
+                    StartupRouteWait::UntilAvailable,
+                    || {
+                        offers.set(offers.get() + 1);
+                        Ok(())
+                    },
+                    std::future::ready(()),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("lost cancellation with route samples {samples:?}"))
+            .unwrap();
+
+            assert_eq!(result.as_deref(), expected, "{samples:?}");
+            assert_eq!(reads.get(), samples.len(), "{samples:?}");
+            assert_eq!(offers.get(), 1, "{samples:?}");
         }
     }
 

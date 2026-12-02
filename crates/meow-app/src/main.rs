@@ -338,6 +338,10 @@ fn run_cli() -> Result<()> {
         .startup_cancel_fd
         .map(|fd| unsafe { startup_progress::open_cancel(fd) })
         .transpose()?;
+    #[cfg(all(target_os = "linux", feature = "listener-tun"))]
+    if let (Some(progress), Some(cancel)) = (&startup_progress, &startup_cancel) {
+        progress.require_distinct_cancel_pipe(cancel)?;
+    }
     run_application(
         args,
         &LogTarget::Console,

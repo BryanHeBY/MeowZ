@@ -4,7 +4,7 @@
 use std::{
     fs::File,
     io::{self, Write},
-    os::fd::{FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 };
 
 pub(super) struct StartupProgress(File);
@@ -38,10 +38,7 @@ unsafe fn open_pipe(fd: RawFd, direction: libc::c_int) -> io::Result<OwnedFd> {
     // SAFETY: these calls query this process's descriptor table. Each
     // failure returns immediately; ownership is adopted only after checks.
     let original_flags = check(unsafe { libc::fcntl(fd, F_GETFD) })?;
-    // SAFETY: fstat initializes the complete Linux stat struct on success.
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    check(unsafe { libc::fstat(fd, stat.as_mut_ptr()) })?;
-    let mode = unsafe { stat.assume_init() }.st_mode;
+    let mode = stat_fd(fd)?.st_mode;
     let status = check(unsafe { libc::fcntl(fd, F_GETFL) })?;
     if mode & libc::S_IFMT != libc::S_IFIFO || status & O_ACCMODE != direction {
         return Err(io::Error::new(
@@ -50,12 +47,19 @@ unsafe fn open_pipe(fd: RawFd, direction: libc::c_int) -> io::Result<OwnedFd> {
         ));
     }
 
-    // SAFETY: the CLI contract transfers the inherited write descriptor.
+    // SAFETY: the CLI contract transfers this inherited pipe endpoint.
     // After adoption, all returns (including errors) close our end.
     let pipe = unsafe { OwnedFd::from_raw_fd(fd) };
     check(unsafe { libc::fcntl(fd, F_SETFD, original_flags | FD_CLOEXEC) })?;
     check(unsafe { libc::fcntl(fd, F_SETFL, status | O_NONBLOCK) })?;
     Ok(pipe)
+}
+
+fn stat_fd(fd: RawFd) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat initializes the complete Linux stat struct on success.
+    check(unsafe { libc::fstat(fd, stat.as_mut_ptr()) })?;
+    Ok(unsafe { stat.assume_init() })
 }
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
@@ -67,6 +71,18 @@ fn check(result: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 impl StartupProgress {
+    pub(super) fn require_distinct_cancel_pipe(&self, cancel: &OwnedFd) -> io::Result<()> {
+        let progress = stat_fd(self.0.as_raw_fd())?;
+        let cancel = stat_fd(cancel.as_raw_fd())?;
+        if (progress.st_dev, progress.st_ino) == (cancel.st_dev, cancel.st_ino) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "startup progress and cancellation require distinct pipes",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn waiting(&mut self) -> io::Result<()> {
         self.0.write_all(b"waiting\n")
     }
@@ -105,10 +121,7 @@ pub(super) async fn wait_for_tun_cancellation(mut receiver: tokio::net::unix::pi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::Read,
-        os::fd::{AsRawFd, IntoRawFd},
-    };
+    use std::{io::Read, os::fd::IntoRawFd};
 
     fn pipe() -> (File, OwnedFd) {
         let mut fds = [-1; 2];
@@ -175,6 +188,44 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_cancel_waits_for_the_last_writer() {
+        use tokio::{
+            net::unix::pipe::Receiver,
+            time::{timeout, Duration},
+        };
+
+        let (reader, writer) = pipe();
+        let duplicate = writer.try_clone().unwrap();
+        let mut writer = File::from(writer);
+        let reader = unsafe { open_cancel(reader.into_raw_fd()) }.unwrap();
+        let receiver = Receiver::from_owned_fd(reader).unwrap();
+
+        writer.write_all(b"cancel-tun\n").unwrap();
+        drop(writer);
+        receiver.readable().await.unwrap();
+        let cancel = wait_for_tun_cancellation(receiver);
+        tokio::pin!(cancel);
+        assert!(timeout(Duration::from_millis(25), cancel.as_mut())
+            .await
+            .is_err());
+        drop(duplicate);
+        timeout(Duration::from_secs(2), cancel).await.unwrap();
+    }
+
+    #[test]
+    fn startup_requires_independent_progress_and_cancel_pipes() {
+        let (reader, writer) = pipe();
+        let progress = unsafe { open(writer.into_raw_fd()) }.unwrap();
+        let same = unsafe { open_cancel(reader.into_raw_fd()) }.unwrap();
+        let error = progress.require_distinct_cancel_pipe(&same).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let (reader, _writer) = pipe();
+        let distinct = unsafe { open_cancel(reader.into_raw_fd()) }.unwrap();
+        progress.require_distinct_cancel_pipe(&distinct).unwrap();
     }
 
     #[test]
