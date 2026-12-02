@@ -3,8 +3,8 @@ name: Alpha
 # Rolling prerelease built from every push to `main` (issue #565), modelled on
 # mihomo's `Prerelease-Alpha`. One GitHub release, tag `Prerelease-Alpha`,
 # whose tag and assets are replaced on every run. It is marked prerelease and
-# is never "latest". The tag does not match the `v*` filters of release.yml /
-# publish.yml, and tags pushed with GITHUB_TOKEN never trigger workflows
+# is never "latest". The tag does not match the stable release trigger,
+# and tags pushed with GITHUB_TOKEN never trigger workflows
 # anyway, so no stable-release or crates.io job can fire from it.
 #
 # Builds come from build.yml — the same matrix and packaging as a tagged

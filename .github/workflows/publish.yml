@@ -1,115 +1,74 @@
 name: Publish to crates.io
 
-# Publishes all 15 publishable workspace crates to crates.io in dependency order.
-#
-# Triggers:
-#   - push a tag `vX.Y.Z`  -> real publish (tag must match the workspace version)
-#   - workflow_call        -> real publish of `release_tag`, from tag-release.yml
-#                             (which creates the tag with GITHUB_TOKEN, and such
-#                             a tag push triggers no workflows)
-#   - workflow_dispatch    -> verify by default; publish requires a matching tag
-#
-# Requires the repository secret CARGO_REGISTRY_TOKEN (a crates.io API token
-# with publish-update + publish-new scope). See docs/RELEASING.md.
-
+# Direct dispatch verifies packages. Real publishing is called by release.yml
+# after the source, complete asset set and GitHub draft have been verified.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      dry-run:
-        description: "Dry run (package + verify only, no upload)"
-        type: boolean
-        default: true
   workflow_call:
     inputs:
       release_tag:
-        description: "Tag being released (vX.Y.Z); must match the workspace version"
+        description: Verified stable release tag
         required: true
         type: string
-    secrets:
-      CARGO_REGISTRY_TOKEN:
+      source_sha:
+        description: Verified immutable source commit
         required: true
+        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: crates-io-publish
-  cancel-in-progress: false
-
 jobs:
-  publish:
-    if: github.repository == 'BryanHeBY/meowz'
+  preview:
+    name: Verify workspace packages
+    if: inputs.release_tag == ''
     runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
-      # The tag being released: the workflow_call input, else the pushed tag.
-      # Empty for a workflow_dispatch from a branch.
-      RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
-      PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
     steps:
       - uses: actions/checkout@v5
-
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-
-      # BoringSSL (the TLS backend behind meowz-transport's `tls` feature) needs cmake.
-      - name: Install build dependencies
+      - name: Install BoringSSL build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake
-
-      - name: Verify tag matches workspace version
-        if: env.PREVIEW != 'true'
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Publishing requires a release tag of the form vX.Y.Z"
-            exit 1
-          fi
-          tag="${RELEASE_TAG#v}"
-          ver="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
-          echo "tag=$tag workspace version=$ver"
-          if [ "$tag" != "$ver" ]; then
-            echo "::error::tag v$tag does not match workspace version $ver"
-            exit 1
-          fi
-
       - name: Package and verify the workspace
-        if: env.PREVIEW == 'true'
-        # Cargo stages the workspace dependencies together, so this also
-        # verifies the first release before the names exist on crates.io.
-        run: cargo package --workspace --exclude meowz-cli --exclude meowz-bench
+        # The staging registry resolves new workspace crates before their first publication.
+        run: cargo package --locked --workspace --exclude meowz-cli --exclude meowz-bench
 
+  publish:
+    name: Publish the verified tag
+    if: inputs.release_tag != '' && github.repository == 'BryanHeBY/meowz'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    concurrency:
+      group: crates-io-publish
+      cancel-in-progress: false
+    steps:
+      - name: Confirm the release ref
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_REF != "refs/tags/$RELEASE_TAG" ]]; then
+            echo '::error::Publishing requires the matching release tag as the workflow ref'
+            exit 1
+          fi
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          if [[ $actual != "$SOURCE_SHA" ]]; then
+            echo "::error::$RELEASE_TAG no longer points to $SOURCE_SHA"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install BoringSSL build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake
       - name: Publish crates in dependency order
-        if: env.PREVIEW != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -uo pipefail
-
-          # Dependency-safe order (includes dev-dependency edges, e.g. meowz-tunnel
-          # dev-depends on meowz-config, so config precedes tunnel). meowz-bench is
-          # intentionally not published.
-          crates=(
-            meowz-common meowz-trie meowz-anytls meowz-lwip meowz-wireguard
-            meowz-wgstack meowz-transport meowz-rules meowz-dns meowz-proxy
-            meowz-config meowz-tunnel meowz-listener meowz-api
-            meowz
-          )
-
-          for c in "${crates[@]}"; do
-            echo "::group::publish $c"
-            if out=$(cargo publish -p "$c" 2>&1); then
-              echo "$out"
-            else
-              echo "$out"
-              # Idempotent: tolerate a version already on the registry so a
-              # re-run can resume after a partial release.
-              if echo "$out" | grep -qiE "already (exists|uploaded)|is already uploaded"; then
-                echo "$c already published at this version — continuing."
-              else
-                echo "::error::failed to publish $c"
-                exit 1
-              fi
-            fi
-            echo "::endgroup::"
-          done
-          echo "Done."
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: bash scripts/release/publish-crates.sh "$RELEASE_TAG"

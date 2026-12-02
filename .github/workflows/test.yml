@@ -3,9 +3,10 @@ name: Test
 on:
   push:
     branches: [main, dev]
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
   pull_request:
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
+  workflow_dispatch:
 
 # A superseded dev push or PR update cancels the in-flight run for its ref.
 # Keep main runs so every candidate release commit can be checked separately.
@@ -104,6 +105,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+
+      - name: Test release scripts
+        run: python3 scripts/release/tests/test_release.py
 
       # This gate runs on the rust-toolchain.toml pin via rustup's
       # toolchain-file resolution (the file beats `rustup default`; the

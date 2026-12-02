@@ -1,63 +1,90 @@
 name: Release
 
-# Builds the release artifacts and publishes the GitHub Release for a v* tag:
-# on a tag push, or via workflow_call from tag-release.yml (which creates the
-# tag with GITHUB_TOKEN, and such a tag push triggers no workflows). The
-# release notes are the tag's CHANGELOG.md section followed by GitHub's
-# generated PR list. workflow_dispatch only builds (dry run, no upload).
-
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (e.g. v0.3.0) — dry-run only, no upload"
-        required: true
-  workflow_call:
-    inputs:
-      release_tag:
-        description: "Tag to release (vX.Y.Z); must already exist"
-        required: true
+        description: Existing vX.Y.Z tag to rebuild. Leave empty to preview the selected ref.
         type: string
+        default: ""
+      publish_crates:
+        description: Create/update the draft and request crates.io approval. Run from the matching tag.
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    # Build matrix + packaging live in build.yml (shared with alpha.yml).
-    uses: ./.github/workflows/build.yml
-    with:
-      # On workflow_dispatch GITHUB_REF_NAME is the *branch* name (which may
-      # contain slashes and break the archive path) — use the tag input. Under
-      # workflow_call it is the caller's ref (main), so use release_tag.
-      ref: ${{ inputs.release_tag || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag) || github.ref_name }}
-
-  release:
-    name: Publish GitHub release
+  verify:
+    name: Verify release source
     runs-on: ubuntu-latest
-    needs: build
-    if: github.event_name != 'workflow_dispatch' && (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v'))
-    env:
-      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      source_sha: ${{ steps.verify.outputs.source_sha }}
+      tag: ${{ steps.verify.outputs.tag }}
+      label: ${{ steps.verify.outputs.label }}
+      version: ${{ steps.verify.outputs.version }}
+      publish: ${{ steps.verify.outputs.publish }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve source and check full CI for a release tag
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PUBLISH_CRATES: ${{ inputs.publish_crates }}
+        run: bash scripts/release/verify-release.sh
+
+  build:
+    needs: verify
+    uses: ./.github/workflows/build.yml
+    with:
+      source_sha: ${{ needs.verify.outputs.source_sha }}
+      ref: ${{ needs.verify.outputs.label }}
+      ipk_version: ${{ needs.verify.outputs.version }}
+      apk_version: ${{ needs.verify.outputs.version }}
+
+  assets:
+    name: Assemble and verify release assets
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.source_sha }}
+          persist-credentials: false
+
+      # Artifact-only retries can use repaired workflow tools with an older tag.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: |
+            scripts/release/changelog-section.sh
+            scripts/release/stage-assets.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
-
-      - name: Package luci-app-meow ipk (arch-independent)
-        run: |
-          set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          bash openwrt/build-ipk.sh luci --version "${version}-1" --outdir dist
-          cd dist
-          f="luci-app-meow_${version}-1_all.ipk"
-          sha256sum "$f" > "$f.sha256"
+          pattern: meowz-*
+          path: incoming
 
       - name: Cache apk-tools
         uses: actions/cache@v4
@@ -65,44 +92,93 @@ jobs:
           path: ~/.cache/apk-tools
           key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
 
-      - name: Package luci-app-meow apk (arch-independent)
+      - name: Package LuCI app for opkg and apk
         run: |
           set -euo pipefail
+          mkdir -p incoming/luci
+          bash openwrt/build-ipk.sh luci --version "${VERSION}-1" --outdir incoming/luci
           bash openwrt/install-apk-tools.sh "$HOME/.cache/apk-tools"
-          version="${RELEASE_TAG#v}"
           sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh luci \
-            --version "${version}-r1" --outdir dist
-          sudo chown -R "$(id -u):$(id -g)" dist
-          cd dist
-          f="luci-app-meow_${version}-r1_all.apk"
-          sha256sum "$f" > "$f.sha256"
+            --version "${VERSION}-r1" --outdir incoming/luci
+          sudo chown -R "$(id -u):$(id -g)" incoming/luci
+          cd incoming/luci
+          for file in *.ipk *.apk; do sha256sum "$file" > "$file.sha256"; done
 
-      - name: Write release notes
+      - name: Verify checksums and assemble SHA256SUMS
+        run: bash .release-tools/scripts/release/stage-assets.sh incoming dist
+
+      - name: Prepare curated release notes
+        if: needs.verify.outputs.publish == 'true'
+        run: bash .release-tools/scripts/release/changelog-section.sh "$VERSION" CHANGELOG.md > dist/RELEASE-NOTES.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  draft:
+    name: Create draft GitHub release
+    needs: [verify, assets]
+    if: needs.verify.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+      SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Confirm tag and check for an existing complete release
+        id: existing
         run: |
           set -euo pipefail
-          # The curated CHANGELOG.md section leads; softprops appends GitHub's
-          # generated "What's Changed" list below it. Tags cut before the
-          # CHANGELOG existed (<= v0.21.2) get the generated list only.
-          if scripts/release/changelog-section.sh "${RELEASE_TAG#v}" >"$RUNNER_TEMP/notes.md"; then
-            echo "Using the CHANGELOG.md section for ${RELEASE_TAG}."
-          else
-            echo "::warning::CHANGELOG.md has no section for ${RELEASE_TAG}; using generated notes only"
-            : >"$RUNNER_TEMP/notes.md"
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          if [[ $actual != "$SOURCE_SHA" ]]; then
+            echo "::error::$RELEASE_TAG no longer points to $SOURCE_SHA"
+            exit 1
+          fi
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\")")
+          if [[ -n $release ]]; then
+            expected=$(find dist -maxdepth 1 -type f ! -name RELEASE-NOTES.md -printf '%f\n' | sort)
+            uploaded=$(jq -r '.assets[] | select(.state == "uploaded") | .name' <<<"$release" | sort)
+            if [[ $(jq -r .draft <<<"$release") == false || $expected == "$uploaded" ]]; then
+              echo "Release already exists: $(jq -r .html_url <<<"$release")"
+              echo 'complete=true' >>"$GITHUB_OUTPUT"
+            fi
           fi
 
-      - name: Publish release
+      - name: Save release as a draft
+        if: steps.existing.outputs.complete != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          body_path: ${{ runner.temp }}/notes.md
+          target_commitish: ${{ env.SOURCE_SHA }}
+          draft: true
+          body_path: dist/RELEASE-NOTES.md
           files: |
             dist/*.tar.gz
-            dist/*.tar.gz.sha256
             dist/*.zip
-            dist/*.zip.sha256
-            dist/**/*.ipk
-            dist/**/*.ipk.sha256
-            dist/**/*.apk
-            dist/**/*.apk.sha256
+            dist/*.ipk
+            dist/*.apk
+            dist/*.sha256
+            dist/SHA256SUMS
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+  publish:
+    name: Publish crates.io packages
+    needs: [verify, draft]
+    if: needs.verify.outputs.publish == 'true' && github.repository == 'BryanHeBY/meowz'
+    uses: ./.github/workflows/publish.yml
+    with:
+      release_tag: ${{ needs.verify.outputs.tag }}
+      source_sha: ${{ needs.verify.outputs.source_sha }}
