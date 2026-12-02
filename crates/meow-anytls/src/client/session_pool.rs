@@ -128,10 +128,6 @@ impl SessionPool {
     /// map without `close` would leak their sockets.
     pub fn reset(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!("[SessionPool] reset without a tokio runtime; sessions stay pooled");
-            return;
-        };
         if self.reset_running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -139,7 +135,7 @@ impl SessionPool {
         let generation = Arc::clone(&self.generation);
         let running = Arc::clone(&self.reset_running);
         let cleanup_flight = Arc::clone(&self.cleanup_flight);
-        runtime.spawn(async move {
+        self.runtime.spawn(async move {
             loop {
                 let flight = Arc::clone(&cleanup_flight).lock_owned().await;
                 let (retired, handled) = {
@@ -259,168 +255,22 @@ impl SessionPool {
 
     /// Clean up expired idle sessions
     pub async fn cleanup_expired(&self) {
-        let flight = Arc::clone(&self.cleanup_flight).lock_owned().await;
-        let now = Instant::now();
-        let mut sessions = self.idle_sessions.write().await;
-
-        if sessions.is_empty() {
-            return;
-        }
-
-        let initial_count = sessions.len();
-        let cleanup_span = info_span!(
-            "anytls.session_pool.cleanup",
-            idle_initial = initial_count as u64,
-            removed = field::Empty,
-            remaining = field::Empty
-        );
-        // Record-only span — an Entered guard held across the awaits below
-        // would leak this span onto unrelated tasks on this worker thread.
-        let mut to_remove = Vec::new();
-        let mut active_count = 0;
-
-        // Iterate from oldest to newest (ascending seq order)
-        for (seq, pooled) in sessions.iter() {
-            let idle_duration = now.duration_since(pooled.idle_since);
-
-            if pooled.session.is_closed() {
-                to_remove.push(*seq);
-                continue;
-            }
-
-            // Never retire a session that is still carrying streams — pooled
-            // sessions are reused in place (see `get_idle_session`), so an
-            // active long-lived stream can outlive the idle timeout.
-            if pooled.session.has_active_streams().await {
-                active_count += 1;
-                continue;
-            }
-
-            // Keep sessions that haven't expired
-            if idle_duration < self.config.idle_timeout {
-                active_count += 1;
-                continue;
-            }
-
-            // Keep at least min_idle_sessions
-            if active_count < self.config.min_idle_sessions {
-                active_count += 1;
-                tracing::trace!(
-                    "[SessionPool] Keeping expired session (seq={}) to maintain min_idle={}",
-                    seq,
-                    self.config.min_idle_sessions
-                );
-                continue;
-            }
-
-            // Mark for removal
-            tracing::debug!(
-                "[SessionPool] 🗑️ Marking session for cleanup (seq={}, idle_for={:.1}s)",
-                seq,
-                idle_duration.as_secs_f64()
-            );
-            to_remove.push(*seq);
-        }
-
-        let retired: Vec<_> = to_remove
-            .iter()
-            .filter_map(|seq| sessions.remove(seq))
-            .collect();
-        let remaining = sessions.len();
-        drop(sessions);
-
-        let removed = retired.len();
-        if removed > 0 {
-            tracing::debug!(
-                "[SessionPool] Cleaned up {} expired sessions ({} -> {} idle)",
-                removed,
-                initial_count,
-                remaining
-            );
-        }
-        cleanup_span.record("removed", removed as u64);
-        cleanup_span.record("remaining", remaining as u64);
-        close_retired_sessions(retired, flight).await;
+        cleanup_expired_sessions(&self.idle_sessions, &self.cleanup_flight, &self.config).await;
     }
 
     /// Start automatic cleanup task
     fn start_cleanup_task(&self) {
         let idle_sessions = Arc::clone(&self.idle_sessions);
-        let check_interval = self.config.check_interval;
-        let idle_timeout = self.config.idle_timeout;
-        let min_idle = self.config.min_idle_sessions;
-        let cleanup_task_handle = Arc::clone(&self.cleanup_task);
         let cleanup_flight = Arc::clone(&self.cleanup_flight);
-
-        let handle = tokio::spawn(async move {
-            let mut interval_timer = interval(check_interval);
-
-            tracing::debug!(
-                "[SessionPool] Cleanup task started (interval={:?}, timeout={:?}, min_idle={})",
-                check_interval,
-                idle_timeout,
-                min_idle
-            );
-
+        let config = self.config.clone();
+        let handle = self.runtime.spawn(async move {
+            let mut timer = interval(config.check_interval);
             loop {
-                interval_timer.tick().await;
-
-                // Perform cleanup
-                let flight = Arc::clone(&cleanup_flight).lock_owned().await;
-                let now = Instant::now();
-                let mut sessions = idle_sessions.write().await;
-
-                if sessions.is_empty() {
-                    continue;
-                }
-
-                let mut to_remove = Vec::new();
-                let mut active_count = 0;
-
-                for (seq, pooled) in sessions.iter() {
-                    let idle_duration = now.duration_since(pooled.idle_since);
-
-                    if pooled.session.is_closed() {
-                        to_remove.push(*seq);
-                        continue;
-                    }
-
-                    // Don't retire a session still carrying streams.
-                    if pooled.session.has_active_streams().await {
-                        active_count += 1;
-                        continue;
-                    }
-
-                    if idle_duration < idle_timeout {
-                        active_count += 1;
-                        continue;
-                    }
-
-                    if active_count < min_idle {
-                        active_count += 1;
-                        continue;
-                    }
-
-                    to_remove.push(*seq);
-                }
-
-                let retired: Vec<_> = to_remove
-                    .iter()
-                    .filter_map(|seq| sessions.remove(seq))
-                    .collect();
-                drop(sessions);
-                if !retired.is_empty() {
-                    tracing::debug!(
-                        "[SessionPool] Auto-cleanup: removed {} expired sessions",
-                        retired.len()
-                    );
-                }
-                close_retired_sessions(retired, flight).await;
+                timer.tick().await;
+                cleanup_expired_sessions(&idle_sessions, &cleanup_flight, &config).await;
             }
         });
-
-        // Store the handle
-        if let Ok(mut task) = cleanup_task_handle.try_lock() {
+        if let Ok(mut task) = self.cleanup_task.try_lock() {
             *task = Some(handle);
         };
     }
@@ -433,6 +283,48 @@ impl SessionPool {
             tracing::debug!("[SessionPool] Cleanup task stopped");
         }
     }
+}
+
+async fn cleanup_expired_sessions(
+    idle_sessions: &RwLock<BTreeMap<u64, PooledSession>>,
+    cleanup_flight: &Arc<Mutex<()>>,
+    config: &SessionPoolConfig,
+) {
+    let flight = Arc::clone(cleanup_flight).lock_owned().await;
+    let now = Instant::now();
+    let mut sessions = idle_sessions.write().await;
+    if sessions.is_empty() {
+        return;
+    }
+
+    let cleanup_span = info_span!(
+        "anytls.session_pool.cleanup",
+        idle_initial = sessions.len() as u64,
+        removed = field::Empty,
+        remaining = field::Empty
+    );
+    let mut to_remove = Vec::new();
+    let mut kept = 0;
+    // Oldest first, preserving the existing minimum and keeping live streams.
+    for (seq, pooled) in sessions.iter() {
+        if !pooled.session.is_closed()
+            && (now.saturating_duration_since(pooled.idle_since) < config.idle_timeout
+                || kept < config.min_idle_sessions
+                || pooled.session.has_active_streams().await)
+        {
+            kept += 1;
+        } else {
+            to_remove.push(*seq);
+        }
+    }
+    let retired: Vec<_> = to_remove
+        .into_iter()
+        .filter_map(|seq| sessions.remove(&seq))
+        .collect();
+    cleanup_span.record("removed", retired.len() as u64);
+    cleanup_span.record("remaining", sessions.len() as u64);
+    drop(sessions);
+    close_retired_sessions(retired, flight).await;
 }
 
 /// The first poll transfers the already-detached batch to an owned task before
@@ -803,6 +695,25 @@ mod tests {
         );
         assert!(!retained.is_closed());
         drop(flight);
+    }
+
+    #[tokio::test]
+    async fn resetting_pool_off_runtime_closes_active_sessions() {
+        let pool = Arc::new(SessionPool::new());
+        let session = test_session(1);
+        pool.add_idle_session(Arc::clone(&session)).await;
+        let (_stream, synack) = session.open_stream().await.unwrap();
+        let resetting = Arc::clone(&pool);
+        std::thread::spawn(move || resetting.reset())
+            .join()
+            .unwrap();
+        assert!(pool.get_idle_session().await.is_none());
+        let result = tokio::time::timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("off-runtime reset must notify active streams")
+            .unwrap();
+        assert!(matches!(result, Err(crate::AnyTlsError::SessionClosed)));
+        assert_eq!(pool.idle_count().await, 0);
     }
 
     /// meow-rs issue #695: a reset stops handing out pooled sessions at once,
