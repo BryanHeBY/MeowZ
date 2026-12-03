@@ -13,6 +13,70 @@ pub(crate) const AVAILABLE: bool = cfg!(all(
     not(any(target_os = "ios", target_os = "tvos"))
 ));
 
+/// # Safety
+/// The engine handle and input slices are valid throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_record_network_change(
+    engine: *const EngineHandle,
+    generation: u64,
+    warning: u32,
+    message: Bytes,
+    fields_json: Bytes,
+) -> Status {
+    let (Some(engine), Some(message), Some(fields)) = (unsafe {
+        (
+            engine.as_ref(),
+            message.to_string(logbook::MAX_MESSAGE),
+            fields_json.to_string(16 * 1024),
+        )
+    }) else {
+        return Status::Invalid;
+    };
+    if !AVAILABLE {
+        return Status::Unsupported;
+    }
+    let level = match warning {
+        0 => logbook::Level::Info,
+        1 => logbook::Level::Warning,
+        _ => return Status::Invalid,
+    };
+    if message.trim().is_empty() || message.chars().any(char::is_control) {
+        return Status::Invalid;
+    }
+    let fields = if fields.is_empty() {
+        serde_json::Map::new()
+    } else {
+        let Ok(fields) =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&fields)
+        else {
+            return Status::Invalid;
+        };
+        fields
+    };
+
+    // Keep the generation and active engine stable until the event enters
+    // the logbook. Its writer drains queued events when the engine stops.
+    let state = engine.state.lock();
+    if engine.stop.is_cancelled() {
+        return Status::Closed;
+    }
+    if state.ready.is_none() {
+        return Status::Busy;
+    }
+    if state.network_generation != generation {
+        return Status::Expired;
+    }
+    if !logbook::enabled() {
+        return Status::Unsupported;
+    }
+    let mut event = logbook::event("network.change", level, message);
+    for (key, value) in fields {
+        event = event.field(&key, value);
+    }
+    event.record();
+    Status::Ok
+}
+
 #[derive(Default)]
 pub(crate) struct TrafficContext {
     label: String,

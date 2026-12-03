@@ -251,6 +251,8 @@ int main(int argc, char **argv) {
     assert(meowz_engine_create(&config, &engine) == MEOWZ_OK);
     assert(meowz_engine_wait_ready(engine, 0) == MEOWZ_TIMEOUT);
     assert(meowz_capabilities() & MEOWZ_CAP_HISTORY);
+    assert(meowz_capabilities() & MEOWZ_CAP_NETWORK_EVENTS);
+    assert(meowz_engine_record_network_change(engine, 0, 0, bytes("Too early"), bytes("")) == MEOWZ_BUSY);
     assert(meowz_engine_set_traffic_context(engine, 0, bytes("Wi-Fi"), 28800, 0, 0) == MEOWZ_OK);
     assert(meowz_engine_set_connection_owner_lookup(engine, connection_owner) == MEOWZ_OK);
     assert(meowz_engine_set_raw_dns(engine, raw_dns, NULL) == MEOWZ_OK);
@@ -300,6 +302,12 @@ int main(int argc, char **argv) {
     assert(meowz_config_validate(bytes("mode: ["), config.data_dir, diagnostic,
                                  sizeof(diagnostic), &required) == MEOWZ_INVALID);
     assert(required > 1 && diagnostic[0] != '\0');
+    const char *invalid_dns =
+        "dns:\n  enable: true\n  nameserver: ['https://192.0.2.1/dns-query?h3=secret-query-value']\n";
+    assert(meowz_config_validate(bytes(invalid_dns), config.data_dir, diagnostic,
+                                 sizeof(diagnostic), &required) == MEOWZ_INVALID);
+    assert(strstr(diagnostic, "nameserver entry 1") != NULL);
+    assert(strstr(diagnostic, "secret-query-value") == NULL && strstr(diagnostic, "dns-query") == NULL);
     assert(meowz_engine_error(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
     assert(required == 1);
     check_controller(port, token, 200);
@@ -311,6 +319,11 @@ int main(int argc, char **argv) {
     assert(meowz_engine_prepare_dns(engine, revision, bytes("enhanced-mode: foo"),
         &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_INVALID);
     assert(candidate == NULL && strstr(diagnostic, "enhanced-mode") != NULL);
+    assert(meowz_engine_prepare_dns(engine, revision,
+        bytes("enable: true\nnameserver: ['https://192.0.2.1/dns-query?h3=secret-query-value']"),
+        &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_INVALID);
+    assert(candidate == NULL && strstr(diagnostic, "invalid nameserver parameters") != NULL);
+    assert(strstr(diagnostic, "secret-query-value") == NULL);
     assert(meowz_engine_prepare_dns(engine, revision,
         bytes("enable: true\nenhanced-mode: redir-host\nnameserver: [127.0.0.1:9]"),
         &candidate, NULL, 0, NULL) == MEOWZ_OK);
@@ -333,6 +346,10 @@ int main(int argc, char **argv) {
     assert(meowz_engine_get_network_generation(engine, &generation) == MEOWZ_OK && generation == 2);
     assert(meowz_engine_set_traffic_context(engine, 1, bytes("Cellular"), 28800, 0, 0) == MEOWZ_EXPIRED);
     assert(meowz_engine_set_traffic_context(engine, 2, bytes("Cellular"), 28800, 0, 0) == MEOWZ_OK);
+    assert(meowz_engine_record_network_change(engine, 1, 0, bytes("Stale change"), bytes("")) == MEOWZ_EXPIRED);
+    assert(meowz_engine_record_network_change(engine, 2, 0, bytes("Invalid fields"), bytes("[]")) == MEOWZ_INVALID);
+    assert(meowz_engine_record_network_change(engine, 2, 1, bytes("Switched to cellular"),
+        bytes("{\"active_network_info\":\"MOBILE CONNECTED\",\"device_idle\":false}")) == MEOWZ_OK);
 
     meowz_attachment_config tun = {
         .struct_size = sizeof(tun),
@@ -379,12 +396,17 @@ int main(int argc, char **argv) {
         close(pair[0]);
         close(pair[1]);
     }
+    assert(meowz_engine_record_network_change(engine, 2, 0, bytes("Stopped"), bytes("")) == MEOWZ_CLOSED);
     assert(meowz_engine_destroy(engine) == MEOWZ_OK);
     char history[8192];
     assert(meowz_history_read_events(config.data_dir, bytes(""), NULL, 0, &required) == MEOWZ_BUFFER_TOO_SMALL);
     assert(required > 32 && required <= sizeof(history));
     assert(meowz_history_read_events(config.data_dir, bytes(""), history, sizeof(history), &required) == MEOWZ_OK);
     assert(strstr(history, "embedded configuration") != NULL);
+    assert(meowz_history_read_events(config.data_dir, bytes("{\"kind\":\"network.change\"}"),
+                                    history, sizeof(history), &required) == MEOWZ_OK);
+    assert(strstr(history, "Switched to cellular") != NULL && strstr(history, "MOBILE CONNECTED") != NULL);
+    assert(strstr(history, "Stale change") == NULL);
     assert(meowz_history_read_traffic(config.data_dir, bytes("{\"by\":\"interface\"}"),
                                       history, sizeof(history), &required) == MEOWZ_OK);
     assert(strstr(history, "\"by\":\"interface\"") != NULL);

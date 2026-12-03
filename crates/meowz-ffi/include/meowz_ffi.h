@@ -37,6 +37,7 @@ enum {
     MEOWZ_CAP_DNS_UPDATE = 256,
     MEOWZ_CAP_RAW_DNS = 512,
     MEOWZ_CAP_RUNTIME_PROBES = 1024,
+    MEOWZ_CAP_NETWORK_EVENTS = 2048,
     MEOWZ_PACKETS_READABLE = 1,
     MEOWZ_PACKETS_WRITABLE = 2
 };
@@ -140,7 +141,8 @@ const char *meowz_native_version(void); /* Library-owned and NUL-terminated. */
  * host control thread. The return value describes validation. The optional
  * message is copied only when the buffer fits, including its terminator;
  * required receives the necessary capacity even when no buffer is supplied.
- * Keep diagnostics private to the host because they can refer to user input. */
+ * Invalid DNS endpoints are reported by position and reason without the
+ * endpoint contents. Other diagnostics may still refer to user input. */
 meowz_status meowz_config_validate(meowz_bytes yaml, meowz_bytes data_dir,
                                   char *error, size_t capacity, size_t *required);
 /* A live handle returns its terminal diagnostic or an empty message. */
@@ -175,6 +177,14 @@ meowz_status meowz_engine_get_network_generation(const meowz_engine *, uint64_t 
 meowz_status meowz_engine_set_traffic_context(const meowz_engine *, uint64_t generation,
                                              meowz_bytes network_label, int32_t utc_offset,
                                              int64_t next_change, int32_t next_utc_offset);
+/* Queue a network.change history entry for the last applied generation.
+ * Pass warning=0 (info) or 1 (warning), a single-line message up to 1024 UTF-8
+ * bytes, and empty bytes or a JSON object up to 16 KiB. Supply displayable
+ * data. Returns BUSY before ready, CLOSED after stop, EXPIRED for a stale
+ * generation, and UNSUPPORTED when the logbook is unavailable or disabled. */
+meowz_status meowz_engine_record_network_change(const meowz_engine *, uint64_t generation,
+                                               uint32_t warning, meowz_bytes message,
+                                               meowz_bytes fields_json);
 /* Read the installed history format from an absolute data directory, even
  * after stopping the engine. Use empty query bytes for defaults or a JSON
  * object with the same keys as GET /traffic/ledger and GET /logbook.

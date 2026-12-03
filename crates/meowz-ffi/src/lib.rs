@@ -8,6 +8,10 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use engine::{AttachmentState, Engine, Options};
+// The CLI crate's Full feature selects the same protocol and service
+// features for its shared dependencies as the hosted Full library.
+#[cfg(feature = "full")]
+use meowz as _;
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -216,6 +220,7 @@ pub extern "C" fn meowz_capabilities() -> u64 {
         | 256
         | 512
         | 1024
+        | (u64::from(history::AVAILABLE) << 11)
 }
 
 #[no_mangle]

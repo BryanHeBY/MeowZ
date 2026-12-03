@@ -91,8 +91,12 @@ late completion can receive `MEOWZ_EXPIRED` and release the token.
 The authenticated controller exposes live logs, logbook, traffic statistics
 and the ledger. When the configuration enables persistence, the engine
 flushes records on stop. Supply the platform's network label and UTC offset
-with `meowz_engine_set_traffic_context`. The independent history readers
-work with the same data directory after the VPN disconnects.
+with `meowz_engine_set_traffic_context`. Hosts can use
+`meowz_engine_record_network_change` with the last applied generation to
+record a `network.change` entry with structured details. The independent
+history readers work with the same data directory after the VPN disconnects.
+DNS validation reports an invalid endpoint's position and reason without
+including the invalid URL or its query parameters.
 
 The probe API runs HTTP GET, UDP latency, STUN NAT and bounded bandwidth
 measurements through a named outbound or the engine's current routing.
