@@ -30,7 +30,7 @@ def main():
 
     symbols = set(re.findall(r'\bGLOBAL\s+DEFAULT\s+\d+\s+(\w+)', read('--dyn-syms', '-W')))
     expected = {
-        'meowz_abi_version', 'meowz_native_version', 'meowz_capabilities',
+        'meowz_abi_version', 'meowz_native_version', 'meowz_capabilities', 'meowz_zerotier_api_v1',
         'meowz_engine_create', 'meowz_engine_start', 'meowz_engine_wait_ready',
         'meowz_engine_get_controller_port', 'meowz_engine_request_stop',
         'meowz_engine_wait_stopped', 'meowz_engine_destroy',
@@ -40,6 +40,9 @@ def main():
         'meowz_attachment_from_packets', 'meowz_packets_arm',
         'meowz_packets_submit', 'meowz_packets_drain',
         'meowz_engine_set_network_generation', 'meowz_dns_complete', 'meowz_dns_request_release',
+        'meowz_engine_network_changed', 'meowz_engine_get_network_generation',
+        'meowz_engine_get_dns_revision', 'meowz_engine_replace_dns',
+        'meowz_attachment_get_policy_revision', 'meowz_attachment_apply_policy',
     }
     if missing := expected - symbols:
         raise SystemExit(f'{library}: missing C ABI symbols: {sorted(missing)}')

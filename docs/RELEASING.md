@@ -62,12 +62,14 @@ armeabi-v7a, x86_64 and x86 using the pinned Rust toolchain and NDK r28c.
 It validates ELF architecture, shared library dependencies, C exports and
 16 KiB load alignment on both 64-bit targets before staging
 `meowz-android-ffi-v<version>-full.zip` and its checksum. The archive's
-`manifest.json` records the kernel commit, adapter source and per-ABI hashes.
+`manifest.json` records the kernel commit, adapter source, the two native
+interface versions and per-ABI hashes.
 
 Before making an Android release public, validate the ZIP through the
 downstream JNI shim on an arm64 device and an x86_64 emulator. Cover VPN
-start, TUN replacement with the controller still reachable, DNS and TCP/UDP,
-and ZeroTier initialization and traffic. See the native host contract.
+start, TUN mode handoff with the controller still reachable, DNS and
+TCP/UDP on both paths after a network switch, and ZeroTier route or app
+revocation while packets are in flight. See the native host contract.
 [Native host guide](../crates/meowz-ffi/README.md)
 
 ## First publication

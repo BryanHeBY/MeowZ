@@ -16,7 +16,7 @@ const MAX_JSON: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
-enum Mode {
+pub(super) enum Mode {
     All,
     #[default]
     Allow,
@@ -69,7 +69,7 @@ pub(crate) struct Config {
     pub allow_default: bool,
     pub dns_mode: DnsMode,
     pub dns_servers: Vec<Ipv4Addr>,
-    conflicts: Vec<Prefix>,
+    pub(super) conflicts: Vec<Prefix>,
     pub filter: AppFilter,
     pub clash_filter: AppFilter,
     pub moons: Vec<MoonOrbit>,
@@ -107,7 +107,7 @@ impl Config {
     }
 }
 
-fn prefix(raw: &str) -> Result<Prefix, &'static str> {
+pub(super) fn prefix(raw: &str) -> Result<Prefix, &'static str> {
     let (ip, length) = raw.trim().split_once('/').ok_or("expected IPv4 CIDR")?;
     Prefix::new(
         ip.parse().map_err(|_| "invalid IPv4 address")?,
@@ -257,10 +257,11 @@ mod tests {
 
     #[test]
     fn meow_forwarding_rebuild_preference_does_not_require_an_overlay() {
-        let (overlay, meow, _) =
+        let (overlay, meow, dns) =
             parse_session(br#"{"enabled":false,"meow_forwarding":false}"#).unwrap();
         assert!(overlay.is_none());
         assert!(!meow);
+        assert!(dns.0);
         assert!(parse_session(br#"{}"#).unwrap().1);
     }
 

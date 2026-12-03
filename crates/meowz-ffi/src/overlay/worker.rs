@@ -1,8 +1,10 @@
-//! Runs one native node on a dedicated thread for the lifetime of one VPN.
+//! Runs one native node independently of the Android TUN attachment.
 use super::{
     client::{self, Client, Frame, NetworkView},
     config::{Config, DnsMode},
+    policy::Policy,
     wake::Wake,
+    AdapterHost,
 };
 use meowz_overlay_policy::{
     bridge::{Bridge, Ethernet},
@@ -19,7 +21,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender, TryRecvError},
-        Arc, RwLock,
+        Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -112,94 +114,101 @@ impl NetworkPresentation {
     }
 }
 
-type ManagedPolicy = Arc<RwLock<OverlayPolicy>>;
+type Admission = mpsc::Receiver<Result<(), &'static str>>;
 
-pub(crate) type Admission = tokio::sync::oneshot::Receiver<Result<(), &'static str>>;
+pub(super) type Packet = (u64, Vec<u8>);
 
-pub(crate) struct Worker {
-    pub config: Arc<Config>,
-    ready: Arc<AtomicBool>,
-    managed: ManagedPolicy,
-    quit: Arc<AtomicBool>,
-    packets: SyncSender<Vec<u8>>,
-    wake: Arc<Wake>,
+struct Shared {
+    config: Config,
+    ready: AtomicBool,
+    authorized: AtomicBool,
+    failed: AtomicBool,
+    quit: AtomicBool,
+    policy: parking_lot::RwLock<Policy>,
+    wake: Wake,
+    host: Arc<AdapterHost>,
+}
+
+pub(super) struct Worker {
+    shared: Arc<Shared>,
+    packets: SyncSender<Packet>,
     task: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    pub(crate) fn start(
+    pub fn start(
         config: Config,
         root: PathBuf,
-        tun_out: tokio::sync::mpsc::Sender<Vec<u8>>,
+        host: Arc<AdapterHost>,
+        tun_out: tokio::sync::mpsc::Sender<Packet>,
     ) -> std::io::Result<(Self, Admission)> {
-        let (admitted, admission) = tokio::sync::oneshot::channel();
-        let config = Arc::new(config);
-        let ready = Arc::new(AtomicBool::new(false));
-        let quit = Arc::new(AtomicBool::new(false));
-        let managed = Arc::new(RwLock::new(OverlayPolicy::membership_only()));
+        let (admitted, admission) = mpsc::channel();
+        let policy = parking_lot::RwLock::new(Policy::new(&config));
+        let shared = Arc::new(Shared {
+            config,
+            ready: AtomicBool::new(false),
+            authorized: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            policy,
+            wake: Wake::new()?,
+            host,
+        });
         let (packets, incoming) = mpsc::sync_channel(128);
-        let wake = Arc::new(Wake::new()?);
-        let worker_wake = Arc::clone(&wake);
-        let thread_state = (config.clone(), ready.clone(), quit.clone(), managed.clone());
+        let thread = Arc::clone(&shared);
         let task = thread::Builder::new()
             .name("meowz-zerotier".into())
-            .spawn(move || {
-                run(
-                    thread_state,
-                    &root,
-                    incoming,
-                    &tun_out,
-                    &worker_wake,
-                    admitted,
-                );
-            })?;
+            .spawn(move || run(&thread, &root, incoming, &tun_out, admitted))?;
         Ok((
             Self {
-                config,
-                ready,
-                managed,
-                quit,
+                shared,
                 packets,
-                wake,
                 task: Some(task),
             },
             admission,
         ))
     }
 
-    pub(crate) fn classify(&self, packet: &[u8]) -> Destination {
-        let ready = self.ready.load(Ordering::Acquire);
-        let route = if self.config.use_managed {
-            self.managed
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .classify_packet(packet, ready)
-        } else {
-            self.config.policy.classify_packet(packet, ready)
-        }
-        .unwrap_or(Destination::DropOverlayUnavailable);
-        if route == Destination::Clash && self.config.default_candidate(packet) {
-            Destination::ZeroTierDefault
-        } else {
-            route
-        }
+    pub fn config(&self) -> &Config {
+        &self.shared.config
     }
 
-    pub(crate) fn wants_dns(&self, packet: &[u8]) -> bool {
-        self.config.dns_mode != DnsMode::Off && system_dns(packet).is_some()
+    pub fn policy(&self) -> &parking_lot::RwLock<Policy> {
+        &self.shared.policy
     }
-    pub(crate) fn transmit(&self, packet: Vec<u8>) {
-        if self.packets.try_send(packet).is_ok() {
-            self.wake.signal();
+
+    pub fn ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire)
+    }
+
+    pub fn authorized(&self) -> bool {
+        self.shared.authorized.load(Ordering::Acquire)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Acquire)
+    }
+
+    pub fn wake(&self) {
+        self.shared.wake.signal();
+    }
+
+    pub fn wants_dns(&self, packet: &[u8]) -> bool {
+        self.config().dns_mode != DnsMode::Off && system_dns(packet).is_some()
+    }
+
+    pub fn transmit(&self, epoch: u64, packet: Vec<u8>) {
+        if self.packets.try_send((epoch, packet)).is_ok() {
+            self.wake();
         }
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.ready.store(false, Ordering::Release);
-        self.quit.store(true, Ordering::Release);
-        self.wake.signal();
+        self.shared.ready.store(false, Ordering::Release);
+        self.shared.quit.store(true, Ordering::Release);
+        self.wake();
         if let Some(task) = self.task.take() {
             let _ = task.join();
         }
@@ -275,13 +284,22 @@ fn remove_moon_file(path: &Path) -> std::io::Result<()> {
 }
 
 fn run(
-    (config, ready, quit, managed): (Arc<Config>, Arc<AtomicBool>, Arc<AtomicBool>, ManagedPolicy),
+    shared: &Shared,
     root: &Path,
-    incoming: mpsc::Receiver<Vec<u8>>,
-    tun_out: &tokio::sync::mpsc::Sender<Vec<u8>>,
-    wake: &Wake,
-    admitted: tokio::sync::oneshot::Sender<Result<(), &'static str>>,
+    incoming: mpsc::Receiver<Packet>,
+    tun_out: &tokio::sync::mpsc::Sender<Packet>,
+    admitted: mpsc::Sender<Result<(), &'static str>>,
 ) {
+    let Shared {
+        config,
+        ready,
+        authorized,
+        failed,
+        quit,
+        policy,
+        wake,
+        host,
+    } = shared;
     let mut admission = Some(admitted);
     let state_path = root.join("state");
     let status_path = root.join("status.json");
@@ -302,7 +320,7 @@ fn run(
     publish(&status_path, &mut last, &status);
     let result = (|| -> Result<(), &'static str> {
         fs::create_dir_all(&state_path).map_err(|_| "could not create node state")?;
-        let mut client = Client::open(&state_path)?;
+        let mut client = Client::open(&state_path, Arc::clone(host))?;
         status.node = Some(format!("{:010x}", client.address()));
         let network = config.network.sdk_value();
         let status_code = client.join(network);
@@ -378,11 +396,37 @@ fn run(
         let mut dns = Vec::new();
         let mut dns_flows = HashMap::new();
         let mut last_network_view = None;
+        let mut bridge_epoch = 0;
         while !quit.load(Ordering::Acquire) {
+            let network_generation = {
+                let state = policy.read();
+                (state.network_generation != state.applied_network_generation)
+                    .then_some(state.network_generation)
+            };
+            if let Some(generation) = network_generation {
+                ready.store(false, Ordering::Release);
+                if !client.rebind() {
+                    wake.clear()
+                        .map_err(|_| "could not clear ZeroTier wake signal")?;
+                    if !quit.load(Ordering::Acquire) {
+                        wake.wait([-1, -1], MAINTENANCE)
+                            .map_err(|_| "could not wait for ZeroTier network")?;
+                    }
+                    continue;
+                }
+                while client.receive().is_ok() {}
+                policy.write().applied_network_generation = generation;
+                current = None;
+                last_routes = None;
+            }
             if client.step() != 0 {
                 return Err("native ZeroTier transport stopped");
             }
             let view = client.network(network);
+            authorized.store(
+                view.is_some_and(|view| view.status == NETWORK_STATUS_OK),
+                Ordering::Release,
+            );
             let online = client.online();
             let usable =
                 view.filter(|v| online && v.status == NETWORK_STATUS_OK && v.first_ipv4 != 0);
@@ -424,35 +468,41 @@ fn run(
                         .chain(routes.iter().map(|r| r.target))
                         .map(|p| p.to_string())
                         .collect();
-                    let policy = if config.use_managed {
-                        let computed = config.managed_policy(subnet, &routes);
-                        let shown = computed
-                            .prefixes()
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect();
-                        *managed.write().unwrap_or_else(|p| p.into_inner()) = computed;
-                        shown
+                    let mut state = policy.write();
+                    state.set_managed(config.managed_policy(subnet, &routes));
+                } else {
+                    status.effective_routes.clear();
+                    policy.write().set_managed(OverlayPolicy::membership_only());
+                }
+                current = next;
+            }
+            {
+                let state = policy.read();
+                if bridge_epoch != state.epoch {
+                    bridge_epoch = state.epoch;
+                    dns_flows.clear();
+                    bridge = next.and_then(|(ip, _, mac, mtu)| {
+                        if client.subscribe_arp(network, u32::from(ip)) != 0 {
+                            return None;
+                        }
+                        Bridge::new(TUN_IP, ip, mac, mtu)
+                    });
+                    while client.receive().is_ok() {}
+                    let effective = if state.use_managed {
+                        &state.managed
                     } else {
-                        config
-                            .policy
+                        &state.routes
+                    };
+                    status.effective_routes = if bridge.is_some() {
+                        effective
                             .prefixes()
                             .iter()
                             .map(ToString::to_string)
                             .collect()
-                    };
-                    status.effective_routes = policy;
-                } else {
-                    status.effective_routes.clear();
-                }
-                bridge = next.and_then(|(ip, _, mac, mtu)| {
-                    if client.subscribe_arp(network, u32::from(ip)) != 0 {
-                        None
                     } else {
-                        Bridge::new(TUN_IP, ip, mac, mtu)
-                    }
-                });
-                current = next;
+                        Vec::new()
+                    };
+                }
             }
             ready.store(bridge.is_some(), Ordering::Release);
             if last_moons.is_none_or(|then| clock.duration_since(then) >= Duration::from_secs(5)) {
@@ -503,7 +553,8 @@ fn run(
             publish(&status_path, &mut last, &status);
 
             let mut more_frames = false;
-            if let Some(bridge) = bridge.as_mut() {
+            let state = policy.read();
+            if let Some(bridge) = bridge.as_mut().filter(|_| state.can_forward(bridge_epoch)) {
                 let now = Instant::now();
                 if now.duration_since(last_expire) >= Duration::from_secs(1) {
                     bridge.expire(now);
@@ -535,7 +586,7 @@ fn run(
                         }) {
                             continue;
                         }
-                        let _ = tun_out.try_send(pkt);
+                        let _ = tun_out.try_send((bridge_epoch, pkt));
                     }
                     for reply in incoming.frames {
                         send(&mut client, network, reply);
@@ -546,6 +597,7 @@ fn run(
                 while client.receive().is_ok() {}
             }
 
+            drop(state);
             if quit.load(Ordering::Acquire) {
                 break;
             }
@@ -558,10 +610,17 @@ fn run(
                 if quit.load(Ordering::Acquire) {
                     break;
                 }
+                if policy.read().epoch != bridge_epoch {
+                    continue;
+                }
                 message = incoming.try_recv();
             }
             match message {
-                Ok(packet) => {
+                Ok((epoch, packet)) => {
+                    let state = policy.read();
+                    if epoch != bridge_epoch || !state.can_forward(epoch) {
+                        continue;
+                    }
                     let Some(bridge) = bridge.as_mut() else {
                         continue;
                     };
@@ -583,17 +642,10 @@ fn run(
                         }
                         continue;
                     }
-                    let target = if config.use_managed {
-                        managed
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .classify_packet(&packet, true)
-                    } else {
-                        config.policy.classify_packet(&packet, true)
-                    };
-                    if target != Ok(Destination::ZeroTier)
-                        && (target != Ok(Destination::Clash) || !config.default_candidate(&packet))
-                    {
+                    if !matches!(
+                        state.classify(config, &packet, true),
+                        Destination::ZeroTier | Destination::ZeroTierDefault
+                    ) {
                         continue;
                     }
                     let Ok(flow) = wire::flow(&packet) else {
@@ -629,6 +681,8 @@ fn run(
         let _ = admission.send(result);
     }
     ready.store(false, Ordering::Release);
+    authorized.store(false, Ordering::Release);
+    failed.store(result.is_err(), Ordering::Release);
     status.phase = if result.is_ok() { "stopped" } else { "failed" };
     status.ip = None;
     status.moons.clear();

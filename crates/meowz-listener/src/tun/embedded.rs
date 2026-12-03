@@ -3,7 +3,10 @@
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
-use std::sync::{atomic::AtomicUsize, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize},
+    Arc, Mutex,
+};
 
 use futures::{SinkExt, StreamExt};
 use meowz_tunnel::Tunnel;
@@ -24,7 +27,7 @@ pub trait PacketDevice: Send + Sync + 'static {
 pub async fn run(
     tunnel: Tunnel,
     config: TunListenerConfig,
-    local_dns: Option<IpAddr>,
+    capture: (Option<IpAddr>, Arc<AtomicBool>),
     device: impl PacketDevice,
     stop: impl Future<Output = ()> + Send,
     ready: oneshot::Sender<()>,
@@ -39,7 +42,8 @@ pub async fn run(
         v6: config.inet6_address,
         nat: None,
     };
-    let capture = udp::DnsCapture(config.dns_hijack, local_dns);
+    let capture = udp::DnsCapture::live(capture.0, capture.1);
+    let udp_capture = capture.clone();
 
     let mut pumps = JoinSet::new();
     pumps.spawn(async move {
@@ -73,7 +77,7 @@ pub async fn run(
             udp::run_udp(
                 tunnel,
                 udp::UdpIo::Lwip(udp_socket),
-                capture,
+                udp_capture,
                 Some(config.mtu),
                 config.udp_timeout,
                 "embedded-tun".to_owned(),

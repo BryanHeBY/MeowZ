@@ -1235,7 +1235,7 @@ impl TunListener {
         tasks.spawn(udp::run_udp(
             self.tunnel.clone(),
             udp_io,
-            udp::DnsCapture(cfg.dns_hijack, None),
+            udp::DnsCapture::fixed(cfg.dns_hijack),
             self.tcp_dns_hijack.then_some(cfg.mtu),
             cfg.udp_timeout,
             self.name.clone(),
@@ -1248,7 +1248,7 @@ impl TunListener {
             tasks.spawn(udp::run_udp(
                 self.tunnel.clone(),
                 udp::UdpIo::Lwip(socket),
-                udp::DnsCapture(cfg.dns_hijack, None),
+                udp::DnsCapture::fixed(cfg.dns_hijack),
                 self.tcp_dns_hijack.then_some(cfg.mtu),
                 cfg.udp_timeout,
                 self.name.clone(),

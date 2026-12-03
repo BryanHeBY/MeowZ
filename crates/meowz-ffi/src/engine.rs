@@ -27,10 +27,19 @@ pub(crate) struct Options {
     pub host: Arc<Host>,
 }
 
+pub(crate) type ProxyProviders =
+    dashmap::DashMap<String, Arc<meowz_config::proxy_provider::ProxyProvider>>;
+
+#[derive(Clone)]
 pub(crate) struct Ready {
     pub tunnel: Tunnel,
     pub runtime: Handle,
     pub port: u16,
+    pub raw: Arc<RwLock<meowz_config::raw::RawConfig>>,
+    pub proxies: Arc<ProxyProviders>,
+    pub rule_providers: Arc<
+        RwLock<std::collections::HashMap<String, Arc<meowz_config::rule_provider::RuleProvider>>>,
+    >,
 }
 
 #[derive(Default)]
@@ -39,6 +48,8 @@ pub(crate) struct State {
     pub stopped: Option<Status>,
     pub attachment: Option<Arc<Attachment>>,
     pub children: usize,
+    pub network_generation: u64,
+    pub dns_revision: u64,
 }
 
 pub struct Engine {
@@ -99,7 +110,10 @@ impl Engine {
     }
 
     pub(crate) fn request_stop(&self) {
-        self.stop.cancel();
+        {
+            let _guard = self.state.lock();
+            self.stop.cancel();
+        }
         self.host.dns.expire();
         if self.options.lock().take().is_some() {
             self.finish(Status::Ok);
@@ -156,25 +170,10 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
         () = engine.stop.cancelled() => return Ok(()),
     };
     let mut tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
-    let _resolver_lease = if config.dns.enabled
-        || options.host.dns.enabled()
-        || cfg!(any(target_os = "android", target_os = "ios"))
-    {
-        let hook: Arc<dyn meowz_common::HostResolver> =
-            if !config.dns.enabled && options.host.dns.enabled() {
-                options.host
-            } else {
-                Arc::new(meowz_dns::ResolverHostHook::new_with_proxy_resolver(
-                    Arc::clone(&config.dns.resolver),
-                    config.dns.proxy_resolver.clone(),
-                ))
-            };
-        let lease = meowz_common::HostResolverLease::claim(hook)?;
-        tunnel.set_host_resolver_publisher(lease.publisher());
-        Some(lease)
-    } else {
-        None
-    };
+    let _resolver_lease = meowz_common::HostResolverLease::claim_optional(
+        crate::runtime::host_resolver(&options.host, &config.dns),
+    )?;
+    tunnel.set_host_resolver_publisher(_resolver_lease.publisher());
     tunnel.set_selection_backing(Arc::clone(&config.selection));
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
     tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
@@ -223,10 +222,10 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
             Some(credential),
             config.api.cors,
             None,
-            raw,
+            Arc::clone(&raw),
             broadcast::channel(64).0,
-            proxies,
-            rules,
+            Arc::clone(&proxies),
+            Arc::clone(&rules),
             rule_refresh,
             proxy_refresh,
             Vec::new(),
@@ -240,10 +239,15 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
     }
 
     {
-        engine.state.lock().ready = Some(Ready {
+        let mut state = engine.state.lock();
+        state.dns_revision = 1;
+        state.ready = Some(Ready {
             tunnel: tunnel.clone(),
             runtime: Handle::current(),
             port,
+            raw,
+            proxies,
+            rule_providers: rules,
         });
         engine.changed.notify_all();
     }

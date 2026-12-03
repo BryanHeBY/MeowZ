@@ -26,7 +26,8 @@ def main():
         'kernel_commit': sha,
         'adapter_origin_commit': 'aff6dce71b97097a9350ebb1d1a3b0e3b605974a',
         'zerotier_source': f'https://github.com/zerotier/ZeroTierOne/tree/{pinned[1]}',
-        'c_abi': '1.0',
+        'c_abi': '2.0',
+        'zerotier_adapter_abi': '1.0',
         'variant': 'full',
         'minimum_android_api': 24,
         'abis': abis,
@@ -39,7 +40,8 @@ def main():
             source = incoming / f'android-ffi-{abi}' / path
             manifest['libraries'][abi] = hashlib.sha256(source.read_bytes()).hexdigest()
             archive.write(source, path)
-        archive.write(package / 'include/meowz_ffi.h', 'include/meowz_ffi.h')
+        for header in ('meowz_ffi.h', 'meowz_zerotier.h'):
+            archive.write(package / 'include' / header, 'include/' + header)
         archive.write(root / 'LICENSE', 'licenses/MeowZ.txt')
         archive.write(package / 'LICENSE.android', 'licenses/Android-adapter.txt')
         for license_file in sorted(native.glob('LICENSE*')):

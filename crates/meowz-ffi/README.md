@@ -1,43 +1,78 @@
 # MeowZ C host library
 
-The Android Full ZIP contains `include/meowz_ffi.h` and `jniLibs/<abi>/libmeowz_ffi.so`
-for arm64-v8a, armeabi-v7a, x86_64 and x86. Android builds target API 24. The JNI
-shim links against this library using the header from the same ZIP. Check the
-Release SHA-256, `meowz_abi_version()` and the capabilities used by the shim.
+The Android Full ZIP contains `include/meowz_ffi.h`,
+`include/meowz_zerotier.h` and `jniLibs/<abi>/libmeowz_ffi.so` for
+arm64-v8a, armeabi-v7a, x86_64 and x86. Builds target API 24. Link the JNI shim
+against the matching ZIP headers, pin its Release SHA-256, check
+`meowz_abi_version()` and use `manifest.json` to verify the artifact.
 
-## Android host sequence
+The generic C ABI is version 2.0. It replaces the development layout used
+during initial integration. Rebuild a JNI shim built with the old header
+against both new headers. The separately versioned ZeroTier table is v1.
 
-1. Provide the engine with YAML, a private data directory, a socket-protection
-   callback and a generated controller credential if the app uses the REST
-   API. The controller binds only to IPv4 loopback. After readiness, obtain its
-   actual port with `meowz_engine_get_controller_port`.
-2. Establish the VPN in the Android app. Pass the raw IP TUN fd, assigned
-   CIDRs, MTU and DNS capture setting to `meowz_attachment_from_fd`. The app
-   owns the original fd and its routes. The native library owns a duplicate.
-3. Pass the optional ZeroTier settings JSON on attachment creation and
-   provide the package lookup callback if the overlay uses app filters. The
-   adapter uses the Android VPN address `172.19.0.1/30` and DNS stub
-   `172.19.0.2`. The ZeroTier worker owns the node, uses the same
-   VPN-protection callback and stores its state and status under the engine
-   data directory's `zerotier/` subdirectory. The native adapter is based on `meowz-android` commit
-   `aff6dce71b97097a9350ebb1d1a3b0e3b605974a`.
-4. To replace the TUN, request attachment stop, wait for acknowledgement,
-   then destroy it. The controller remains available on the same port. Engine
-   stop also stops the active attachment. After a wait timeout, keep the handle
-   and callback context alive and wait again. Release child handles before
-   destroying the engine.
+## Engine and TUN
 
-When the app supplies physical-network DNS callbacks, the engine uses them for
-hostname lookups with YAML DNS disabled. Pass a monotonically increasing
-network generation on a network change. A DNS completion token is owned by the
-host separately from the engine. Late completions can release their tokens
-after receiving `MEOWZ_EXPIRED`.
+1. Create the engine with YAML, a private data directory, socket protection
+   and a generated credential if the app uses the loopback controller. After
+   readiness, get the bound port with `meowz_engine_get_controller_port`.
+2. For MeowZ-only mode, pass the host's raw IP TUN fd to
+   `meowz_attachment_from_fd`. Set the assigned CIDRs, MTU and DNS capture
+   policy. A fixed DNS stub can be specified independently of capturing all
+   traffic to port 53. The native attachment owns a duplicate of the host fd.
+3. To hand the fd between modes or replace the TUN, request attachment stop,
+   wait for acknowledgement, then destroy the attachment. The controller
+   stays on the same port. The host retains the original fd and routes.
+   Keep the attachment's callbacks and context alive through the terminal
+   stop result. After a timeout, wait again. Engine stop also stops the
+   active attachment. Release child handles before destroying the engine.
 
-## Other hosts
+The portable packet attachment accepts and drains raw IP packets in batches.
+Each queue holds at most 64 packets. `meowz_packets_arm` checks and arms
+readiness under the queue lock. Process ready bits returned by the call
+immediately. The callback handles bits that become ready later. The v1
+packet descriptor layout is fixed.
 
-The portable attachment accepts and drains raw IP packets in batches. Each
-queue holds at most 64 packets. `meowz_packets_arm` checks and arms readiness
-under the queue lock. Process ready bits returned by the call immediately;
-the callback handles bits that become ready later. The descriptor layout is
-fixed by the C ABI. Native binaries for other platforms are built separately
-from the Android Full ZIP.
+## Runtime changes
+
+- To replace DNS policy, supply the YAML contents of the `dns` block and the
+  expected DNS revision. After the candidate validates, the accepted policy
+  is published to the running engine. Keep the listener and fake-IP pool
+  configuration stable during hot updates. Exiting fake-IP mode keeps the
+  old mappings available for reverse lookup while the engine is running.
+- To change forwarding policy, submit the settings for the same Attachment
+  with its expected revision. DNS capture changes apply to new TCP flows and
+  UDP DNS queries. The configured stub stays available. Changes to the device
+  addresses, prefixes, MTU or DNS stub return `MEOWZ_REQUIRES_REATTACH`.
+- On physical network change, select the new host socket binding first and
+  then use `meowz_engine_network_changed` to retire old DNS requests and reset
+  old sessions and pools. Report the same generation to the ZeroTier
+  adapter in combination mode. The engine call is synchronous. The adapter
+  exposes its applied socket generation separately through status.
+
+The engine can use physical-network hostname callbacks while YAML DNS is
+disabled. The host owns each accepted completion token independently of
+the engine. A late completion can receive `MEOWZ_EXPIRED` and release the token.
+
+## ZeroTier combination mode
+
+Resolve `meowz_zerotier_api_v1()` from the Full library. Create one node
+using the adapter JSON, a private node directory, and Android protection
+and optional package lookup callbacks. The adapter protects every socket
+using those callbacks and stores state and status under the node directory.
+Keep its callback context alive through node destruction.
+
+Use the table's `attach_fd` with the same engine in combination mode. The
+adapter owns the TUN packet pumps and feeds the same bounded packet queues
+used by the portable attachment. This adapter uses the Android VPN address
+`172.19.0.1/30` and DNS stub `172.19.0.2`. The node and membership can
+survive TUN recreation. Stop and acknowledge the attachment before joining
+another mode. After detaching, destroy the node before replacing its identity.
+
+`update` accepts a JSON patch with any of `forwarding`, `routes`, `app_mode`,
+`packages` and `allow_fallback`. A single call can change both routes and
+app policy. `get_status` reports the current revision and network state.
+A policy change retires queued overlay packets and reply flows from the
+previous version. MeowZ flows can continue. Previously protected overlay
+destinations stay protected after a route is withdrawn. Explicitly setting
+`allow_fallback` permits the app's eligible traffic to fall back to MeowZ,
+subject to its proxy filter. Android owns changes to which apps the VPN captures.

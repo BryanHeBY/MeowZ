@@ -76,6 +76,7 @@ pub(crate) struct Frame {
 }
 
 struct Callbacks {
+    host: std::sync::Arc<super::AdapterHost>,
     out: SyncSender<Frame>,
 }
 
@@ -91,6 +92,7 @@ unsafe extern "C" {
         now: i64,
     ) -> *mut c_void;
     fn mzt_close(client: *mut c_void);
+    fn mzt_rebind(client: *mut c_void, protect: ProtectFn) -> c_int;
     fn mzt_address(client: *const c_void) -> u64;
     fn mzt_online(client: *const c_void) -> c_int;
     fn mzt_join(client: *mut c_void, network: u64) -> c_int;
@@ -134,12 +136,10 @@ unsafe extern "C" {
     fn mzt_subscribe_arp(client: *mut c_void, network: u64, ipv4: u32) -> c_int;
 }
 
-unsafe extern "C" fn protect(_context: *mut c_void, fd: c_int) -> c_int {
-    // Failure to exempt the fd must never fall back to an unprotected socket.
-    std::panic::catch_unwind(|| {
-        meowz_common::socket_protector().is_some_and(|p| p.protect(fd).is_ok()) as c_int
-    })
-    .unwrap_or(0)
+unsafe extern "C" fn protect(context: *mut c_void, fd: c_int) -> c_int {
+    // SAFETY: the native handle retains the callback box until node shutdown.
+    let callbacks = unsafe { &*context.cast::<Callbacks>() };
+    callbacks.host.protect(fd)
 }
 
 unsafe extern "C" fn receive(
@@ -189,10 +189,18 @@ pub(crate) fn moon_id(encoded: &[u8]) -> Option<u64> {
 }
 
 impl Client {
-    pub fn open(path: &Path) -> Result<Self, &'static str> {
+    pub fn rebind(&self) -> bool {
+        // SAFETY: this owning worker drives all SDK socket operations.
+        unsafe { mzt_rebind(self.handle.as_ptr(), protect) != 0 }
+    }
+
+    pub fn open(
+        path: &Path,
+        host: std::sync::Arc<super::AdapterHost>,
+    ) -> Result<Self, &'static str> {
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "invalid state path")?;
         let (out, incoming) = mpsc::sync_channel(128);
-        let mut callbacks = Box::new(Callbacks { out });
+        let mut callbacks = Box::new(Callbacks { host, out });
         // SAFETY: native copies the path during creation. The callback context
         // has one stable address for the lifetime of the native handle.
         let ptr = unsafe {

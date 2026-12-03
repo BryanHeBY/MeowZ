@@ -67,12 +67,37 @@ pub(super) type ReplyMsg = (Vec<u8>, SocketAddr, SocketAddr);
 /// A client datagram: `(payload, client source, destination)`.
 pub(super) type UdpPkt = meowz_lwip::UdpPkt;
 
-#[derive(Clone, Copy)]
-pub(super) struct DnsCapture(pub(super) bool, pub(super) Option<IpAddr>);
+#[derive(Clone)]
+pub(super) struct DnsCapture {
+    initial: bool,
+    stub: Option<IpAddr>,
+    live: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
 
 impl DnsCapture {
-    pub(super) fn matches(self, destination: SocketAddr) -> bool {
-        destination.port() == 53 && (self.0 || self.1 == Some(destination.ip()))
+    pub(super) fn fixed(enabled: bool) -> Self {
+        Self {
+            initial: enabled,
+            stub: None,
+            live: None,
+        }
+    }
+
+    pub(super) fn live(stub: Option<IpAddr>, capture: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            initial: false,
+            stub,
+            live: Some(capture),
+        }
+    }
+
+    pub(super) fn matches(&self, destination: SocketAddr) -> bool {
+        destination.port() == 53
+            && (self.stub == Some(destination.ip())
+                || self
+                    .live
+                    .as_ref()
+                    .map_or(self.initial, |capture| capture.load(Ordering::Acquire)))
     }
 }
 

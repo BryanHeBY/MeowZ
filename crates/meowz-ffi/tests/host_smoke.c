@@ -38,7 +38,7 @@ static void check_controller(uint16_t port, const char *token, unsigned expected
     close(sock);
 }
 
-static void check_dns(int fd) {
+static void check_dns(int fd, uint8_t last_octet) {
     static const uint8_t question[] = {
         0xc0, 0xde, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         4, 'm', 'e', 'o', 'w', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1,
@@ -48,6 +48,7 @@ static void check_dns(int fd) {
         172, 19, 0, 1, 172, 19, 0, 2,
         0xcf, 0x08, 0, 53, 0, 8 + sizeof(question), 0, 0,
     };
+    request[19] = last_octet;
     uint32_t checksum = 0;
     for (size_t i = 0; i < 20; i += 2) {
         checksum += (uint32_t)request[i] << 8 | request[i + 1];
@@ -73,7 +74,7 @@ static void check_dns(int fd) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    assert(meowz_abi_version() == (1u << 16));
+    assert(meowz_abi_version() == (2u << 16));
     const char *token = "safe_contract_test_token_aaaaa999999";
     meowz_engine_config config = {
         .struct_size = sizeof(config),
@@ -91,11 +92,25 @@ int main(int argc, char **argv) {
     assert(meowz_engine_get_controller_port(engine, &port) == MEOWZ_OK && port != 0);
     check_controller(port, token, 200);
     check_controller(port, "wrong", 401);
+    uint64_t revision = 0;
+    assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 1);
+    assert(meowz_engine_replace_dns(engine, revision, bytes("enhanced-mode: invalid"), &revision) == MEOWZ_INVALID);
+    assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 1);
+    assert(meowz_engine_replace_dns(engine, revision,
+        bytes("enable: true\nenhanced-mode: redir-host\nnameserver: [127.0.0.1:9]"), &revision) == MEOWZ_OK);
+    assert(revision == 2);
+    assert(meowz_engine_replace_dns(engine, 1, bytes("enable: false"), &revision) == MEOWZ_EXPIRED);
+    assert(meowz_engine_network_changed(engine, 2) == MEOWZ_OK);
+    assert(meowz_engine_network_changed(engine, 2) == MEOWZ_OK);
+    assert(meowz_engine_network_changed(engine, 1) == MEOWZ_EXPIRED);
+    uint64_t generation = 0;
+    assert(meowz_engine_get_network_generation(engine, &generation) == MEOWZ_OK && generation == 2);
 
     meowz_attachment_config tun = {
         .struct_size = sizeof(tun),
         .ipv4 = bytes("172.19.0.1/30"),
         .mtu = 1500,
+        .dns_stub_ipv4 = {172, 19, 0, 2},
     };
     meowz_attachment *attachment = NULL;
     for (int i = 0; i < 2; i++) {
@@ -103,7 +118,17 @@ int main(int argc, char **argv) {
         assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
         assert(meowz_attachment_from_fd(engine, pair[0], &tun, &attachment) == MEOWZ_OK);
         assert(meowz_attachment_wait_ready(attachment, 15000) == MEOWZ_OK);
-        check_dns(pair[1]);
+        check_dns(pair[1], 2);
+        assert(meowz_attachment_get_policy_revision(attachment, &revision) == MEOWZ_OK && revision == 1);
+        meowz_attachment_config patch = tun;
+        patch.mtu = 1400;
+        assert(meowz_attachment_apply_policy(attachment, revision, &patch, &revision) == MEOWZ_REQUIRES_REATTACH);
+        patch = tun;
+        patch.flags = MEOWZ_ATTACHMENT_DNS_HIJACK;
+        assert(meowz_attachment_apply_policy(attachment, revision, &patch, &revision) == MEOWZ_OK);
+        assert(revision == 2);
+        assert(meowz_attachment_apply_policy(attachment, 1, &tun, &revision) == MEOWZ_EXPIRED);
+        check_dns(pair[1], 53);
         assert(meowz_attachment_destroy(attachment) == MEOWZ_BUSY);
         if (i == 0) {
             assert(meowz_attachment_request_stop(attachment) == MEOWZ_OK);

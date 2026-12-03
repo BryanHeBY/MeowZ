@@ -53,6 +53,7 @@ size_t mzt_moon_roots(mzt_client *client, uint64_t world, mzt_moon_root *out, si
 mzt_client *mzt_open(const char *directory, mzt_protect protect, mzt_frame frame,
                      void *context, int64_t now);
 void mzt_close(mzt_client *client);
+int mzt_rebind(mzt_client *client, mzt_protect protect);
 uint64_t mzt_address(const mzt_client *client);
 int mzt_online(const mzt_client *client);
 int mzt_join(mzt_client *client, uint64_t network);

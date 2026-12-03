@@ -49,11 +49,19 @@ impl Bridge {
         self.start.is_some()
     }
 
+    pub(crate) fn retire_queries(&self) {
+        let mut epoch = self.epoch.lock();
+        if !epoch.1.is_cancelled() {
+            epoch.1.cancel();
+            epoch.1 = CancellationToken::new();
+        }
+    }
+
     pub(crate) fn expire(&self) {
         self.epoch.lock().1.cancel();
     }
 
-    fn advance(&self, generation: u64) -> Status {
+    pub(crate) fn advance(&self, generation: u64) -> Status {
         let mut epoch = self.epoch.lock();
         if epoch.1.is_cancelled() {
             return Status::Closed;
@@ -165,6 +173,7 @@ pub unsafe extern "C" fn meowz_engine_set_network_generation(
     let Some(engine) = (unsafe { engine.as_ref() }) else {
         return Status::Invalid;
     };
+    let _guard = engine.state.lock();
     engine.host.dns.advance(generation)
 }
 

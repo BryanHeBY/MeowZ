@@ -9,7 +9,7 @@ use crate::{Attachment, AttachmentConfig, AttachmentHandle, Status};
 
 pub(crate) unsafe fn settings(
     config: *const AttachmentConfig,
-) -> Result<(TunListenerConfig, String, Exit), Status> {
+) -> Result<(TunListenerConfig, Option<std::net::IpAddr>, Exit), Status> {
     if config.is_null()
         || (unsafe { config.cast::<u32>().read() } as usize)
             < std::mem::size_of::<AttachmentConfig>()
@@ -34,9 +34,8 @@ pub(crate) unsafe fn settings(
         };
         Some(net)
     };
-    let Some(overlay_json) = (unsafe { config.zerotier_json.to_string(256 * 1024) }) else {
-        return Err(Status::Invalid);
-    };
+    let stub = std::net::Ipv4Addr::from(config.dns_stub_ipv4);
+    let local_dns = (!stub.is_unspecified()).then_some(stub.into());
     let tun_config = TunListenerConfig {
         device: None,
         mtu: config.mtu,
@@ -52,12 +51,108 @@ pub(crate) unsafe fn settings(
     };
     Ok((
         tun_config,
-        overlay_json,
+        local_dns,
         Exit {
             callback: config.on_exit,
             context: config.context.expose_provenance(),
         },
     ))
+}
+
+pub(crate) struct ForwardingPolicy {
+    envelope: (
+        ipnet::Ipv4Net,
+        Option<ipnet::Ipv6Net>,
+        u16,
+        Option<std::net::IpAddr>,
+    ),
+    pub(crate) capture: Arc<std::sync::atomic::AtomicBool>,
+    allowed: bool,
+    revision: parking_lot::Mutex<u64>,
+}
+
+impl ForwardingPolicy {
+    pub(crate) fn new(
+        tun: &TunListenerConfig,
+        stub: Option<std::net::IpAddr>,
+        allowed: bool,
+    ) -> Self {
+        Self {
+            envelope: Self::envelope(tun, stub),
+            capture: Arc::new(std::sync::atomic::AtomicBool::new(
+                allowed && tun.dns_hijack,
+            )),
+            allowed,
+            revision: parking_lot::Mutex::new(1),
+        }
+    }
+    fn envelope(
+        tun: &TunListenerConfig,
+        stub: Option<std::net::IpAddr>,
+    ) -> (
+        ipnet::Ipv4Net,
+        Option<ipnet::Ipv6Net>,
+        u16,
+        Option<std::net::IpAddr>,
+    ) {
+        (tun.inet4_address, tun.inet6_address, tun.mtu, stub)
+    }
+}
+
+/// # Safety
+/// The handle and output are valid throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_attachment_get_policy_revision(
+    handle: *const AttachmentHandle,
+    out: *mut u64,
+) -> Status {
+    let (Some(attachment), Some(out)) = (unsafe { (handle.as_ref(), out.as_mut()) }) else {
+        return Status::Invalid;
+    };
+    if attachment.stop.is_cancelled()
+        || !matches!(*attachment.state.borrow(), AttachmentState::Ready)
+    {
+        return Status::Closed;
+    }
+    *out = *attachment.policy.revision.lock();
+    Status::Ok
+}
+
+/// # Safety
+/// The handle, settings, referenced buffers and output are valid through the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_attachment_apply_policy(
+    handle: *const AttachmentHandle,
+    expected: u64,
+    config: *const AttachmentConfig,
+    out: *mut u64,
+) -> Status {
+    let (Some(attachment), Some(out)) = (unsafe { (handle.as_ref(), out.as_mut()) }) else {
+        return Status::Invalid;
+    };
+    let (tun, stub, _) = match unsafe { settings(config) } {
+        Ok(settings) => settings,
+        Err(status) => return status,
+    };
+    let mut revision = attachment.policy.revision.lock();
+    if attachment.stop.is_cancelled()
+        || !matches!(*attachment.state.borrow(), AttachmentState::Ready)
+    {
+        return Status::Closed;
+    }
+    if *revision != expected {
+        return Status::Expired;
+    }
+    if attachment.policy.envelope != ForwardingPolicy::envelope(&tun, stub) {
+        return Status::RequiresReattach;
+    }
+    attachment.policy.capture.store(
+        tun.dns_hijack && attachment.policy.allowed,
+        std::sync::atomic::Ordering::Release,
+    );
+    *revision += 1;
+    *out = *revision;
+    Status::Ok
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +165,7 @@ pub(crate) fn launch<F>(
     engine: &Arc<Engine>,
     out: &mut *mut AttachmentHandle,
     exit: Exit,
+    policy: ForwardingPolicy,
     packets: Option<Arc<Queues>>,
     run: impl FnOnce(Arc<Attachment>, Arc<Engine>, Tunnel) -> F + Send + 'static,
 ) -> Status
@@ -89,6 +185,7 @@ where
         stop: engine.stop.child_token(),
         state: engine::attachment_state(),
         packets,
+        policy,
     });
     let worker = Arc::clone(&attachment);
     let owner = Arc::clone(engine);
@@ -123,19 +220,17 @@ pub(crate) async fn forward(
     owner: &Engine,
     tunnel: meowz_tunnel::Tunnel,
     config: TunListenerConfig,
+    local_dns: Option<std::net::IpAddr>,
     device: impl PacketDevice,
+    stop: &tokio_util::sync::CancellationToken,
 ) -> io::Result<()> {
     let (signal, readiness) = tokio::sync::oneshot::channel();
-    let android_ip = std::net::Ipv4Addr::new(172, 19, 0, 1);
-    let local_dns = (config.inet4_address.addr() == android_ip
-        && config.inet4_address.prefix_len() == 30)
-        .then(|| std::net::Ipv4Addr::new(172, 19, 0, 2).into());
     let forwarding = meowz_listener::tun::embedded::run(
         tunnel,
         config,
-        local_dns,
+        (local_dns, Arc::clone(&worker.policy.capture)),
         device,
-        worker.stop.cancelled(),
+        stop.cancelled(),
         signal,
     );
     let (_, result) = tokio::join!(

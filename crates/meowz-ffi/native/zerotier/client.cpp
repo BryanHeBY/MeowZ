@@ -197,6 +197,15 @@ mzt_client *mzt_open(const char *directory, mzt_protect protect, mzt_frame frame
 }
 
 void mzt_close(mzt_client *client) { delete client; }
+int mzt_rebind(mzt_client *client, mzt_protect protect) {
+    // The host protects and binds each fresh socket to the selected network.
+    if (client->ipv4 >= 0) close(client->ipv4);
+    if (client->ipv6 >= 0) close(client->ipv6);
+    client->ipv4 = protected_socket(AF_INET, protect, client->context);
+    client->ipv6 = client->ipv4 < 0 ? -1 : protected_socket(AF_INET6, protect, client->context);
+    client->next_deadline = 0;
+    return client->ipv4 >= 0;
+}
 uint64_t mzt_address(const mzt_client *client) { return ZT_Node_address(client->node); }
 int mzt_online(const mzt_client *client) {
     ZT_NodeStatus status{};

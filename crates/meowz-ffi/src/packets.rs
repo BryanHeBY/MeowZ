@@ -43,6 +43,8 @@ pub(crate) struct Queues {
     output_space: Notify,
     context: usize,
     notify: Option<ReadyCallback>,
+    #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
+    companion: Option<Companion>,
 }
 
 impl State {
@@ -75,7 +77,7 @@ impl Queues {
     }
 }
 
-struct PacketQueues(Arc<Queues>);
+pub(crate) struct PacketQueues(Arc<Queues>);
 
 impl PacketDevice for PacketQueues {
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -89,6 +91,10 @@ impl PacketDevice for PacketQueues {
             };
             if let Some((packet, ready)) = packet {
                 self.0.notify(ready);
+                #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
+                if let Some(companion) = &self.0.companion {
+                    companion.input_space.notify_one();
+                }
                 buf[..packet.len()].copy_from_slice(&packet);
                 return Ok(packet.len());
             }
@@ -109,9 +115,74 @@ impl PacketDevice for PacketQueues {
             };
             if let Some(ready) = ready {
                 self.0.notify(ready);
+                #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
+                if let Some(companion) = &self.0.companion {
+                    companion.output_added.notify_one();
+                }
                 return Ok(());
             }
             self.0.output_space.notified().await;
+        }
+    }
+}
+
+#[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
+#[derive(Default)]
+struct Companion {
+    input_space: Notify,
+    output_added: Notify,
+}
+
+#[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
+impl PacketQueues {
+    pub(crate) fn pair() -> (Self, Self) {
+        let queues = Arc::new(Queues {
+            state: Mutex::default(),
+            input_added: Notify::new(),
+            output_space: Notify::new(),
+            context: 0,
+            notify: None,
+            companion: Some(Companion::default()),
+        });
+        (Self(Arc::clone(&queues)), Self(queues))
+    }
+
+    pub(crate) async fn push<G>(&self, packet: &[u8], acquire: impl Fn() -> Option<G>) {
+        loop {
+            {
+                let Some(_guard) = acquire() else {
+                    return;
+                };
+                let mut state = self.0.state.lock();
+                if state.input.len() < CAPACITY {
+                    state.input.push_back(packet.to_vec());
+                    self.0.input_added.notify_one();
+                    return;
+                }
+            }
+            self.0
+                .companion
+                .as_ref()
+                .expect("paired queue")
+                .input_space
+                .notified()
+                .await;
+        }
+    }
+
+    pub(crate) async fn pop(&self) -> Vec<u8> {
+        loop {
+            if let Some(packet) = self.0.state.lock().output.pop_front() {
+                self.0.output_space.notify_one();
+                return packet;
+            }
+            self.0
+                .companion
+                .as_ref()
+                .expect("paired queue")
+                .output_added
+                .notified()
+                .await;
         }
     }
 }
@@ -138,13 +209,10 @@ pub unsafe extern "C" fn meowz_attachment_from_packets(
         return Status::Invalid;
     };
     *out = std::ptr::null_mut();
-    let (config_tun, overlay, exit) = match unsafe { attachment::settings(config) } {
+    let (config_tun, local_dns, exit) = match unsafe { attachment::settings(config) } {
         Ok(settings) => settings,
         Err(status) => return status,
     };
-    if !overlay.is_empty() {
-        return Status::Unsupported;
-    }
     let config = unsafe { &*config };
     let queues = Arc::new(Queues {
         state: Mutex::default(),
@@ -152,15 +220,28 @@ pub unsafe extern "C" fn meowz_attachment_from_packets(
         output_space: Notify::new(),
         context: config.context.expose_provenance(),
         notify: config.on_packets_ready,
+        #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
+        companion: None,
     });
     let device = PacketQueues(Arc::clone(&queues));
+    let policy = attachment::ForwardingPolicy::new(&config_tun, local_dns, true);
     attachment::launch(
         engine,
         out,
         exit,
+        policy,
         Some(queues),
         move |worker, owner, tunnel| async move {
-            attachment::forward(&worker, &owner, tunnel, config_tun, device).await
+            attachment::forward(
+                &worker,
+                &owner,
+                tunnel,
+                config_tun,
+                local_dns,
+                device,
+                &worker.stop,
+            )
+            .await
         },
     )
 }
@@ -269,6 +350,42 @@ pub unsafe extern "C" fn meowz_packets_drain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "zerotier")]
+    #[tokio::test]
+    async fn companion_applies_backpressure_and_resumes_in_both_directions() {
+        use tokio::time::{timeout, Duration};
+
+        let (core, host) = PacketQueues::pair();
+        for n in 0..CAPACITY as u8 {
+            host.push(&[n], || Some(())).await;
+        }
+        assert!(
+            timeout(Duration::from_millis(10), host.push(&[255], || Some(())))
+                .await
+                .is_err()
+        );
+        let mut packet = [255];
+        assert_eq!(core.recv(&mut packet).await.unwrap(), 1);
+        assert_eq!(packet, [0]);
+        host.push(&[64], || Some(())).await;
+        for n in 1..=64 {
+            core.recv(&mut packet).await.unwrap();
+            assert_eq!(packet, [n]);
+        }
+
+        for n in 0..CAPACITY as u8 {
+            core.send(&[n]).await.unwrap();
+        }
+        assert!(timeout(Duration::from_millis(10), core.send(&[255]))
+            .await
+            .is_err());
+        assert_eq!(host.pop().await, vec![0]);
+        core.send(&[64]).await.unwrap();
+        for n in 1..=64 {
+            assert_eq!(host.pop().await, vec![n]);
+        }
+    }
 
     #[test]
     fn reading_and_arming_cannot_miss_an_intervening_packet() {

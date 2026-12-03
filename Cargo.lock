@@ -2738,6 +2738,7 @@ dependencies = [
  "meowz-tunnel",
  "parking_lot",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "tokio",
  "tokio-util",

@@ -19,14 +19,14 @@ enum {
     MEOWZ_UNSUPPORTED = 6,
     MEOWZ_WOULD_BLOCK = 7,
     MEOWZ_BUFFER_TOO_SMALL = 8,
-    MEOWZ_EXPIRED = 9
+    MEOWZ_EXPIRED = 9,
+    MEOWZ_REQUIRES_REATTACH = 10
 };
 
 enum {
     MEOWZ_ENGINE_CONTROLLER = 1,
     MEOWZ_ATTACHMENT_DNS_HIJACK = 1,
     MEOWZ_CAP_FD = 1,
-    MEOWZ_CAP_ZEROTIER = 2,
     MEOWZ_CAP_PACKETS = 4,
     MEOWZ_CAP_HOST_DNS = 8,
     MEOWZ_PACKETS_READABLE = 1,
@@ -52,14 +52,6 @@ typedef struct {
 /* Return 1 after excluding this socket from the VPN, 0 on failure. */
 typedef int32_t (*meowz_protect_fd)(void *context, int32_t fd);
 
-/* Return the number of bytes written, or zero if the owner is unknown. The
- * result contains all UTF-8 package names for the UID, separated by NULs.
- * Never return a partial list. Protocol is the IP protocol number. */
-typedef size_t (*meowz_owner_packages)(void *context, uint32_t protocol,
-                                      const meowz_endpoint *source,
-                                      const meowz_endpoint *destination,
-                                      uint8_t *output, size_t capacity);
-
 /* Optional physical-network hostname lookup used when YAML DNS is disabled.
  * Copy hostname before returning. Return 1 to take ownership of request.
  * Cancellation reports request ID and generation. The host may still safely
@@ -77,7 +69,6 @@ typedef struct {
     uint16_t controller_port; /* 0 selects an ephemeral loopback port. */
     void *context;
     meowz_protect_fd protect;
-    meowz_owner_packages owner_packages;
     meowz_dns_start dns_start;
     meowz_dns_cancel dns_cancel;
 } meowz_engine_config;
@@ -103,7 +94,7 @@ typedef struct {
     meowz_bytes ipv4; /* IPv4 CIDR assigned by the host. */
     meowz_bytes ipv6; /* IPv6 CIDR, or empty. */
     uint16_t mtu;
-    meowz_bytes zerotier_json; /* Empty disables ZeroTier. */
+    uint8_t dns_stub_ipv4[4]; /* Network byte order. All zero disables the stub. */
     void *context;
     meowz_attachment_exit on_exit;
     meowz_packet_ready on_packets_ready;
@@ -127,7 +118,16 @@ meowz_status meowz_engine_get_controller_port(const meowz_engine *, uint16_t *po
 meowz_status meowz_engine_request_stop(const meowz_engine *);
 meowz_status meowz_engine_wait_stopped(const meowz_engine *, uint32_t timeout_ms);
 meowz_status meowz_engine_destroy(meowz_engine *);
+/* Legacy generation-only update for hostname callbacks. A physical network
+ * switch uses network_changed after the host selects the new socket binding. */
 meowz_status meowz_engine_set_network_generation(const meowz_engine *, uint64_t generation);
+meowz_status meowz_engine_network_changed(const meowz_engine *, uint64_t generation);
+meowz_status meowz_engine_get_network_generation(const meowz_engine *, uint64_t *applied);
+/* Revision starts at 1. Call replace_dns on a host control thread. Supply
+ * the YAML contents of the dns section, including unchanged pool settings. */
+meowz_status meowz_engine_get_dns_revision(const meowz_engine *, uint64_t *revision);
+meowz_status meowz_engine_replace_dns(const meowz_engine *, uint64_t expected_revision,
+                                     meowz_bytes dns_yaml, uint64_t *applied_revision);
 
 /* A success has result 0 and one or more addresses; report a DNS failure
  * with no address records. Release each accepted token exactly once. */
@@ -147,6 +147,12 @@ meowz_status meowz_attachment_wait_ready(const meowz_attachment *, uint32_t time
 meowz_status meowz_attachment_request_stop(const meowz_attachment *);
 meowz_status meowz_attachment_wait_stopped(const meowz_attachment *, uint32_t timeout_ms);
 meowz_status meowz_attachment_destroy(meowz_attachment *);
+/* Revision starts at 1. Apply flags to new TCP flows and UDP DNS queries.
+ * A changed address, prefix, MTU or DNS stub returns REQUIRES_REATTACH.
+ * Existing callback references stay associated with this attachment. */
+meowz_status meowz_attachment_get_policy_revision(const meowz_attachment *, uint64_t *revision);
+meowz_status meowz_attachment_apply_policy(const meowz_attachment *, uint64_t expected_revision,
+                                          const meowz_attachment_config *, uint64_t *applied_revision);
 
 /* Check and arm atomically. Ready bits are returned immediately. Other
  * requested bits fire one callback when ready; process them and rearm.

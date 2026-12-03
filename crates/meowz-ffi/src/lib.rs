@@ -15,9 +15,10 @@ use tokio_util::sync::CancellationToken;
 mod attachment;
 mod dns;
 mod engine;
-#[cfg(all(feature = "zerotier", target_os = "android"))]
+#[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
 mod overlay;
 mod packets;
+mod runtime;
 #[cfg(unix)]
 mod tun_fd;
 
@@ -34,9 +35,10 @@ pub enum Status {
     WouldBlock = 7,
     BufferTooSmall = 8,
     Expired = 9,
+    RequiresReattach = 10,
 }
 
-const ABI_VERSION: u32 = 1 << 16;
+const ABI_VERSION: u32 = 2 << 16;
 const VERSION: &str = concat!(
     "meowz v",
     env!("CARGO_PKG_VERSION"),
@@ -69,6 +71,7 @@ impl Bytes {
 
 type Protect = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type AttachmentExit = unsafe extern "C" fn(*mut c_void, Status);
+#[cfg(all(feature = "zerotier", target_os = "android"))]
 type OwnerPackages = unsafe extern "C" fn(
     *mut c_void,
     u32,
@@ -119,7 +122,6 @@ pub struct EngineConfig {
     controller_port: u16,
     context: *mut c_void,
     protect: Option<Protect>,
-    owner_packages: Option<OwnerPackages>,
     dns_start: Option<dns::Start>,
     dns_cancel: Option<dns::Cancel>,
 }
@@ -131,7 +133,7 @@ pub struct AttachmentConfig {
     ipv4: Bytes,
     ipv6: Bytes,
     mtu: u16,
-    zerotier_json: Bytes,
+    dns_stub_ipv4: [u8; 4],
     context: *mut c_void,
     on_exit: Option<AttachmentExit>,
     on_packets_ready: Option<packets::ReadyCallback>,
@@ -141,8 +143,6 @@ pub(crate) struct Host {
     context: usize,
     #[cfg(target_os = "android")]
     protect: Option<Protect>,
-    #[cfg(all(feature = "zerotier", target_os = "android"))]
-    owner_packages: Option<OwnerPackages>,
     active: Mutex<(bool, usize)>,
     finished: Condvar,
     dns: dns::Bridge,
@@ -174,44 +174,6 @@ impl Host {
         }
         Some(result)
     }
-
-    #[cfg(all(feature = "zerotier", target_os = "android"))]
-    fn owner_packages(
-        &self,
-        protocol: u32,
-        source: std::net::SocketAddr,
-        dest: std::net::SocketAddr,
-    ) -> Vec<String> {
-        let Some(callback) = self.owner_packages else {
-            return Vec::new();
-        };
-        let mut response = [0; 4096];
-        let source = Endpoint::from(source);
-        let dest = Endpoint::from(dest);
-        // SAFETY: the host retains its context; buffers are local to this call.
-        let Some(size) = self.invoke(|context| unsafe {
-            callback(
-                context,
-                protocol,
-                &source,
-                &dest,
-                response.as_mut_ptr(),
-                response.len(),
-            )
-        }) else {
-            return Vec::new();
-        };
-        let Some(bytes) = response.get(..size) else {
-            return Vec::new();
-        };
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return Vec::new();
-        };
-        text.split_terminator('\0')
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect()
-    }
 }
 
 #[cfg(target_os = "android")]
@@ -237,6 +199,7 @@ pub struct Attachment {
     stop: CancellationToken,
     state: watch::Sender<AttachmentState>,
     packets: Option<Arc<packets::Queues>>,
+    policy: attachment::ForwardingPolicy,
 }
 
 pub type EngineHandle = Arc<Engine>;
@@ -249,10 +212,7 @@ pub extern "C" fn meowz_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn meowz_capabilities() -> u64 {
-    u64::from(cfg!(unix))
-        | (u64::from(cfg!(all(feature = "zerotier", target_os = "android"))) << 1)
-        | 4
-        | 8
+    u64::from(cfg!(unix)) | 4 | 8
 }
 
 #[no_mangle]
@@ -308,8 +268,6 @@ pub unsafe extern "C" fn meowz_engine_create(
         context: config.context.expose_provenance(),
         #[cfg(target_os = "android")]
         protect: config.protect,
-        #[cfg(all(feature = "zerotier", target_os = "android"))]
-        owner_packages: config.owner_packages,
         active: Mutex::new((true, 0)),
         finished: Condvar::new(),
         dns: dns::Bridge::new(config.dns_start, config.dns_cancel),

@@ -1,0 +1,74 @@
+#ifndef MEOWZ_ZEROTIER_H
+#define MEOWZ_ZEROTIER_H
+
+#include "meowz_ffi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct meowz_zerotier_node meowz_zerotier_node;
+
+/* Write all UTF-8 package names for the flow's UID, separated and terminated
+ * by NUL. Return zero if unknown or if the entire list does not fit. */
+typedef size_t (*meowz_owner_packages)(void *context, uint32_t protocol,
+                                      const meowz_endpoint *source,
+                                      const meowz_endpoint *destination,
+                                      uint8_t *output, size_t capacity);
+
+typedef struct {
+    uint32_t struct_size;
+    meowz_bytes json;
+    meowz_bytes data_dir; /* Private node directory, with state/ and status.json. */
+    void *context;
+    meowz_protect_fd protect;
+    meowz_owner_packages owner_packages;
+} meowz_zerotier_config_v1;
+
+enum {
+    MEOWZ_ZEROTIER_AUTHORIZED = 1,
+    MEOWZ_ZEROTIER_FORWARDING_ENABLED = 2,
+    MEOWZ_ZEROTIER_ATTACHED = 4,
+    MEOWZ_ZEROTIER_FORWARDING_ACTIVE = 8,
+    MEOWZ_ZEROTIER_FAILED = 16
+};
+
+typedef struct {
+    uint64_t revision;
+    uint64_t network_id;
+    uint64_t network_generation;
+    uint64_t applied_network_generation;
+    uint32_t flags;
+} meowz_zerotier_status_v1;
+
+typedef struct {
+    uint32_t struct_size;
+    /* Waits for local SDK startup. The node stays joined across attachments.
+     * Keep callbacks valid through destroy. Callbacks return promptly and must
+     * not call back into this table. Serialize destroy with all node calls. */
+    meowz_status (*create)(const meowz_zerotier_config_v1 *, meowz_zerotier_node **);
+    /* Uses the generic attachment lifecycle. Stop and acknowledge the old
+     * attachment before handing the host's fd to another TUN reader. */
+    meowz_status (*attach_fd)(const meowz_zerotier_node *, const meowz_engine *,
+                              int32_t fd, const meowz_attachment_config *, meowz_attachment **);
+    meowz_status (*get_status)(const meowz_zerotier_node *, meowz_zerotier_status_v1 *);
+    /* Atomically applies any supplied fields: forwarding, routes, app_mode
+     * ("all", "allow", "exclude"), packages, allow_fallback. A route list
+     * replaces the effective overlay allowlist. [] withdraws all such routes.
+     * On success, previous-epoch overlay packets and replies are retired.
+     * An outdated expected_revision returns MEOWZ_EXPIRED. */
+    meowz_status (*update)(const meowz_zerotier_node *, uint64_t expected_revision,
+                           meowz_bytes json, uint64_t *applied_revision);
+    /* Notify after the host selects a new network for protected sockets.
+     * Delivery is asynchronous. get_status exposes the applied generation. */
+    meowz_status (*network_changed)(const meowz_zerotier_node *, uint64_t generation);
+    /* Returns MEOWZ_BUSY while attached. Waits for all node callbacks to end. */
+    meowz_status (*destroy)(meowz_zerotier_node *);
+} meowz_zerotier_api_v1_table;
+
+const meowz_zerotier_api_v1_table *meowz_zerotier_api_v1(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
