@@ -1,5 +1,8 @@
 # MeowZ Roadmap
 
+> Historical upstream planning document. See the [project README](../README.md)
+> for current MeowZ scope and the [contribution guide](../CONTRIBUTING.md) for development.
+
 MeowZ continues development from [meow-rs](https://github.com/meow-rs/meow-rs). The fork focuses on reliable startup and reloads, clearer diagnostics, and easier deployment of mihomo-compatible configurations.
 
 **Private networking.** WireGuard support is available today. ZeroTier support is planned for a future release. Its integration details and release date are open.
@@ -68,8 +71,7 @@ no protobuf schema; "gRPC transport" is just HTTP/2 tunnelling with a
 fake `content-type: application/grpc` header. Tonic would pull ~30
 crates for zero code-gen value.
 
-**Engineer build sequence** (baked into ADR-0001 §Build sequence — specs
-below must not reorder without architect sign-off):
+**Original build sequence** (recorded in ADR-0001):
 
 1. M1.A-1 — crate skeleton + `Transport` trait + `tls` layer; migrate `trojan.rs`.
 2. M1.A-2 — `ws` layer (with early-data header); migrate `v2ray_plugin.rs`.

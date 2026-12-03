@@ -5,12 +5,12 @@
 # drift when a new stable ships (a clippy lint that only existed on the
 # newer toolchain once failed CI on code that passed locally).
 #
-# Bump procedure: raise `channel` to the new stable, run the regression
-# bar (CLAUDE.md), and land any fixups in the same commit. The weekly
+# Bump procedure: raise `channel` to the new stable, verify the change
+# with Test CI, and include any necessary fixups. The weekly
 # `toolchain-drift` workflow runs the lint gate on floating `stable` and
 # goes red early when the next release introduces new warnings — that is
-# the signal to bump this pin. Note a bump is exercised on PR by the
-# lint/test matrix only; the release.yml cross-compile matrix runs on tags
+# the signal to review this pin. Test exercises a bump with its lint and
+# test matrix; the release.yml cross-compile matrix runs on tags
 # or manual dispatch, so a target-specific toolchain regression surfaces
 # at release time (or on an explicit dry-run).
 # Tool builds (`cargo install` of ssserver/zigbuild/etc.) also resolve the

@@ -53,8 +53,8 @@ allowed if needed") not a goal.
 
 ### 1. Methodology — measure, change, re-measure (no vibes)
 
-Every M2 subtask reports a **byte delta** and a **percentage delta** in
-its TaskUpdate completion comment. The format is:
+Changes that affect the measured layout can report byte and percentage deltas
+in a format like the one used for M2:
 
 ```
 M2.<subtask> result:
@@ -65,10 +65,8 @@ M2.<subtask> result:
   binary:     stripped <target> = <MiB>     (ADR-0007 §4 reference; must not breach cap)
 ```
 
-A subtask with no delta number cannot be marked `completed`. A delta that
-fails ADR-0006's 2% throughput cap or ADR-0007's binary cap rolls back
-the commit on the branch; the engineer either finds a different shape or
-opens an amendment PR justifying the regression.
+Use the measurements to assess trade-offs against ADR-0006's throughput
+targets and ADR-0007's binary caps.
 
 This methodology is the same shape as ADR-0007 §6 (binary budget
 amendment) and ADR-0008 §6 (per-HP threshold amendment). Reuse, don't
@@ -208,14 +206,12 @@ dedicated M2.enum-variant subtask. Otherwise no work happens here.
 
 ### 5. Throughput regression gate (ADR-0006 §5)
 
-**Every M2 subtask must run ADR-0006 W1 (bulk throughput) and W3
-(connection rate) before commit and report the median in its task
-completion comment.** A subtask whose median is < 0.98× the M2.baseline
-medians is rolled back unless an amendment justifies it.
+For M2, W1 (bulk throughput) and W3 (connection rate) tracked a target of
+0.98× the baseline median. These remain useful workloads when changing
+the corresponding paths.
 
-The full 5-workload run from ADR-0006 §1 happens once at M2 exit
-(qa task, scoped post-M2). Per-subtask we only run W1 + W3 because they're
-the cheapest reliable signal (60 s each on the bench host).
+The full M2 exit comparison used the five workloads from ADR-0006 §1.
+W1 and W3 provided faster feedback during the milestone.
 
 ### 6. Binary size guard (ADR-0007 §4)
 

@@ -1,5 +1,8 @@
 # ADR 0009 — Cleanup-2026-05 scope and policy
 
+> Historical record of the upstream 0.6.x cleanup. See the current
+> [contribution guide](../../CONTRIBUTING.md) for development and verification.
+
 - Status: Accepted
 - Date: 2026-05-12
 - Authors: architect (team `mihomo-cleanup`)

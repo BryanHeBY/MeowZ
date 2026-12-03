@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Contributing guide
-    url: https://github.com/BryanHeBY/meowz/blob/main/CONTRIBUTING.md
-    about: Project scope (client-only), mihomo-mainline policy, test bar, and ADRs. Read before requesting a feature.
+    url: https://github.com/BryanHeBY/MeowZ/blob/dev/CONTRIBUTING.md
+    about: Development, verification, and compatibility guidance for MeowZ.
   - name: mihomo documentation
     url: https://wiki.metacubex.one/
     about: MeowZ follows mihomo's config schema. Check here for the upstream reference for a config key.

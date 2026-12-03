@@ -376,9 +376,8 @@ Tests also cover front-group use when internal TCP/UDP opens a session later
 reused by user traffic, unchecked-session admission during a pending health
 check, process-name privacy, pool saturation without dead-marking,
 shared receive-budget drops/recovery, and a length guard independent of EOF;
-examples retain normal certificate verification. The full
-regression bar in `CONTRIBUTING.md` / `CLAUDE.md` is additionally required
-before committing or pushing a contribution.
+examples retain normal certificate verification. Test CI runs the full
+feature and interop matrix.
 
 The HTTP/3 transport additionally runs against an in-tree quiche HTTP/3
 endpoint (real certificate, BoringSSL handshake, `quiche::h3` request

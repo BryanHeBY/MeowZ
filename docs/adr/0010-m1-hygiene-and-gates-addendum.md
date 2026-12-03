@@ -68,8 +68,7 @@ Per lead directive, defer M1 work that would block footprint wins:
   contend for engineer time with M2 baseline + layout work. Move to a
   follow-up "M1.5 test gap" milestone after M2 ships; if any becomes load-
   bearing during M2 (e.g. a footprint refactor needs a regression test),
-  promote it back. Tracking via TaskUpdate, not deletion — preserve the
-  pareto-pick rationale for the post-M2 reviewer.
+  promote it back. The deferred entries record the rationale for later review.
 - **#31 M1.docs** — proceeds. The CLAUDE.md update should reference both
   ADR-0010 and this addendum so the next person reading sees the tilt.
 

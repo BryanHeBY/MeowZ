@@ -210,8 +210,8 @@ Back-patch opportunistically, not as a sweep:
 - **`docs/specs/transport-layer.md`** — architect to review for any
   fingerprint / uTLS divergences when that spec next changes.
 
-Future specs must classify from day one. PM owns enforcement in
-spec review.
+Use this classification when documenting compatibility changes that affect
+existing configurations.
 
 ## References
 

@@ -1,21 +1,7 @@
 name: Feature request
-description: Propose a new client-side feature, proxy type, rule type, or config option
+description: Propose a feature or improvement for MeowZ
 labels: ["enhancement"]
 body:
-  - type: markdown
-    attributes:
-      value: |
-        Please read [CONTRIBUTING.md](https://github.com/BryanHeBY/meowz/blob/main/CONTRIBUTING.md) first. Two things it asks of every feature request:
-
-        - MeowZ is a **client-only** kernel. Requests for server-mode features (running MeowZ as a Trojan/VLESS/Hysteria2/… server, user or quota management) will be closed.
-        - New features and config keys should follow **mihomo mainline**. Please link the upstream implementation or docs.
-  - type: checkboxes
-    id: scope
-    attributes:
-      label: Scope
-      options:
-        - label: This is a client-side feature (it changes how MeowZ dials, routes, or accepts local/LAN traffic), not a server-side one.
-          required: true
   - type: textarea
     id: problem
     attributes:
@@ -27,15 +13,13 @@ body:
     id: upstream
     attributes:
       label: mihomo reference
-      description: Link to the mihomo mainline code, docs, or wiki page for this feature. If mihomo does not have it, say so and explain why MeowZ should diverge.
+      description: Link to the mihomo code or docs when the proposal overlaps with an existing behavior or config option.
       placeholder: https://wiki.metacubex.one/config/... or https://github.com/MetaCubeX/mihomo/blob/...
-    validations:
-      required: true
   - type: textarea
     id: config
     attributes:
       label: Proposed config
-      description: The `config.yaml` snippet as it would look, using mihomo's keys and formats.
+      description: A `config.yaml` example if the feature needs configuration.
       render: yaml
   - type: textarea
     id: alternatives

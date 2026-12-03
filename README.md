@@ -12,7 +12,8 @@ MeowZ is an independently released fork of [meow-rs](https://github.com/meow-rs/
 - **Usability.** Clearer configuration validation, better visibility into [`dialer-proxy` chains](#dialer-proxy-chains), and a persistent [logbook](#logbook) for troubleshooting.
 - **Delivery.** MeowZ binaries and crates have their own release and package names. Existing mihomo-style configurations remain the starting point for migration.
 
-The [roadmap](docs/roadmap.md) includes future ZeroTier support for private networking. The kernel already supports WireGuard.
+The kernel supports WireGuard. The [Android Full native library](docs/RELEASING.md#android-full)
+also includes an optional ZeroTier adapter for host applications.
 
 ## Upgrading to MeowZ
 
@@ -575,10 +576,8 @@ bash tests/test_tproxy_docker.sh
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). In short: MeowZ is a client-only
-kernel (no server-side features), new features and config keys should follow
-mihomo mainline, and every PR must pass the full CI test bar and respect the
-ADRs in [`docs/adr/`](docs/adr/).
+See the [contributing guide](CONTRIBUTING.md) for development on `dev`,
+relevant local checks, and compatibility with existing mihomo configs.
 
 ## License
 

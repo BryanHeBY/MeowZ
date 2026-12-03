@@ -193,10 +193,9 @@ Also required:
 - **Allocator:** `mimalloc` (ADR-0008 §2). Using the system allocator on musl
   makes binaries ~300 KiB smaller but loses the hot-path perf wins of
   ADR-0006. Pay the 300 KiB.
-- **No `-Z build-std=panic_abort,std`**. That knob can shave another
-  ~500 KiB but requires nightly Rust and is out of scope for an M2 release
-  matrix. If mipsel `minimal` misses by < 500 KiB near M2 exit, engineer-b
-  may enable it as an escape hatch after architect sign-off.
+- **Stable toolchain.** The release matrix uses the pinned stable toolchain.
+  In the M2 measurements, nightly `-Z build-std=panic_abort,std` could save
+  about 500 KiB on mipsel `minimal` at the cost of a nightly build.
 
 Post-build: `strip --strip-all` before size measurement. UPX compression
 is not allowed (breaks `/proc/self/exe` on some kernels, flagged by antivirus

@@ -10,9 +10,8 @@ Architecture source of truth: [ADR-0001](../adr/0001-meowz-transport-crate.md)
 > leaves to the implementation team: YAML schema mapping, per-layer config
 > struct shapes, error taxonomy, and per-layer test plans.
 >
-> If anything in this spec contradicts ADR-0001, **ADR-0001 wins** and this
-> spec must be updated. Any reordering of the build sequence requires
-> architect sign-off.
+> ADR-0001 describes the crate boundary. The build sequence below records
+> the original implementation plan.
 
 ## Motivation
 
@@ -552,13 +551,10 @@ own binary so they can be filtered individually.
 - [ ] Update `docs/roadmap.md` M1.A rows with merged PR links as each
       step lands.
 
-## Forbidden scope (do not expand this spec without architect sign-off)
+## Original scope and crate boundaries
 
-- Do not add a `Transport::accept` method. Server-side is a separate
-  ADR, not a spec revision.
-- Do not add `reality`, `smux`, or any layer not listed in ADR-0001 §3.
-  (`shadow-tls`, `restls`, `jls` and `kcptun` were added later as SIP003
-  plugin transports — new layers still need an ADR.)
+- The original `Transport` interface covered outbound streams. Later layers
+  include `shadow-tls`, `restls`, `jls` and `kcptun` as SIP003 plugins.
 - Do not route YAML parsing through `meowz-transport`. Config lives
   in `meowz-config` and hands pre-built structs across the crate
   boundary.

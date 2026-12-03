@@ -1,5 +1,8 @@
 # MeowZ — Vision and Roadmap
 
+> Historical upstream planning document. See the [project README](../README.md)
+> for current MeowZ scope and supported features.
+
 ## Vision
 
 Ship a production-quality Rust reimplementation of [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)
