@@ -46,9 +46,10 @@ impl Upstream {
                     RecordType::AAAA => Some(RData::AAAA(
                         "2001:db8::9".parse::<std::net::Ipv6Addr>().unwrap().into(),
                     )),
-                    RecordType::TXT => Some(RData::TXT(hickory_proto::rr::rdata::TXT::new(vec![
-                        "upstream".into(),
-                    ]))),
+                    RecordType::TXT => Some(RData::TXT(
+                        hickory_proto::rr::rdata::TXT::try_new([b"upstream".to_vec()].into_iter())
+                            .unwrap(),
+                    )),
                     _ => None,
                 };
                 if let Some(data) = data {

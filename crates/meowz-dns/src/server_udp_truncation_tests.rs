@@ -22,7 +22,8 @@ async fn bound_udp_truncation_negotiates_payload_and_tcp_retries_full_answer() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let upstream_addr = upstream.local_addr().unwrap();
-            let expected = RData::TXT(TXT::new(vec!["t".repeat(250); strings]));
+            let expected =
+                RData::TXT(TXT::try_new(std::iter::repeat_n(vec![b't'; 250], strings)).unwrap());
             let data = expected.clone();
             let fixture = tokio::spawn(async move {
                 let mut packet = [0; 1024];

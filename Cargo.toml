@@ -160,7 +160,7 @@ rustls-native-certs = "0.8"
 # transport (UDP/TCP/DoT/DoH) is implemented in-tree in `meowz-dns::client`
 # so the sockets are owned by us and host integrations can intercept them
 # (Android `protect()`).
-hickory-proto = "0.26"
+hickory-proto = "0.26.4"
 
 # Web framework — `http2` is deliberately NOT enabled here: it is
 # meowz-api's `api-tls` feature that turns it on for the

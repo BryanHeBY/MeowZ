@@ -3315,7 +3315,9 @@ mod tests {
                     response.add_additional(Record::from_rdata(
                         Name::from_ascii("marker.example.").unwrap(),
                         60,
-                        RData::TXT(TXT::new(vec!["upstream-marker".to_string()])),
+                        RData::TXT(
+                            TXT::try_new([b"upstream-marker".to_vec()].into_iter()).unwrap(),
+                        ),
                     ));
                 })
                 .await;
@@ -3346,7 +3348,7 @@ mod tests {
         let answer = Record::from_rdata(
             Name::from_ascii("example.com.").unwrap(),
             123,
-            RData::TXT(TXT::new(vec!["forwarded TXT answer".to_string()])),
+            RData::TXT(TXT::try_new([b"forwarded TXT answer".to_vec()].into_iter()).unwrap()),
         );
         let resolver =
             resolver_with_upstream_response(ResponseCode::NoError, Some(answer.clone())).await;
@@ -5523,7 +5525,7 @@ mod tests {
             msg.add_answer(Record::from_rdata(
                 hickory_proto::rr::Name::from_str("example.com.").unwrap(),
                 300,
-                RData::TXT(TXT::new(vec![chunk.clone(), chunk.clone(), chunk])),
+                RData::TXT(TXT::try_new(std::iter::repeat_n(chunk.into_bytes(), 3)).unwrap()),
             ));
             msg.to_vec().unwrap()
         };

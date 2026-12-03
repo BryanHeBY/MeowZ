@@ -7556,7 +7556,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         response.add_answer(Record::from_rdata(
             Name::from_ascii("api.test.").unwrap(),
             60,
-            RData::TXT(TXT::new(vec!["api-relay".to_string()])),
+            RData::TXT(TXT::try_new([b"api-relay".to_vec()].into_iter()).unwrap()),
         ));
         response.add_authority(Record::from_rdata(
             Name::from_ascii("api.test.").unwrap(),
