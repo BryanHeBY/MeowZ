@@ -116,33 +116,24 @@ jobs:
       # trusttunnel_e2e, v2ray_plugin_integration) fail rather than skip
       # without their peers, so build and fetch them as test.yml does.
       # Without them `--all-features` coverage fails on every night.
-      - name: Set up Go (restls interop harness)
+      - name: Set up Go for interop harnesses
         uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: crates/meowz-transport/tests/support/restls-server/go.mod
-          cache: false
+          go-version: '1.27.4'
+          cache-dependency-path: |
+            crates/meowz-transport/tests/support/restls-server/go.sum
+            crates/meowz-transport/tests/support/jls-server/go.sum
+            crates/meowz-proxy/tests/support/kcptun-server/go.sum
 
       - name: Build restls-server harness
-        run: go build -C crates/meowz-transport/tests/support/restls-server -o "$RUNNER_TEMP/restls-server" .
-
-      - name: Set up Go (jls interop harness)
-        uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: crates/meowz-transport/tests/support/jls-server/go.mod
-          cache: false
+        run: go build -C crates/meowz-transport/tests/support/restls-server -mod=readonly -o "$RUNNER_TEMP/restls-server" .
 
       - name: Build jls-server harness
-        run: go build -C crates/meowz-transport/tests/support/jls-server -o "$RUNNER_TEMP/jls-server" .
-
-      - name: Set up Go (kcptun harness)
-        uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: crates/meowz-proxy/tests/support/kcptun-server/go.mod
-          cache-dependency-path: crates/meowz-proxy/tests/support/kcptun-server/go.sum
+        run: go build -C crates/meowz-transport/tests/support/jls-server -mod=readonly -o "$RUNNER_TEMP/jls-server" .
 
       - name: Build kcptun interop harness
         working-directory: crates/meowz-proxy/tests/support/kcptun-server
-        run: go build -o "$RUNNER_TEMP/kcptun-server" .
+        run: go build -mod=readonly -o "$RUNNER_TEMP/kcptun-server" .
 
       - name: Cache TrustTunnel endpoint
         id: cache-trusttunnel

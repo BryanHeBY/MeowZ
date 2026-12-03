@@ -3,9 +3,9 @@ name: Test
 on:
   push:
     branches: [main, dev]
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".config/nextest.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
   pull_request:
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".config/nextest.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
   workflow_dispatch:
 
 # A superseded dev push or PR update cancels the in-flight run for its ref.
@@ -292,42 +292,33 @@ jobs:
       # metacubex/restls-client-go server built from the committed Go
       # harness; RESTLS_SERVER_BIN on the test step tells the suite where
       # it lives (the test fails when the env is unset — no silent skip).
-      - name: Set up Go (restls interop harness)
+      - name: Set up Go for interop harnesses
         uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: crates/meowz-transport/tests/support/restls-server/go.mod
-          cache: false
+          go-version: '1.27.4'
+          cache-dependency-path: |
+            crates/meowz-transport/tests/support/restls-server/go.sum
+            crates/meowz-transport/tests/support/jls-server/go.sum
+            crates/meowz-proxy/tests/support/kcptun-server/go.sum
 
       - name: Build restls-server harness
-        run: go build -C crates/meowz-transport/tests/support/restls-server -o "$RUNNER_TEMP/restls-server" .
+        run: go build -C crates/meowz-transport/tests/support/restls-server -mod=readonly -o "$RUNNER_TEMP/restls-server" .
 
       # The jls upstream-interop leg runs against a real metacubex/jls-tls
       # server built from the committed Go harness; JLS_SERVER_BIN on the
       # test step tells the suite where it lives (the test fails when the
       # env is unset — no silent skip).
-      - name: Set up Go (jls interop harness)
-        uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: crates/meowz-transport/tests/support/jls-server/go.mod
-          cache: false
-
       - name: Build jls-server harness
-        run: go build -C crates/meowz-transport/tests/support/jls-server -o "$RUNNER_TEMP/jls-server" .
+        run: go build -C crates/meowz-transport/tests/support/jls-server -mod=readonly -o "$RUNNER_TEMP/jls-server" .
 
       # The kcptun e2e suite drives the full SS→smux→snappy→KCP→crypt/FEC
       # stack against a real upstream Go peer (kcp-go + xtaci/smux +
       # go-shadowsocks2), so build the in-tree harness. Without
       # KCPTUN_SERVER_BIN every leg loud-skips — a green run here always
       # means real wire interop was exercised.
-      - name: Set up Go (kcptun harness)
-        uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: crates/meowz-proxy/tests/support/kcptun-server/go.mod
-          cache-dependency-path: crates/meowz-proxy/tests/support/kcptun-server/go.sum
-
       - name: Build kcptun interop harness
         working-directory: crates/meowz-proxy/tests/support/kcptun-server
-        run: go build -o "$RUNNER_TEMP/kcptun-server" .
+        run: go build -mod=readonly -o "$RUNNER_TEMP/kcptun-server" .
 
       - name: Build
         run: cargo build --tests
@@ -871,6 +862,8 @@ jobs:
   macos:
     runs-on: macos-latest
     needs: lint
+    env:
+      NEXTEST_PROFILE: macos-ci
     steps:
       - uses: actions/checkout@v7.0.1
 
