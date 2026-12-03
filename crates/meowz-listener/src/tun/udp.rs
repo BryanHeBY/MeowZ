@@ -1123,7 +1123,7 @@ mod tests {
             let task = tokio::spawn(super::run_udp(
                 super::cleanup_tests::live_tunnel(),
                 super::UdpIo::Direct { incoming, replies },
-                false,
+                super::DnsCapture::fixed(false),
                 None,
                 Duration::from_secs(60),
                 "tun".to_string(),
@@ -1208,7 +1208,7 @@ mod tests {
         let task = tokio::spawn(super::run_udp(
             super::cleanup_tests::live_tunnel(),
             super::UdpIo::Direct { incoming, replies },
-            false,
+            super::DnsCapture::fixed(false),
             None,
             Duration::from_secs(60),
             "tun".to_string(),
@@ -1537,7 +1537,7 @@ mod cleanup_tests {
         let task = tokio::spawn(run_udp(
             tunnel,
             UdpIo::Direct { incoming, replies },
-            false,
+            super::DnsCapture::fixed(false),
             None,
             Duration::from_secs(60),
             "tun".into(),
@@ -1592,7 +1592,7 @@ mod cleanup_tests {
         let task = tokio::spawn(run_udp(
             tunnel.clone(),
             UdpIo::Direct { incoming, replies },
-            true,
+            super::DnsCapture::fixed(true),
             None,
             Duration::from_secs(60),
             "tun".into(),
@@ -1763,7 +1763,7 @@ mod cleanup_tests {
         let task = tokio::spawn(run_udp(
             tunnel,
             UdpIo::Direct { incoming, replies },
-            false,
+            super::DnsCapture::fixed(false),
             None,
             Duration::from_secs(60),
             "tun".into(),
