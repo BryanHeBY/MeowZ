@@ -1707,7 +1707,7 @@ impl RecordKey {
         let (header, body) = out[start..].split_at_mut(5);
         let (data, tag) = body.split_at_mut(body_len);
         self.aead
-            .seal_in_place(&nonce, data, tag, header)
+            .seal_in_place_mut(&nonce, data, tag, header)
             .map(|_| ())
             .map_err(|e| TransportError::Tls(format!("TLS record encrypt: {e}")))
     }
@@ -1734,7 +1734,7 @@ impl RecordKey {
         let nonce = self.next_nonce()?;
         let (data, tag) = payload.split_at_mut(split);
         self.aead
-            .open_in_place(&nonce, data, tag, header)
+            .open_in_place_mut(&nonce, data, tag, header)
             .map_err(|e| TransportError::Tls(format!("TLS record decrypt: {e}")))?;
 
         let Some(pos) = data.iter().rposition(|b| *b != 0) else {

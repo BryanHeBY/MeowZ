@@ -1587,14 +1587,15 @@ fn aes_gcm_open(
     if key.len() != 32 || nonce.len() != 12 || ciphertext.len() != 16 || tag.len() != 16 {
         return None;
     }
-    let ctx = boring::aead::AeadCtx::new_default_tag(&boring::aead::Algorithm::aes_256_gcm(), key)
-        .ok()?;
+    let mut ctx =
+        boring::aead::AeadCtx::new_default_tag(&boring::aead::Algorithm::aes_256_gcm(), key)
+            .ok()?;
     let mut data = Zeroizing::new(ciphertext.to_vec());
     let mut tag_buf = [0u8; 16];
     tag_buf.copy_from_slice(tag);
     let mut nonce_buf = [0u8; 12];
     nonce_buf.copy_from_slice(nonce);
-    ctx.open_in_place(&nonce_buf, &mut data, &tag_buf, aad)
+    ctx.open_in_place_mut(&nonce_buf, &mut data, &tag_buf, aad)
         .ok()?;
     Some(data)
 }

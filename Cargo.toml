@@ -323,9 +323,9 @@ parking_lot = "0.12"
 # `links = "boringssl"` package and cargo refuses to resolve. 5.x carries the
 # `BIO_CTRL_FLUSH` retry-flag fix (cloudflare/boring@ed76885, #569/#572) plus
 # every ECH / uTLS API the transport backend uses.
-boring       = { version = "5.2" }
-tokio-boring = { version = "5.2" }
-boring-sys   = { version = "5.2" }
+boring       = { version = "5.6.1" }
+tokio-boring = { version = "5.6.1" }
+boring-sys   = { version = "5.6.1" }
 # `X509VerifyParamRef::as_ptr` for the `set_purpose`/`set1_ip` FFI calls
 # boring's safe bindings omit (cert-pin path). Same version boring uses.
 foreign-types = "0.5"
