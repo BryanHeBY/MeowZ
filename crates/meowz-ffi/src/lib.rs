@@ -39,7 +39,7 @@ pub enum Status {
     RequiresReattach = 10,
 }
 
-const ABI_VERSION: u32 = 2 << 16;
+const ABI_VERSION: u32 = 1 << 16;
 const VERSION: &str = concat!(
     "meowz v",
     env!("CARGO_PKG_VERSION"),

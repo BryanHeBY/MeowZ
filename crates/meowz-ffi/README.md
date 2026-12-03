@@ -6,7 +6,7 @@ arm64-v8a, armeabi-v7a, x86_64 and x86. Builds target API 24. Link the JNI shim
 against the matching ZIP headers, pin its Release SHA-256, check
 `meowz_abi_version()` and use `manifest.json` to verify the artifact.
 
-The generic C ABI is version 2.0. Call
+The generic C ABI is version 1.0. Call
 `meowz_engine_set_connection_owner_lookup` when the library advertises
 `MEOWZ_CAP_CONNECTION_OWNER`. The separately versioned ZeroTier table is v1.
 

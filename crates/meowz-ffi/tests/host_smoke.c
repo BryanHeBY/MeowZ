@@ -97,7 +97,7 @@ static void check_dns(int fd, uint8_t last_octet, int route_through_owner) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    assert(meowz_abi_version() == (2u << 16));
+    assert(meowz_abi_version() == (1u << 16));
     assert(meowz_capabilities() & MEOWZ_CAP_CONNECTION_OWNER);
     atomic_uint owner_calls = 0;
     const char *token = "safe_contract_test_token_aaaaa999999";

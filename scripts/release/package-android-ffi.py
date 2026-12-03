@@ -26,7 +26,7 @@ def main():
         'kernel_commit': sha,
         'adapter_origin_commit': 'aff6dce71b97097a9350ebb1d1a3b0e3b605974a',
         'zerotier_source': f'https://github.com/zerotier/ZeroTierOne/tree/{pinned[1]}',
-        'c_abi': '2.0',
+        'c_abi': '1.0',
         'zerotier_adapter_abi': '1.0',
         'variant': 'full',
         'minimum_android_api': 24,
