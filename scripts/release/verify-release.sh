@@ -56,7 +56,12 @@ if [[ -n $tag ]]; then
   label=$tag
 fi
 
+android=false
+if git cat-file -e "$source_sha:crates/meowz-ffi/Cargo.toml" 2>/dev/null; then
+  android=true
+fi
 {
   printf 'source_sha=%s\n' "$source_sha"
   printf 'tag=%s\nlabel=%s\nversion=%s\npublish=%s\n' "$tag" "$label" "$version" "$publish"
+  printf 'android=%s\n' "$android"
 } >>"$GITHUB_OUTPUT"

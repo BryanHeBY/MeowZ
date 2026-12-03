@@ -144,6 +144,9 @@ jobs:
       - name: Doc check
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
+      - name: Exercise the native C ABI on the host
+        run: bash scripts/release/test-android-ffi-host.sh
+
   test:
     # Ubuntu 26.04, which `ubuntu-latest` is moving to, no longer packages
     # simple-obfs (installed below for the SS integration tests); return to

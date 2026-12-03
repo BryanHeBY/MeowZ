@@ -55,6 +55,21 @@ the GitHub Release API can select the asset by exact tag, Rust target triple
 and archive extension, then use its `browser_download_url`. Verify the asset
 against its `.sha256` file or `SHA256SUMS` before extracting it.
 
+## Android Full
+
+The Release workflow builds the API 24 native library for arm64-v8a,
+armeabi-v7a, x86_64 and x86 using the pinned Rust toolchain and NDK r28c.
+It validates ELF architecture, shared library dependencies, C exports and
+16 KiB load alignment on both 64-bit targets before staging
+`meowz-android-ffi-v<version>-full.zip` and its checksum. The archive's
+`manifest.json` records the kernel commit, adapter source and per-ABI hashes.
+
+Before making an Android release public, validate the ZIP through the
+downstream JNI shim on an arm64 device and an x86_64 emulator. Cover VPN
+start, TUN replacement with the controller still reachable, DNS and TCP/UDP,
+and ZeroTier initialization and traffic. See the native host contract.
+[Native host guide](../crates/meowz-ffi/README.md)
+
 ## First publication
 
 crates.io requires one API-token upload for each new crate name before it can

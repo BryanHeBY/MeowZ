@@ -34,6 +34,7 @@ jobs:
       label: ${{ steps.verify.outputs.label }}
       version: ${{ steps.verify.outputs.version }}
       publish: ${{ steps.verify.outputs.publish }}
+      android: ${{ steps.verify.outputs.android }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -58,14 +59,25 @@ jobs:
       ipk_version: ${{ needs.verify.outputs.version }}
       apk_version: ${{ needs.verify.outputs.version }}
 
+  android:
+    needs: verify
+    if: needs.verify.outputs.android == 'true'
+    uses: ./.github/workflows/android-ffi.yml
+    with:
+      source_sha: ${{ needs.verify.outputs.source_sha }}
+
   assets:
     name: Assemble and verify release assets
-    needs: [verify, build]
+    needs: [verify, build, android]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' && needs.build.result == 'success' &&
+      (needs.android.result == 'success' || (needs.verify.outputs.android == 'false' && needs.android.result == 'skipped'))
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.verify.outputs.version }}
       RELEASE_LABEL: ${{ needs.verify.outputs.label }}
       PUBLISHED_VERSION: ${{ needs.verify.outputs.publish == 'true' && needs.verify.outputs.version || '' }}
+      SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -87,6 +99,15 @@ jobs:
         with:
           pattern: meowz-*
           path: incoming
+
+      - uses: actions/download-artifact@v4
+        if: needs.verify.outputs.android == 'true'
+        with:
+          pattern: android-ffi-*
+          path: android-ffi
+      - name: Package verified Android Full libraries
+        if: needs.verify.outputs.android == 'true'
+        run: python3 scripts/release/package-android-ffi.py android-ffi incoming/android "$RELEASE_LABEL" "$VERSION" "$SOURCE_SHA"
 
       - name: Cache apk-tools
         uses: actions/cache@v4

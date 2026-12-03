@@ -28,7 +28,7 @@ while IFS= read -r -d '' file; do
       fi
       ;;
     "$archive_prefix"*-unknown-linux-*.tar.gz|"$archive_prefix"*-apple-darwin.tar.gz|\
-    "$archive_prefix"*-pc-windows-msvc.zip|*.sha256) ;;
+    "$archive_prefix"*-pc-windows-msvc.zip|"meowz-android-ffi-${label}-full.zip"|*.sha256) ;;
     *) echo "Unexpected release asset: $file" >&2; exit 1 ;;
   esac
   if [[ -e "$output/$name" ]]; then
@@ -49,7 +49,7 @@ if (( ${#unix[@]} == 0 || ${#windows[@]} == 0 || ${#ipk[@]} == 0 || ${#apk[@]} =
   echo 'Expected Unix, Windows, and both OpenWrt package formats' >&2
   exit 1
 fi
-assets=("${unix[@]}" "${windows[@]}" "${ipk[@]}" "${apk[@]}")
+assets=("${unix[@]}" *.zip "${ipk[@]}" "${apk[@]}")
 checksums=(*.sha256)
 if (( ${#assets[@]} != ${#checksums[@]} )); then
   echo 'Expected a SHA-256 sidecar for every release asset' >&2

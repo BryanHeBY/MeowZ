@@ -1,0 +1,54 @@
+name: Build Android FFI
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Android Full ${{ matrix.abi }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+          - abi: x86_64
+            target: x86_64-linux-android
+          - abi: x86
+            target: i686-linux-android
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Install Android native toolchain
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup target add "$RUST_TARGET"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358' < <(yes)
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-ndk-28.2-${{ matrix.abi }}
+      - name: Build and verify the Android native library
+        env:
+          ABI: ${{ matrix.abi }}
+        run: bash scripts/release/build-android-ffi.sh "$ABI" "$RUNNER_TEMP/android-ffi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-ffi-${{ matrix.abi }}
+          path: ${{ runner.temp }}/android-ffi/
+          if-no-files-found: error

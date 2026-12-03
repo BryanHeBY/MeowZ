@@ -184,7 +184,7 @@ else:
         tag = 'v1.0.1'
         linux = f'meowz-{tag}-x86_64-unknown-linux-gnu.tar.gz'
         windows = f'meowz-{tag}-x86_64-pc-windows-msvc.zip'
-        for index, name in enumerate([linux, windows,
+        for index, name in enumerate([linux, windows, f'meowz-android-ffi-{tag}-full.zip',
                                       'meowz_1.0.1_x86_64.ipk', 'luci-app-meowz_1.0.1_all.apk']):
             nested = incoming / str(index)
             nested.mkdir()
