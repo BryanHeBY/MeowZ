@@ -89,6 +89,10 @@ pub(crate) fn aead_chacha20_open_inner(
 /// (~1.6–2.4 GB/s). `Session` caches one `SessionAead` per direction,
 /// so the data path keeps a ready cipher instead of raw key bytes.
 #[cfg(feature = "wireguard-boring")]
+#[allow(
+    deprecated,
+    reason = "shared ChaCha20-Poly1305 contexts are stateless; BoringSSL's TLS-specific AEADs require mutable access"
+)]
 pub(crate) mod boring_ctx {
     use boring::aead::{AeadCtx, Algorithm};
 

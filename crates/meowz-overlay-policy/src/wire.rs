@@ -267,7 +267,7 @@ mod tests {
             assert_eq!(data, original);
 
             // Simulate a peer→assigned datagram, then translate destination.
-            let mut data = original.clone();
+            let mut data = original;
             translate(&mut data, true, TUN, PEER).unwrap();
             translate(&mut data, false, PEER, ASSIGNED).unwrap();
             translate(&mut data, false, ASSIGNED, TUN).unwrap();

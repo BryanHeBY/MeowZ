@@ -1,5 +1,6 @@
 use std::{future::Future, io, sync::Arc, time::Duration};
 
+use meowz_listener::tun::embedded::{BLOCK_UDP_443, DNS_HIJACK};
 use meowz_listener::{tun::embedded::PacketDevice, TunListenerConfig, TunRouteScope, TunStack};
 use meowz_tunnel::Tunnel;
 
@@ -7,9 +8,14 @@ use crate::engine::{self, AttachmentState, Engine};
 use crate::packets::Queues;
 use crate::{Attachment, AttachmentConfig, AttachmentHandle, Status};
 
-pub(crate) unsafe fn settings(
-    config: *const AttachmentConfig,
-) -> Result<(TunListenerConfig, Option<std::net::IpAddr>, Exit), Status> {
+pub(crate) struct Settings {
+    pub(crate) tun: TunListenerConfig,
+    pub(crate) stub: Option<std::net::IpAddr>,
+    pub(crate) flags: u32,
+    pub(crate) exit: Exit,
+}
+
+pub(crate) unsafe fn settings(config: *const AttachmentConfig) -> Result<Settings, Status> {
     if config.is_null()
         || (unsafe { config.cast::<u32>().read() } as usize)
             < std::mem::size_of::<AttachmentConfig>()
@@ -17,7 +23,7 @@ pub(crate) unsafe fn settings(
         return Err(Status::Invalid);
     }
     let config = unsafe { &*config };
-    if config.flags & !1 != 0 || config.mtu < 1280 {
+    if config.flags & !(DNS_HIJACK | BLOCK_UDP_443) != 0 || config.mtu < 1280 {
         return Err(Status::Invalid);
     }
     let Some(v4) = (unsafe { config.ipv4.to_string(64) }).and_then(|text| text.parse().ok()) else {
@@ -36,7 +42,7 @@ pub(crate) unsafe fn settings(
     };
     let stub = std::net::Ipv4Addr::from(config.dns_stub_ipv4);
     let local_dns = (!stub.is_unspecified()).then_some(stub.into());
-    let tun_config = TunListenerConfig {
+    let tun = TunListenerConfig {
         device: None,
         mtu: config.mtu,
         inet4_address: v4,
@@ -44,19 +50,20 @@ pub(crate) unsafe fn settings(
         auto_route: false,
         route_scope: TunRouteScope::FakeIp,
         outbound_interface: None,
-        dns_hijack: config.flags & 1 != 0,
+        dns_hijack: config.flags & DNS_HIJACK != 0,
         udp_timeout: Duration::from_secs(60),
         max_connections: 1024,
         stack: TunStack::Lwip,
     };
-    Ok((
-        tun_config,
-        local_dns,
-        Exit {
+    Ok(Settings {
+        tun,
+        stub: local_dns,
+        flags: config.flags,
+        exit: Exit {
             callback: config.on_exit,
             context: config.context.expose_provenance(),
         },
-    ))
+    })
 }
 
 pub(crate) struct ForwardingPolicy {
@@ -66,22 +73,17 @@ pub(crate) struct ForwardingPolicy {
         u16,
         Option<std::net::IpAddr>,
     ),
-    pub(crate) capture: Arc<std::sync::atomic::AtomicBool>,
-    allowed: bool,
+    flags: Arc<std::sync::atomic::AtomicU32>,
+    allowed: u32,
     revision: parking_lot::Mutex<u64>,
 }
 
 impl ForwardingPolicy {
-    pub(crate) fn new(
-        tun: &TunListenerConfig,
-        stub: Option<std::net::IpAddr>,
-        allowed: bool,
-    ) -> Self {
+    pub(crate) fn new(settings: &Settings, dns_hijack_allowed: bool) -> Self {
+        let allowed = BLOCK_UDP_443 | (u32::from(dns_hijack_allowed) * DNS_HIJACK);
         Self {
-            envelope: Self::envelope(tun, stub),
-            capture: Arc::new(std::sync::atomic::AtomicBool::new(
-                allowed && tun.dns_hijack,
-            )),
+            envelope: Self::envelope(&settings.tun, settings.stub),
+            flags: Arc::new(std::sync::atomic::AtomicU32::new(settings.flags & allowed)),
             allowed,
             revision: parking_lot::Mutex::new(1),
         }
@@ -130,7 +132,7 @@ pub unsafe extern "C" fn meowz_attachment_apply_policy(
     let (Some(attachment), Some(out)) = (unsafe { (handle.as_ref(), out.as_mut()) }) else {
         return Status::Invalid;
     };
-    let (tun, stub, _) = match unsafe { settings(config) } {
+    let settings = match unsafe { settings(config) } {
         Ok(settings) => settings,
         Err(status) => return status,
     };
@@ -143,11 +145,11 @@ pub unsafe extern "C" fn meowz_attachment_apply_policy(
     if *revision != expected {
         return Status::Expired;
     }
-    if attachment.policy.envelope != ForwardingPolicy::envelope(&tun, stub) {
+    if attachment.policy.envelope != ForwardingPolicy::envelope(&settings.tun, settings.stub) {
         return Status::RequiresReattach;
     }
-    attachment.policy.capture.store(
-        tun.dns_hijack && attachment.policy.allowed,
+    attachment.policy.flags.store(
+        settings.flags & attachment.policy.allowed,
         std::sync::atomic::Ordering::Release,
     );
     *revision += 1;
@@ -186,6 +188,7 @@ where
         state: engine::attachment_state(),
         packets,
         policy,
+        error: parking_lot::Mutex::new(None),
     });
     let worker = Arc::clone(&attachment);
     let owner = Arc::clone(engine);
@@ -194,6 +197,7 @@ where
         let outcome = run(Arc::clone(&worker), Arc::clone(&owner), tunnel).await;
         let status = if let Err(error) = outcome {
             tracing::warn!(%error, "embedded TUN stopped with an error");
+            *worker.error.lock() = Some(format!("TUN forwarding: {error}"));
             Status::Failed
         } else {
             Status::Ok
@@ -228,7 +232,15 @@ pub(crate) async fn forward(
     let forwarding = meowz_listener::tun::embedded::run(
         tunnel,
         config,
-        (local_dns, Arc::clone(&worker.policy.capture)),
+        meowz_listener::tun::embedded::Forwarding {
+            stub: local_dns,
+            flags: Arc::clone(&worker.policy.flags),
+            wire_dns: owner
+                .host
+                .dns
+                .raw_enabled()
+                .then(|| Arc::clone(&owner.host) as Arc<dyn meowz_dns::server::WireResolver>),
+        },
         device,
         stop.cancelled(),
         signal,

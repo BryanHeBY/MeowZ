@@ -181,7 +181,7 @@ hmac = { workspace = true }
 aes-gcm = { workspace = true }
 tempfile = { workspace = true }
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
 route_manager = { workspace = true, optional = true }
 
 # listener-tun: the Wintun adapter's addresses are assigned through IP
@@ -195,8 +195,7 @@ windows-sys = { version = "0.60", optional = true, features = [
 ] }
 
 # listener-tun: global auto-route installs policy rules and a routing table
-# of its own over rtnetlink (`tun/policy_route.rs`). The same versions
-# route_manager already pulls in on Linux.
+# of its own over rtnetlink (`tun/policy_route.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
 netlink-packet-core = { version = "0.9", optional = true }
 netlink-packet-route = { version = "0.33", optional = true }

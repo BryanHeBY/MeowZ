@@ -133,13 +133,11 @@ impl TrustTunnelAdapter {
         transport: Transport,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
-        let mut hop_udp = false;
         let client_fingerprint = tls.fingerprint.clone();
-        let connector = match transport {
-            Transport::H2 => Self::h2_connector(server, port, tls, dialer)?,
+        let (connector, hop_udp) = match transport {
+            Transport::H2 => (Self::h2_connector(server, port, tls, dialer)?, false),
             #[cfg(feature = "trusttunnel-h3")]
             Transport::H3 => {
-                hop_udp = true;
                 // A real `dialer-proxy` chain carries the QUIC endpoint's
                 // UDP transport through the front hop's UDP association —
                 // the WireGuard/hysteria2 `with_dialer` contract (issue
@@ -158,7 +156,7 @@ impl TrustTunnelAdapter {
                 } else {
                     protocol::QuicConnector::new(server, port, &tls, options.timeout)?
                 };
-                Arc::new(connector) as Arc<dyn protocol::Connector>
+                (Arc::new(connector) as Arc<dyn protocol::Connector>, true)
             }
         };
         let client = Client::new(connector, options)?;

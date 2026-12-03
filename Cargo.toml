@@ -60,12 +60,12 @@ debug = 1
 opt-level = 1
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 # MSRV floor: smoltcp 0.13 (see below) declares rust-version 1.91 and is a
 # non-optional dep of always-built meowz-wgstack, so 1.91 is the honest
-# workspace floor — the rust-toolchain.toml pin (1.98.1) already exceeds
-# it, and the msrv CI leg reads this field.
+# workspace floor. The pinned development toolchain exceeds it, and the
+# MSRV CI job reads this field.
 rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/BryanHeBY/meowz"
@@ -160,7 +160,7 @@ rustls-native-certs = "0.8"
 # transport (UDP/TCP/DoT/DoH) is implemented in-tree in `meowz-dns::client`
 # so the sockets are owned by us and host integrations can intercept them
 # (Android `protect()`).
-hickory-proto = "0.26"
+hickory-proto = "0.26.4"
 
 # Web framework — `http2` is deliberately NOT enabled here: it is
 # meowz-api's `api-tls` feature that turns it on for the
@@ -209,7 +209,7 @@ tun-rs = { version = "2.8", features = ["async_tokio"] }
 # poll_next UAF / poll_flush deadlock / FIN_WAIT_2 leak / livelock fixes that
 # upstream `lwip` lacks. Registry version, not a `git =` pin — crates.io
 # forbids git deps in a published manifest (see docs/RELEASING.md).
-meowz-lwip = { path = "crates/meowz-lwip", version = "1.1.0" }
+meowz-lwip = { path = "crates/meowz-lwip", version = "1.2.0" }
 route_manager = "0.2"
 
 # Crypto
@@ -323,9 +323,9 @@ parking_lot = "0.12"
 # `links = "boringssl"` package and cargo refuses to resolve. 5.x carries the
 # `BIO_CTRL_FLUSH` retry-flag fix (cloudflare/boring@ed76885, #569/#572) plus
 # every ECH / uTLS API the transport backend uses.
-boring       = { version = "5.2" }
-tokio-boring = { version = "5.2" }
-boring-sys   = { version = "5.2" }
+boring       = { version = "5.6.1" }
+tokio-boring = { version = "5.6.1" }
+boring-sys   = { version = "5.6.1" }
 # `X509VerifyParamRef::as_ptr` for the `set_purpose`/`set1_ip` FFI calls
 # boring's safe bindings omit (cert-pin path). Same version boring uses.
 foreign-types = "0.5"
@@ -346,29 +346,29 @@ proptest = "1"
 # Workspace crates
 # default-features = false on feature-gated crates so each consumer controls
 # which optional protocols/listeners are compiled (M2.E feature-flag infra).
-meowz-common = { path = "crates/meowz-common", version = "1.1.0" }
-meowz-trie = { path = "crates/meowz-trie", version = "1.1.0" }
+meowz-common = { path = "crates/meowz-common", version = "1.2.0" }
+meowz-trie = { path = "crates/meowz-trie", version = "1.2.0" }
 # Vendored anytls fork (lib name `meowz_anytls`); optional, pulled in only by
 # meowz-proxy's `anytls` feature.
-meowz-anytls = { path = "crates/meowz-anytls", version = "1.1.0" }
+meowz-anytls = { path = "crates/meowz-anytls", version = "1.2.0" }
 # Vendored boringtun 0.7.1 noise module (ring replaced by RustCrypto);
 # optional, pulled in only by meowz-proxy's `wireguard` feature (#899).
-meowz-wireguard = { path = "crates/meowz-wireguard", version = "1.1.0" }
+meowz-wireguard = { path = "crates/meowz-wireguard", version = "1.2.0" }
 # Shared smoltcp/tokio plumbing for the WG outbound pump and the WG
 # inbound listener; optional, pulled in only by `wireguard`-family
 # features.
-meowz-wgstack = { path = "crates/meowz-wgstack", version = "1.1.0" }
-meowz-dns = { path = "crates/meowz-dns", version = "1.1.0", default-features = false }
-meowz-rules = { path = "crates/meowz-rules", version = "1.1.0" }
+meowz-wgstack = { path = "crates/meowz-wgstack", version = "1.2.0" }
+meowz-dns = { path = "crates/meowz-dns", version = "1.2.0", default-features = false }
+meowz-rules = { path = "crates/meowz-rules", version = "1.2.0" }
 # default-features = false so each consumer names the layers it needs
 # (meowz-dns wants only `tls`; meowz-listener only `simple-obfs`).
-meowz-transport = { path = "crates/meowz-transport", version = "1.1.0", default-features = false }
-meowz-proxy = { path = "crates/meowz-proxy", version = "1.1.0", default-features = false }
-meowz-tunnel = { path = "crates/meowz-tunnel", version = "1.1.0" }
-meowz-listener = { path = "crates/meowz-listener", version = "1.1.0", default-features = false }
+meowz-transport = { path = "crates/meowz-transport", version = "1.2.0", default-features = false }
+meowz-proxy = { path = "crates/meowz-proxy", version = "1.2.0", default-features = false }
+meowz-tunnel = { path = "crates/meowz-tunnel", version = "1.2.0" }
+meowz-listener = { path = "crates/meowz-listener", version = "1.2.0", default-features = false }
 # default-features = false so `api-tls` is opt-in through each consumer's
 # feature graph — meowz `minimal` must not inherit the endpoint's
 # BoringSSL/h2 code (issue #974). meowz-api still defaults it on for its
 # own builds and test targets.
-meowz-api = { path = "crates/meowz-api", version = "1.1.0", default-features = false }
-meowz-config = { path = "crates/meowz-config", version = "1.1.0", default-features = false }
+meowz-api = { path = "crates/meowz-api", version = "1.2.0", default-features = false }
+meowz-config = { path = "crates/meowz-config", version = "1.2.0", default-features = false }

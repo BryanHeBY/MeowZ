@@ -77,34 +77,36 @@ pub(crate) struct Config {
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl Config {
-    pub fn acceptable_address(&self, address: Ipv4Addr) -> bool {
-        OverlayPolicy::allows_prefix(
-            Prefix::new(address, 32).expect("valid host route"),
-            &self.conflicts,
-        )
-    }
-    pub fn default_candidate(&self, packet: &[u8]) -> bool {
-        self.allow_default
-            && packet.first().is_some_and(|v| *v >> 4 == 4)
-            && packet
-                .get(16..20)
-                .is_some_and(|a| self.acceptable_address(Ipv4Addr::new(a[0], a[1], a[2], a[3])))
-    }
-
     /// Controller-assigned on-link prefix and non-default advertised routes.
     /// Conflicting/reserved routes are skipped individually; the network can
     /// still be joined and its eligible routes continue to work.
-    pub fn managed_policy(&self, attached: Prefix, routes: &[ManagedRoute]) -> OverlayPolicy {
+    pub fn managed_policy(
+        conflicts: &[Prefix],
+        attached: Prefix,
+        routes: &[ManagedRoute],
+    ) -> OverlayPolicy {
         let mut accepted = Vec::new();
         for target in std::iter::once(attached).chain(routes.iter().map(|route| route.target)) {
-            if !accepted.contains(&target) && OverlayPolicy::allows_prefix(target, &self.conflicts)
-            {
+            if !accepted.contains(&target) && OverlayPolicy::allows_prefix(target, conflicts) {
                 accepted.push(target);
             }
         }
-        OverlayPolicy::new(accepted, &self.conflicts)
-            .unwrap_or_else(|_| OverlayPolicy::membership_only())
+        OverlayPolicy::new(accepted, conflicts).unwrap_or_else(|_| OverlayPolicy::membership_only())
     }
+}
+
+pub(super) fn conflict_prefixes(local: &[String]) -> Result<Vec<Prefix>, &'static str> {
+    if local.len() > MAX_ROUTES {
+        return Err("too many local routes");
+    }
+    let mut conflicts = vec![
+        Prefix::new(Ipv4Addr::new(172, 19, 0, 0), 30).expect("valid TUN prefix"),
+        Prefix::new(Ipv4Addr::new(28, 0, 0, 0), 8).expect("valid fake-IP prefix"),
+    ];
+    for route in local {
+        conflicts.push(prefix(route)?);
+    }
+    Ok(conflicts)
 }
 
 pub(super) fn prefix(raw: &str) -> Result<Prefix, &'static str> {
@@ -165,13 +167,7 @@ fn parse_overlay(raw: RawConfig) -> Result<Option<Config>, &'static str> {
         .iter()
         .map(|s| prefix(s))
         .collect::<Result<_, _>>()?;
-    let mut conflicts = vec![
-        Prefix::new(Ipv4Addr::new(172, 19, 0, 0), 30).expect("valid TUN prefix"),
-        Prefix::new(Ipv4Addr::new(28, 0, 0, 0), 8).expect("valid fake-IP prefix"),
-    ];
-    for route in &raw.local_cidrs {
-        conflicts.push(prefix(route)?);
-    }
+    let conflicts = conflict_prefixes(&raw.local_cidrs)?;
     let use_managed = raw.routes.is_empty();
     let policy = if use_managed {
         OverlayPolicy::membership_only()
@@ -327,7 +323,8 @@ mod tests {
                 via: None,
             }
         });
-        let policy = config.managed_policy(prefix("10.8.0.2/24").unwrap(), &routes);
+        let policy =
+            Config::managed_policy(&config.conflicts, prefix("10.8.0.2/24").unwrap(), &routes);
         let actual: Vec<_> = policy.prefixes().iter().map(ToString::to_string).collect();
         assert_eq!(actual, ["10.8.0.0/24", "10.20.0.0/16"]);
         assert_eq!(

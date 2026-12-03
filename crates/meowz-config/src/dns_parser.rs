@@ -7,7 +7,7 @@ use meowz_dns::fakeip::{FileStore, MemoryStore, Pool, Skipper, SkipperMode, Stor
 use meowz_dns::resolver::{
     FallbackFilter, HostEntry, NameserverPolicy, NameserverPolicyMatcher, PolicyEntry,
 };
-use meowz_dns::upstream::{NameServerEntry, NameServerUrl};
+use meowz_dns::upstream::{NameServerEntry, NameServerParseError, NameServerUrl};
 use meowz_dns::{DnsClient, HostOrIp, Resolver};
 use meowz_rules::{DomainKeyDefect, RuleSet, RuleSetBehavior};
 use meowz_trie::DomainTrie;
@@ -25,7 +25,10 @@ pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
 /// deliberately not a YAML option; inherited configurations use the normal
 /// geodata lookup and its existing warn-and-continue behavior.
 #[derive(Clone)]
-pub struct PreparedFallbackGeoIp(Arc<maxminddb::Reader<Vec<u8>>>);
+pub struct PreparedFallbackGeoIp {
+    reader: Arc<maxminddb::Reader<Vec<u8>>>,
+    explicit: bool,
+}
 
 impl PreparedFallbackGeoIp {
     const MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -58,10 +61,24 @@ impl PreparedFallbackGeoIp {
             has_country,
             "fallback GeoIP database has no compatible Country records"
         );
-        Ok(Self(Arc::new(reader)))
+        Ok(Self {
+            reader: Arc::new(reader),
+            explicit: true,
+        })
+    }
+
+    /// Keep a database already selected by a running resolver.
+    pub fn from_resolver(resolver: &Resolver) -> Option<Self> {
+        Some(Self {
+            reader: resolver.fallback_geoip_reader()?,
+            explicit: false,
+        })
     }
 
     pub(crate) fn check_config(&self, raw: &RawConfig) -> anyhow::Result<()> {
+        if !self.explicit {
+            return Ok(());
+        }
         let dns = raw
             .dns
             .as_ref()
@@ -1094,11 +1111,35 @@ fn main_nameserver_entries(
 fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, anyhow::Error> {
     servers
         .iter()
-        .map(|s| {
-            NameServerEntry::parse(s)
-                .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}': {e}"))
+        .enumerate()
+        .map(|(index, server)| {
+            NameServerEntry::parse(server).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to parse nameserver entry {}: {}",
+                    index + 1,
+                    nameserver_error(&error)
+                )
+            })
         })
         .collect()
+}
+
+// Parse errors may quote either the endpoint or a value extracted from
+// its query string. Keep the reason safe to show even for malformed URLs.
+fn nameserver_error(error: &NameServerParseError) -> &'static str {
+    match error {
+        NameServerParseError::EmptyInput => "nameserver is empty",
+        NameServerParseError::QuicNotSupported => "QUIC DNS requires the quic-dns feature",
+        NameServerParseError::UnsupportedScheme(_) => "unsupported nameserver scheme",
+        NameServerParseError::InvalidHost(_) => "invalid nameserver host",
+        NameServerParseError::InvalidPort(_) => "invalid nameserver port",
+        NameServerParseError::EncryptedFeatureDisabled => {
+            "encrypted DNS requires the encrypted feature"
+        }
+        NameServerParseError::UnsupportedRCode(_) => "unsupported DNS response code",
+        NameServerParseError::InvalidParams(_) => "invalid nameserver parameters",
+        _ => "invalid nameserver",
+    }
 }
 
 /// Pre-`NameServerEntry` shim kept for the existing tests below that build
@@ -1220,10 +1261,15 @@ fn validate_node_policy_proxy_tags(
     map: &crate::raw::RawNameserverPolicy,
     registry: &HashMap<smol_str::SmolStr, Arc<dyn meowz_common::Proxy>>,
 ) -> anyhow::Result<()> {
-    for value in map.values() {
-        for url in value.as_urls() {
-            let entry = NameServerEntry::parse(url)
-                .map_err(|error| anyhow::anyhow!("dns.proxy-server-nameserver-policy: {error}"))?;
+    for (key, value) in map {
+        for (index, url) in value.as_urls().iter().enumerate() {
+            let entry = NameServerEntry::parse(url).map_err(|error| {
+                anyhow::anyhow!(
+                    "dns.proxy-server-nameserver-policy '{key}' entry {}: {}",
+                    index + 1,
+                    nameserver_error(&error)
+                )
+            })?;
             if let Some(name) = entry.proxy {
                 let proxy = registry.get(name.as_str()).ok_or_else(|| {
                     anyhow::anyhow!("dns.proxy-server-nameserver-policy: unknown proxy '{name}'")
@@ -1328,7 +1374,7 @@ async fn build_nameserver_policy(
                 let category = category.to_string();
                 let db = Arc::clone(db);
                 patterns.push(PolicyPattern::Matcher {
-                    key: expanded_key.clone(),
+                    key: expanded_key,
                     matcher: Arc::new(move |domain| db.lookup(&category, domain)),
                 });
                 continue;
@@ -1566,7 +1612,7 @@ async fn build_policy_resolvers(
     let url_strs = value.as_urls();
     let empty_resolved = HashMap::new();
     let mut resolvers = Vec::new();
-    for url_str in &url_strs {
+    for (index, url_str) in url_strs.iter().enumerate() {
         match NameServerEntry::parse(url_str) {
             Ok(entry) => {
                 // Migration aid identical to the main/fallback path in
@@ -1685,17 +1731,16 @@ async fn build_policy_resolvers(
                     Resolver::build_single_resolver_with_proxy(&url, &empty_resolved, proxy);
                 resolvers.push(resolver);
             }
-            Err(e) => {
+            Err(error) => {
+                let entry = index + 1;
+                let reason = nameserver_error(&error);
                 if strict {
                     return Err(anyhow::anyhow!(
-                        "nameserver-policy entry '{key}': invalid URL '{url_str}' \
-                         (strict mode): {e}"
+                        "nameserver-policy entry '{key}': invalid URL at position {entry} \
+                         (strict mode): {reason}"
                     ));
                 }
-                warn!(
-                    "nameserver-policy entry '{}': skipping invalid URL '{}': {}",
-                    key, url_str, e
-                );
+                warn!("nameserver-policy entry '{key}': skipping invalid URL at position {entry}: {reason}");
             }
         }
     }
@@ -2016,9 +2061,11 @@ fn build_fallback_filter_inner(
     }
 
     // Attempt to load GeoIP MMDB for the geoip gate.
-    let geoip_reader = if let Some(prepared) = prepared {
-        Some(prepared.0)
-    } else if geoip {
+    let geoip_reader = if !geoip {
+        None
+    } else if let Some(prepared) = prepared {
+        Some(prepared.reader)
+    } else {
         let mmdb_path =
             explicit_mmdb_path.map_or_else(crate::default_geoip_path, std::path::PathBuf::from);
         match std::fs::read(&mmdb_path)
@@ -2037,8 +2084,6 @@ fn build_fallback_filter_inner(
                 None
             }
         }
-    } else {
-        None
     };
 
     let geoip_enabled = geoip && geoip_reader.is_some();
@@ -4780,7 +4825,10 @@ mod tests {
         else {
             panic!("strict must reject an invalid policy URL");
         };
-        assert!(err.to_string().contains("bogus"), "unexpected: {err}");
+        let message = err.to_string();
+        assert!(message.contains("entry 'example.com': invalid URL at position 1"));
+        assert!(message.contains("unsupported nameserver scheme"));
+        assert!(!message.contains("bogus://8.8.8.8"));
     }
 
     /// `geosite:` policy keys with no loaded DB silently dropped the whole

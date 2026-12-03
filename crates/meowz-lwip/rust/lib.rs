@@ -8,7 +8,7 @@ mod tcp_stream;
 mod udp;
 mod util;
 
-pub use stack::NetStack;
+pub use stack::{NetStack, StackPacket};
 pub use tcp_listener::TcpListener;
 pub use tcp_stream::TcpStream;
 pub use {udp::RecvHalf as UdpRecvHalf, udp::SendHalf as UdpSendHalf, udp::UdpPkt, udp::UdpSocket};

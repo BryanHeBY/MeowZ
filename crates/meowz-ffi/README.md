@@ -26,6 +26,13 @@ The generic C ABI is version 1.0. Call
    stop result. After a timeout, wait again. Engine stop also stops the
    active attachment. Release child handles before destroying the engine.
 
+`meowz_config_validate` checks YAML and local resources while another engine
+is serving. The engine data directory is the resource root for relative rule
+files, provider caches and saved selections. Each provider family can hold
+startup for up to three seconds. Delayed providers continue loading after
+readiness and can be queried with `meowz_engine_get_provider_states`. Startup
+and forwarding errors are available through the diagnostic functions.
+
 The portable packet attachment accepts and drains raw IP packets in batches.
 Each queue holds at most 64 packets. `meowz_packets_arm` checks and arms
 readiness under the queue lock. Process ready bits returned by the call
@@ -53,24 +60,48 @@ packages of a shared UID for its own filtering.
 
 ## Runtime changes
 
-- To replace DNS policy, supply the YAML contents of the `dns` block and the
-  expected DNS revision. After the candidate validates, the accepted policy
-  is published to the running engine. Keep the listener and fake-IP pool
-  configuration stable during hot updates. Exiting fake-IP mode keeps the
-  old mappings available for reverse lookup while the engine is running.
+- Prepare a DNS candidate with the current revision and the YAML contents of
+  the `dns` block. Commit it with an optional storage callback, then release
+  the candidate. A stale candidate or failed persistence leaves the current
+  resolver active. Read the redacted effective policy with
+  `meowz_engine_get_dns_state`. Compatible changes retain fake-IP and valid
+  real-IP reverse mappings. A pool change requires stopping and rebuilding the
+  attachment around the new routes.
 - To change forwarding policy, submit the settings for the same Attachment
   with its expected revision. DNS capture changes apply to new TCP flows and
-  UDP DNS queries. The configured stub stays available. Changes to the device
-  addresses, prefixes, MTU or DNS stub return `MEOWZ_REQUIRES_REATTACH`.
+  UDP DNS queries. `MEOWZ_ATTACHMENT_BLOCK_UDP_443` filters app traffic before
+  proxy routing. Changes to the device addresses, prefixes, MTU or DNS stub
+  return `MEOWZ_REQUIRES_REATTACH`. The host sets the attachment IPv6 prefix
+  independently of the DNS AAAA policy.
 - On physical network change, select the new host socket binding first and
   then use `meowz_engine_network_changed` to retire old DNS requests and reset
   old sessions and pools. Report the same generation to the ZeroTier
   adapter in combination mode. The engine call is synchronous. The adapter
   exposes its applied socket generation separately through status.
 
-The engine can use physical-network hostname callbacks while YAML DNS is
-disabled. The host owns each accepted completion token independently of
-the engine. A late completion can receive `MEOWZ_EXPIRED` and release the token.
+The engine can use physical-network hostname and raw DNS callbacks while YAML
+DNS is disabled. A captured stub uses the raw callback or replies SERVFAIL.
+The host selects the physical network for those requests. A DNS revision,
+network change or attachment stop retires in-flight and queued TUN replies.
+The host owns each accepted completion token independently of the engine. A
+late completion can receive `MEOWZ_EXPIRED` and release the token.
+
+## Diagnostics and history
+
+The authenticated controller exposes live logs, logbook, traffic statistics
+and the ledger. When the configuration enables persistence, the engine
+flushes records on stop. Supply the platform's network label and UTC offset
+with `meowz_engine_set_traffic_context`. Hosts can use
+`meowz_engine_record_network_change` with the last applied generation to
+record a `network.change` entry with structured details. The independent
+history readers work with the same data directory after the VPN disconnects.
+DNS validation reports an invalid endpoint's position and reason without
+including the invalid URL or its query parameters.
+
+The probe API runs HTTP GET, UDP latency, STUN NAT and bounded bandwidth
+measurements through a named outbound or the engine's current routing.
+Probe handles support bounded waits and cancellation. The engine and
+attachment remain usable during a measurement.
 
 ## ZeroTier combination mode
 
@@ -87,11 +118,16 @@ used by the portable attachment. This adapter uses the Android VPN address
 survive TUN recreation. Stop and acknowledge the attachment before joining
 another mode. After detaching, destroy the node before replacing its identity.
 
-`update` accepts a JSON patch with any of `forwarding`, `routes`, `app_mode`,
-`packages` and `allow_fallback`. A single call can change both routes and
-app policy. `get_status` reports the current revision and network state.
-A policy change retires queued overlay packets and reply flows from the
-previous version. MeowZ flows can continue. Previously protected overlay
-destinations stay protected after a route is withdrawn. Explicitly setting
-`allow_fallback` permits the app's eligible traffic to fall back to MeowZ,
-subject to its proxy filter. Android owns changes to which apps the VPN captures.
+`update` accepts a single revisioned JSON patch for both app filters,
+routes, the MeowZ and ZeroTier forwarding switches, and fallback policy.
+The adapter retires old packets and paths before forwarding again over the
+same attachment. Previously protected destinations stay protected after a
+route is withdrawn. An explicit `allow_fallback` permits eligible traffic
+to fall back to MeowZ. With `allow_direct` and a registered host callback,
+explicitly excluded apps can use the host's protected direct path. The host
+owns the networking, DNS, and lockdown checks for that path.
+
+Use `network_changed_with_routes` to submit fresh physical LAN prefixes
+with the network generation. Overlay forwarding resumes after the node
+rebinds and checks for conflicts. Check the table's `struct_size` before
+using the appended entries. Android owns the system VPN capture rules.

@@ -8,7 +8,8 @@ name: Prepare release
 # It does not open the PR: the repo does not let GITHUB_TOKEN create pull
 # requests, and a PR opened by GITHUB_TOKEN would not run test.yml anyway.
 # The run summary links a prefilled compare page — open the PR from there,
-# review the cut CHANGELOG and merge it. Tag release waits for Test on main.
+# review the cut CHANGELOG and merge it. After Test passes on main, create
+# and push the annotated release tag to start Release.
 
 on:
   workflow_dispatch:
@@ -42,7 +43,7 @@ jobs:
           echo "::error::run this workflow from main (got $GITHUB_REF)"
           exit 1
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
         with:
           # Full history + tags: the version inference reads the commits
           # since the last v* tag.
@@ -87,8 +88,8 @@ jobs:
             --author "$ACTOR <$ACTOR_ID+$ACTOR@users.noreply.github.com>" \
             -m "chore(release): $VERSION" \
             -m "Bump the workspace from $PREVIOUS to $VERSION and cut the CHANGELOG.md
-          [Unreleased] section. After full CI passes on main, Tag release
-          will create v$VERSION and start the Release workflow.
+          [Unreleased] section. After full CI passes on main, a maintainer
+          can push v$VERSION to start the Release workflow.
 
           Prepared by $RUN_URL"
           git show --stat HEAD
@@ -107,7 +108,7 @@ jobs:
             echo "## Release $VERSION prepared"
             echo
             echo "Branch \`$BRANCH\` is pushed. **[Open the release PR]($REPO_URL/compare/main...$BRANCH?quick_pull=1&title=$title)**,"
-            echo "review the notes below and merge it. After full Test passes on main, Tag release creates \`v$VERSION\`."
+            echo "review the notes below and merge it. Once full Test passes, create and push \`v$VERSION\` on the verified main commit."
             echo
             echo "### Release notes (CHANGELOG.md)"
             echo

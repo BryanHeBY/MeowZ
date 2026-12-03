@@ -8,17 +8,24 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use engine::{AttachmentState, Engine, Options};
+// The CLI crate's Full feature selects the same protocol and service
+// features for its shared dependencies as the hosted Full library.
+#[cfg(feature = "full")]
+use meowz as _;
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 mod attachment;
+mod diagnostics;
 mod dns;
 mod engine;
+mod history;
 #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
 mod overlay;
 mod owner;
 mod packets;
+mod probe;
 mod runtime;
 #[cfg(unix)]
 mod tun_fd;
@@ -190,6 +197,7 @@ pub struct Attachment {
     state: watch::Sender<AttachmentState>,
     packets: Option<Arc<packets::Queues>>,
     policy: attachment::ForwardingPolicy,
+    error: Mutex<Option<String>>,
 }
 
 pub type EngineHandle = Arc<Engine>;
@@ -202,7 +210,17 @@ pub extern "C" fn meowz_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn meowz_capabilities() -> u64 {
-    u64::from(cfg!(unix)) | 4 | 8 | 16
+    u64::from(cfg!(unix))
+        | 4
+        | 8
+        | 16
+        | 32
+        | 64
+        | (u64::from(history::AVAILABLE) << 7)
+        | 256
+        | 512
+        | 1024
+        | (u64::from(history::AVAILABLE) << 11)
 }
 
 #[no_mangle]
@@ -268,6 +286,7 @@ pub unsafe extern "C" fn meowz_engine_create(
         controller,
         host,
         owner_lookup: None,
+        traffic_context: history::TrafficContext::default(),
     })));
     Status::Ok
 }

@@ -79,18 +79,18 @@ jobs:
           - crate: meowz-dns
             hack_args: ""
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: powerset-daily
 
       - name: Cache cargo-hack
         id: cache-cargo-hack
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-hack*

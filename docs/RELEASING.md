@@ -20,9 +20,9 @@ All publishable crates share a workspace version. `meowz-cli` is included in des
 
 ## Cut a stable release
 
-1. **Prepare from `main`.** Bring the intended changes onto `main`, review `[Unreleased]` in `CHANGELOG.md`, and dispatch **Prepare release** on `main`. Enter the intended version, for example `1.0.0`. The [prepare script](../scripts/release/prepare.sh) updates the workspace, internal crate version pins and `Cargo.lock`, and cuts the changelog section. If the lockfile changes `boring`, check that the ARMv7 musl [toolchain script](../scripts/build-armv7-musl.sh) still applies its patch.
+1. **Prepare the release commit.** Review `[Unreleased]` in `CHANGELOG.md`. Run the prepare script on the release branch, or dispatch **Prepare release** on `main` with the intended version. The script updates the workspace, internal crate version pins, and `Cargo.lock`, then cuts the changelog section. Bring the release commit onto `main` and verify its Test run before tagging. [Prepare script](../scripts/release/prepare.sh)
 2. **Review the release PR and verify its final SHA.** Open the PR from the run summary and merge it into `main`. The release gate requires a complete successful [`Test`](../.github/workflows/test.yml) run for that exact SHA. Run **Test** manually on `main` when a change falls outside the workflow's path filters.
-3. **Wait for the verified tag.** After **Test** succeeds on the current `main` tip, [`Tag release`](../.github/workflows/tag-release.yml) checks the complete run and the prepared changelog section. For a workspace version newer than the existing stable tags, it pushes the annotated tag and explicitly starts **Release** from it. As a manual fallback, a full `dev` run qualifies if `main` received the same commit. Confirm its SHA before tagging:
+3. **Push the release tag.** After **Test** succeeds on the release commit on `main`, create and push an annotated `vX.Y.Z` tag on its verified SHA. A full `dev` run also qualifies when `main` contains that exact commit.
 
    ```bash
    git fetch origin main
@@ -30,7 +30,7 @@ All publishable crates share a workspace version. `meowz-cli` is included in des
    git push origin refs/tags/vX.Y.Z
    ```
 
-   The [Release workflow](../.github/workflows/release.yml) checks the version, `main` ancestry and full Test evidence. All artifacts are built from the resolved commit. The release also attaches `version.txt`, containing the stable workspace version as one line such as `1.0.1`. The [latest version marker](https://github.com/BryanHeBY/MeowZ/releases/latest/download/version.txt) can be read directly by update tools. Platform archives, OpenWrt and LuCI packages are covered by the individual checksums and `SHA256SUMS`.
+   The tag push starts the [Release workflow](../.github/workflows/release.yml). It checks the version, changelog, `main` ancestry and full Test evidence before building artifacts from the tagged commit. It attaches `version.txt`, containing the stable workspace version as one line such as `1.0.1`. Update tools can read the [latest version marker](https://github.com/BryanHeBY/MeowZ/releases/latest/download/version.txt) directly. Platform archives, OpenWrt and LuCI packages are covered by individual checksums and `SHA256SUMS`.
 4. **Review the draft and approve crates.io.** Read the release notes and check the assets on the draft GitHub Release. For the first release, [register the crates locally](#first-publication) before approving. Approve the `crates-io` deployment to run the registry job with the release lockfile. The job confirms that each version is visible in the registry before moving to its dependents.
 5. **Make the release public.** Confirm the registry job finished and smoke-test `cargo install --locked meowz`. Publish the draft in GitHub.
 
@@ -56,6 +56,9 @@ and archive extension, then use its `browser_download_url`. Verify the asset
 against its `.sha256` file or `SHA256SUMS` before extracting it.
 
 ## Android Full
+
+Daily Test runs strict Clippy on the Android x86_64 Full build with the
+pinned NDK. Release builds verify all four ABIs and package the libraries.
 
 The Release workflow builds the API 24 native library for arm64-v8a,
 armeabi-v7a, x86_64 and x86 using the pinned Rust toolchain and NDK r28c.

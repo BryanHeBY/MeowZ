@@ -8,6 +8,14 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-03
+
+- Embedded engines validate configurations independently, use their private data directory for relative resources, and start with bounded provider waits. Runtime provider state and startup diagnostics are available to hosts.
+- Hot DNS updates support preparation, storage rollback and effective state queries. DNS and network changes retire late replies and keep valid reverse mappings across compatible DNS updates. Hosts can resolve captured raw DNS on their selected physical network.
+- Android Full adds traffic history and runtime probes, a TUN UDP/443 filter, and revisioned combination-mode forwarding with LAN conflict checks and optional host-managed direct traffic.
+- Hosts can write network-change events to the logbook. Diagnostics for invalid DNS endpoints omit the URL and query parameters.
+- Daily Test checks the lockfile, RustSec advisories, withdrawn dependency versions, and strict Clippy. Updated DNS and TLS dependencies, including Hickory DNS 0.26.4 and BoringSSL bindings 5.6.1.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

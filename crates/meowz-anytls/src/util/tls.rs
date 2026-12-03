@@ -65,10 +65,11 @@ pub trait TlsConnect: Send + Sync {
 #[cfg(feature = "server")]
 mod server_tls {
     use crate::util::{AnyTlsError, Result};
+    use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use rustls::server::ServerConfig;
     use std::sync::Arc;
-    use std::{fs::File, io::BufReader, path::Path};
+    use std::{fs::File, path::Path};
 
     impl From<rustls::Error> for AnyTlsError {
         fn from(err: rustls::Error) -> Self {
@@ -136,8 +137,7 @@ mod server_tls {
         key_path: P,
     ) -> Result<Arc<ServerConfig>> {
         let cert_file = File::open(&cert_path).map_err(AnyTlsError::Io)?;
-        let mut cert_reader = BufReader::new(cert_file);
-        let certs = rustls_pemfile::certs(&mut cert_reader)
+        let certs = CertificateDer::pem_reader_iter(cert_file)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| AnyTlsError::Tls(format!("failed to parse certificate: {e}")))?;
         if certs.is_empty() {
@@ -148,12 +148,12 @@ mod server_tls {
         }
 
         let key_file = File::open(&key_path).map_err(AnyTlsError::Io)?;
-        let mut key_reader = BufReader::new(key_file);
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .map_err(|e| AnyTlsError::Tls(format!("failed to parse private key: {e}")))?
-            .ok_or_else(|| {
-                AnyTlsError::Tls(format!("no private key found in {:?}", key_path.as_ref()))
-            })?;
+        let key = PrivateKeyDer::from_pem_reader(key_file).map_err(|e| {
+            AnyTlsError::Tls(format!(
+                "failed to read private key {:?}: {e}",
+                key_path.as_ref()
+            ))
+        })?;
 
         let config = ServerConfig::builder()
             .with_no_client_auth()

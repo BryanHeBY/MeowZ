@@ -23,6 +23,10 @@ pub(crate) struct AeadError;
 /// pointer, so this is pointer-sized.
 pub(crate) struct Aead(AeadCtx);
 
+#[allow(
+    deprecated,
+    reason = "the shared proxy record contexts use stateless AES-GCM or ChaCha20-Poly1305"
+)]
 impl Aead {
     /// AES-128-GCM; `key` must be 16 bytes.
     #[cfg(any(feature = "snell", feature = "vmess"))]

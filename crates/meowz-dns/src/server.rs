@@ -3,6 +3,7 @@ use crate::response_policy::ResponseAction;
 use futures::FutureExt;
 use hickory_proto::op::{Edns, Message, MessageType, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
@@ -1568,9 +1569,39 @@ async fn run_tcp_listener(
 /// Dropping this future drops the stream and pending asynchronous query work;
 /// an already-running blocking response hook retains its own permit until done.
 pub async fn serve_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
+    stream: S,
     resolver: ResolverSlot,
     budget: Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<()> {
+    serve_tcp(stream, &budget, TcpResolver::Live(&resolver)).await
+}
+
+/// Embedded TCP connections are scoped to one published DNS generation.
+/// The host can reconnect on the same packet device after a cutover.
+pub async fn serve_embedded_tcp<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    query: QueryResolver,
+    enabled: bool,
+    epoch: meowz_common::packet_epoch::PacketEpoch,
+    budget: Arc<tokio::sync::Semaphore>,
+    wire: Option<&dyn WireResolver>,
+) -> std::io::Result<()> {
+    tokio::select! {
+        biased;
+        () = epoch.retired() => Ok(()),
+        result = serve_tcp(stream, &budget, TcpResolver::Embedded(&query, enabled, wire)) => result,
+    }
+}
+
+enum TcpResolver<'a> {
+    Live(&'a ResolverSlot),
+    Embedded(&'a QueryResolver, bool, Option<&'a dyn WireResolver>),
+}
+
+async fn serve_tcp<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    budget: &Arc<tokio::sync::Semaphore>,
+    resolver: TcpResolver<'_>,
 ) -> std::io::Result<()> {
     loop {
         let exchange = async {
@@ -1581,8 +1612,21 @@ pub async fn serve_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 stream.shutdown().await?;
                 return Ok(false);
             };
-            let current = resolver.read().snapshot_query();
-            let Some(response) = answer_wire(&query, &current, &budget).await? else {
+            let response = match resolver {
+                TcpResolver::Embedded(current, true, _) => {
+                    answer_wire(&query, current, budget).await?
+                }
+                TcpResolver::Embedded(_, false, Some(wire)) => {
+                    let _charge = budget.acquire().await.map_err(std::io::Error::other)?;
+                    answer_platform_wire(&query, wire).await
+                }
+                TcpResolver::Embedded(_, false, None) => disabled_answer(&query),
+                TcpResolver::Live(resolver) => {
+                    let current = resolver.read().snapshot_query();
+                    answer_wire(&query, &current, budget).await?
+                }
+            };
+            let Some(response) = response else {
                 return Ok(false);
             };
             write_dns_frame(&mut stream, &response).await?;
@@ -1773,7 +1817,7 @@ async fn answer_wire(
 /// response packet (QR=1) or truncated frame earns silence, a
 /// non-QUERY opcode NOTIMP, multi-question FORMERR — so `None` means
 /// "no answer owed", the same verdict the serve loop gives a drop.
-fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
+pub fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 12 {
         return None;
     }
@@ -1795,6 +1839,45 @@ fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
     }
     let (_, _, question_len) = DnsServer::parse_question(&data[12..]).ok()?;
     Some(DnsServer::build_servfail(id, data, flags, question_len))
+}
+
+/// Raw DNS transport supplied by the platform that owns the physical network.
+pub trait WireResolver: Send + Sync {
+    fn resolve_wire<'a>(
+        &'a self,
+        query: &'a [u8],
+    ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send + 'a>>;
+}
+
+/// Retain complete response records while keeping malformed or mismatched
+/// host results out of the packet path.
+pub async fn answer_platform_wire(data: &[u8], wire: &dyn WireResolver) -> Option<Vec<u8>> {
+    use hickory_proto::op::OpCode;
+    let failure = disabled_answer(data);
+    let Ok(query) = Message::from_vec(data) else {
+        return failure;
+    };
+    if query.metadata.message_type != MessageType::Query
+        || query.metadata.op_code != OpCode::Query
+        || query.queries.len() != 1
+    {
+        return failure;
+    }
+    let Ok(response) = wire.resolve_wire(data).await else {
+        return failure;
+    };
+    let Ok(decoded) = Message::from_vec(&response) else {
+        return failure;
+    };
+    if decoded.metadata.message_type == MessageType::Response
+        && decoded.metadata.id == query.metadata.id
+        && decoded.metadata.op_code == query.metadata.op_code
+        && decoded.queries == query.queries
+    {
+        Some(response)
+    } else {
+        failure
+    }
 }
 
 /// Classic DNS datagrams use 512 bytes; clients with EDNS can request
@@ -2724,6 +2807,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embedded_tcp_cancels_a_dns_query_at_cutover() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = Arc::new(Resolver::new(
+            vec![upstream.local_addr().unwrap()],
+            Vec::new(),
+            DnsMode::Normal,
+            meowz_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let slot = new_resolver_slot(Arc::clone(&resolver));
+        let (mut client, server) = tokio::io::duplex(1024);
+        let query = slot.read().snapshot_query();
+        let server = tokio::spawn(serve_embedded_tcp(
+            server,
+            query,
+            true,
+            resolver.reply_epoch(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            None,
+        ));
+        write_dns_frame(&mut client, &sample_query(10, 16))
+            .await
+            .unwrap();
+        let mut packet = [0; 512];
+        let (len, peer) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            upstream.recv_from(&mut packet),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        resolver.clear_cache();
+        let request = Message::from_vec(&packet[..len]).unwrap();
+        let mut response = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+        response.add_queries(request.queries);
+        response.metadata.response_code = ResponseCode::Refused;
+        upstream
+            .send_to(&response.to_bytes().unwrap(), peer)
+            .await
+            .unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert!(server.await.unwrap().is_ok());
+        assert!(resolver.reply_epoch().is_current());
+    }
+
+    #[tokio::test]
     async fn dns_tcp_pipeline_reload_and_abort() {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
@@ -3315,7 +3445,9 @@ mod tests {
                     response.add_additional(Record::from_rdata(
                         Name::from_ascii("marker.example.").unwrap(),
                         60,
-                        RData::TXT(TXT::new(vec!["upstream-marker".to_string()])),
+                        RData::TXT(
+                            TXT::try_new([b"upstream-marker".to_vec()].into_iter()).unwrap(),
+                        ),
                     ));
                 })
                 .await;
@@ -3346,7 +3478,7 @@ mod tests {
         let answer = Record::from_rdata(
             Name::from_ascii("example.com.").unwrap(),
             123,
-            RData::TXT(TXT::new(vec!["forwarded TXT answer".to_string()])),
+            RData::TXT(TXT::try_new([b"forwarded TXT answer".to_vec()].into_iter()).unwrap()),
         );
         let resolver =
             resolver_with_upstream_response(ResponseCode::NoError, Some(answer.clone())).await;
@@ -5523,7 +5655,7 @@ mod tests {
             msg.add_answer(Record::from_rdata(
                 hickory_proto::rr::Name::from_str("example.com.").unwrap(),
                 300,
-                RData::TXT(TXT::new(vec![chunk.clone(), chunk.clone(), chunk])),
+                RData::TXT(TXT::try_new(std::iter::repeat_n(chunk.into_bytes(), 3)).unwrap()),
             ));
             msg.to_vec().unwrap()
         };

@@ -18,15 +18,17 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{FutureExt, StreamExt};
 use ipnet::{Ipv4Net, Ipv6Net};
+use meowz_common::packet_epoch::PacketEpoch;
 use meowz_common::{ConnType, Metadata, Network};
 use meowz_dns::server::{
-    fit_udp_reply_for_transport, hex_prefix, DnsServer, LocalAnswer, LocalResponse,
+    answer_platform_wire, disabled_answer, fit_udp_reply_for_transport, hex_prefix, DnsServer,
+    LocalAnswer, LocalResponse, WireResolver,
 };
 use meowz_lwip::UdpSocket;
 use meowz_tunnel::{MatchedRule, ResolvedTarget, Tunnel, UsingProxy};
@@ -63,6 +65,7 @@ const SWEEP_INTERVAL: u32 = 256;
 /// `(payload, packet source, packet destination)` — the netstack `UdpMsg`
 /// layout, so a reply to a flow is sent as `(payload, dst, src)`.
 pub(super) type ReplyMsg = (Vec<u8>, SocketAddr, SocketAddr);
+pub(super) type GuardedReply = (ReplyMsg, PacketEpoch);
 
 /// A client datagram: `(payload, client source, destination)`.
 pub(super) type UdpPkt = meowz_lwip::UdpPkt;
@@ -71,7 +74,9 @@ pub(super) type UdpPkt = meowz_lwip::UdpPkt;
 pub(super) struct DnsCapture {
     initial: bool,
     stub: Option<IpAddr>,
-    live: Option<Arc<std::sync::atomic::AtomicBool>>,
+    live: Option<Arc<AtomicU32>>,
+    guarded: Option<mpsc::Sender<GuardedReply>>,
+    pub(super) wire: Option<Arc<dyn WireResolver>>,
 }
 
 impl DnsCapture {
@@ -80,24 +85,65 @@ impl DnsCapture {
             initial: enabled,
             stub: None,
             live: None,
+            guarded: None,
+            wire: None,
         }
     }
 
-    pub(super) fn live(stub: Option<IpAddr>, capture: Arc<std::sync::atomic::AtomicBool>) -> Self {
+    pub(super) fn live(
+        stub: Option<IpAddr>,
+        capture: Arc<AtomicU32>,
+        guarded: mpsc::Sender<GuardedReply>,
+        wire: Option<Arc<dyn WireResolver>>,
+    ) -> Self {
         Self {
             initial: false,
             stub,
             live: Some(capture),
+            guarded: Some(guarded),
+            wire,
         }
     }
 
     pub(super) fn matches(&self, destination: SocketAddr) -> bool {
         destination.port() == 53
             && (self.stub == Some(destination.ip())
-                || self
-                    .live
-                    .as_ref()
-                    .map_or(self.initial, |capture| capture.load(Ordering::Acquire)))
+                || self.live.as_ref().map_or(self.initial, |flags| {
+                    flags.load(Ordering::Acquire) & super::embedded::DNS_HIJACK != 0
+                }))
+    }
+
+    fn blocks_udp(&self, destination: SocketAddr) -> bool {
+        destination.port() == 443
+            && self.live.as_ref().is_some_and(|flags| {
+                flags.load(Ordering::Acquire) & super::embedded::BLOCK_UDP_443 != 0
+            })
+    }
+}
+
+#[derive(Clone)]
+enum DnsReplies {
+    Stack(mpsc::Sender<ReplyMsg>),
+    Embedded(mpsc::Sender<GuardedReply>, PacketEpoch),
+}
+
+impl DnsReplies {
+    fn enqueue(&self, reply: ReplyMsg, dropped: &AtomicU64) {
+        let full = match self {
+            Self::Stack(tx) => {
+                matches!(tx.try_send(reply), Err(mpsc::error::TrySendError::Full(_)))
+            }
+            Self::Embedded(tx, epoch) => {
+                epoch.is_current()
+                    && matches!(
+                        tx.try_send((reply, epoch.clone())),
+                        Err(mpsc::error::TrySendError::Full(_))
+                    )
+            }
+        };
+        if full {
+            note_hijack_drop(dropped);
+        }
     }
 }
 
@@ -232,11 +278,18 @@ impl FlowTable {
     /// Saturating subtract: a delta missed by a future change must never
     /// wrap the shared gauge to `usize::MAX`.
     fn sub(&self, n: usize) {
-        let _ = self
-            .gauge
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(n))
-            });
+        let mut count = self.gauge.load(Ordering::Relaxed);
+        loop {
+            match self.gauge.compare_exchange_weak(
+                count,
+                count.saturating_sub(n),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(current) => count = current,
+            }
+        }
     }
 }
 
@@ -362,7 +415,19 @@ pub(super) async fn run_udp(
             continue;
         }
         if dns_hijack.matches(dst) {
-            let resolver = tunnel.resolver_for_query();
+            let (resolver, enabled, replies) = {
+                let slot = tunnel.resolver_slot();
+                let current = slot.read();
+                let replies = match &dns_hijack.guarded {
+                    Some(tx) => DnsReplies::Embedded(tx.clone(), current.resolver.reply_epoch()),
+                    None => DnsReplies::Stack(reply_tx.clone()),
+                };
+                (
+                    current.snapshot_query(),
+                    current.enabled || dns_hijack.guarded.is_none(),
+                    replies,
+                )
+            };
             debug!(
                 "tun dns-hijack: recv {} bytes from {src} to {dst} | {}",
                 data.len(),
@@ -371,7 +436,20 @@ pub(super) async fn run_udp(
             // Locally-decidable queries (hosts, fake-IP, fresh cache) are
             // answered inline — they never spend a hijack permit or a task
             // spawn, so a warm cache can't queue behind slow upstreams.
-            match DnsServer::try_answer_local(&data, &resolver) {
+            let local = if enabled {
+                DnsServer::try_answer_local(&data, &resolver)
+            } else if dns_hijack.wire.is_some() {
+                LocalAnswer::Upstream
+            } else {
+                match disabled_answer(&data) {
+                    Some(response) => LocalAnswer::Answer(LocalResponse {
+                        response,
+                        hook: None,
+                    }),
+                    None => LocalAnswer::Drop,
+                }
+            };
+            match local {
                 LocalAnswer::Answer(LocalResponse { response, hook }) => {
                     let Some(response) = fit_tun_dns_reply(&data, response, dns_reply_mtu, src)
                     else {
@@ -383,19 +461,14 @@ pub(super) async fn run_udp(
                         // the (blocking) element add finishes before this
                         // answer is queued for the stack writer.
                         Some(work) => {
-                            let reply_tx = reply_tx.clone();
                             let hijack_dropped = Arc::clone(&hijack_dropped);
                             tokio::task::spawn_blocking(move || {
                                 work.run();
-                                if reply_tx.try_send((response, dst, src)).is_err() {
-                                    note_hijack_drop(&hijack_dropped);
-                                }
+                                replies.enqueue((response, dst, src), &hijack_dropped);
                             });
                         }
                         None => {
-                            if reply_tx.try_send((response, dst, src)).is_err() {
-                                note_hijack_drop(&hijack_dropped);
-                            }
+                            replies.enqueue((response, dst, src), &hijack_dropped);
                         }
                     }
                     continue;
@@ -407,18 +480,31 @@ pub(super) async fn run_udp(
             }
             match Arc::clone(&hijack_permits).try_acquire_owned() {
                 Ok(permit) => {
-                    let reply_tx = reply_tx.clone();
                     let hijack_dropped = Arc::clone(&hijack_dropped);
+                    let wire = dns_hijack.wire.clone().filter(|_| !enabled);
                     tasks.spawn(async move {
                         let _permit = permit;
                         // Panic guard — parity with the serve loop in
                         // meowz-dns: a panicked task would silently drop the
                         // query otherwise.
-                        let outcome = AssertUnwindSafe(DnsServer::handle_query(&data, &resolver))
-                            .catch_unwind()
-                            .await;
+                        let answer = AssertUnwindSafe(async {
+                            if let Some(wire) = wire {
+                                Ok(answer_platform_wire(&data, wire.as_ref()).await)
+                            } else {
+                                DnsServer::handle_query(&data, &resolver).await.map(Some)
+                            }
+                        })
+                        .catch_unwind();
+                        let outcome = match &replies {
+                            DnsReplies::Embedded(_, epoch) => tokio::select! {
+                                biased;
+                                () = epoch.retired() => return,
+                                result = answer => result,
+                            },
+                            DnsReplies::Stack(_) => answer.await,
+                        };
                         match outcome {
-                            Ok(Ok(response)) => {
+                            Ok(Ok(Some(response))) => {
                                 let Some(response) =
                                     fit_tun_dns_reply(&data, response, dns_reply_mtu, src)
                                 else {
@@ -430,15 +516,9 @@ pub(super) async fn run_udp(
                                     response.len(),
                                     hex_prefix(&response, 48),
                                 );
-                                match reply_tx.try_send((response, dst, src)) {
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        note_hijack_drop(&hijack_dropped);
-                                    }
-                                    // A closed queue means the stack writer is gone (listener
-                                    // shutdown); the task ends here either way.
-                                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-                                }
+                                replies.enqueue((response, dst, src), &hijack_dropped);
                             }
+                            Ok(Ok(None)) => {}
                             Ok(Err(e)) => {
                                 debug!("tun dns-hijack: unanswerable query from {src}: {e}");
                             }
@@ -453,7 +533,7 @@ pub(super) async fn run_udp(
             continue;
         }
 
-        if is_looping_dst(dst.ip(), tun_net) {
+        if dns_hijack.blocks_udp(dst) || is_looping_dst(dst.ip(), tun_net) {
             debug!("tun UDP: dropping non-routable dst {dst} (from {src})");
             continue;
         }

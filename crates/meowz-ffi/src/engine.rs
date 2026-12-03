@@ -14,11 +14,17 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::{layer::SubscriberExt, EnvFilter};
 
 use crate::Host;
 use crate::{Attachment, Status};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+const PROVIDER_STARTUP_WINDOW: Duration = Duration::from_secs(3);
+thread_local! {
+    static LOG_DISPATCH: std::cell::RefCell<Option<tracing::dispatcher::DefaultGuard>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 pub(crate) struct Options {
     pub yaml: String,
@@ -26,6 +32,7 @@ pub(crate) struct Options {
     pub controller: Option<(u16, String)>,
     pub host: Arc<Host>,
     pub owner_lookup: Option<crate::owner::Callback>,
+    pub traffic_context: crate::history::TrafficContext,
 }
 
 pub(crate) type ProxyProviders =
@@ -36,6 +43,8 @@ pub(crate) struct Ready {
     pub tunnel: Tunnel,
     pub runtime: Handle,
     pub port: u16,
+    pub resources: PathBuf,
+    pub fallback_geoip: Arc<Mutex<Option<meowz_config::PreparedFallbackGeoIp>>>,
     pub raw: Arc<RwLock<meowz_config::raw::RawConfig>>,
     pub proxies: Arc<ProxyProviders>,
     pub rule_providers: Arc<
@@ -47,6 +56,7 @@ pub(crate) struct Ready {
 pub(crate) struct State {
     pub ready: Option<Ready>,
     pub stopped: Option<Status>,
+    pub error: Option<String>,
     pub attachment: Option<Arc<Attachment>>,
     pub children: usize,
     pub network_generation: u64,
@@ -58,6 +68,7 @@ pub struct Engine {
     pub(crate) changed: Condvar,
     pub(crate) stop: CancellationToken,
     pub(crate) host: Arc<Host>,
+    pub(crate) probe_slots: Arc<tokio::sync::Semaphore>,
     options: Mutex<Option<Options>>,
 }
 
@@ -68,6 +79,7 @@ impl Engine {
             changed: Condvar::new(),
             stop: CancellationToken::new(),
             host: Arc::clone(&options.host),
+            probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             options: Mutex::new(Some(options)),
         })
     }
@@ -84,6 +96,47 @@ impl Engine {
         Status::Ok
     }
 
+    pub(crate) fn set_raw_dns(
+        &self,
+        start: Option<crate::dns::Start<u8>>,
+        cancel: Option<crate::dns::Cancel>,
+    ) -> Status {
+        let options = self.options.lock();
+        if self.stop.is_cancelled() {
+            return Status::Closed;
+        }
+        if options.is_none() {
+            return Status::Busy;
+        }
+        self.host.dns.set_raw(start, cancel);
+        Status::Ok
+    }
+
+    pub(crate) fn set_traffic_context(
+        &self,
+        generation: u64,
+        context: crate::history::TrafficContext,
+    ) -> Status {
+        let mut options = self.options.lock();
+        let state = self.state.lock();
+        if self.stop.is_cancelled() {
+            return Status::Closed;
+        }
+        if state.network_generation != generation {
+            return Status::Expired;
+        }
+        if state.ready.is_some() {
+            drop(options);
+            context.apply();
+            return Status::Ok;
+        }
+        if let Some(options) = options.as_mut() {
+            options.traffic_context = context;
+            return Status::Ok;
+        }
+        Status::Busy
+    }
+
     pub(crate) fn start(self: &Arc<Self>) -> Status {
         let mut options = self.options.lock();
         if self.stop.is_cancelled() || options.is_none() {
@@ -97,26 +150,28 @@ impl Engine {
         match std::thread::Builder::new()
             .name("meowz-engine".into())
             .spawn(move || {
-                let result = Runtime::new()
-                    .map_err(anyhow::Error::from)
-                    .and_then(|runtime| runtime.block_on(run(&engine, config)));
-                if let Err(error) = &result {
-                    tracing::error!(%error, "embedded engine stopped with an error");
+                let result = run_with_logging(&engine, config);
+                if result.is_err() {
+                    meowz_common::logbook::engine_stopped(meowz_common::logbook::Stop::Failed(
+                        "embedded engine failed",
+                    ));
+                } else {
+                    meowz_common::logbook::engine_stopped(meowz_common::logbook::Stop::Requested(
+                        "host",
+                    ));
                 }
+                meowz_common::traffic_ledger::uninstall();
+                meowz_common::logbook::uninstall();
                 engine.host.retire();
                 #[cfg(target_os = "android")]
                 meowz_common::clear_socket_protector();
                 ACTIVE.store(false, Ordering::Release);
-                engine.finish(if result.is_ok() {
-                    Status::Ok
-                } else {
-                    Status::Failed
-                });
+                engine.finish(result.err().map(|error| format!("{error:#}")));
             }) {
             Ok(_) => Status::Ok,
-            Err(_) => {
+            Err(error) => {
                 ACTIVE.store(false, Ordering::Release);
-                self.finish(Status::Failed);
+                self.finish(Some(format!("start engine worker: {error}")));
                 Status::Failed
             }
         }
@@ -129,14 +184,19 @@ impl Engine {
         }
         self.host.dns.expire();
         if self.options.lock().take().is_some() {
-            self.finish(Status::Ok);
+            self.finish(None);
         }
     }
 
-    fn finish(&self, status: Status) {
+    fn finish(&self, error: Option<String>) {
         let mut state = self.state.lock();
         state.ready = None;
-        state.stopped = Some(status);
+        state.stopped = Some(if error.is_some() {
+            Status::Failed
+        } else {
+            Status::Ok
+        });
+        state.error = error;
         self.changed.notify_all();
     }
 
@@ -163,7 +223,43 @@ impl Engine {
     }
 }
 
-async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
+fn run_with_logging(engine: &Engine, options: Options) -> anyhow::Result<()> {
+    let raw = meowz_config::parse_raw_yaml(&options.yaml).context("parse engine configuration")?;
+    let level = match raw.log_level.as_deref() {
+        Some("debug") => "debug",
+        Some("warning" | "warn") => "warn",
+        Some("error") => "error",
+        Some("silent") => "off",
+        _ => "info",
+    };
+    let (logs, _) = broadcast::channel(256);
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(EnvFilter::new(level))
+            .with(meowz_api::log_stream::LogBroadcastLayer { tx: logs.clone() }),
+    );
+    tracing::dispatcher::with_default(&dispatch, || {
+        let worker_dispatch = dispatch.clone();
+        let runtime: Runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .on_thread_start(move || {
+                LOG_DISPATCH.with(|slot| {
+                    *slot.borrow_mut() = Some(tracing::dispatcher::set_default(&worker_dispatch));
+                });
+            })
+            .on_thread_stop(|| LOG_DISPATCH.with(|slot| drop(slot.borrow_mut().take())))
+            .build()
+            .context("start engine runtime")?;
+        runtime.block_on(run(engine, options, raw, logs))
+    })
+}
+
+async fn run(
+    engine: &Engine,
+    options: Options,
+    raw: meowz_config::raw::RawConfig,
+    logs: broadcast::Sender<meowz_api::log_stream::LogMessage>,
+) -> anyhow::Result<()> {
     let home = options
         .home
         .canonicalize()
@@ -176,7 +272,23 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
     );
 
     #[cfg(target_os = "android")]
-    meowz_common::set_socket_protector(options.host.clone());
+    {
+        let protector = Arc::clone(&options.host);
+        meowz_common::set_socket_protector(protector);
+    }
+
+    meowz_common::logbook::apply(meowz_config::raw::RawLogbook::enabled(raw.logbook.as_ref()));
+    options.traffic_context.apply();
+    meowz_common::traffic_ledger::apply(
+        meowz_config::raw::RawTrafficLedger::enabled(raw.traffic_ledger.as_ref()),
+        meowz_config::raw::RawTrafficLedger::options(raw.traffic_ledger.as_ref()),
+    );
+    let keepalive = meowz_config::resolve_outbound_tcp_keepalive(&raw)?;
+    meowz_common::dial::set_tcp_concurrent(meowz_config::effective_tcp_concurrent(
+        raw.tcp_concurrent,
+    ));
+    meowz_common::set_outbound_tcp_keepalive(keepalive);
+    meowz_proxy::health::set_unified_delay(raw.unified_delay.unwrap_or(false));
 
     let owner_lookup = options.owner_lookup.map(|callback| {
         meowz_common::process_lookup::enable_inbound_process_info();
@@ -186,7 +298,9 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
         )) as Arc<dyn meowz_tunnel::ConnectionOwnerLookup>
     });
     let config = tokio::select! {
-        config = meowz_config::load_config_from_str(&options.yaml) => config?,
+        config = meowz_config::build_embedded_config(raw, &home, PROVIDER_STARTUP_WINDOW) => {
+            config.context("build engine configuration")?
+        }
         () = engine.stop.cancelled() => return Ok(()),
     };
     let mut tunnel =
@@ -231,11 +345,14 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
     rule_refresh.reconcile(&rules);
     proxy_refresh.reconcile(&proxies, raw.read().proxy_providers.as_ref());
 
+    config.dropped_providers.record();
     let mut controller = None;
     let mut port = 0;
     if let Some((requested_port, credential)) = options.controller {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, requested_port));
-        let listener = tokio::net::TcpListener::bind(address).await?;
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .with_context(|| format!("bind loopback controller {address}"))?;
         port = listener.local_addr()?.port();
         let server = ApiServer::new(
             tunnel.clone(),
@@ -244,7 +361,7 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
             config.api.cors,
             None,
             Arc::clone(&raw),
-            broadcast::channel(64).0,
+            logs,
             Arc::clone(&proxies),
             Arc::clone(&rules),
             rule_refresh,
@@ -259,6 +376,7 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
         controller = Some(tokio::spawn(async move { server.serve_on(listener).await }));
     }
 
+    meowz_common::logbook::engine_started("embedded configuration");
     {
         let mut state = engine.state.lock();
         state.dns_revision = 1;
@@ -266,12 +384,17 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
             tunnel: tunnel.clone(),
             runtime: Handle::current(),
             port,
+            resources: home,
+            fallback_geoip: Arc::new(Mutex::new(
+                meowz_config::PreparedFallbackGeoIp::from_resolver(&config.dns.resolver),
+            )),
             raw,
-            proxies,
+            proxies: Arc::clone(&proxies),
             rule_providers: rules,
         });
         engine.changed.notify_all();
     }
+    meowz_config::proxy_provider::spawn_deferred_initial_fetches(&proxies);
 
     let controller_error = if let Some(mut task) = controller {
         tokio::select! {

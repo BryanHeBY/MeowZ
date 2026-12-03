@@ -1988,6 +1988,10 @@ impl Tunnel {
         // snapshot racing a config publish. The scoped system-cache update
         // below must not hold this lock while checking the resolver lease.
         self.inner.resolver.read().resolver.clear_cache();
+        self.invalidate_owned_system_dns_cache();
+    }
+
+    pub fn invalidate_owned_system_dns_cache(&self) {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if let Some(publisher) = self.inner.host_resolver_publisher.get() {
             publisher.invalidate_owned_system_dns_cache();
@@ -2590,7 +2594,11 @@ impl Tunnel {
     pub fn set_resolver(&self, resolver: Arc<Resolver>, enabled: bool) {
         // One write updates the routing snapshot, `inner.direct`, and every
         // rebuilt `DIRECT` — they all share this slot.
-        *self.inner.resolver.write() = meowz_dns::ResolverGen { resolver, enabled };
+        let mut current = self.inner.resolver.write();
+        if !Arc::ptr_eq(&current.resolver, &resolver) {
+            current.resolver.retire_reply_epoch();
+        }
+        *current = meowz_dns::ResolverGen { resolver, enabled };
     }
 
     /// Snapshot of the current route table (rules + domain index + proxies).

@@ -181,7 +181,7 @@ jobs:
             minimal_budget_bytes: 0
             minimal_soft_gate: true
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
@@ -215,14 +215,14 @@ jobs:
       # sets reach the dep C objects cached under target/ but appear in no
       # dep build fingerprint, so a flags-only edit would otherwise restore
       # a warm cache of objects compiled with the old flags.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: release-${{ matrix.target }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
         if: runner.os == 'Linux' && matrix.toolchain == ''
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.13.0
 
@@ -361,7 +361,7 @@ jobs:
       - name: Cache wintun.dll
         if: runner.os == 'Windows'
         id: cache-wintun
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: dist/wintun
           key: wintun-${{ matrix.target }}-${{ hashFiles('scripts/fetch-wintun.sh') }}
@@ -439,7 +439,7 @@ jobs:
 
       - name: Cache apk-tools
         if: matrix.openwrt_archs != ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/apk-tools
           # Key on the pin: bumping install-apk-tools.sh busts the cache.
@@ -480,7 +480,7 @@ jobs:
           for f in *.apk; do sha256sum "$f" > "$f.sha256"; done
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: meowz-${{ matrix.target }}
           path: |

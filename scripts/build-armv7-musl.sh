@@ -125,51 +125,6 @@ export CARGO_NET_RETRY=10
 
 cargo fetch --locked
 
-# boring types X509VerifyParam::set_time's argument as Rust libc's time_t
-# (i32 on 32-bit targets) while this musl declares time_t 64-bit, so bindgen
-# generates a 64-bit signature and rustc fails on the mismatch. The cast makes
-# the call ABI-correct; MeowZ never calls set_time, so nothing else changes.
-#
-# Every extracted version is patched, not just the first match: with a warm
-# cargo registry a previous build of another MeowZ tag can leave more than
-# one boring-<version> behind, and sed is idempotent here because the already
-# patched line no longer matches the pattern.
-#
-# The locked version is checked separately, because "some boring copy in the
-# registry got patched" is not the same as "the boring this build compiles
-# got patched": if a boring release moves that call, the sed below matches
-# nothing, and the build would die on the type mismatch with a message that
-# says nothing about the patch. This check turns that into one clear line.
-locked_boring=$(awk '/^\[\[package\]\]/{pkg=""} /^name = "boring"$/{pkg="boring"} pkg=="boring" && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
-if [ -z "$locked_boring" ]; then
-    echo "could not parse the boring version from Cargo.lock" >&2
-    exit 1
-fi
-patched=0
-for f in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/boring-[0-9]*/src/x509/verify.rs; do
-    [ -f "$f" ] || continue
-    sed -i 's|X509_VERIFY_PARAM_set_time(self\.as_ptr(), time)|X509_VERIFY_PARAM_set_time(self.as_ptr(), time.into())|' "$f"
-    if grep -q 'X509_VERIFY_PARAM_set_time(self.as_ptr(), time.into())' "$f"; then
-        patched=$((patched + 1))
-    fi
-done
-if [ "$patched" -eq 0 ]; then
-    echo "no vendored boring sources found in the cargo registry" >&2
-    exit 1
-fi
-locked_patched=0
-for f in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/boring-"$locked_boring"/src/x509/verify.rs; do
-    [ -f "$f" ] || continue
-    if grep -q 'X509_VERIFY_PARAM_set_time(self.as_ptr(), time.into())' "$f"; then
-        locked_patched=1
-    fi
-done
-if [ "$locked_patched" -eq 0 ]; then
-    echo "boring $locked_boring does not contain the call this script patches;" >&2
-    echo "update the sed pattern (and docs/RELEASING.md) for the new layout" >&2
-    exit 1
-fi
-
 cargo build --release --locked --target "$TARGET" --bin meowz
 
 # Hard guard against a regression that would ship a binary needing GLIBC_2.28:

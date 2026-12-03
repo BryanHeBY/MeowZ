@@ -203,12 +203,22 @@ struct MeterCharge {
 
 impl MeterCharge {
     fn acquire(meter: &Arc<AtomicUsize>, bytes: usize) -> Option<Self> {
-        meter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
-                let charged = pending.checked_add(bytes)?;
-                (charged <= CONN_QUEUE_BYTES).then_some(charged)
-            })
-            .ok()?;
+        let mut pending = meter.load(Ordering::Relaxed);
+        loop {
+            let charged = pending.checked_add(bytes)?;
+            if charged > CONN_QUEUE_BYTES {
+                return None;
+            }
+            match meter.compare_exchange_weak(
+                pending,
+                charged,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => pending = current,
+            }
+        }
         Some(Self {
             bytes,
             meter: Arc::clone(meter),

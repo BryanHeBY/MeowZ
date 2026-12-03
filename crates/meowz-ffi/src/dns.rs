@@ -15,22 +15,24 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Bytes, Endpoint, EngineHandle, Host, Status};
 
-pub(crate) type Start =
-    unsafe extern "C" fn(*mut c_void, u64, u64, Bytes, *mut RequestHandle) -> i32;
+pub(crate) type Start<T = IpAddr> =
+    unsafe extern "C" fn(*mut c_void, u64, u64, Bytes, *mut Arc<Request<T>>) -> i32;
 pub(crate) type Cancel = unsafe extern "C" fn(*mut c_void, u64, u64);
-pub type RequestHandle = Arc<Request>;
-type Outcome = io::Result<Vec<IpAddr>>;
+pub type RequestHandle = Arc<Request<IpAddr>>;
+pub type WireRequestHandle = Arc<Request<u8>>;
+type Outcome<T = IpAddr> = io::Result<Vec<T>>;
 
-pub struct Request {
+pub struct Request<T> {
     id: u64,
     generation: u64,
     stale: CancellationToken,
-    sender: Mutex<Option<oneshot::Sender<Outcome>>>,
+    sender: Mutex<Option<oneshot::Sender<Outcome<T>>>>,
 }
 
 pub(crate) struct Bridge {
     start: Option<Start>,
     cancel: Option<Cancel>,
+    raw: Mutex<Option<(Start<u8>, Option<Cancel>)>>,
     sequence: AtomicU64,
     epoch: Mutex<(u64, CancellationToken)>,
 }
@@ -40,6 +42,7 @@ impl Bridge {
         Self {
             start,
             cancel,
+            raw: Mutex::default(),
             sequence: AtomicU64::new(1),
             epoch: Mutex::new((0, CancellationToken::new())),
         }
@@ -47,6 +50,14 @@ impl Bridge {
 
     pub(crate) fn enabled(&self) -> bool {
         self.start.is_some()
+    }
+
+    pub(crate) fn set_raw(&self, start: Option<Start<u8>>, cancel: Option<Cancel>) {
+        *self.raw.lock() = start.map(|start| (start, cancel));
+    }
+
+    pub(crate) fn raw_enabled(&self) -> bool {
+        self.raw.lock().is_some()
     }
 
     pub(crate) fn retire_queries(&self) {
@@ -77,17 +88,18 @@ impl Bridge {
     }
 }
 
-struct Pending<'a> {
+struct Pending<'a, T> {
     host: &'a Host,
-    request: Arc<Request>,
+    request: Arc<Request<T>>,
     accepted: bool,
+    cancel: Option<Cancel>,
 }
 
-impl Drop for Pending<'_> {
+impl<T> Drop for Pending<'_, T> {
     fn drop(&mut self) {
         let pending = self.request.sender.lock().take().is_some();
         if pending && self.accepted {
-            if let Some(cancel) = self.host.dns.cancel {
+            if let Some(cancel) = self.cancel {
                 // SAFETY: invoke checks that the host context is still live.
                 self.host.invoke(|context| unsafe {
                     cancel(context, self.request.id, self.request.generation);
@@ -109,6 +121,30 @@ impl meowz_common::HostResolver for Host {
 
     async fn resolve_all(&self, host: &str) -> Outcome {
         let start = self.dns.start.ok_or_else(no_answer)?;
+        self.resolve_request(host.as_bytes(), start, self.dns.cancel)
+            .await
+    }
+}
+
+impl meowz_dns::server::WireResolver for Host {
+    fn resolve_wire<'a>(
+        &'a self,
+        query: &'a [u8],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome<u8>> + Send + 'a>> {
+        Box::pin(async move {
+            let (start, cancel) = self.dns.raw.lock().ok_or_else(no_answer)?;
+            self.resolve_request(query, start, cancel).await
+        })
+    }
+}
+
+impl Host {
+    async fn resolve_request<T>(
+        &self,
+        query: &[u8],
+        start: Start<T>,
+        cancel: Option<Cancel>,
+    ) -> Outcome<T> {
         let (generation, stale) = self.dns.epoch.lock().clone();
         if stale.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -123,15 +159,16 @@ impl meowz_common::HostResolver for Host {
                 sender: Mutex::new(Some(sender)),
             }),
             accepted: false,
+            cancel,
         };
         {
             let token = Box::into_raw(Box::new(Arc::clone(&pending.request)));
             let name = Bytes {
-                data: host.as_ptr(),
-                len: host.len(),
+                data: query.as_ptr(),
+                len: query.len(),
             };
             // SAFETY: the context is fenced by invoke. The host may take the token,
-            // and the hostname is valid through the synchronous start callback.
+            // and the query is valid through the synchronous start callback.
             pending.accepted = self.invoke(|context| unsafe {
                 start(context, pending.request.id, generation, name, token)
             }) == Some(1);
@@ -153,6 +190,64 @@ impl meowz_common::HostResolver for Host {
         } else {
             result
         }
+    }
+}
+
+/// # Safety
+/// The caller retains a live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_set_raw_dns(
+    engine: *const EngineHandle,
+    start: Option<Start<u8>>,
+    cancel: Option<Cancel>,
+) -> Status {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return Status::Invalid;
+    };
+    engine.set_raw_dns(start, cancel)
+}
+
+/// # Safety
+/// The caller owns the raw DNS token and keeps response bytes valid for this call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_dns_wire_complete(
+    token: *const WireRequestHandle,
+    result: i32,
+    response: Bytes,
+) -> Status {
+    let Some(request) = (unsafe { token.as_ref() }) else {
+        return Status::Invalid;
+    };
+    let mut sender = request.sender.lock();
+    if sender.is_none() || request.stale.is_cancelled() {
+        return Status::Expired;
+    }
+    let outcome = if result == 0 {
+        if response.data.is_null() || !(12..=65_535).contains(&response.len) {
+            return Status::Invalid;
+        }
+        Ok(unsafe { std::slice::from_raw_parts(response.data, response.len) }.to_vec())
+    } else if response.len == 0 {
+        Err(no_answer())
+    } else {
+        return Status::Invalid;
+    };
+    if sender
+        .take()
+        .is_some_and(|sender| sender.send(outcome).is_ok())
+    {
+        Status::Ok
+    } else {
+        Status::Expired
+    }
+}
+
+/// # Safety
+/// The caller exclusively owns the live raw DNS token.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_dns_wire_request_release(token: *mut WireRequestHandle) {
+    if !token.is_null() {
+        drop(unsafe { Box::from_raw(token) });
     }
 }
 

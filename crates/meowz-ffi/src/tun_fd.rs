@@ -2,6 +2,7 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
+use meowz_common::packet_epoch::PacketEpoch;
 use meowz_listener::tun::embedded::PacketDevice;
 use tokio::io::unix::AsyncFd;
 
@@ -67,6 +68,14 @@ impl PacketDevice for TunFd {
     async fn send(&self, packet: &[u8]) -> io::Result<()> {
         self.send_guarded(packet, || Some(())).await
     }
+
+    async fn send_dns(&self, packet: &[u8], epoch: PacketEpoch) -> io::Result<()> {
+        tokio::select! {
+            biased;
+            () = epoch.retired() => Ok(()),
+            result = self.send_guarded(packet, || epoch.acquire()) => result,
+        }
+    }
 }
 
 pub(crate) unsafe fn attach(
@@ -75,7 +84,7 @@ pub(crate) unsafe fn attach(
     config: *const AttachmentConfig,
     out: &mut *mut AttachmentHandle,
 ) -> Status {
-    let (tun_config, local_dns, exit) = match unsafe { attachment::settings(config) } {
+    let settings = match unsafe { attachment::settings(config) } {
         Ok(settings) => settings,
         Err(status) => return status,
     };
@@ -83,11 +92,11 @@ pub(crate) unsafe fn attach(
         Ok(fd) => fd,
         Err(status) => return status,
     };
-    let policy = attachment::ForwardingPolicy::new(&tun_config, local_dns, true);
+    let policy = attachment::ForwardingPolicy::new(&settings, true);
     attachment::launch(
         engine,
         out,
-        exit,
+        settings.exit,
         policy,
         None,
         move |worker, owner, tunnel| async move {
@@ -96,8 +105,8 @@ pub(crate) unsafe fn attach(
                 &worker,
                 &owner,
                 tunnel,
-                tun_config,
-                local_dns,
+                settings.tun,
+                settings.stub,
                 device,
                 &worker.stop,
             )

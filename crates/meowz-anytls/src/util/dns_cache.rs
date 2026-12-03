@@ -1,6 +1,9 @@
 //! Simple async DNS cache to reduce repeated lookups for popular domains.
 
 use crate::util::{AnyTlsError, Result};
+use hickory_resolver::TokioResolver;
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
@@ -10,8 +13,6 @@ use std::time::{Duration, Instant};
 use tokio::net::lookup_host;
 use tokio::sync::RwLock;
 use tracing::{debug, info, trace};
-use trust_dns_resolver::TokioAsyncResolver;
-use trust_dns_resolver::config::{NameServerConfig, Protocol, ResolverConfig, ResolverOpts};
 
 /// TTL for cached DNS entries.
 const DEFAULT_TTL: Duration = Duration::from_secs(60);
@@ -19,11 +20,10 @@ const DEFAULT_TTL: Duration = Duration::from_secs(60);
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 static DNS_CACHE: Lazy<DnsCache> = Lazy::new(DnsCache::new);
-static DNS_RESOLVER: Lazy<RwLock<Option<Arc<TokioAsyncResolver>>>> =
-    Lazy::new(|| RwLock::new(None));
+static DNS_RESOLVER: Lazy<RwLock<Option<Arc<TokioResolver>>>> = Lazy::new(|| RwLock::new(None));
 
 struct CacheEntry {
-    addresses: Vec<SocketAddr>,
+    addresses: Vec<IpAddr>,
     expires_at: Instant,
     next_index: usize,
 }
@@ -39,7 +39,7 @@ impl DnsCache {
         }
     }
 
-    async fn get(&self, host: &str) -> Option<SocketAddr> {
+    async fn get(&self, host: &str) -> Option<IpAddr> {
         let cache = self.inner.read().await;
         if let Some(entry) = cache.get(host)
             && Instant::now() <= entry.expires_at
@@ -53,7 +53,7 @@ impl DnsCache {
         None
     }
 
-    async fn insert(&self, host: String, addresses: Vec<SocketAddr>) {
+    async fn insert(&self, host: String, addresses: Vec<IpAddr>) {
         let mut cache = self.inner.write().await;
         cache.insert(
             host,
@@ -86,11 +86,11 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
 
     if let Some(addr) = DNS_CACHE.get(host).await {
         DNS_CACHE.advance(host).await;
-        return Ok(addr);
+        return Ok(SocketAddr::new(addr, port));
     }
 
     let resolver_opt = DNS_RESOLVER.read().await.clone();
-    let mut addresses: Vec<SocketAddr> = if let Some(resolver) = resolver_opt {
+    let mut addresses: Vec<IpAddr> = if let Some(resolver) = resolver_opt {
         let lookup = tokio::time::timeout(DNS_TIMEOUT, resolver.lookup_ip(host))
             .await
             .map_err(|_| {
@@ -106,11 +106,7 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
                     host, err
                 )))
             })?;
-        let mut addrs = Vec::new();
-        for ip in lookup.iter() {
-            addrs.push(SocketAddr::new(ip, port));
-        }
-        addrs
+        lookup.iter().collect()
     } else {
         let lookup_future = lookup_host((host, port));
         tokio::time::timeout(DNS_TIMEOUT, lookup_future)
@@ -128,7 +124,8 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
                     host, err
                 )))
             })?
-            .collect::<Vec<_>>()
+            .map(|address| address.ip())
+            .collect()
     };
 
     if addresses.is_empty() {
@@ -139,10 +136,7 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
     }
 
     // Sort to keep stability across runs (helps caching)
-    addresses.sort_unstable_by_key(|addr| match addr.ip() {
-        IpAddr::V4(ip) => (0, ip.octets().to_vec()),
-        IpAddr::V6(ip) => (1, ip.octets().to_vec()),
-    });
+    addresses.sort_unstable();
 
     debug!(
         "[DNS] Resolved {} -> {} entries (ttl={}s)",
@@ -151,9 +145,10 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
         DEFAULT_TTL.as_secs()
     );
 
-    DNS_CACHE.insert(host.to_string(), addresses.clone()).await;
+    let first = addresses[0];
+    DNS_CACHE.insert(host.to_string(), addresses).await;
     DNS_CACHE.advance(host).await;
-    Ok(addresses[0])
+    Ok(SocketAddr::new(first, port))
 }
 
 pub async fn set_custom_dns_servers(servers: &[String]) -> Result<()> {
@@ -173,13 +168,23 @@ pub async fn set_custom_dns_servers(servers: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    let mut resolver_config = ResolverConfig::new();
-    for server in &parsed_servers {
-        resolver_config.add_name_server(NameServerConfig::new(*server, Protocol::Udp));
-        resolver_config.add_name_server(NameServerConfig::new(*server, Protocol::Tcp));
-    }
-
-    let resolver = TokioAsyncResolver::tokio(resolver_config, ResolverOpts::default());
+    let nameservers = parsed_servers
+        .iter()
+        .map(|server| {
+            let mut udp = ConnectionConfig::udp();
+            let mut tcp = ConnectionConfig::tcp();
+            udp.port = server.port();
+            tcp.port = server.port();
+            NameServerConfig::new(server.ip(), true, vec![udp, tcp])
+        })
+        .collect();
+    let resolver_config = ResolverConfig::from_parts(None, Vec::new(), nameservers);
+    let resolver =
+        TokioResolver::builder_with_config(resolver_config, TokioRuntimeProvider::default())
+            .build()
+            .map_err(|error| {
+                AnyTlsError::Config(format!("could not initialize custom DNS: {error}"))
+            })?;
     *resolver_guard = Some(Arc::new(resolver));
     DNS_CACHE.clear().await;
 
@@ -225,4 +230,19 @@ fn parse_dns_server(entry: &str) -> std::io::Result<SocketAddr> {
         ErrorKind::InvalidInput,
         format!("invalid DNS server '{}'", entry),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn a_cached_address_uses_each_callers_port() {
+        let first = super::resolve_host_with_cache("localhost", 10053)
+            .await
+            .unwrap();
+        let cached = super::resolve_host_with_cache("localhost", 20053)
+            .await
+            .unwrap();
+        assert_eq!(first.port(), 10053);
+        assert_eq!(cached.port(), 20053);
+    }
 }

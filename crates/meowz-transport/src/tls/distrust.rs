@@ -161,8 +161,8 @@ mod tests {
     }
 
     /// Verify `cert` against a store whose only anchor is `cert` itself
-    /// (`PARTIAL_CHAIN`), so BoringSSL accepts it, then run the callback the
-    /// way `internal_verify` does for the last chain certificate.
+    /// Verify with the certificate explicitly trusted as an anchor. Exercise
+    /// our callback independently of a blocklist in the linked BoringSSL.
     fn verify_as_anchor(cert: &X509) -> (bool, boring::x509::X509VerifyResult) {
         let mut store = X509StoreBuilder::new().unwrap();
         store.add_cert(cert.clone()).unwrap();
@@ -172,15 +172,17 @@ mod tests {
         X509StoreContext::new()
             .unwrap()
             .init(&store, cert, &chain, |ctx| {
+                let valid = ctx.verify_cert()?;
+                let result = ctx.verify_result();
+                let distrusted = is_distrusted(cert);
+                assert_eq!(chain_is_distrusted(ctx.chain().unwrap()), distrusted);
                 assert!(
-                    ctx.verify_cert()?,
-                    "anchor must verify: {}",
-                    ctx.verify_result().unwrap_err()
+                    valid || (distrusted && result == Err(X509VerifyError::CERT_REVOKED)),
+                    "unexpected native verification result for anchor: {result:?}"
                 );
-                assert_eq!(
-                    chain_is_distrusted(ctx.chain().unwrap()),
-                    is_distrusted(cert)
-                );
+                // Simulate a successful native verification. The callback
+                // must set CERT_REVOKED itself for the compromised anchor.
+                ctx.set_error(Ok(()));
                 let ok = verify_callback(true, ctx);
                 Ok((ok, ctx.verify_result()))
             })

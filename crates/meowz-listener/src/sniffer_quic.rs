@@ -551,8 +551,9 @@ impl QuicSniffer {
         }
         let (ct, tag) = body.split_at(body.len() - 16);
         let mut plain = ct.to_vec();
-        let ctx = AeadCtx::new_default_tag(&Algorithm::aes_128_gcm(), key).ok()?;
-        ctx.open_in_place(&nonce, &mut plain, tag, &header).ok()?;
+        let mut ctx = AeadCtx::new_default_tag(&Algorithm::aes_128_gcm(), key).ok()?;
+        ctx.open_in_place_mut(&nonce, &mut plain, tag, &header)
+            .ok()?;
         Some(plain)
     }
 }
@@ -693,9 +694,9 @@ mod tests {
         for (n, b) in nonce[4..].iter_mut().zip(pn.to_be_bytes()) {
             *n ^= b;
         }
-        let ctx = AeadCtx::new_default_tag(&Algorithm::aes_128_gcm(), &key).unwrap();
+        let mut ctx = AeadCtx::new_default_tag(&Algorithm::aes_128_gcm(), &key).unwrap();
         let mut tag = [0u8; 16];
-        ctx.seal_in_place(&nonce, &mut plain, &mut tag, &pkt)
+        ctx.seal_in_place_mut(&nonce, &mut plain, &mut tag, &pkt)
             .unwrap();
         pkt.extend_from_slice(&plain);
         pkt.extend_from_slice(&tag);

@@ -9,6 +9,7 @@ use std::sync::{
     Arc,
 };
 
+use meowz_common::packet_epoch::PacketEpoch;
 use meowz_listener::tun::embedded::PacketDevice;
 use meowz_overlay_policy::{wire, Destination};
 use tokio::sync::{mpsc, Mutex};
@@ -29,6 +30,7 @@ type OwnerPackages = unsafe extern "C" fn(
     *mut u8,
     usize,
 ) -> usize;
+type DirectPacket = unsafe extern "C" fn(*mut c_void, u64, Bytes);
 
 pub(super) struct AdapterHost {
     context: usize,
@@ -99,7 +101,9 @@ struct Node {
     worker: Worker,
     replies: Mutex<mpsc::Receiver<worker::Packet>>,
     host: Arc<AdapterHost>,
-    forward_proxy: bool,
+    on_direct: parking_lot::Mutex<Option<DirectPacket>>,
+    direct_tx: mpsc::Sender<worker::Packet>,
+    direct_rx: Mutex<mpsc::Receiver<worker::Packet>>,
     dns_hijack: bool,
     _identity: IdentityLease,
 }
@@ -110,14 +114,19 @@ impl Drop for Attached {
     fn drop(&mut self) {
         let mut state = self.0.worker.policy().write();
         state.attached = false;
-        state.epoch += 1;
+        state.revoke();
         drop(state);
         self.0.worker.wake();
     }
 }
 
 impl Node {
-    async fn read(&self, fd: &tun_fd::TunFd, proxy: &PacketQueues) -> io::Result<()> {
+    async fn read(
+        &self,
+        fd: &tun_fd::TunFd,
+        proxy: &PacketQueues,
+        lease: &PacketEpoch,
+    ) -> io::Result<()> {
         let mut buffer = vec![0; 65535];
         loop {
             let length = fd.recv(&mut buffer).await?;
@@ -129,7 +138,7 @@ impl Node {
             let config = self.worker.config();
             let needs_owner = {
                 let state = self.worker.policy().read();
-                !state.filter.permits_owner(&[]) || !config.clash_filter.permits_owner(&[])
+                !state.filter.permits_owner(&[]) || !state.proxy_filter.permits_owner(&[])
             };
             let packages = if needs_owner {
                 self.host.packages(packet)
@@ -138,8 +147,11 @@ impl Node {
             };
             let names: Vec<_> = packages.iter().map(String::as_str).collect();
 
-            let epoch = {
+            let direct = {
                 let state = self.worker.policy().read();
+                if !lease.is_current() {
+                    continue;
+                }
                 let ready = self.worker.ready();
                 let target = if dns {
                     if ready && state.can_forward(state.epoch) {
@@ -159,45 +171,84 @@ impl Node {
                     other => other,
                 };
                 match target {
-                    Destination::DropOverlayUnavailable => continue,
                     Destination::ZeroTier | Destination::ZeroTierDefault => {
                         self.worker.transmit(state.epoch, packet.to_vec());
                         continue;
                     }
                     Destination::Clash
-                        if self.forward_proxy && config.clash_filter.permits_owner(&names) =>
+                        if state.proxy_enabled && state.proxy_filter.permits_owner(&names) =>
                     {
-                        state.epoch
+                        None
                     }
-                    Destination::Clash => continue,
+                    Destination::Clash
+                        if state.direct_enabled
+                            && !dns
+                            && !names.is_empty()
+                            && !names
+                                .iter()
+                                .any(|package| state.proxy_filter.permits(package)) =>
+                    {
+                        Some(state.epoch)
+                    }
+                    Destination::DropOverlayUnavailable | Destination::Clash => continue,
                 }
             };
 
-            proxy
-                .push(packet, || {
-                    let state = self.worker.policy().read();
-                    (state.epoch == epoch).then_some(state)
-                })
-                .await;
+            if let Some(epoch) = direct {
+                let callback = *self.on_direct.lock();
+                if let Some(callback) = callback {
+                    let Some(_lease) = lease.acquire() else {
+                        continue;
+                    };
+                    // Host handoff is synchronous. Late responses are accepted
+                    // only through direct_reply with this epoch.
+                    unsafe {
+                        callback(
+                            std::ptr::with_exposed_provenance_mut(self.host.context),
+                            epoch,
+                            Bytes {
+                                data: packet.as_ptr(),
+                                len: packet.len(),
+                            },
+                        );
+                    }
+                }
+            } else {
+                proxy.push(packet, || lease.acquire()).await;
+            }
         }
     }
 
-    async fn write(&self, fd: &tun_fd::TunFd, proxy: &PacketQueues) -> io::Result<()> {
+    async fn write(
+        &self,
+        fd: &tun_fd::TunFd,
+        proxy: &PacketQueues,
+        lease: &PacketEpoch,
+    ) -> io::Result<()> {
         let mut replies = self.replies.lock().await;
+        let mut direct = self.direct_rx.lock().await;
         loop {
             tokio::select! {
-                packet = proxy.pop() => fd.send(&packet).await?,
-                packet = replies.recv() => {
-                    let Some((epoch, packet)) = packet else {
-                        // The node cannot supply replies after a fatal SDK failure.
-                        // Keep the MeowZ writer running and retain overlay routing intent.
-                        loop {
-                            fd.send(&proxy.pop().await).await?;
-                        }
-                    };
+                packet = proxy.pop() => {
+                    fd.send_guarded(&packet.data, || {
+                        let proxy = lease.acquire()?;
+                        let dns = match &packet.epoch {
+                            Some(epoch) => Some(epoch.acquire()?),
+                            None => None,
+                        };
+                        Some((proxy, dns))
+                    }).await?;
+                }
+                Some((epoch, packet)) = replies.recv() => {
                     fd.send_guarded(&packet, || {
                         let state = self.worker.policy().read();
                         (state.can_forward(epoch) && self.worker.ready()).then_some(state)
+                    }).await?;
+                }
+                Some((epoch, packet)) = direct.recv() => {
+                    fd.send_guarded(&packet, || {
+                        let state = self.worker.policy().read();
+                        (state.epoch == epoch && state.attached && state.direct_enabled).then_some(state)
                     }).await?;
                 }
             }
@@ -271,11 +322,15 @@ unsafe extern "C" fn create(config: *const NodeConfig, out: *mut *mut NodeHandle
     if !matches!(admission.recv(), Ok(Ok(()))) {
         return Status::Failed;
     }
+    worker.policy().write().proxy_enabled = forward_proxy;
+    let (direct_tx, direct_rx) = mpsc::channel(64);
     *out = Box::into_raw(Box::new(Arc::new(Node {
         worker,
         replies: Mutex::new(replies),
         host,
-        forward_proxy,
+        on_direct: parking_lot::Mutex::default(),
+        direct_tx,
+        direct_rx: Mutex::new(direct_rx),
         dns_hijack: dns_hijack.0,
         _identity: identity,
     })));
@@ -296,14 +351,14 @@ unsafe extern "C" fn attach_fd(
     let (Some(node), Some(engine)) = (unsafe { (node.as_ref(), engine.as_ref()) }) else {
         return Status::Invalid;
     };
-    let (config, local_dns, exit) = match unsafe { attachment::settings(config) } {
+    let settings = match unsafe { attachment::settings(config) } {
         Ok(settings) => settings,
         Err(status) => return status,
     };
     let dns_stub = Ipv4Addr::new(172, 19, 0, 2).into();
-    if config.inet4_address.addr() != Ipv4Addr::new(172, 19, 0, 1)
-        || config.inet4_address.prefix_len() != 30
-        || local_dns.is_some_and(|host_stub| host_stub != dns_stub)
+    if settings.tun.inet4_address.addr() != Ipv4Addr::new(172, 19, 0, 1)
+        || settings.tun.inet4_address.prefix_len() != 30
+        || settings.stub.is_some_and(|host_stub| host_stub != dns_stub)
     {
         return Status::Invalid;
     }
@@ -317,39 +372,58 @@ unsafe extern "C" fn attach_fd(
             return Status::Busy;
         }
         state.attached = true;
-        state.epoch += 1;
+        state.revoke();
     }
     node.worker.wake();
     let attached = Attached(Arc::clone(node));
-    let policy = attachment::ForwardingPolicy::new(&config, local_dns, node.dns_hijack);
+    let policy = attachment::ForwardingPolicy::new(&settings, node.dns_hijack);
     attachment::launch(
         engine,
         out,
-        exit,
+        settings.exit,
         policy,
         None,
         move |worker, owner, tunnel| async move {
             let fd = tun_fd::TunFd::new(fd)?;
-            let (core, host) = PacketQueues::pair();
-            let stop = worker.stop.child_token();
-            let core =
-                attachment::forward(&worker, &owner, tunnel, config, Some(dns_stub), core, &stop);
-            tokio::pin!(core);
-            let io = async {
-                tokio::try_join!(attached.0.read(&fd, &host), attached.0.write(&fd, &host))
+            loop {
+                let lease = attached.0.worker.policy().read().proxy_epoch.clone();
+                let (core, host) = PacketQueues::pair();
+                let stop = worker.stop.child_token();
+                let core = attachment::forward(
+                    &worker,
+                    &owner,
+                    tunnel.clone(),
+                    settings.tun.clone(),
+                    Some(dns_stub),
+                    core,
+                    &stop,
+                );
+                tokio::pin!(core);
+                let io = async {
+                    tokio::try_join!(
+                        attached.0.read(&fd, &host, &lease),
+                        attached.0.write(&fd, &host, &lease),
+                    )
                     .map(|_| ())
-            };
-            let result = tokio::select! {
-                result = &mut core => result,
-                result = io => {
-                    stop.cancel();
-                    let _ = core.await;
-                    result
+                };
+                // Retire the proxy queues and flows before forwarding under
+                // the new epoch. The FD, controller and node stay live.
+                tokio::select! {
+                    result = &mut core => return result,
+                    result = io => {
+                        stop.cancel();
+                        core.await?;
+                        return result;
+                    }
+                    () = lease.retired() => {
+                        stop.cancel();
+                        core.await?;
+                        if worker.stop.is_cancelled() {
+                            return Ok(());
+                        }
+                    }
                 }
-            };
-            drop(fd);
-            drop(attached);
-            result
+            }
         },
     )
 }
@@ -368,7 +442,8 @@ unsafe extern "C" fn get_status(node: *const NodeHandle, out: *mut NodeStatus) -
             | (u32::from(state.forwarding) << 1)
             | (u32::from(state.attached) << 2)
             | (u32::from(state.can_forward(state.epoch) && node.worker.ready()) << 3)
-            | (u32::from(node.worker.failed()) << 4),
+            | (u32::from(node.worker.failed()) << 4)
+            | (u32::from(state.proxy_enabled) << 5),
     };
     Status::Ok
 }
@@ -389,7 +464,7 @@ unsafe extern "C" fn update(
         return Status::Invalid;
     };
     let mut state = node.worker.policy().write();
-    match state.update(node.worker.config(), expected_revision, patch) {
+    match state.update(expected_revision, patch) {
         Ok(applied) => {
             *revision = applied;
             drop(state);
@@ -407,17 +482,80 @@ unsafe extern "C" fn network_changed(node: *const NodeHandle, generation: u64) -
     if node.worker.failed() {
         return Status::Failed;
     }
-    let mut state = node.worker.policy().write();
-    if generation < state.network_generation {
-        return Status::Expired;
-    }
-    if generation > state.network_generation {
-        state.network_generation = generation;
-        state.epoch += 1;
-        drop(state);
+    let status = node
+        .worker
+        .policy()
+        .write()
+        .network_changed(generation, None);
+    if status == Status::Ok {
         node.worker.wake();
     }
+    status
+}
+
+unsafe extern "C" fn network_changed_with_routes(
+    node: *const NodeHandle,
+    generation: u64,
+    local_cidrs_json: Bytes,
+) -> Status {
+    let Some(node) = (unsafe { node.as_ref() }) else {
+        return Status::Invalid;
+    };
+    if node.worker.failed() {
+        return Status::Failed;
+    }
+    let Some(json) = (unsafe { local_cidrs_json.to_string(8192) }) else {
+        return Status::Invalid;
+    };
+    let Ok(routes) = serde_json::from_str::<Vec<String>>(&json) else {
+        return Status::Invalid;
+    };
+    let Ok(conflicts) = config::conflict_prefixes(&routes) else {
+        return Status::Invalid;
+    };
+    let status = node
+        .worker
+        .policy()
+        .write()
+        .network_changed(generation, Some(conflicts));
+    if status == Status::Ok {
+        node.worker.wake();
+    }
+    status
+}
+
+unsafe extern "C" fn set_direct_handler(
+    node: *const NodeHandle,
+    callback: Option<DirectPacket>,
+) -> Status {
+    let Some(node) = (unsafe { node.as_ref() }) else {
+        return Status::Invalid;
+    };
+    let state = node.worker.policy().read();
+    if state.attached {
+        return Status::Busy;
+    }
+    *node.on_direct.lock() = callback;
     Status::Ok
+}
+
+unsafe extern "C" fn direct_reply(node: *const NodeHandle, epoch: u64, packet: Bytes) -> Status {
+    let Some(node) = (unsafe { node.as_ref() }) else {
+        return Status::Invalid;
+    };
+    if packet.data.is_null() || !(20..=65_535).contains(&packet.len) {
+        return Status::Invalid;
+    }
+    let data = unsafe { std::slice::from_raw_parts(packet.data, packet.len) };
+    let state = node.worker.policy().read();
+    if !state.attached || !state.direct_enabled || state.epoch != epoch {
+        return Status::Expired;
+    }
+    match node.direct_tx.try_send((epoch, data.to_vec())) {
+        Ok(()) => Status::Ok,
+        Err(mpsc::error::TrySendError::Closed(_)) => Status::Closed,
+        Err(mpsc::error::TrySendError::Full(_)) => Status::WouldBlock,
+    }
 }
 
 unsafe extern "C" fn destroy(node: *mut NodeHandle) -> Status {
@@ -446,6 +584,9 @@ pub struct Api {
     update: unsafe extern "C" fn(*const NodeHandle, u64, Bytes, *mut u64) -> Status,
     network_changed: unsafe extern "C" fn(*const NodeHandle, u64) -> Status,
     destroy: unsafe extern "C" fn(*mut NodeHandle) -> Status,
+    network_changed_with_routes: unsafe extern "C" fn(*const NodeHandle, u64, Bytes) -> Status,
+    set_direct_handler: unsafe extern "C" fn(*const NodeHandle, Option<DirectPacket>) -> Status,
+    direct_reply: unsafe extern "C" fn(*const NodeHandle, u64, Bytes) -> Status,
 }
 
 #[no_mangle]
@@ -458,6 +599,9 @@ pub extern "C" fn meowz_zerotier_api_v1() -> *const Api {
         update,
         network_changed,
         destroy,
+        network_changed_with_routes,
+        set_direct_handler,
+        direct_reply,
     };
     &API
 }

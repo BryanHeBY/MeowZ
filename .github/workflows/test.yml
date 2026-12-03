@@ -3,9 +3,9 @@ name: Test
 on:
   push:
     branches: [main, dev]
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".config/nextest.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
   pull_request:
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".config/nextest.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
   workflow_dispatch:
 
 # A superseded dev push or PR update cancels the in-flight run for its ref.
@@ -25,10 +25,10 @@ jobs:
   luci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: openwrt/luci-app-meowz/package-lock.json
       - name: Check vendored YAML bundle is reproducible
@@ -48,10 +48,10 @@ jobs:
       run:
         working-directory: tests/dashboard
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: tests/dashboard/package-lock.json
       - run: npm ci
@@ -83,7 +83,7 @@ jobs:
         run: npm test
       - name: Upload browser failure traces
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: dashboard-test-results
           path: tests/dashboard/test-results/
@@ -92,8 +92,8 @@ jobs:
   reality-vector-oracle:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.11'
       - name: Verify REALITY independent vectors reproduce byte-for-byte
@@ -101,10 +101,16 @@ jobs:
           python3 -m pip install cryptography==50.0.0
           python3 crates/meowz-transport/tests/generate_reality_independent_vectors.py --check
 
+  android-native:
+    uses: ./.github/workflows/android-ffi.yml
+    with:
+      source_sha: ${{ github.sha }}
+      lint_only: true
+
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: Test release scripts
         run: python3 scripts/release/tests/test_release.py
@@ -116,33 +122,40 @@ jobs:
       # stable by toolchain-drift.yml — keep the step set in sync.
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Verify the committed Cargo.lock
+        run: cargo metadata --locked --all-features --format-version 1 > /dev/null
+
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Check Cargo.lock for advisories and yanked crates
+        run: cargo audit --file Cargo.lock --deny yanked
+
       - name: Clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       # Also stands in for the per-crate `cargo check --all-features` legs
       # that used to run in the test job (transport G7, VLESS G3): clippy is
       # a strict superset of check.
       - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Clippy (no default features)
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
       # `minimal` leaves out `logbook`, but every workspace run above turns it
       # on (meowz-api's dev-dependency enables it), so the stub that stands in
       # for it (`meowz-common/src/logbook/disabled.rs`) needs its own run.
       - name: Clippy (meowz-common without logbook)
-        run: cargo clippy -p meowz-common --all-targets -- -D warnings
+        run: cargo clippy --locked -p meowz-common --all-targets -- -D warnings
 
       - name: Doc check
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 
       - name: Exercise the native C ABI on the host
         run: bash scripts/release/test-android-ffi-host.sh
@@ -161,11 +174,11 @@ jobs:
       SINGBOX_VERSION: "1.14.0"
       GOST_VERSION: "3.3.0"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
 
@@ -178,7 +191,7 @@ jobs:
       # Bump the -v1 suffix to refresh the cached binary.
       - name: Cache cargo-nextest
         id: cache-nextest
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-nextest*
@@ -210,7 +223,7 @@ jobs:
 
       - name: Cache sing-box binary
         id: cache-sing-box
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/ci-peers/sing-box
           key: sing-box-${{ env.SINGBOX_VERSION }}-${{ runner.os }}-${{ runner.arch }}
@@ -236,7 +249,7 @@ jobs:
 
       - name: Cache gost binary
         id: cache-gost
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/ci-peers/gost
           key: gost-${{ env.GOST_VERSION }}-${{ runner.os }}-${{ runner.arch }}
@@ -262,7 +275,7 @@ jobs:
       # would have produced.
       - name: Cache v2ray-plugin
         id: cache-v2ray-plugin
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/v2ray-plugin
           key: v2ray-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-v2ray-plugin.sh') }}
@@ -279,41 +292,33 @@ jobs:
       # metacubex/restls-client-go server built from the committed Go
       # harness; RESTLS_SERVER_BIN on the test step tells the suite where
       # it lives (the test fails when the env is unset — no silent skip).
-      - name: Set up Go (restls interop harness)
-        uses: actions/setup-go@v5
+      - name: Set up Go for interop harnesses
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: crates/meowz-transport/tests/support/restls-server/go.mod
-          cache: false
+          go-version: '1.27.4'
+          cache-dependency-path: |
+            crates/meowz-transport/tests/support/restls-server/go.sum
+            crates/meowz-transport/tests/support/jls-server/go.sum
+            crates/meowz-proxy/tests/support/kcptun-server/go.sum
 
       - name: Build restls-server harness
-        run: go build -C crates/meowz-transport/tests/support/restls-server -o "$RUNNER_TEMP/restls-server" .
+        run: go build -C crates/meowz-transport/tests/support/restls-server -mod=readonly -o "$RUNNER_TEMP/restls-server" .
 
       # The jls upstream-interop leg runs against a real metacubex/jls-tls
       # server built from the committed Go harness; JLS_SERVER_BIN on the
       # test step tells the suite where it lives (the test fails when the
       # env is unset — no silent skip).
-      - name: Set up Go (jls interop harness)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: crates/meowz-transport/tests/support/jls-server/go.mod
-          cache: false
-
       - name: Build jls-server harness
-        run: go build -C crates/meowz-transport/tests/support/jls-server -o "$RUNNER_TEMP/jls-server" .
+        run: go build -C crates/meowz-transport/tests/support/jls-server -mod=readonly -o "$RUNNER_TEMP/jls-server" .
 
       # The kcptun e2e suite drives the full SS→smux→snappy→KCP→crypt/FEC
       # stack against a real upstream Go peer (kcp-go + xtaci/smux +
       # go-shadowsocks2), so build the in-tree harness. Without
       # KCPTUN_SERVER_BIN every leg loud-skips — a green run here always
       # means real wire interop was exercised.
-      - name: Set up Go (kcptun harness)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: crates/meowz-proxy/tests/support/kcptun-server/go.mod
-
       - name: Build kcptun interop harness
         working-directory: crates/meowz-proxy/tests/support/kcptun-server
-        run: go build -o "$RUNNER_TEMP/kcptun-server" .
+        run: go build -mod=readonly -o "$RUNNER_TEMP/kcptun-server" .
 
       - name: Build
         run: cargo build --tests
@@ -330,7 +335,7 @@ jobs:
 
       - name: Cache TrustTunnel endpoint
         id: cache-trusttunnel
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/trusttunnel
           key: trusttunnel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-trusttunnel-endpoint.sh') }}
@@ -368,8 +373,8 @@ jobs:
       # must never creep back through a dependency bump.
       - name: WireGuard opt-in protocol and configuration tests
         run: |
-          cargo clippy -p meowz-wireguard --all-targets -- -D warnings
-          cargo clippy -p meowz-proxy --no-default-features --features wireguard --all-targets -- -D warnings
+          cargo clippy --locked -p meowz-wireguard --all-targets -- -D warnings
+          cargo clippy --locked -p meowz-proxy --no-default-features --features wireguard --all-targets -- -D warnings
           # Assign first so bash -e catches a cargo-tree failure. The
           # assertion must be `if …; then exit 1`, never `! grep …`:
           # under -e a `!`-inverted status is exempt, so `! grep` mid-
@@ -409,8 +414,8 @@ jobs:
       # listener links the same vendored noise crate as the outbound.
       - name: WireGuard inbound listener (listener-wireguard)
         run: |
-          cargo clippy -p meowz-listener --no-default-features --features listener-wireguard --all-targets -- -D warnings
-          cargo clippy -p meowz-wgstack --all-targets -- -D warnings
+          cargo clippy --locked -p meowz-listener --no-default-features --features listener-wireguard --all-targets -- -D warnings
+          cargo clippy --locked -p meowz-wgstack --all-targets -- -D warnings
           ldeps="$(cargo tree -p meowz-listener --no-default-features --features listener-wireguard --edges normal)"
           if grep -wE 'ring|ring_compat|aws-lc' <<<"$ldeps"; then
             echo "::error::ring-family dep crept into the WG listener tree"
@@ -589,18 +594,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: features
 
       - name: Cache cargo-hack
         id: cache-cargo-hack
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-hack*
@@ -625,7 +630,7 @@ jobs:
 
       - name: Cache cargo-nextest
         id: cache-nextest
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-nextest*
@@ -686,7 +691,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: Read MSRV from workspace Cargo.toml
         id: msrv
@@ -704,7 +709,7 @@ jobs:
       # silently run on the pin (and rust-cache would key on it too).
       - run: rustup override set ${{ steps.msrv.outputs.version }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: msrv-${{ steps.msrv.outputs.version }}
@@ -715,26 +720,22 @@ jobs:
   windows:
     runs-on: windows-latest
     needs: lint
-    env:
-      # Exact LLVM pin — the cache key names it, so a stale-key restore
-      # can never hide a minor-version bump behind a floating "18".
-      LLVM_VERSION: "18.1.8"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       # No `components:` — the clippy steps run in the checkout, where
       # rust-toolchain.toml resolves the pin and auto-installs its
       # declared components; @stable only provides rustup + a fallback.
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: windows
 
       - name: Cache cargo-nextest
         id: cache-nextest
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-nextest*
@@ -757,33 +758,20 @@ jobs:
         if: steps.cache-nextest.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@nextest
 
-      - name: Cache LLVM
-        id: cache-llvm
-        uses: actions/cache@v4
-        with:
-          path: "C:\\Program Files\\LLVM"
-          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}
-
-      # Mirrors the env block install-llvm-action exports for bindgen
-      # (LLVM_PATH + <bin> on PATH; lib dirs for the LLVM dylibs).
-      - name: Restore LLVM environment
-        if: steps.cache-llvm.outputs.cache-hit == 'true'
+      - name: Use the runner's LLVM for bindgen
+        shell: pwsh
         run: |
-          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "LLVM_PATH=C:\Program Files\LLVM"
-          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "LD_LIBRARY_PATH=C:\Program Files\LLVM\lib"
-          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "DYLD_LIBRARY_PATH=C:\Program Files\LLVM\lib"
-          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
-
-      # lwIP (listener-tun, in the `full` default bundle) uses bindgen.
-      - name: Install LLVM
-        if: steps.cache-llvm.outputs.cache-hit != 'true'
-        uses: KyleMayes/install-llvm-action@v2
-        with:
-          version: ${{ env.LLVM_VERSION }}
+          $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (!(Test-Path (Join-Path $llvmBin 'libclang.dll') -PathType Leaf)) {
+            throw "GitHub's Windows image is missing libclang.dll in $llvmBin"
+          }
+          & (Join-Path $llvmBin 'clang.exe') --version
+          "LIBCLANG_PATH=$llvmBin" >> $env:GITHUB_ENV
+          $llvmBin >> $env:GITHUB_PATH
 
       - name: Cache wintun.dll
         id: cache-wintun
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/wintun
           # The DLL arch is the *target's*, named in the key — one wintun
@@ -799,13 +787,13 @@ jobs:
           echo "MEOWZ_WINTUN_DLL=$RUNNER_TEMP/wintun/wintun.dll" >> "$GITHUB_ENV"
 
       - name: Clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Clippy (no default features)
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
       - name: Build
         run: cargo build --tests
@@ -874,19 +862,21 @@ jobs:
   macos:
     runs-on: macos-latest
     needs: lint
+    env:
+      NEXTEST_PROFILE: macos-ci
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: macos
 
       - name: Cache cargo-nextest
         id: cache-nextest
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-nextest*
@@ -953,13 +943,13 @@ jobs:
       # fallback back in; only a Darwin runner exercises that cfg —
       # on the Linux legs the feature is inert.
       - name: meowz-wgstack clippy (no-macos-sendmsg-x opt-out)
-        run: cargo clippy -p meowz-wgstack --features no-macos-sendmsg-x --all-targets -- -D warnings
+        run: cargo clippy --locked -p meowz-wgstack --features no-macos-sendmsg-x --all-targets -- -D warnings
 
   tproxy:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: TProxy integration tests
         env:
@@ -972,7 +962,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       # The musl target must be added to the *pinned* toolchain cargo
       # resolves via rust-toolchain.toml — a `targets:` input on `@stable`
@@ -997,13 +987,13 @@ jobs:
 
       # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
       # as in build.yml (see the comment there for why both are in the key).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: openwrt-e2e-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.13.0
 
@@ -1022,10 +1012,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: Cache apk-tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/apk-tools
           key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
@@ -1051,7 +1041,7 @@ jobs:
     env:
       TARGET: aarch64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       # Same reasoning as the openwrt job: add the target to the pinned
       # toolchain, not to `@stable`.
@@ -1072,13 +1062,13 @@ jobs:
 
       # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
       # as in build.yml (see the comment there for why both are in the key).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: size-${{ env.TARGET }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.13.0
 

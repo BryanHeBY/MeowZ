@@ -97,6 +97,212 @@ pub unsafe extern "C" fn meowz_engine_get_dns_revision(
     Status::Ok
 }
 
+pub struct DnsCandidate {
+    engine: std::sync::Weak<Engine>,
+    revision: u64,
+    network_generation: u64,
+    route: std::sync::Weak<meowz_tunnel::tunnel::RouteTable>,
+    raw: RawDns,
+    dns: DnsConfig,
+    capture_changed: bool,
+}
+
+type PersistDns = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+
+pub(crate) fn ready(engine: &Engine) -> Result<crate::engine::Ready, Status> {
+    let state = engine.state.lock();
+    if engine.stop.is_cancelled() {
+        return Err(Status::Closed);
+    }
+    state.ready.clone().ok_or(Status::Busy)
+}
+
+/// # Safety
+/// The live engine and writable output slots are valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_get_provider_states(
+    engine: *const EngineHandle,
+    buffer: *mut std::ffi::c_char,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return Status::Invalid;
+    };
+    let ready = match ready(engine) {
+        Ok(ready) => ready,
+        Err(status) => return status,
+    };
+    let (proxy_names, rule_names): (Vec<_>, Vec<_>) = {
+        let raw = ready.raw.read();
+        (
+            raw.proxy_providers
+                .iter()
+                .flat_map(|entries| entries.keys().cloned())
+                .collect(),
+            raw.rule_providers
+                .iter()
+                .flat_map(|entries| entries.keys().cloned())
+                .collect(),
+        )
+    };
+    let proxies = proxy_names
+        .into_iter()
+        .map(|name| {
+            let state = ready
+                .proxies
+                .get(&name)
+                .map_or("failed", |provider| provider.load_state());
+            (name, state)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let providers = ready.rule_providers.read();
+    let rules = rule_names
+        .into_iter()
+        .map(|name| {
+            let state = providers
+                .get(&name)
+                .map_or("failed", |provider| provider.load_state());
+            (name, state)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let states = serde_json::json!({ "proxyProviders": proxies, "ruleProviders": rules });
+    drop(providers);
+    unsafe { crate::history::write_result(Ok(states), buffer, capacity, required) }
+}
+
+fn prepare_dns(
+    engine: &Arc<Engine>,
+    expected_revision: u64,
+    yaml: &str,
+) -> Result<DnsCandidate, (Status, String)> {
+    let dns = meowz_config::parse_dns_yaml(yaml)
+        .map_err(|error| (Status::Invalid, format!("{error:#}")))?;
+    let ready = ready(engine).map_err(|status| (status, String::new()))?;
+    let runtime = ready.runtime.clone();
+    let engine = Arc::clone(engine);
+    let (sender, result) = mpsc::channel();
+    runtime.spawn(async move {
+        let result = tokio::select! {
+            biased;
+            () = engine.stop.cancelled() => Err((Status::Closed, String::new())),
+            result = build_candidate(&engine, &ready, expected_revision, dns) => result,
+        };
+        let _ = sender.send(result);
+    });
+    result
+        .recv()
+        .unwrap_or_else(|_| Err((Status::Closed, String::new())))
+}
+
+/// # Safety
+/// The live engine, input bytes and writable output slots are valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_prepare_dns(
+    engine: *const EngineHandle,
+    expected_revision: u64,
+    yaml: Bytes,
+    out: *mut *mut DnsCandidate,
+    error: *mut std::ffi::c_char,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    let (Some(engine), Some(out)) = (unsafe { (engine.as_ref(), out.as_mut()) }) else {
+        return Status::Invalid;
+    };
+    *out = std::ptr::null_mut();
+    let result = unsafe { yaml.to_string(256 * 1024) }
+        .ok_or_else(|| (Status::Invalid, "invalid DNS YAML input".into()))
+        .and_then(|yaml| prepare_dns(engine, expected_revision, &yaml));
+    let (status, message) = match result {
+        Ok(candidate) => {
+            *out = Box::into_raw(Box::new(candidate));
+            (Status::Ok, String::new())
+        }
+        Err(failure) => failure,
+    };
+    unsafe { crate::diagnostics::copy_message(&message, error, capacity, required) };
+    status
+}
+
+/// # Safety
+/// The host owns the live handle and calls outside any MeowZ callback.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_commit_dns(
+    engine: *const EngineHandle,
+    candidate: *const DnsCandidate,
+    persist: Option<PersistDns>,
+    context: *mut std::ffi::c_void,
+    out: *mut u64,
+) -> Status {
+    let (Some(engine), Some(candidate), Some(out)) =
+        (unsafe { (engine.as_ref(), candidate.as_ref(), out.as_mut()) })
+    else {
+        return Status::Invalid;
+    };
+    let result = apply_candidate(engine, candidate, || {
+        persist.is_none_or(|callback| unsafe { callback(context) == 1 })
+    });
+    match result {
+        Ok(revision) => {
+            *out = revision;
+            Status::Ok
+        }
+        Err(status) => status,
+    }
+}
+
+/// # Safety
+/// The caller exclusively owns the candidate and has finished all calls using it.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_dns_candidate_release(candidate: *mut DnsCandidate) {
+    if !candidate.is_null() {
+        drop(unsafe { Box::from_raw(candidate) });
+    }
+}
+
+/// # Safety
+/// The live engine and writable output slots are valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_get_dns_state(
+    engine: *const EngineHandle,
+    buffer: *mut std::ffi::c_char,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return Status::Invalid;
+    };
+    let state = engine.state.lock();
+    let Some(ready) = &state.ready else {
+        return if engine.stop.is_cancelled() {
+            Status::Closed
+        } else {
+            Status::Busy
+        };
+    };
+    if engine.stop.is_cancelled() {
+        return Status::Closed;
+    }
+    let raw = ready.raw.read();
+    let slot = ready.tunnel.resolver_slot();
+    let dns = slot.read();
+    let mode = dns.resolver.mode().to_string();
+    let effective = serde_json::json!({
+        "revision": state.dns_revision,
+        "networkGeneration": state.network_generation,
+        "enabled": dns.enabled,
+        "mode": mode,
+        "ipv6Lookups": raw.dns.as_ref().and_then(|dns| dns.ipv6).unwrap_or_else(|| meowz_config::effective_ipv6(raw.ipv6)),
+        "ipv6Explicit": raw.dns.as_ref().is_some_and(|dns| dns.ipv6.is_some()),
+        "fallbackGeoIp": dns.resolver.fallback_geoip_reader().is_some(),
+    });
+    drop(dns);
+    drop(raw);
+    drop(state);
+    unsafe { crate::history::write_result(Ok(effective), buffer, capacity, required) }
+}
+
 /// # Safety
 /// The host calls from a control thread. The input is borrowed through the call.
 #[no_mangle]
@@ -106,125 +312,141 @@ pub unsafe extern "C" fn meowz_engine_replace_dns(
     yaml: Bytes,
     out: *mut u64,
 ) -> Status {
-    let (Some(engine), Some(out)) = (unsafe { (handle.as_ref(), out.as_mut()) }) else {
+    let (Some(engine), Some(out), Some(yaml)) =
+        (unsafe { (handle.as_ref(), out.as_mut(), yaml.to_string(256 * 1024)) })
+    else {
         return Status::Invalid;
     };
-    let Some(yaml) = (unsafe { yaml.to_string(256 * 1024) }) else {
-        return Status::Invalid;
-    };
-    let Ok(dns) = serde_saphyr::from_str::<RawDns>(&yaml) else {
-        return Status::Invalid;
-    };
-    if !dns.extra.is_empty()
-        || !matches!(
-            dns.enhanced_mode.as_deref(),
-            None | Some("fake-ip" | "redir-host")
-        )
+    match prepare_dns(engine, expected_revision, &yaml)
+        .map_err(|(status, _)| status)
+        .and_then(|candidate| apply_candidate(engine, &candidate, || true))
     {
-        return Status::Invalid;
-    }
-    let ready = {
-        let state = engine.state.lock();
-        if engine.stop.is_cancelled() {
-            return Status::Closed;
-        }
-        let Some(ready) = state.ready.as_ref() else {
-            return Status::Busy;
-        };
-        ready.clone()
-    };
-    let runtime = ready.runtime.clone();
-    let engine = Arc::clone(engine);
-    let (sender, result) = mpsc::channel();
-    runtime.spawn(async move {
-        let result = tokio::select! {
-            biased;
-            () = engine.stop.cancelled() => Err(Status::Closed),
-            result = replace_dns(&engine, ready, expected_revision, dns) => result,
-        };
-        let _ = sender.send(result);
-    });
-    match result.recv() {
-        Ok(Ok(revision)) => {
+        Ok(revision) => {
             *out = revision;
             Status::Ok
         }
-        Ok(Err(status)) => status,
-        Err(_) => Status::Closed,
+        Err(status) => status,
     }
 }
 
-async fn replace_dns(
-    engine: &Engine,
-    ready: crate::engine::Ready,
+async fn build_candidate(
+    engine: &Arc<Engine>,
+    ready: &crate::engine::Ready,
     revision: u64,
-    dns: RawDns,
-) -> Result<u64, Status> {
-    use meowz_api::routes::{publish_respect_rules, CONFIG_MUTATION};
-
-    let _lane = CONFIG_MUTATION.lock().await;
-    if engine.state.lock().dns_revision != revision {
-        return Err(Status::Expired);
-    }
-    let mut candidate = ready.raw.read().clone();
-    if dns.listen
-        != candidate
-            .dns
-            .as_ref()
-            .and_then(|previous| previous.listen.clone())
-    {
-        return Err(Status::Unsupported);
-    }
-    if let Some(previous) = &candidate.dns {
-        // The embedder owns its DNS capture routes. Keep the pool envelope
-        // stable even through a temporary switch away from fake-IP.
-        if dns.fake_ip_range != previous.fake_ip_range
-            || dns.fake_ip_range6 != previous.fake_ip_range6
-            || dns.store_fake_ip != previous.store_fake_ip
-        {
-            return Err(Status::Unsupported);
+    raw: RawDns,
+) -> Result<DnsCandidate, (Status, String)> {
+    let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
+    let (network_generation, attached) = {
+        let state = engine.state.lock();
+        if state.dns_revision != revision {
+            return Err((Status::Expired, "DNS revision changed".into()));
         }
-    } else if dns.fake_ip_range.is_some() || dns.fake_ip_range6.is_some() {
-        return Err(Status::Unsupported);
+        (state.network_generation, state.attachment.is_some())
+    };
+    let mut candidate = ready.raw.read().clone();
+    let old = candidate.dns.as_ref();
+    if raw.listen.as_ref() != old.and_then(|dns| dns.listen.as_ref()) {
+        return Err((
+            Status::Unsupported,
+            "embedded DNS does not rebind a listener".into(),
+        ));
     }
-    candidate.dns = Some(dns);
+    let capture_changed = raw.fake_ip_range.as_ref()
+        != old.and_then(|dns| dns.fake_ip_range.as_ref())
+        || raw.fake_ip_range6.as_ref() != old.and_then(|dns| dns.fake_ip_range6.as_ref())
+        || raw.store_fake_ip != old.and_then(|dns| dns.store_fake_ip);
+    if capture_changed && attached {
+        return Err((
+            Status::RequiresReattach,
+            "DNS pool change requires stopping the attachment".into(),
+        ));
+    }
+    candidate.dns = Some(raw.clone());
     let previous = ready.tunnel.resolver();
     let route = ready.tunnel.route_snapshot();
     let rules = ready.rule_providers.read().clone();
-    let next = meowz_config::parse_dns_from_raw(
+    let geoip = ready.fallback_geoip.lock().clone();
+    let dns = meowz_config::parse_dns_from_raw_with_fallback_geoip(
         &candidate,
-        None,
+        Some(&ready.resources),
         &route.proxies,
         Some(&rules),
         None,
         Some(&previous),
         Some(&route.dialer_registry),
+        geoip.as_ref(),
     )
     .await
-    .map_err(|error| {
-        tracing::debug!(%error, "rejected embedded DNS configuration");
-        Status::Invalid
-    })?;
-    if !next.resolver.retain_fakeip_mappings(&previous) {
-        return Err(Status::Unsupported);
+    .map_err(|error| (Status::Invalid, format!("{error:#}")))?;
+    if !capture_changed && !dns.resolver.retain_fakeip_mappings(&previous) {
+        return Err((
+            Status::RequiresReattach,
+            "DNS candidate would replace a live fake-IP pool".into(),
+        ));
     }
+    Ok(DnsCandidate {
+        engine: Arc::downgrade(engine),
+        revision,
+        network_generation,
+        route: Arc::downgrade(&route),
+        raw,
+        dns,
+        capture_changed,
+    })
+}
 
+fn apply_candidate(
+    engine: &Arc<Engine>,
+    candidate: &DnsCandidate,
+    persist: impl FnOnce() -> bool,
+) -> Result<u64, Status> {
+    use meowz_api::routes::{publish_respect_rules, CONFIG_MUTATION};
+
+    if !candidate.engine.ptr_eq(&Arc::downgrade(engine)) {
+        return Err(Status::Expired);
+    }
+    let _lane = CONFIG_MUTATION.try_lock().map_err(|_| Status::Busy)?;
     let mut state = engine.state.lock();
     if engine.stop.is_cancelled() {
         return Err(Status::Closed);
     }
+    let ready = state.ready.as_ref().ok_or(Status::Busy)?;
+    if state.dns_revision != candidate.revision
+        || state.network_generation != candidate.network_generation
+        || !candidate
+            .route
+            .ptr_eq(&Arc::downgrade(&ready.tunnel.route_snapshot()))
+    {
+        return Err(Status::Expired);
+    }
+    if candidate.capture_changed && state.attachment.is_some() {
+        return Err(Status::RequiresReattach);
+    }
+
+    if !persist() {
+        return Err(Status::Failed);
+    }
+
     let _publication = meowz_common::route_check::publishing();
-    publish_respect_rules(&next, &ready.tunnel);
+    let next = &candidate.dns;
+    let previous = ready.tunnel.resolver();
+    next.resolver.clear_cache();
+    next.resolver
+        .restore_reverse_cache(previous.reverse_cache_snapshot());
+    publish_respect_rules(next, &ready.tunnel);
     engine.host.dns.retire_queries();
     ready
         .tunnel
         .set_resolver(Arc::clone(&next.resolver), next.enabled);
     ready
         .tunnel
-        .publish_host_resolver(host_resolver(&engine.host, &next));
+        .publish_host_resolver(host_resolver(&engine.host, next));
+    ready.tunnel.invalidate_owned_system_dns_cache();
     *ready.tunnel.dns_outbound_cell().write() = Some(ready.tunnel.resolver_slot());
-    ready.tunnel.clear_dns_answer_caches();
-    ready.raw.write().dns = candidate.dns;
+    ready.raw.write().dns = Some(candidate.raw.clone());
+    if let Some(geoip) = meowz_config::PreparedFallbackGeoIp::from_resolver(&next.resolver) {
+        *ready.fallback_geoip.lock() = Some(geoip);
+    }
     state.dns_revision += 1;
     Ok(state.dns_revision)
 }
