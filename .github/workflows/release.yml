@@ -10,7 +10,7 @@ on:
         type: string
         default: ""
       publish_crates:
-        description: Create/update the draft and request crates.io approval. Run from the matching tag.
+        description: Create or update the draft and publish to crates.io. Run from the matching tag.
         type: boolean
         default: false
 
@@ -42,7 +42,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Resolve source and check full CI for a release tag
+      - name: Resolve source and verify publication requirements
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}

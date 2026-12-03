@@ -5,19 +5,17 @@ name: Prepare release
 # [Unreleased] section (scripts/release/prepare.sh), then pushes the result
 # as one `chore(release): X.Y.Z` commit on branch `release/vX.Y.Z`.
 #
-# It does not open the PR: the repo does not let GITHUB_TOKEN create pull
-# requests, and a PR opened by GITHUB_TOKEN would not run test.yml anyway.
-# The run summary links a prefilled compare page — open the PR from there,
-# review the cut CHANGELOG and merge it. After Test passes on main, create
-# and push the annotated release tag to start Release.
+# Select dev to prepare the release from the current development tip. A
+# maintainer can bring the prepared commit onto dev for Test, then fast-forward
+# main to the verified SHA and push the annotated release tag.
 
 on:
   workflow_dispatch:
     inputs:
       version:
         description: >-
-          Version to release (X.Y.Z). Empty = infer from the commits since
-          the last tag: breaking or feat -> minor, else patch (pre-1.0).
+          Version to release (X.Y.Z). Leave empty to infer it from the
+          conventional commits since the current version's tag.
         required: false
         type: string
         default: ""
@@ -37,12 +35,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Require main
-        if: github.ref != 'refs/heads/main'
-        run: |
-          echo "::error::run this workflow from main (got $GITHUB_REF)"
-          exit 1
-
       - uses: actions/checkout@v7.0.1
         with:
           # Full history + tags: the version inference reads the commits
@@ -62,7 +54,7 @@ jobs:
         id: prepare
         env:
           VERSION: ${{ inputs.version }}
-        run: scripts/release/prepare.sh ${VERSION:+"$VERSION"}
+        run: scripts/release/prepare.sh "$VERSION"
 
       - name: Commit and push release branch
         id: push
@@ -76,7 +68,7 @@ jobs:
           set -euo pipefail
           branch="release/v$VERSION"
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
-            echo "::error::branch $branch already exists; delete it (or merge its PR) and re-run"
+            echo "::error::branch $branch already exists; use the prepared commit or choose a new version"
             exit 1
           fi
           # Authored by whoever dispatched the run; committed by the bot.
@@ -88,8 +80,8 @@ jobs:
             --author "$ACTOR <$ACTOR_ID+$ACTOR@users.noreply.github.com>" \
             -m "chore(release): $VERSION" \
             -m "Bump the workspace from $PREVIOUS to $VERSION and cut the CHANGELOG.md
-          [Unreleased] section. After full CI passes on main, a maintainer
-          can push v$VERSION to start the Release workflow.
+          [Unreleased] section. A maintainer can tag the commit once
+          it is on main and has passed Test on dev or main.
 
           Prepared by $RUN_URL"
           git show --stat HEAD
@@ -103,12 +95,12 @@ jobs:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -euo pipefail
-          title="chore%28release%29%3A%20$VERSION"
           {
             echo "## Release $VERSION prepared"
             echo
-            echo "Branch \`$BRANCH\` is pushed. **[Open the release PR]($REPO_URL/compare/main...$BRANCH?quick_pull=1&title=$title)**,"
-            echo "review the notes below and merge it. Once full Test passes, create and push \`v$VERSION\` on the verified main commit."
+            echo "Review the prepared commit on [\`$BRANCH\`]($REPO_URL/tree/$BRANCH)."
+            echo "Bring it onto \`dev\` and push that branch to run Test."
+            echo "Fast-forward \`main\` to the verified SHA and push the annotated \`v$VERSION\` tag."
             echo
             echo "### Release notes (CHANGELOG.md)"
             echo

@@ -85,9 +85,12 @@ else:
         self.assertIn(f'source_sha={preview_sha}\n', self.output.read_text())
         self.assertIn('publish=false\n', self.output.read_text())
         self.output.unlink()
+        self.git('update-ref', '-d', 'refs/remotes/origin/main')
+        self.write_tool('gh', 'raise SystemExit("a preview should not query Test runs")\n')
         self.env['RELEASE_TAG'] = 'v1.0.0'
         self.run_script('verify-release.sh')
         self.assertIn(f'source_sha={self.sha}\n', self.output.read_text())
+        self.assertIn('label=v1.0.0\n', self.output.read_text())
         self.assertIn('publish=false\n', self.output.read_text())
 
     def test_manual_publication_requires_matching_ref_and_green_main_history(self):

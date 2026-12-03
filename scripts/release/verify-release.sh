@@ -24,12 +24,14 @@ if [[ -n $tag ]]; then
     || fail "expected a vX.Y.Z tag, got $tag"
   tagged_sha=$(git rev-parse --verify "refs/tags/$tag^{commit}") \
     || fail "tag $tag does not exist"
-  if [[ $publish == true && ( $GITHUB_REF != "refs/tags/$tag" || $source_sha != "$tagged_sha" ) ]]; then
-    fail "publication must run from the selected tag $tag"
+  if [[ $publish == true ]]; then
+    if [[ $GITHUB_REF != "refs/tags/$tag" || $source_sha != "$tagged_sha" ]]; then
+      fail "publication must run from the selected tag $tag"
+    fi
+    git merge-base --is-ancestor "$tagged_sha" refs/remotes/origin/main \
+      || fail "tag $tag is outside main history"
   fi
   source_sha=$tagged_sha
-  git merge-base --is-ancestor "$source_sha" refs/remotes/origin/main \
-    || fail "tag $tag is outside main history"
 elif [[ $publish == true ]]; then
   fail 'select an existing tag and enter its name to publish'
 fi
@@ -47,20 +49,20 @@ version=$(git show "$source_sha:Cargo.toml" | awk '
 label="preview-${source_sha:0:7}"
 if [[ -n $tag ]]; then
   [[ $tag == "v$version" ]] || fail "$tag does not match workspace version $version"
-  release_scripts=$(dirname "$0")
+  label=$tag
   if [[ $publish == true ]]; then
+    release_scripts=$(dirname "$0")
     changelog=$(mktemp)
     trap 'rm -f -- "$changelog"' EXIT
     git show "$source_sha:CHANGELOG.md" >"$changelog"
     bash "$release_scripts/changelog-section.sh" "$version" "$changelog" >/dev/null
+    ci_url=$(bash "$release_scripts/find-successful-ci.sh" "$source_sha")
+    echo "Verified full Test for $source_sha at $ci_url"
+    {
+      printf '### Verified release source\n\n'
+      printf -- '- Tag `%s` at `%s`\n- [Successful full Test](%s)\n' "$tag" "$source_sha" "$ci_url"
+    } >>"$GITHUB_STEP_SUMMARY"
   fi
-  ci_url=$(bash "$release_scripts/find-successful-ci.sh" "$source_sha")
-  echo "Verified full Test for $source_sha at $ci_url"
-  {
-    printf '### Verified release source\n\n'
-    printf -- '- Tag `%s` at `%s`\n- [Successful full Test](%s)\n' "$tag" "$source_sha" "$ci_url"
-  } >>"$GITHUB_STEP_SUMMARY"
-  label=$tag
 fi
 
 android=false

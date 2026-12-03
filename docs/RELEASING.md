@@ -11,28 +11,27 @@ at a single workspace version. This is the checklist for cutting a release.
 ## One-time setup
 
 Configure a `crates-io` GitHub Actions environment under **Settings → Environments**.
-Require a maintainer's approval and restrict deployments to release tags. A sole
-maintainer needs to be allowed to approve their own deployment. The CI job uses
+Restrict deployments to release tags matching `v*.*.*`. The CI job uses
 [Trusted Publishing](https://crates.io/docs/trusted-publishing) to obtain a
-short-lived token at runtime.
+short-lived token for this environment.
 
 All publishable crates share a workspace version. `meowz-cli` is included in desktop archives, and `meowz-bench` is a development tool. The [Cargo publish script](../scripts/release/publish-crates.sh) lists the crates in dependency order and checks the crates.io index between uploads.
 
 ## Cut a stable release
 
-1. **Prepare the release commit.** Review `[Unreleased]` in `CHANGELOG.md`. Run the prepare script on the release branch, or dispatch **Prepare release** on `main` with the intended version. The script updates the workspace, internal crate version pins, and `Cargo.lock`, then cuts the changelog section. Bring the release commit onto `main` and verify its Test run before tagging. [Prepare script](../scripts/release/prepare.sh)
-2. **Review the release PR and verify its final SHA.** Open the PR from the run summary and merge it into `main`. The release gate requires a complete successful [`Test`](../.github/workflows/test.yml) run for that exact SHA. Run **Test** manually on `main` when a change falls outside the workflow's path filters.
-3. **Push the release tag.** After **Test** succeeds on the release commit on `main`, create and push an annotated `vX.Y.Z` tag on its verified SHA. A full `dev` run also qualifies when `main` contains that exact commit.
+1. **Prepare the release commit on `dev`.** Review `[Unreleased]` in `CHANGELOG.md`, run [`scripts/release/prepare.sh X.Y.Z`](../scripts/release/prepare.sh), and commit the generated manifests, `Cargo.lock`, and changelog. Alternatively, dispatch [**Prepare release**](../.github/workflows/prepare-release.yml) on `dev` and fast-forward `dev` to the prepared commit from its run summary.
+2. **Push `dev` and verify the release SHA.** Wait for the exact commit's [`Test`](../.github/workflows/test.yml) run. If path filters skip it, dispatch **Test** on `dev` while that branch points to the candidate. Use a PR if you want a review. If merging changes the release SHA, verify the final commit on `dev` or `main` before tagging.
+3. **Fast-forward `main` and push the release tag.** Use the exact SHA from the successful run. If the branches diverged, integrate `main` into `dev` and verify the resulting commit before pushing it to `main`.
 
    ```bash
-   git fetch origin main
-   git tag -a vX.Y.Z <verified-main-sha> -m vX.Y.Z
+   sha=VERIFIED_SHA
+   git push origin "$sha:refs/heads/main"
+   git tag -a vX.Y.Z "$sha" -m vX.Y.Z
    git push origin refs/tags/vX.Y.Z
    ```
 
    The tag push starts the [Release workflow](../.github/workflows/release.yml). It checks the version, changelog, `main` ancestry and full Test evidence before building artifacts from the tagged commit. It attaches `version.txt`, containing the stable workspace version as one line such as `1.0.1`. Update tools can read the [latest version marker](https://github.com/BryanHeBY/MeowZ/releases/latest/download/version.txt) directly. Platform archives, OpenWrt and LuCI packages are covered by individual checksums and `SHA256SUMS`.
-4. **Review the draft and approve crates.io.** Read the release notes and check the assets on the draft GitHub Release. For the first release, [register the crates locally](#first-publication) before approving. Approve the `crates-io` deployment to run the registry job with the release lockfile. The job confirms that each version is visible in the registry before moving to its dependents.
-5. **Make the release public.** Confirm the registry job finished and smoke-test `cargo install --locked meowz`. Publish the draft in GitHub.
+4. **Review and publish the draft.** The workflow creates a GitHub draft and publishes missing versions to crates.io with the release lockfile. Wait for the registry job and check the notes and attachments before making the draft public. When changing Cargo packaging, smoke-test `cargo install --locked --version X.Y.Z meowz` against the new version.
 
 The `crate_publish_metadata_test` CI test checks that publishable crates supply
 package READMEs, share the workspace version and pin their internal dependencies.
@@ -74,10 +73,10 @@ interface versions and per-ABI hashes.
 
 crates.io requires one API-token upload for each new crate name before it can
 register a Trusted Publisher. Confirm the crate names are available or already
-owned by the project. Wait for the verified `vX.Y.Z` draft and leave the
-`crates-io` deployment pending. From a clean checkout of that same tag, use a
-short-lived [crates.io API token](https://crates.io/settings/tokens) with
-**publish-new** and **publish-update** for the local bootstrap:
+owned by the project. For a release that adds a new crate, use a clean checkout
+of the verified tag and a short-lived
+[crates.io API token](https://crates.io/settings/tokens) with **publish-new**
+and **publish-update** for the local bootstrap:
 
 ```bash
 git switch --detach vX.Y.Z
@@ -87,9 +86,10 @@ cargo logout --registry crates-io
 ```
 
 The script uses `cargo publish --locked` and skips usable versions already
-visible in the registry, including manually uploaded new crates. The CI
-registry check runs before the `crates-io` approval and OIDC exchange. It
-skips the publishing job when every selected version is already available.
+visible in the registry, including manually uploaded new crates. To bootstrap
+only a new crate once its versioned dependencies are available, use
+`cargo publish --locked --registry crates-io -p <new-crate>` from the same tag.
+The CI registry check skips the publishing job when every version is available.
 If crates.io rate-limits new names, rerun from the same tag after its retry time.
 
 In each crate's **Settings → Trusted Publishing**, register:
@@ -101,16 +101,15 @@ In each crate's **Settings → Trusted Publishing**, register:
 | Workflow filename | `release.yml` |
 | Environment | `crates-io` |
 
-Approve the pending deployment after all 15 registrations. CI exchanges its
-GitHub identity for a temporary token, confirms the versions already uploaded,
-and uses the same authentication for later releases. Revoke the bootstrap
-token after the local upload.
+If CI reached a new crate before it was bootstrapped, rerun the failed jobs
+after the local upload and registration. CI uses its GitHub identity for
+later releases. Revoke the bootstrap token after the local upload.
 
 ## Preview or retry
 
 - **Preview packages.** Dispatch **Publish to crates.io** on the candidate ref to build and verify the workspace packages against Cargo's staging registry. This also works before the crate names exist.
-- **Preview all downloads.** Dispatch **Release** with **Publish crates** off. Leave **tag** blank to build the selected branch or commit with a `preview-<sha7>` label. Enter an existing tag to build its verified SHA. Download `release-assets` from Actions to inspect the archives and test `sha256sum -c SHA256SUMS`.
-- **Resume a release.** Use **Re-run failed jobs** on the original release run. For a fresh run, dispatch **Release** from the existing tag, enter the same tag as the input, and enable **Publish crates**. The environment approval applies again, and the script skips versions already in the registry. A held draft can be inspected while GitHub prepares the remaining packages.
+- **Preview all downloads.** On `dev`, dispatch **Release** with **Publish crates** off. Leave **tag** blank to build the selected branch with a `preview-<sha7>` label. Enter an existing tag to build its exact commit. The result is an Actions artifact named `release-assets`. Inspect the archives and run `sha256sum -c SHA256SUMS`.
+- **Resume a release.** Use **Re-run failed jobs** on the original release run. For a fresh run, dispatch **Release** from the existing tag, enter the same tag as the input, and enable **Publish crates**. The script skips versions already in the registry.
 
 ## Alpha prereleases
 
