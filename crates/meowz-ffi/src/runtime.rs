@@ -11,7 +11,8 @@ pub(crate) fn host_resolver(
     dns: &DnsConfig,
 ) -> Option<Arc<dyn meowz_common::HostResolver>> {
     if !dns.enabled && host.dns.enabled() {
-        return Some(host.clone());
+        let hook = Arc::clone(host);
+        return Some(hook);
     }
     (dns.enabled || cfg!(any(target_os = "android", target_os = "ios"))).then(|| {
         Arc::new(meowz_dns::ResolverHostHook::new_with_proxy_resolver(

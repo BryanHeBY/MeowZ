@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -15,11 +15,31 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::{
     attachment, packets::PacketQueues, tun_fd, AttachmentConfig, AttachmentHandle, Bytes, Endpoint,
-    EngineHandle, OwnerPackages, Protect, Status,
+    EngineHandle, Protect, Status,
 };
 
 use super::{config, worker};
 use worker::Worker;
+
+type OwnerPackages = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const Endpoint,
+    *const Endpoint,
+    *mut u8,
+    usize,
+) -> usize;
+
+fn endpoint(value: SocketAddrV4) -> Endpoint {
+    let mut address = [0; 16];
+    address[..4].copy_from_slice(&value.ip().octets());
+    Endpoint {
+        address,
+        port: value.port(),
+        family: 4,
+        reserved: 0,
+    }
+}
 
 pub(super) struct AdapterHost {
     context: usize,
@@ -47,8 +67,8 @@ impl AdapterHost {
             wire::Transport::Udp => 17,
             wire::Transport::Echo => return Vec::new(),
         };
-        let source = Endpoint::from(SocketAddr::V4(SocketAddrV4::new(flow.src, flow.src_port)));
-        let dest = Endpoint::from(SocketAddr::V4(SocketAddrV4::new(flow.dst, flow.dst_port)));
+        let source = endpoint(SocketAddrV4::new(flow.src, flow.src_port));
+        let dest = endpoint(SocketAddrV4::new(flow.dst, flow.dst_port));
         let mut response = [0; 4096];
         // SAFETY: each buffer is valid for the synchronous host callback.
         let size = unsafe {
@@ -291,8 +311,10 @@ unsafe extern "C" fn attach_fd(
         Ok(settings) => settings,
         Err(status) => return status,
     };
+    let dns_stub = Ipv4Addr::new(172, 19, 0, 2).into();
     if config.inet4_address.addr() != Ipv4Addr::new(172, 19, 0, 1)
         || config.inet4_address.prefix_len() != 30
+        || local_dns.is_some_and(|host_stub| host_stub != dns_stub)
     {
         return Status::Invalid;
     }
@@ -311,7 +333,6 @@ unsafe extern "C" fn attach_fd(
     node.worker.wake();
     let attached = Attached(Arc::clone(node));
     let policy = attachment::ForwardingPolicy::new(&config, local_dns, node.dns_hijack);
-    let dns_stub = Some(Ipv4Addr::new(172, 19, 0, 2).into());
     attachment::launch(
         engine,
         out,
@@ -322,7 +343,8 @@ unsafe extern "C" fn attach_fd(
             let fd = tun_fd::TunFd::new(fd)?;
             let (core, host) = PacketQueues::pair();
             let stop = worker.stop.child_token();
-            let core = attachment::forward(&worker, &owner, tunnel, config, dns_stub, core, &stop);
+            let core =
+                attachment::forward(&worker, &owner, tunnel, config, Some(dns_stub), core, &stop);
             tokio::pin!(core);
             let io = async {
                 tokio::try_join!(attached.0.read(&fd, &host), attached.0.write(&fd, &host))
@@ -393,6 +415,9 @@ unsafe extern "C" fn network_changed(node: *const NodeHandle, generation: u64) -
     let Some(node) = (unsafe { node.as_ref() }) else {
         return Status::Invalid;
     };
+    if node.worker.failed() {
+        return Status::Failed;
+    }
     let mut state = node.worker.policy().write();
     if generation < state.network_generation {
         return Status::Expired;

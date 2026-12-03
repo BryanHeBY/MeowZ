@@ -71,45 +71,12 @@ impl Bytes {
 
 type Protect = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type AttachmentExit = unsafe extern "C" fn(*mut c_void, Status);
-#[cfg(all(feature = "zerotier", target_os = "android"))]
-type OwnerPackages = unsafe extern "C" fn(
-    *mut c_void,
-    u32,
-    *const Endpoint,
-    *const Endpoint,
-    *mut u8,
-    usize,
-) -> usize;
-
 #[repr(C)]
 pub struct Endpoint {
     address: [u8; 16],
     port: u16,
     family: u8,
     reserved: u8,
-}
-
-#[cfg(all(feature = "zerotier", target_os = "android"))]
-impl From<std::net::SocketAddr> for Endpoint {
-    fn from(value: std::net::SocketAddr) -> Self {
-        let mut address = [0; 16];
-        let family = match value.ip() {
-            std::net::IpAddr::V4(ip) => {
-                address[..4].copy_from_slice(&ip.octets());
-                4
-            }
-            std::net::IpAddr::V6(ip) => {
-                address = ip.octets();
-                6
-            }
-        };
-        Self {
-            address,
-            port: value.port(),
-            family,
-            reserved: 0,
-        }
-    }
 }
 
 #[repr(C)]

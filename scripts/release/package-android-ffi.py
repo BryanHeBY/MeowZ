@@ -34,12 +34,19 @@ def main():
         'features': ['zerotier'],
         'libraries': {},
     }
+    stamp = f'meowz v{version}+{sha[:7]}\0'.encode()
+    sources = {}
+    for abi, path in libraries.items():
+        source = incoming / f'android-ffi-{abi}' / path
+        payload = source.read_bytes()
+        if stamp not in payload:
+            raise SystemExit(f'{source}: native version does not match the release source')
+        manifest['libraries'][abi] = hashlib.sha256(payload).hexdigest()
+        sources[abi] = source
     asset = output / f'meowz-android-ffi-{label}-full.zip'
     with ZipFile(asset, 'w', ZIP_DEFLATED, compresslevel=6) as archive:
         for abi, path in libraries.items():
-            source = incoming / f'android-ffi-{abi}' / path
-            manifest['libraries'][abi] = hashlib.sha256(source.read_bytes()).hexdigest()
-            archive.write(source, path)
+            archive.write(sources[abi], path)
         for header in ('meowz_ffi.h', 'meowz_zerotier.h'):
             archive.write(package / 'include' / header, 'include/' + header)
         archive.write(root / 'LICENSE', 'licenses/MeowZ.txt')
