@@ -269,7 +269,9 @@ fn publish(path: &Path, last: &mut Option<Status>, status: &Status) {
 
 fn read_moon(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?.take(16_385).read_to_end(&mut bytes)?;
+    fs::File::open(path)?
+        .take(super::MAX_MOON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

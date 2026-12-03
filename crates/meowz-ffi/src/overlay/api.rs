@@ -19,7 +19,7 @@ use crate::{
     EngineHandle, Protect, Status,
 };
 
-use super::{config, worker};
+use super::{client, config, worker, MAX_MOON_BYTES};
 use worker::Worker;
 
 type OwnerPackages = unsafe extern "C" fn(
@@ -180,13 +180,8 @@ impl Node {
                     {
                         None
                     }
-                    Destination::Clash
-                        if state.direct_enabled
-                            && !dns
-                            && !names.is_empty()
-                            && !names
-                                .iter()
-                                .any(|package| state.proxy_filter.permits(package)) =>
+                    Destination::Clash | Destination::DropOverlayUnavailable
+                        if state.use_host_direct(&names, dns, target) =>
                     {
                         Some(state.epoch)
                     }
@@ -569,6 +564,22 @@ unsafe extern "C" fn destroy(node: *mut NodeHandle) -> Status {
     Status::Ok
 }
 
+unsafe extern "C" fn validate_moon(encoded: Bytes, world: *mut u64) -> Status {
+    let Some(world) = (unsafe { world.as_mut() }) else {
+        return Status::Invalid;
+    };
+    *world = 0;
+    if encoded.data.is_null() || !(1..=MAX_MOON_BYTES).contains(&encoded.len) {
+        return Status::Invalid;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(encoded.data, encoded.len) };
+    let Some(id) = client::moon_id(bytes) else {
+        return Status::Invalid;
+    };
+    *world = id;
+    Status::Ok
+}
+
 #[repr(C)]
 pub struct Api {
     struct_size: u32,
@@ -587,6 +598,7 @@ pub struct Api {
     network_changed_with_routes: unsafe extern "C" fn(*const NodeHandle, u64, Bytes) -> Status,
     set_direct_handler: unsafe extern "C" fn(*const NodeHandle, Option<DirectPacket>) -> Status,
     direct_reply: unsafe extern "C" fn(*const NodeHandle, u64, Bytes) -> Status,
+    validate_moon: unsafe extern "C" fn(Bytes, *mut u64) -> Status,
 }
 
 #[no_mangle]
@@ -602,6 +614,7 @@ pub extern "C" fn meowz_zerotier_api_v1() -> *const Api {
         network_changed_with_routes,
         set_direct_handler,
         direct_reply,
+        validate_moon,
     };
     &API
 }

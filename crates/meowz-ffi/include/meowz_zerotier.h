@@ -60,6 +60,11 @@ typedef struct {
      * ("all", "allow", "exclude"), packages, allow_fallback, meow_forwarding,
      * clash_app_mode, clash_packages and allow_direct. A route list
      * replaces the effective overlay allowlist. [] withdraws all such routes.
+     * Set route_mode to "managed" without routes to use the network's
+     * current managed routes, or "explicit" with a route list.
+     * allow_system_dns opts into the direct callback for Overlay DNS stub
+     * traffic from known owners excluded by both filters. It also requires
+     * allow_direct and leaves all other Overlay fallback rules in force.
      * On success, old packets and replies are retired. Proxy flows reopen
      * on the same TUN, and the engine and node retain their state.
      * An outdated expected_revision returns MEOWZ_EXPIRED. */
@@ -81,6 +86,10 @@ typedef struct {
     /* Copy one IP reply into the TUN queue. A retired epoch returns EXPIRED.
      * Use a host worker and serialize calls against node destruction. */
     meowz_status (*direct_reply)(const meowz_zerotier_node *, uint64_t epoch, meowz_bytes packet);
+    /* Check struct_size first. Validates a serialized Moon's structure and
+     * public root identities and returns its World ID. The host decides
+     * whether to trust and store the import. No node or network I/O needed. */
+    meowz_status (*validate_moon)(meowz_bytes encoded, uint64_t *world);
 } meowz_zerotier_api_v1_table;
 
 const meowz_zerotier_api_v1_table *meowz_zerotier_api_v1(void);

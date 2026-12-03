@@ -16,6 +16,9 @@ mod worker;
 #[cfg(target_os = "android")]
 use api::AdapterHost;
 
+#[cfg(target_os = "android")]
+const MAX_MOON_BYTES: usize = 16_384;
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct DnsHijackPolicy(pub(crate) bool);
