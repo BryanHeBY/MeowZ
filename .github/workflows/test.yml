@@ -3,9 +3,9 @@ name: Test
 on:
   push:
     branches: [main, dev]
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".config/nextest.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".config/nextest.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", ".github/actions/setup-zig/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
   pull_request:
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".config/nextest.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/audit.toml", ".config/nextest.toml", ".github/workflows/**", ".github/actions/setup-ssserver/**", ".github/actions/setup-simple-obfs/**", ".github/actions/setup-zig/**", "scripts/verify-tun-offline-startup.sh", "scripts/release/**"]
   workflow_dispatch:
 
 # A superseded dev push or PR update cancels the in-flight run for its ref.
@@ -990,15 +990,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
-          key: openwrt-e2e-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          key: openwrt-e2e-zigbuild-0.23.2-zig-official-${{ hashFiles('.cargo/config.toml') }}
 
-      - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v2.2.1
-        with:
-          version: 0.13.0
+      - name: Install pinned Zig
+        uses: ./.github/actions/setup-zig
 
       # Same pin as build.yml (see the comment there).
-      - run: cargo install --locked cargo-zigbuild --version 0.23.2
+      - run: cargo +${{ steps.tc.outputs.channel }} install --locked cargo-zigbuild --version 0.23.2
 
       - name: OpenWrt Docker e2e tests
         env:
@@ -1065,15 +1063,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
-          key: size-${{ env.TARGET }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          key: size-${{ env.TARGET }}-zigbuild-0.23.2-zig-official-${{ hashFiles('.cargo/config.toml') }}
 
-      - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v2.2.1
-        with:
-          version: 0.13.0
+      - name: Install pinned Zig
+        uses: ./.github/actions/setup-zig
 
       # Same pin as build.yml (see the comment there).
-      - run: cargo install --locked cargo-zigbuild --version 0.23.2
+      - run: cargo +${{ steps.tc.outputs.channel }} install --locked cargo-zigbuild --version 0.23.2
 
       - name: Build minimal release binary
         run: |

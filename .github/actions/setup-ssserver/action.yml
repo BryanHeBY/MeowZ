@@ -19,7 +19,11 @@ runs:
     - name: Compile ssserver from crates.io
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
-      run: cargo install --registry crates-io shadowsocks-rust --version '=1.25.0' --bin ssserver --features "stream-cipher aead-cipher-2022" --locked --root "$RUNNER_TEMP/ci-ssserver"
+      run: |
+        toolchain=$(rustup show active-toolchain | cut -d ' ' -f 1)
+        export PATH="$RUNNER_TEMP/ci-ssserver/bin:$PATH"
+        cargo "+$toolchain" install --registry crates-io shadowsocks-rust --version '=1.25.0' \
+          --bin ssserver --features "stream-cipher aead-cipher-2022" --locked --root "$RUNNER_TEMP/ci-ssserver"
 
     - name: Check ssserver and expose it on PATH
       shell: bash

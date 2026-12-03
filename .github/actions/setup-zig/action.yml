@@ -1,0 +1,20 @@
+name: Install pinned Zig
+description: Install the checksum-verified Linux x64 Zig toolchain used for release builds.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        version=0.13.0
+        checksum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
+        directory="$RUNNER_TEMP/zig-$version"
+        archive=$(mktemp "$RUNNER_TEMP/zig.XXXXXX")
+        trap 'rm -f -- "$archive"' EXIT
+        mkdir -p "$directory"
+        curl --fail --silent --show-error --location --retry 3 --max-time 300 \
+          --output "$archive" "https://ziglang.org/download/$version/zig-linux-x86_64-$version.tar.xz"
+        printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+        tar -xJf "$archive" --directory "$directory" --strip-components=1
+        "$directory/zig" version
+        printf '%s\n' "$directory" >> "$GITHUB_PATH"
