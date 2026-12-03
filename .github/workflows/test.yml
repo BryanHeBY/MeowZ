@@ -25,10 +25,10 @@ jobs:
   luci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: openwrt/luci-app-meowz/package-lock.json
       - name: Check vendored YAML bundle is reproducible
@@ -48,10 +48,10 @@ jobs:
       run:
         working-directory: tests/dashboard
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: tests/dashboard/package-lock.json
       - run: npm ci
@@ -83,7 +83,7 @@ jobs:
         run: npm test
       - name: Upload browser failure traces
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: dashboard-test-results
           path: tests/dashboard/test-results/
@@ -92,8 +92,8 @@ jobs:
   reality-vector-oracle:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.11'
       - name: Verify REALITY independent vectors reproduce byte-for-byte
@@ -110,7 +110,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: Test release scripts
         run: python3 scripts/release/tests/test_release.py
@@ -122,7 +122,7 @@ jobs:
       # stable by toolchain-drift.yml — keep the step set in sync.
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
 
@@ -174,11 +174,11 @@ jobs:
       SINGBOX_VERSION: "1.14.0"
       GOST_VERSION: "3.3.0"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
 
@@ -191,7 +191,7 @@ jobs:
       # Bump the -v1 suffix to refresh the cached binary.
       - name: Cache cargo-nextest
         id: cache-nextest
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-nextest*
@@ -223,7 +223,7 @@ jobs:
 
       - name: Cache sing-box binary
         id: cache-sing-box
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/ci-peers/sing-box
           key: sing-box-${{ env.SINGBOX_VERSION }}-${{ runner.os }}-${{ runner.arch }}
@@ -249,7 +249,7 @@ jobs:
 
       - name: Cache gost binary
         id: cache-gost
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/ci-peers/gost
           key: gost-${{ env.GOST_VERSION }}-${{ runner.os }}-${{ runner.arch }}
@@ -275,7 +275,7 @@ jobs:
       # would have produced.
       - name: Cache v2ray-plugin
         id: cache-v2ray-plugin
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/v2ray-plugin
           key: v2ray-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-v2ray-plugin.sh') }}
@@ -293,7 +293,7 @@ jobs:
       # harness; RESTLS_SERVER_BIN on the test step tells the suite where
       # it lives (the test fails when the env is unset — no silent skip).
       - name: Set up Go (restls interop harness)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: crates/meowz-transport/tests/support/restls-server/go.mod
           cache: false
@@ -306,7 +306,7 @@ jobs:
       # test step tells the suite where it lives (the test fails when the
       # env is unset — no silent skip).
       - name: Set up Go (jls interop harness)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: crates/meowz-transport/tests/support/jls-server/go.mod
           cache: false
@@ -320,9 +320,10 @@ jobs:
       # KCPTUN_SERVER_BIN every leg loud-skips — a green run here always
       # means real wire interop was exercised.
       - name: Set up Go (kcptun harness)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: crates/meowz-proxy/tests/support/kcptun-server/go.mod
+          cache-dependency-path: crates/meowz-proxy/tests/support/kcptun-server/go.sum
 
       - name: Build kcptun interop harness
         working-directory: crates/meowz-proxy/tests/support/kcptun-server
@@ -343,7 +344,7 @@ jobs:
 
       - name: Cache TrustTunnel endpoint
         id: cache-trusttunnel
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/trusttunnel
           key: trusttunnel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-trusttunnel-endpoint.sh') }}
@@ -602,18 +603,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: features
 
       - name: Cache cargo-hack
         id: cache-cargo-hack
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-hack*
@@ -638,7 +639,7 @@ jobs:
 
       - name: Cache cargo-nextest
         id: cache-nextest
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-nextest*
@@ -699,7 +700,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: Read MSRV from workspace Cargo.toml
         id: msrv
@@ -717,7 +718,7 @@ jobs:
       # silently run on the pin (and rust-cache would key on it too).
       - run: rustup override set ${{ steps.msrv.outputs.version }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: msrv-${{ steps.msrv.outputs.version }}
@@ -733,21 +734,21 @@ jobs:
       # can never hide a minor-version bump behind a floating "18".
       LLVM_VERSION: "18.1.8"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       # No `components:` — the clippy steps run in the checkout, where
       # rust-toolchain.toml resolves the pin and auto-installs its
       # declared components; @stable only provides rustup + a fallback.
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: windows
 
       - name: Cache cargo-nextest
         id: cache-nextest
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-nextest*
@@ -772,7 +773,7 @@ jobs:
 
       - name: Cache LLVM
         id: cache-llvm
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: "C:\\Program Files\\LLVM"
           key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}
@@ -790,13 +791,13 @@ jobs:
       # lwIP (listener-tun, in the `full` default bundle) uses bindgen.
       - name: Install LLVM
         if: steps.cache-llvm.outputs.cache-hit != 'true'
-        uses: KyleMayes/install-llvm-action@v2
+        uses: KyleMayes/install-llvm-action@v2.0.9
         with:
           version: ${{ env.LLVM_VERSION }}
 
       - name: Cache wintun.dll
         id: cache-wintun
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ${{ runner.temp }}/wintun
           # The DLL arch is the *target's*, named in the key — one wintun
@@ -888,18 +889,18 @@ jobs:
     runs-on: macos-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: macos
 
       - name: Cache cargo-nextest
         id: cache-nextest
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.install-action/bin/cargo-nextest*
@@ -972,7 +973,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: TProxy integration tests
         env:
@@ -985,7 +986,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       # The musl target must be added to the *pinned* toolchain cargo
       # resolves via rust-toolchain.toml — a `targets:` input on `@stable`
@@ -1010,13 +1011,13 @@ jobs:
 
       # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
       # as in build.yml (see the comment there for why both are in the key).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: openwrt-e2e-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.13.0
 
@@ -1035,10 +1036,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: Cache apk-tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/apk-tools
           key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
@@ -1064,7 +1065,7 @@ jobs:
     env:
       TARGET: aarch64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       # Same reasoning as the openwrt job: add the target to the pinned
       # toolchain, not to `@stable`.
@@ -1085,13 +1086,13 @@ jobs:
 
       # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
       # as in build.yml (see the comment there for why both are in the key).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: size-${{ env.TARGET }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.13.0
 

@@ -38,7 +38,7 @@ jobs:
       ipk_version: ${{ steps.id.outputs.ipk_version }}
       apk_version: ${{ steps.id.outputs.apk_version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - name: Compute ids
         id: id
@@ -84,7 +84,7 @@ jobs:
       IPK_VERSION: ${{ needs.prepare.outputs.ipk_version }}
       APK_VERSION: ${{ needs.prepare.outputs.apk_version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0 # full history + tags for the changelog and tag move
 
@@ -101,7 +101,7 @@ jobs:
             echo "stale=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         if: steps.fresh.outputs.stale != 'true'
         with:
           path: dist
@@ -118,7 +118,7 @@ jobs:
 
       - name: Cache apk-tools
         if: steps.fresh.outputs.stale != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/apk-tools
           # Same key as build.yml/test.yml/release.yml: a stale Alpine pin

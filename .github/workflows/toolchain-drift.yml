@@ -31,7 +31,7 @@ jobs:
     # about.
     if: github.event.repository.fork == false
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,7 +52,7 @@ jobs:
           rustc --version
           rustup show active-toolchain | grep -q '^stable'
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           key: toolchain-drift

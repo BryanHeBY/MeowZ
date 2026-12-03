@@ -11,7 +11,7 @@ runs:
 
     - name: Restore ssserver
       id: cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6.1.0
       with:
         path: ${{ runner.temp }}/ci-ssserver/bin/ssserver
         key: ssserver-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.id }}-${{ hashFiles('.github/actions/setup-ssserver/action.yml') }}
@@ -29,7 +29,7 @@ runs:
 
     - name: Save ssserver
       if: steps.cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.repository == 'BryanHeBY/meowz' && github.ref_name == github.event.repository.default_branch
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6.1.0
       with:
         path: ${{ runner.temp }}/ci-ssserver/bin/ssserver
         key: ${{ steps.cache.outputs.cache-primary-key }}

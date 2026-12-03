@@ -36,7 +36,7 @@ jobs:
       publish: ${{ steps.verify.outputs.publish }}
       android: ${{ steps.verify.outputs.android }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -79,13 +79,13 @@ jobs:
       PUBLISHED_VERSION: ${{ needs.verify.outputs.publish == 'true' && needs.verify.outputs.version || '' }}
       SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
           persist-credentials: false
 
       # Artifact-only retries can use repaired workflow tools with an older tag.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .release-tools
@@ -95,12 +95,12 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: meowz-*
           path: incoming
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         if: needs.verify.outputs.android == 'true'
         with:
           pattern: android-ffi-*
@@ -110,7 +110,7 @@ jobs:
         run: python3 scripts/release/package-android-ffi.py android-ffi incoming/android "$RELEASE_LABEL" "$VERSION" "$SOURCE_SHA"
 
       - name: Cache apk-tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/apk-tools
           key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
@@ -135,7 +135,7 @@ jobs:
         run: |
           bash .release-tools/scripts/release/changelog-section.sh "$VERSION" CHANGELOG.md > dist/RELEASE-NOTES.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-assets
           path: dist/
@@ -155,7 +155,7 @@ jobs:
       SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: release-assets
           path: dist
@@ -182,7 +182,7 @@ jobs:
 
       - name: Save release as a draft
         if: steps.existing.outputs.complete != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ env.SOURCE_SHA }}
