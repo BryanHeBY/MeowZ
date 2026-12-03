@@ -1,6 +1,12 @@
 name: Build Android FFI
 
 on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact source commit to build and verify
+        required: true
+        type: string
   workflow_call:
     inputs:
       source_sha:
@@ -40,6 +46,19 @@ jobs:
           rustup target add "$RUST_TARGET"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358' < <(yes)
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Install pinned CMake
+        # Runner CMake 3.31 loses the NDK configuration when boring-sys
+        # reconfigures BoringSSL between its ssl and crypto builds.
+        run: |
+          set -euo pipefail
+          archive=cmake-4.5.1-linux-x86_64.tar.gz
+          tool_dir=$(mktemp -d "$RUNNER_TEMP/android-cmake.XXXXXX")
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$tool_dir/$archive" "https://github.com/Kitware/CMake/releases/download/v4.5.1/$archive"
+          printf '%s  %s\n' 83b71181fb62b4fe8f26067a9321448572e7a43bd04ff6c7f54a24c33698f16d "$tool_dir/$archive" | sha256sum --check
+          tar -xzf "$tool_dir/$archive" -C "$tool_dir"
+          rm -- "$tool_dir/$archive"
+          echo "$tool_dir/${archive%.tar.gz}/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-ndk-28.2-${{ matrix.abi }}
