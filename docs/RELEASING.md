@@ -11,9 +11,10 @@ at a single workspace version. This is the checklist for cutting a release.
 ## One-time setup
 
 Configure a `crates-io` GitHub Actions environment under **Settings → Environments**.
-Restrict deployments to release tags matching `v*.*.*`. The CI job uses
-[Trusted Publishing](https://crates.io/docs/trusted-publishing) to obtain a
-short-lived token for this environment.
+Restrict deployments to release tags matching `v*.*.*` and require maintainer
+approval. A sole maintainer needs permission to approve their own deployment.
+The CI job uses [Trusted Publishing](https://crates.io/docs/trusted-publishing)
+to obtain a short-lived token for this environment.
 
 All publishable crates share a workspace version. `meowz-cli` is included in desktop archives, and `meowz-bench` is a development tool. The [Cargo publish script](../scripts/release/publish-crates.sh) lists the crates in dependency order and checks the crates.io index between uploads.
 
@@ -31,7 +32,7 @@ All publishable crates share a workspace version. `meowz-cli` is included in des
    ```
 
    The tag push starts the [Release workflow](../.github/workflows/release.yml). It checks the version, changelog, `main` ancestry and full Test evidence before building artifacts from the tagged commit. It attaches `version.txt`, containing the stable workspace version as one line such as `1.0.1`. Update tools can read the [latest version marker](https://github.com/BryanHeBY/MeowZ/releases/latest/download/version.txt) directly. Platform archives, OpenWrt and LuCI packages are covered by individual checksums and `SHA256SUMS`.
-4. **Review and publish the draft.** The workflow creates a GitHub draft and publishes missing versions to crates.io with the release lockfile. Wait for the registry job and check the notes and attachments before making the draft public. When changing Cargo packaging, smoke-test `cargo install --locked --version X.Y.Z meowz` against the new version.
+4. **Review and publish the draft.** Check the draft's notes and attachments. Approve the `crates-io` deployment if the workflow found missing versions. Wait for the registry job before making the draft public. When changing Cargo packaging, smoke-test `cargo install --locked --version X.Y.Z meowz` against the new version.
 
 The `crate_publish_metadata_test` CI test checks that publishable crates supply
 package READMEs, share the workspace version and pin their internal dependencies.
@@ -73,8 +74,9 @@ interface versions and per-ABI hashes.
 
 crates.io requires one API-token upload for each new crate name before it can
 register a Trusted Publisher. Confirm the crate names are available or already
-owned by the project. For a release that adds a new crate, use a clean checkout
-of the verified tag and a short-lived
+owned by the project. For a release that adds a new crate, leave the
+`crates-io` approval pending until you have bootstrapped it. Use a clean
+checkout of the verified tag and a short-lived
 [crates.io API token](https://crates.io/settings/tokens) with **publish-new**
 and **publish-update** for the local bootstrap:
 
@@ -101,15 +103,15 @@ In each crate's **Settings → Trusted Publishing**, register:
 | Workflow filename | `release.yml` |
 | Environment | `crates-io` |
 
-If CI reached a new crate before it was bootstrapped, rerun the failed jobs
-after the local upload and registration. CI uses its GitHub identity for
-later releases. Revoke the bootstrap token after the local upload.
+Approve the deployment after the new crates have been uploaded and registered.
+CI uses its GitHub identity for later releases. Revoke the bootstrap token
+after the local upload.
 
 ## Preview or retry
 
 - **Preview packages.** Dispatch **Publish to crates.io** on the candidate ref to build and verify the workspace packages against Cargo's staging registry. This also works before the crate names exist.
 - **Preview all downloads.** On `dev`, dispatch **Release** with **Publish crates** off. Leave **tag** blank to build the selected branch with a `preview-<sha7>` label. Enter an existing tag to build its exact commit. The result is an Actions artifact named `release-assets`. Inspect the archives and run `sha256sum -c SHA256SUMS`.
-- **Resume a release.** Use **Re-run failed jobs** on the original release run. For a fresh run, dispatch **Release** from the existing tag, enter the same tag as the input, and enable **Publish crates**. The script skips versions already in the registry.
+- **Resume a release.** Use **Re-run failed jobs** on the original release run. For a fresh run, dispatch **Release** from the existing tag, enter the same tag as the input, and enable **Publish crates**. The script skips versions already in the registry. Approve the deployment again if there are still missing versions.
 
 ## Alpha prereleases
 
