@@ -181,29 +181,53 @@ else:
     def test_asset_manifest_covers_nested_archives_and_detects_tampering(self):
         incoming = self.root / 'incoming'
         incoming.mkdir()
-        for index, name in enumerate(['linux.tar.gz', 'win.zip', 'meowz_1.0.1_x86_64.ipk',
-                                      'luci-app-meowz_1.0.1_all.apk']):
+        tag = 'v1.0.1'
+        linux = f'meowz-{tag}-x86_64-unknown-linux-gnu.tar.gz'
+        windows = f'meowz-{tag}-x86_64-pc-windows-msvc.zip'
+        for index, name in enumerate([linux, windows,
+                                      'meowz_1.0.1_x86_64.ipk', 'luci-app-meowz_1.0.1_all.apk']):
             nested = incoming / str(index)
             nested.mkdir()
             payload = name.encode()
             (nested / name).write_bytes(payload)
             digest = hashlib.sha256(payload).hexdigest()
-            line = f'{digest} *{name}\r\n' if name == 'win.zip' else f'{digest}  {name}\n'
+            line = f'{digest} *{name}\r\n' if name == windows else f'{digest}  {name}\n'
             (nested / (name + '.sha256')).write_bytes(line.encode())
         dist = self.root / 'dist'
-        self.run_script('stage-assets.sh', incoming, dist)
+        self.run_script('stage-assets.sh', incoming, dist, tag, '1.0.1')
         subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=dist,
                        check=True, capture_output=True)
-        checksum = (dist / 'win.zip.sha256').read_bytes()
-        self.assertEqual(checksum, f'{hashlib.sha256(b"win.zip").hexdigest()}  win.zip\n'.encode())
-        (incoming / '0/linux.tar.gz').write_bytes(b'modified')
-        self.run_script('stage-assets.sh', incoming, self.root / 'bad', error='incorrect')
+        checksum = (dist / (windows + '.sha256')).read_bytes()
+        self.assertEqual(checksum, f'{hashlib.sha256(windows.encode()).hexdigest()}  {windows}\n'.encode())
+        self.assertEqual((dist / 'version.txt').read_bytes(), b'1.0.1\n')
+        rebuild = self.root / 'rebuild'
+        self.run_script('stage-assets.sh', incoming, rebuild, tag)
+        self.assertFalse((rebuild / 'version.txt').exists())
+        (incoming / '0' / linux).write_bytes(b'modified')
+        self.run_script('stage-assets.sh', incoming, self.root / 'bad', tag, error='incorrect')
+
+    def test_asset_staging_rejects_inconsistent_archive_names_and_versions(self):
+        incoming = self.root / 'incoming'
+        incoming.mkdir()
+        for index, name in enumerate([
+            'meowz-v1.0.0-x86_64-unknown-linux-gnu.tar.gz',
+            'meowz-v1.0.1-x86_64-unknown-linux-gnu.zip',
+            'meowz-v1.0.1-x86_64-pc-windows-msvc.tar.gz',
+        ]):
+            with self.subTest(name=name):
+                archive = incoming / name
+                archive.touch()
+                self.run_script('stage-assets.sh', incoming, self.root / f'bad-{index}',
+                                'v1.0.1', '1.0.1', error=f'Unexpected release asset: {archive}')
+                archive.unlink()
+        self.run_script('stage-assets.sh', incoming, self.root / 'bad-version',
+                        'v1.0.1', '1.0.2', error='does not match published version')
 
     def test_asset_staging_rejects_old_openwrt_package_names(self):
         incoming = self.root / 'incoming'
         incoming.mkdir()
         (incoming / 'luci-app-meow_1.0.1_all.ipk').touch()
-        self.run_script('stage-assets.sh', incoming, self.root / 'dist',
+        self.run_script('stage-assets.sh', incoming, self.root / 'dist', 'v1.0.1',
                         error='Unexpected OpenWrt package name')
 
     def test_publish_skips_registry_versions_and_uses_locked_publish(self):

@@ -37,6 +37,24 @@ All publishable crates share a workspace version. `meowz-cli` is included in des
 The `crate_publish_metadata_test` CI test checks that publishable crates supply
 package READMEs, share the workspace version and pin their internal dependencies.
 
+## Desktop downloads
+
+Stable releases from `v1.0.1` include `version.txt` with the workspace version on
+a single line without the `v` prefix. Downstream CI can read the
+[latest version marker](https://github.com/BryanHeBY/MeowZ/releases/latest/download/version.txt)
+and resolve the tag as `v<version>`. For example, `1.0.1` maps to the `v1.0.1`
+tag and the following assets:
+
+| Target | Release asset | Executable inside the archive |
+|--------|---------------|-------------------------------|
+| `x86_64-unknown-linux-gnu` | `meowz-v1.0.1-x86_64-unknown-linux-gnu.tar.gz` | `meowz` |
+| `x86_64-pc-windows-msvc` | `meowz-v1.0.1-x86_64-pc-windows-msvc.zip` | `meowz.exe` |
+
+The archive contains a directory named after the asset stem. Clients that use
+the GitHub Release API can select the asset by exact tag, Rust target triple
+and archive extension, then use its `browser_download_url`. Verify the asset
+against its `.sha256` file or `SHA256SUMS` before extracting it.
+
 ## First publication
 
 crates.io requires one API-token upload for each new crate name before it can
@@ -79,26 +97,25 @@ token after the local upload.
 
 ## Alpha prereleases
 
-[`alpha.yml`](../.github/workflows/alpha.yml) publishes a rolling GitHub
-prerelease (tag `Prerelease-Alpha`, issue #565) on every push to `main` and on
-manual dispatch. Docs/website/markdown-only pushes are skipped. Nothing here is
-part of cutting a stable release; it needs no manual steps.
+GitHub currently marks `BryanHeBY/MeowZ` as a fork, so the Alpha workflow's
+standalone-repository guard skips its jobs. When enabled, eligible pushes to
+`main` and manual dispatch can update the rolling `Prerelease-Alpha` release.
+[Alpha workflow](../.github/workflows/alpha.yml)
 
 - **Shared build.** Both `release.yml` and `alpha.yml` call the reusable
   [`build.yml`](../.github/workflows/build.yml) (target matrix, packaging, OpenWrt
   ipks). Change targets/packaging there, once.
 - **Assets.** `meowz-alpha-<sha7>-<target>.{tar.gz,zip}` plus `.sha256`, and the
-  OpenWrt `.ipk`s. Each run moves the tag to the built commit, uploads the new
-  assets, then deletes stale ones. The release is `prerelease` and never
-  `latest`; notes list the commit, build time and commits since the last `v*` tag.
+  OpenWrt `.ipk` and `.apk` packages. The asset label includes the short commit
+  SHA. Clients can discover it from the `Prerelease-Alpha` asset list. Each run
+  moves the tag to the built commit, uploads the new assets, then deletes stale
+  ones. The notes record the commit, build time and changes since the last stable
+  tag. `version.txt` is a stable-release attachment.
 - **Version.** `meowz -v` prints `<version>-alpha+<sha7>`
   (`MEOWZ_VERSION_SUFFIX`, read by `crates/meowz/build.rs`). `.ipk` versions are
   `<workspace version>-alpha.<YYYYMMDDHHMM>.<sha7>-1`: because `main` stays at the last
   released version between releases, this sorts above `<ver>-1` and below the next
   release under opkg's Debian-style ordering.
-- **Trigger.** `Prerelease-Alpha` uses its own tag. Stable builds start from `vX.Y.Z` tags pushed by a maintainer.
-- **Activation.** The job runs for `BryanHeBY/meowz` when GitHub marks it as a
-  standalone repository.
 - **Concurrency.** A newer push cancels an in-flight alpha run; the publish job also
   skips itself if `main` has already moved on.
 
