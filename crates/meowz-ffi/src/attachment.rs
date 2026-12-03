@@ -186,6 +186,7 @@ where
         state: engine::attachment_state(),
         packets,
         policy,
+        error: parking_lot::Mutex::new(None),
     });
     let worker = Arc::clone(&attachment);
     let owner = Arc::clone(engine);
@@ -194,6 +195,7 @@ where
         let outcome = run(Arc::clone(&worker), Arc::clone(&owner), tunnel).await;
         let status = if let Err(error) = outcome {
             tracing::warn!(%error, "embedded TUN stopped with an error");
+            *worker.error.lock() = Some(format!("TUN forwarding: {error}"));
             Status::Failed
         } else {
             Status::Ok

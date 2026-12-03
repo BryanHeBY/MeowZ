@@ -193,7 +193,7 @@ async fn replace_dns(
     let rules = ready.rule_providers.read().clone();
     let next = meowz_config::parse_dns_from_raw(
         &candidate,
-        None,
+        Some(&ready.resources),
         &route.proxies,
         Some(&rules),
         None,
@@ -214,6 +214,9 @@ async fn replace_dns(
         return Err(Status::Closed);
     }
     let _publication = meowz_common::route_check::publishing();
+    next.resolver.clear_cache();
+    next.resolver
+        .restore_reverse_cache(previous.reverse_cache_snapshot());
     publish_respect_rules(&next, &ready.tunnel);
     engine.host.dns.retire_queries();
     ready
@@ -223,7 +226,6 @@ async fn replace_dns(
         .tunnel
         .publish_host_resolver(host_resolver(&engine.host, &next));
     *ready.tunnel.dns_outbound_cell().write() = Some(ready.tunnel.resolver_slot());
-    ready.tunnel.clear_dns_answer_caches();
     ready.raw.write().dns = candidate.dns;
     state.dns_revision += 1;
     Ok(state.dns_revision)

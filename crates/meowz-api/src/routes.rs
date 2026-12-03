@@ -306,6 +306,20 @@ impl AppState {
     fn listener_gate(&self) -> crate::ListenerGate {
         self.listener_gate.unwrap_or_else(crate::listener_gate)
     }
+
+    fn resource_cache_dir(&self) -> Option<std::path::PathBuf> {
+        self.config_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .map(meowz_config::resource_cache_dir_for_config_path)
+            .or_else(|| {
+                if self.managed_effective_config {
+                    meowz_common::meowz_home_dir()
+                } else {
+                    None
+                }
+            })
+    }
 }
 
 pub(crate) fn token_matches(provided: &str, expected: &str) -> bool {
@@ -2318,11 +2332,7 @@ async fn apply_raw_to_tunnel(
     // follow-up). A `--config-string` run has no backing file and gets the
     // same `None` startup used — reloads cannot admit paths startup would
     // have rejected (issue #717).
-    let cache_dir = state
-        .config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(meowz_config::resource_cache_dir_for_config_path);
+    let cache_dir = state.resource_cache_dir();
     // Share the tunnel's resolver slot so the rebuilt map's DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).
     let resolver_slot = state.tunnel.resolver_slot();
@@ -2332,7 +2342,7 @@ async fn apply_raw_to_tunnel(
         raw.clone(),
         resolver_slot,
         providers,
-        cache_dir,
+        cache_dir.clone(),
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
@@ -2375,10 +2385,10 @@ async fn apply_raw_to_tunnel(
     // against the freshly rebuilt proxy registry so circular
     // `proxy-server-nameserver` detection sees current names; a parse
     // failure rejects the whole mutation before anything is published.
-    let dns = reconcile_dns_config_with_fallback_geoip(
+    let dns = reconcile_dns_config_at(
         &state.raw_config,
         &raw,
-        state.config_path.as_deref(),
+        cache_dir.as_deref(),
         &proxies,
         Some(&rule_providers),
         Some(&prefetched_payloads),
@@ -3128,6 +3138,35 @@ pub async fn reconcile_dns_config_with_fallback_geoip(
     dialer_registry: Option<&meowz_proxy::dialer::ProxyRegistry>,
     prepared: Option<&meowz_config::PreparedFallbackGeoIp>,
 ) -> Result<Option<meowz_config::DnsConfig>, (StatusCode, String)> {
+    let cache_dir = config_path
+        .filter(|p| !p.is_empty())
+        .map(meowz_config::resource_cache_dir_for_config_path);
+    reconcile_dns_config_at(
+        raw_config,
+        candidate,
+        cache_dir.as_deref(),
+        proxies,
+        rule_providers,
+        prefetched_payloads,
+        prior_resolver,
+        dialer_registry,
+        prepared,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_dns_config_at(
+    raw_config: &RwLock<RawConfig>,
+    candidate: &RawConfig,
+    cache_dir: Option<&std::path::Path>,
+    proxies: &std::collections::HashMap<smol_str::SmolStr, Arc<dyn meowz_common::Proxy>>,
+    rule_providers: Option<&HashMap<String, Arc<meowz_config::rule_provider::RuleProvider>>>,
+    prefetched_payloads: Option<&Arc<meowz_config::rule_provider::PrefetchedPayloads>>,
+    prior_resolver: Option<Arc<meowz_dns::Resolver>>,
+    dialer_registry: Option<&meowz_proxy::dialer::ProxyRegistry>,
+    prepared: Option<&meowz_config::PreparedFallbackGeoIp>,
+) -> Result<Option<meowz_config::DnsConfig>, (StatusCode, String)> {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
@@ -3148,12 +3187,9 @@ pub async fn reconcile_dns_config_with_fallback_geoip(
     if unchanged && prepared.is_none() {
         return Ok(None);
     }
-    let cache_dir = config_path
-        .filter(|p| !p.is_empty())
-        .map(meowz_config::resource_cache_dir_for_config_path);
     meowz_config::parse_dns_from_raw_with_fallback_geoip(
         candidate,
-        cache_dir.as_deref(),
+        cache_dir,
         proxies,
         rule_providers,
         prefetched_payloads,

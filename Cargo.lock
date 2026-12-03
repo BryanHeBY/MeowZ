@@ -2735,6 +2735,7 @@ dependencies = [
  "meowz-dns",
  "meowz-listener",
  "meowz-overlay-policy",
+ "meowz-proxy",
  "meowz-tunnel",
  "parking_lot",
  "serde",
@@ -2743,6 +2744,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

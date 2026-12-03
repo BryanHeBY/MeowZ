@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 mod attachment;
+mod diagnostics;
 mod dns;
 mod engine;
 #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
@@ -190,6 +191,7 @@ pub struct Attachment {
     state: watch::Sender<AttachmentState>,
     packets: Option<Arc<packets::Queues>>,
     policy: attachment::ForwardingPolicy,
+    error: Mutex<Option<String>>,
 }
 
 pub type EngineHandle = Arc<Engine>;
@@ -202,7 +204,7 @@ pub extern "C" fn meowz_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn meowz_capabilities() -> u64 {
-    u64::from(cfg!(unix)) | 4 | 8 | 16
+    u64::from(cfg!(unix)) | 4 | 8 | 16 | 32
 }
 
 #[no_mangle]

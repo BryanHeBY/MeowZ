@@ -1940,15 +1940,11 @@ pub async fn load_proxy_providers_within(
             // offline). Its strict verdict therefore cannot differ
             // between validation and a real start.
             provider.initial_load(strict).await?;
-        } else if crate::is_offline_validate() {
-            // Offline validation (`meowz -t`): the provider parsed and its
-            // path/filters are structurally valid — that is what a config
-            // test checks. Skip the network fetch so a slow or unreachable
-            // subscription can't hang validation (the provider registers
-            // empty, exactly as a transient fetch failure would leave it).
         } else if provider.load_from_cache().await {
             provider.background_pending.store(true, Ordering::Relaxed);
-        } else {
+        } else if !crate::is_offline_validate() {
+            // Offline validation can use a local cache or an empty provider.
+            // A remote feed must not block validation of the configuration.
             let fetching = Arc::clone(&provider);
             fetches.push((
                 name.clone(),

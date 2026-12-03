@@ -74,7 +74,14 @@ where
     R: Send + 'static,
 {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&dispatch, f)).await
+    let scope = LOAD_SCOPE.try_with(Clone::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || match scope {
+            Some(scope) => LOAD_SCOPE.sync_scope(scope, f),
+            None => f(),
+        })
+    })
+    .await
 }
 
 pub(crate) fn parse_optional_socket_addr(
@@ -1701,6 +1708,17 @@ impl ApiConfig {
 /// never set on the live-serving path.
 static OFFLINE_VALIDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[derive(Clone)]
+struct LoadScope {
+    offline: bool,
+    provider_deadline: Option<std::time::Duration>,
+    resources: PathBuf,
+}
+
+tokio::task_local! {
+    static LOAD_SCOPE: LoadScope;
+}
+
 /// Enable offline (no remote fetch) config validation for this process. Call
 /// before [`load_config`] in the `-t` path.
 ///
@@ -1715,7 +1733,9 @@ pub fn set_offline_validate(on: bool) {
 /// True when config loading must skip remote proxy-provider fetches (see
 /// [`set_offline_validate`]).
 pub fn is_offline_validate() -> bool {
-    OFFLINE_VALIDATE.load(std::sync::atomic::Ordering::Relaxed)
+    LOAD_SCOPE
+        .try_with(|scope| scope.offline)
+        .unwrap_or_else(|_| OFFLINE_VALIDATE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Upper bound, in milliseconds, on how long a config load waits for the
@@ -1757,6 +1777,9 @@ pub fn set_provider_fetch_deadline(deadline: Option<std::time::Duration>) {
 
 /// The deadline set by [`set_provider_fetch_deadline`].
 pub fn provider_fetch_deadline() -> Option<std::time::Duration> {
+    if let Ok(deadline) = LOAD_SCOPE.try_with(|scope| scope.provider_deadline) {
+        return deadline;
+    }
     match PROVIDER_FETCH_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed) {
         u64::MAX => None,
         ms => Some(std::time::Duration::from_millis(ms)),
@@ -1807,6 +1830,38 @@ pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error
 pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error> {
     let raw: raw::RawConfig = parse_raw_yaml(content)?;
     build_config(raw, None).await
+}
+
+/// Validate against the host's local resources without fetching remote
+/// providers, installing process-wide settings, or opening listeners.
+pub async fn validate_config_in_dir(content: &str, resources: &Path) -> Result<(), anyhow::Error> {
+    let raw = parse_raw_yaml(content)?;
+    let scope = LoadScope {
+        offline: true,
+        provider_deadline: Some(std::time::Duration::ZERO),
+        resources: resources.to_path_buf(),
+    };
+    LOAD_SCOPE
+        .scope(scope, build_config(raw, Some(resources)))
+        .await?;
+    Ok(())
+}
+
+/// Build an embedded engine's configuration with a bounded provider wait.
+/// The deadline applies independently to proxy and rule provider prefetch.
+pub async fn build_embedded_config(
+    raw: raw::RawConfig,
+    resources: &Path,
+    provider_deadline: std::time::Duration,
+) -> Result<Config, anyhow::Error> {
+    let scope = LoadScope {
+        offline: false,
+        provider_deadline: Some(provider_deadline),
+        resources: resources.to_path_buf(),
+    };
+    LOAD_SCOPE
+        .scope(scope, build_config(raw, Some(resources)))
+        .await
 }
 
 /// Upper bound on YAML document nesting for remote-controlled documents.
@@ -6252,7 +6307,9 @@ pub fn default_geosite_path() -> PathBuf {
 /// 3. `$HOME/.config/meowz` if `HOME` is set.
 /// 4. `.` (current working directory) as last resort.
 pub fn meowz_config_dir() -> PathBuf {
-    meowz_common::resolved_home_dir()
+    LOAD_SCOPE
+        .try_with(|scope| scope.resources.clone())
+        .unwrap_or_else(|_| meowz_common::resolved_home_dir())
 }
 
 #[deprecated(note = "Use meowz_config_dir")]
@@ -9960,6 +10017,10 @@ async fn build_config_with_optional_fallback_geoip(
     prepared: Option<&PreparedFallbackGeoIp>,
 ) -> Result<Config, anyhow::Error> {
     dns_parser::validate_node_policy_sources(&raw)?;
+    let user_agent = validate_global_ua(raw.global_ua.as_deref())?;
+    if is_offline_validate() {
+        return build_config_inner(raw, cache_dir, prepared).await;
+    }
     // `global-ua` (issue #974): validate, then install the process-global
     // *before* any provider/subscription/geodata/ECH fetch below emits a
     // `User-Agent`. Unlike `routing-mark`/`interface-name` (application
@@ -9974,7 +10035,7 @@ async fn build_config_with_optional_fallback_geoip(
     // would otherwise linger on the emitters of whatever config stays
     // live (issue #974 review).
     let previous_ua = meowz_common::global_ua();
-    meowz_common::set_global_ua(validate_global_ua(raw.global_ua.as_deref())?);
+    meowz_common::set_global_ua(user_agent);
     let built = build_config_inner(raw, cache_dir, prepared).await;
     if built.is_err() {
         meowz_common::set_global_ua(previous_ua.as_deref());

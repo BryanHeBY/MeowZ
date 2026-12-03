@@ -99,6 +99,14 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     assert(meowz_abi_version() == (1u << 16));
     assert(meowz_capabilities() & MEOWZ_CAP_CONNECTION_OWNER);
+    assert(meowz_capabilities() & MEOWZ_CAP_CONFIG_DIAGNOSTICS);
+    char path[4096];
+    int length = snprintf(path, sizeof(path), "%s/rules.yaml", argv[1]);
+    assert(length > 0 && (size_t)length < sizeof(path));
+    FILE *file = fopen(path, "w");
+    assert(file);
+    assert(fputs("payload: ['DOMAIN,fixture.test']\n", file) >= 0);
+    assert(fclose(file) == 0);
     atomic_uint owner_calls = 0;
     const char *token = "safe_contract_test_token_aaaaa999999";
     meowz_engine_config config = {
@@ -106,7 +114,8 @@ int main(int argc, char **argv) {
         .flags = MEOWZ_ENGINE_CONTROLLER,
         .yaml = bytes("mode: rule\nproxies:\n  - {name: owner-dns, type: dns}\n"
                       "rules:\n  - AND,((UID,10042),(PROCESS-NAME,dev.meowz.owner)),owner-dns\n"
-                      "  - MATCH,REJECT\nhosts:\n  meow.test: 192.0.2.5\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:9\n"),
+                      "  - MATCH,REJECT\nhosts:\n  meow.test: 192.0.2.5\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:9\n"
+                      "rule-providers:\n  local: {type: file, path: rules.yaml, behavior: classical}\n"),
         .data_dir = bytes(argv[1]),
         .credential = bytes(token),
         .context = &owner_calls,
@@ -117,11 +126,28 @@ int main(int argc, char **argv) {
     assert(meowz_engine_set_connection_owner_lookup(engine, connection_owner) == MEOWZ_OK);
     assert(meowz_engine_start(engine) == MEOWZ_OK);
     assert(meowz_engine_set_connection_owner_lookup(engine, NULL) == MEOWZ_BUSY);
-    assert(meowz_engine_wait_ready(engine, 15000) == MEOWZ_OK);
+    meowz_status readiness = meowz_engine_wait_ready(engine, 15000);
+    if (readiness != MEOWZ_OK) {
+        char diagnostic[1024];
+        assert(meowz_engine_error(engine, diagnostic, sizeof(diagnostic), NULL) == MEOWZ_OK);
+        fprintf(stderr, "engine readiness failed (%d): %s\n", readiness, diagnostic);
+    }
+    assert(readiness == MEOWZ_OK);
     uint16_t port = 0;
     assert(meowz_engine_get_controller_port(engine, &port) == MEOWZ_OK && port != 0);
     check_controller(port, token, 200);
     check_controller(port, "wrong", 401);
+    char diagnostic[1024];
+    size_t required = 0;
+    assert(meowz_config_validate(config.yaml, config.data_dir, diagnostic,
+                                 sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(required == 1 && diagnostic[0] == '\0');
+    assert(meowz_config_validate(bytes("mode: ["), config.data_dir, diagnostic,
+                                 sizeof(diagnostic), &required) == MEOWZ_INVALID);
+    assert(required > 1 && diagnostic[0] != '\0');
+    assert(meowz_engine_error(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(required == 1);
+    check_controller(port, token, 200);
     uint64_t revision = 0;
     assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 1);
     assert(meowz_engine_replace_dns(engine, revision, bytes("enhanced-mode: invalid"), &revision) == MEOWZ_INVALID);

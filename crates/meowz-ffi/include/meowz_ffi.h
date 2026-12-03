@@ -30,6 +30,7 @@ enum {
     MEOWZ_CAP_PACKETS = 4,
     MEOWZ_CAP_HOST_DNS = 8,
     MEOWZ_CAP_CONNECTION_OWNER = 16,
+    MEOWZ_CAP_CONFIG_DIAGNOSTICS = 32,
     MEOWZ_PACKETS_READABLE = 1,
     MEOWZ_PACKETS_WRITABLE = 2
 };
@@ -125,6 +126,19 @@ typedef struct {
 uint32_t meowz_abi_version(void); /* Major in high 16 bits, minor in low 16. */
 uint64_t meowz_capabilities(void);
 const char *meowz_native_version(void); /* Library-owned and NUL-terminated. */
+
+/* Validate without starting an engine or fetching remote providers. Call on a
+ * host control thread. The return value describes validation. The optional
+ * message is copied only when the buffer fits, including its terminator;
+ * required receives the necessary capacity even when no buffer is supplied.
+ * Keep diagnostics private to the host because they can refer to user input. */
+meowz_status meowz_config_validate(meowz_bytes yaml, meowz_bytes data_dir,
+                                  char *error, size_t capacity, size_t *required);
+/* A live handle returns its terminal diagnostic or an empty message. */
+meowz_status meowz_engine_error(const meowz_engine *, char *buffer,
+                                size_t capacity, size_t *required);
+meowz_status meowz_attachment_error(const meowz_attachment *, char *buffer,
+                                    size_t capacity, size_t *required);
 
 /* The data directory is process-scoped. One engine can run at a time. */
 meowz_status meowz_engine_create(const meowz_engine_config *, meowz_engine **);

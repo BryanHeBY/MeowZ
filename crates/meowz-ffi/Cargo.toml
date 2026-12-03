@@ -27,6 +27,7 @@ meowz-config.workspace = true
 meowz-dns.workspace = true
 meowz-listener = { workspace = true, features = ["listener-tun"] }
 meowz-overlay-policy = { path = "../meowz-overlay-policy", version = "1.1.0", optional = true }
+meowz-proxy.workspace = true
 meowz-tunnel.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, optional = true }
@@ -35,6 +36,7 @@ serde-saphyr.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
