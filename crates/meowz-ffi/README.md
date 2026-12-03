@@ -33,6 +33,14 @@ startup for up to three seconds. Delayed providers continue loading after
 readiness and can be queried with `meowz_engine_get_provider_states`. Startup
 and forwarding errors are available through the diagnostic functions.
 
+Hosts can opt into a second loopback controller with
+`meowz_engine_set_dashboard_controller` before start. Keep the generated
+internal token for app requests. Use the profile's separate nonempty token for
+the Dashboard and obtain its port with
+`meowz_engine_get_dashboard_controller_port` after readiness. Both configured
+ports are bound before either starts serving. Waiting for the engine to stop
+also retires HTTP and WebSocket connections on both endpoints.
+
 The portable packet attachment accepts and drains raw IP packets in batches.
 Each queue holds at most 64 packets. `meowz_packets_arm` checks and arms
 readiness under the queue lock. Process ready bits returned by the call
@@ -67,6 +75,23 @@ packages of a shared UID for its own filtering.
   `meowz_engine_get_dns_state`. Compatible changes retain fake-IP and valid
   real-IP reverse mappings. A pool change requires stopping and rebuilding the
   attachment around the new routes.
+- Use `meowz_config_validate_ex` for a structure-only import check or an
+  offline effective-config check with the chosen DNS validation flags. Set
+  the same DNS flags before engine start. Strict GeoIP requires valid Country
+  data when the config explicitly enables the fallback gate. A host may
+  retain a snapshot from `meowz_fallback_geoip_create` for profile changes
+  and rollback across engine restarts. Strict tagged-proxy checks report an
+  unavailable target separately from a target that lacks UDP support.
+  Use the primary-only check for an app-authored primary pool if other pools
+  and policies come from the profile. Use `meowz_engine_prepare_dns_ex` when
+  switching between app-authored and inherited DNS on a running engine.
+  Both controller endpoints preserve the active DNS proxy checks and GeoIP
+  reader when rebuilding routes. The host retains ownership of its DNS
+  listener and TUN attachment throughout the edit.
+- `meowz_dns_candidate_get_details` and `meowz_engine_get_dns_details` expose
+  the selected upstream pools and egress types. An empty explicit bootstrap
+  list still allows the kernel to use its default bootstrap behavior. Hosts
+  keep their own DNS display mode, profile identity and storage.
 - To change forwarding policy, submit the settings for the same Attachment
   with its expected revision. DNS capture changes apply to new TCP flows and
   UDP DNS queries. `MEOWZ_ATTACHMENT_BLOCK_UDP_443` filters app traffic before
@@ -126,6 +151,16 @@ route is withdrawn. An explicit `allow_fallback` permits eligible traffic
 to fall back to MeowZ. With `allow_direct` and a registered host callback,
 explicitly excluded apps can use the host's protected direct path. The host
 owns the networking, DNS, and lockdown checks for that path.
+
+Use `{"route_mode":"managed"}` to restore network-managed routes on the same
+node. An explicit empty route list withdraws the current allowlist. The
+`allow_system_dns` patch option hands captured Overlay stub queries to the
+same protected direct callback when the known owner is excluded by both app
+filters. The host resolves them on the chosen physical network and returns an
+IP reply using the supplied epoch. It must still enforce VPN lockdown.
+Check the extension table size before calling `validate_moon`, which returns
+the World ID for a structurally valid Moon with valid public root identities.
+Import storage and trust decisions belong to the host.
 
 Use `network_changed_with_routes` to submit fresh physical LAN prefixes
 with the network generation. Overlay forwarding resumes after the node
