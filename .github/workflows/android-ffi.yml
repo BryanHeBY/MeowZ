@@ -12,6 +12,10 @@ on:
       source_sha:
         required: true
         type: string
+      lint_only:
+        description: Run strict Clippy for Android x86_64 without packaging artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,15 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - abi: arm64-v8a
-            target: aarch64-linux-android
-          - abi: armeabi-v7a
-            target: armv7-linux-androideabi
-          - abi: x86_64
-            target: x86_64-linux-android
-          - abi: x86
-            target: i686-linux-android
+        include: ${{ fromJSON(inputs.lint_only && '[{"abi":"x86_64","target":"x86_64-linux-android"}]' ||
+          '[{"abi":"arm64-v8a","target":"aarch64-linux-android"},{"abi":"armeabi-v7a","target":"armv7-linux-androideabi"},{"abi":"x86_64","target":"x86_64-linux-android"},{"abi":"x86","target":"i686-linux-android"}]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -62,11 +59,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-ndk-28.2-${{ matrix.abi }}
-      - name: Build and verify the Android native library
+      - name: Check the Android native library
         env:
           ABI: ${{ matrix.abi }}
+          MEOWZ_ANDROID_LINT_ONLY: ${{ inputs.lint_only }}
         run: bash scripts/release/build-android-ffi.sh "$ABI" "$RUNNER_TEMP/android-ffi"
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.lint_only }}
         with:
           name: android-ffi-${{ matrix.abi }}
           path: ${{ runner.temp }}/android-ffi/

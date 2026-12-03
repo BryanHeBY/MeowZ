@@ -101,6 +101,12 @@ jobs:
           python3 -m pip install cryptography==50.0.0
           python3 crates/meowz-transport/tests/generate_reality_independent_vectors.py --check
 
+  android-native:
+    uses: ./.github/workflows/android-ffi.yml
+    with:
+      source_sha: ${{ github.sha }}
+      lint_only: true
+
   lint:
     runs-on: ubuntu-latest
     steps:

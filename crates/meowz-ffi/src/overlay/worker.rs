@@ -158,7 +158,7 @@ impl Worker {
         let thread = Arc::clone(&shared);
         let task = thread::Builder::new()
             .name("meowz-zerotier".into())
-            .spawn(move || run(&thread, &root, incoming, &tun_out, admitted))?;
+            .spawn(move || run(&thread, &root, &incoming, &tun_out, admitted))?;
         Ok((
             Self {
                 shared,
@@ -286,7 +286,7 @@ fn remove_moon_file(path: &Path) -> std::io::Result<()> {
 fn run(
     shared: &Shared,
     root: &Path,
-    incoming: mpsc::Receiver<Packet>,
+    incoming: &mpsc::Receiver<Packet>,
     tun_out: &tokio::sync::mpsc::Sender<Packet>,
     admitted: mpsc::Sender<Result<(), &'static str>>,
 ) {
@@ -403,7 +403,7 @@ fn run(
                 (state.network_generation != state.applied_network_generation)
                     .then_some(state.network_generation)
             };
-            if let Some(generation) = network_generation {
+            if network_generation.is_some() {
                 ready.store(false, Ordering::Release);
                 if !client.rebind() {
                     wake.clear()

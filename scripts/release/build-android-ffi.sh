@@ -30,6 +30,11 @@ export "CARGO_TARGET_${target_env^^}_RUSTFLAGS=-C link-arg=-Wl,-soname,libmeowz_
 export MEOWZ_SOURCE_SHA
 MEOWZ_SOURCE_SHA=$(git rev-parse HEAD)
 
+if [[ ${MEOWZ_ANDROID_LINT_ONLY:-false} == true ]]; then
+  cargo clippy --locked --release -p meowz-ffi --features full,zerotier --target "$target" -- -D warnings
+  exit
+fi
+
 cargo build --locked --release -p meowz-ffi --features full,zerotier --target "$target"
 library="${CARGO_TARGET_DIR:-target}/$target/release/libmeowz_ffi.so"
 python3 "$(dirname "$0")/verify-android-ffi.py" "$bin/llvm-readelf" "$library" "$machine" "$bits"

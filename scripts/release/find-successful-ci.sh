@@ -11,7 +11,8 @@ runs=$(gh api --method GET "repos/$repo/actions/workflows/test.yml/runs" \
 # A skipped job can coexist with a successful workflow conclusion. Check the
 # platform, integration and other release gates in the same attempt.
 required='["luci","dashboard","reality-vector-oracle","lint","test","features",
-  "msrv","windows","macos","tproxy","openwrt","openwrt-apk","size"]'
+  "msrv","windows","macos","tproxy","openwrt","openwrt-apk","size",
+  "android-native / Android Full x86_64"]'
 while IFS=$'\t' read -r id attempt url; do
   jobs=$(gh api --method GET "repos/$repo/actions/runs/$id/attempts/$attempt/jobs" \
     -F per_page=100)

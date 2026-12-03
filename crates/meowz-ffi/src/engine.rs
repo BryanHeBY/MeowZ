@@ -272,7 +272,10 @@ async fn run(
     );
 
     #[cfg(target_os = "android")]
-    meowz_common::set_socket_protector(options.host.clone());
+    {
+        let protector = Arc::clone(&options.host);
+        meowz_common::set_socket_protector(protector);
+    }
 
     meowz_common::logbook::apply(meowz_config::raw::RawLogbook::enabled(raw.logbook.as_ref()));
     options.traffic_context.apply();

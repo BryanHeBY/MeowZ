@@ -57,6 +57,9 @@ against its `.sha256` file or `SHA256SUMS` before extracting it.
 
 ## Android Full
 
+Daily Test runs strict Clippy on the Android x86_64 Full build with the
+pinned NDK. Release builds verify all four ABIs and package the libraries.
+
 The Release workflow builds the API 24 native library for arm64-v8a,
 armeabi-v7a, x86_64 and x86 using the pinned Rust toolchain and NDK r28c.
 It validates ELF architecture, shared library dependencies, C exports and

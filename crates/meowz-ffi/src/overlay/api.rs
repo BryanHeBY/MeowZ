@@ -171,7 +171,6 @@ impl Node {
                     other => other,
                 };
                 match target {
-                    Destination::DropOverlayUnavailable => continue,
                     Destination::ZeroTier | Destination::ZeroTierDefault => {
                         self.worker.transmit(state.epoch, packet.to_vec());
                         continue;
@@ -191,7 +190,7 @@ impl Node {
                     {
                         Some(state.epoch)
                     }
-                    Destination::Clash => continue,
+                    Destination::DropOverlayUnavailable | Destination::Clash => continue,
                 }
             };
 

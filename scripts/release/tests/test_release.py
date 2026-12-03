@@ -10,7 +10,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 JOBS = (
     'luci dashboard reality-vector-oracle lint test features msrv windows '
     'macos tproxy openwrt openwrt-apk size'
-).split()
+).split() + ['android-native / Android Full x86_64']
 
 
 class ReleaseScripts(unittest.TestCase):
