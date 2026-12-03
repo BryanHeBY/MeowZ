@@ -12,6 +12,69 @@ use fixtures::{fixture, DOMESTIC, FOREIGN};
 const NO_RECORD: [u8; 4] = [203, 0, 113, 29];
 const BACKUP: [u8; 4] = [203, 0, 113, 177];
 
+#[tokio::test]
+async fn strict_preflight_uses_verified_local_or_retained_country_data() {
+    let local = tempfile::tempdir().unwrap();
+    let root = local.path().canonicalize().unwrap();
+    let db = root.join("country.mmdb");
+    let yaml = "
+dns:
+  enable: true
+  nameserver: ['127.0.0.1:9']
+  fallback: ['127.0.0.1:10']
+  fallback-filter: {geoip: true}
+";
+    let denied = crate::validate_config_in_dir_with_dns(
+        yaml,
+        &root,
+        true,
+        crate::DnsProxyChecks::None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        denied.downcast_ref(),
+        Some(DnsAdmissionError::GeoIpUnavailable)
+    ));
+    std::fs::write(&db, fixture(false)).unwrap();
+    let denied = crate::validate_config_in_dir_with_dns(
+        yaml,
+        &root,
+        true,
+        crate::DnsProxyChecks::None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        denied.downcast_ref(),
+        Some(DnsAdmissionError::GeoIpUnavailable)
+    ));
+    std::fs::write(&db, fixture(true)).unwrap();
+    crate::validate_config_in_dir_with_dns(yaml, &root, true, crate::DnsProxyChecks::None, None)
+        .await
+        .unwrap();
+    let raw = crate::parse_raw_yaml(yaml).unwrap();
+    let snapshot = prepare_required_fallback_geoip(&raw, &root, None)
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(db).unwrap();
+    crate::validate_config_in_dir_with_dns(
+        yaml,
+        &root,
+        true,
+        crate::DnsProxyChecks::None,
+        Some(&snapshot),
+    )
+    .await
+    .unwrap();
+    let next = prepare_required_fallback_geoip(&raw, &root, Some(&snapshot))
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&snapshot.reader, &next.reader));
+}
+
 #[test]
 fn prepared_fallback_geoip_owns_verified_reader_and_preserves_unknown_addresses() {
     assert!(PreparedFallbackGeoIp::from_bytes(vec![0; 36]).is_err());

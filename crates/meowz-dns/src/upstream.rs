@@ -42,6 +42,31 @@ pub enum NameServerUrl {
     },
 }
 
+impl NameServerUrl {
+    /// Display the transport and endpoint without request paths, parameters or SNI.
+    pub fn redacted_endpoint(&self) -> String {
+        let (scheme, addr, port) = match self {
+            Self::Udp { addr, port } => ("udp", addr, port),
+            Self::Tcp { addr, port } => ("tcp", addr, port),
+            Self::Tls { addr, port, .. } => ("tls", addr, port),
+            Self::Https { addr, port, .. } => ("https", addr, port),
+            Self::Quic { addr, port, .. } => ("quic", addr, port),
+            Self::RCode { label, .. } => return format!("rcode://{label}"),
+        };
+        match addr {
+            HostOrIp::Ip(ip) => format!("{scheme}://{}", std::net::SocketAddr::new(*ip, *port)),
+            HostOrIp::Host(host)
+                if host
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || ".-_".contains(c)) =>
+            {
+                format!("{scheme}://{host}:{port}")
+            }
+            HostOrIp::Host(_) => format!("{scheme}://[redacted host]:{port}"),
+        }
+    }
+}
+
 /// How a `https://` nameserver uses HTTP/3.
 ///
 /// mihomo spells this two ways: the global `dns.prefer-h3` flag ("allow HTTP/3

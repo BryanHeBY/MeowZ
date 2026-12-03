@@ -21,6 +21,33 @@ use tracing::warn;
 /// `enhanced-mode: fake-ip` is set but `fake-ip-range` is omitted.
 pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
 
+#[derive(Debug)]
+pub enum DnsAdmissionError {
+    GeoIpUnavailable,
+    ProxyUnavailable { section: &'static str, index: usize },
+    ProxyUdpUnsupported { section: &'static str, index: usize },
+}
+
+impl std::fmt::Display for DnsAdmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GeoIpUnavailable => {
+                formatter.write_str("dns.fallback-filter: verified GeoIP database required")
+            }
+            Self::ProxyUnavailable { section, index } => write!(
+                formatter,
+                "{section}[{index}]: DNS proxy target unavailable"
+            ),
+            Self::ProxyUdpUnsupported { section, index } => write!(
+                formatter,
+                "{section}[{index}]: DNS proxy target does not support UDP"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DnsAdmissionError {}
+
 /// Embedders may provide a local Country database as owned bytes. This is
 /// deliberately not a YAML option; inherited configurations use the normal
 /// geodata lookup and its existing warn-and-continue behavior.
@@ -28,10 +55,11 @@ pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
 pub struct PreparedFallbackGeoIp {
     reader: Arc<maxminddb::Reader<Vec<u8>>>,
     explicit: bool,
+    verified: bool,
 }
 
 impl PreparedFallbackGeoIp {
-    const MAX_BYTES: usize = 128 * 1024 * 1024;
+    pub const MAX_BYTES: usize = 128 * 1024 * 1024;
 
     pub fn from_bytes(bytes: Vec<u8>) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -64,6 +92,7 @@ impl PreparedFallbackGeoIp {
         Ok(Self {
             reader: Arc::new(reader),
             explicit: true,
+            verified: true,
         })
     }
 
@@ -72,6 +101,7 @@ impl PreparedFallbackGeoIp {
         Some(Self {
             reader: resolver.fallback_geoip_reader()?,
             explicit: false,
+            verified: false,
         })
     }
 
@@ -103,8 +133,182 @@ impl PreparedFallbackGeoIp {
     }
 }
 
+pub(crate) fn prepare_required_fallback_geoip(
+    raw: &RawConfig,
+    resources: &std::path::Path,
+    verified: Option<&PreparedFallbackGeoIp>,
+) -> anyhow::Result<Option<PreparedFallbackGeoIp>> {
+    let Some(dns) = raw.dns.as_ref().filter(|dns| dns.enable == Some(true)) else {
+        return Ok(None);
+    };
+    let Some(filter) = dns
+        .fallback_filter
+        .as_ref()
+        .filter(|filter| filter.geoip == Some(true))
+    else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        dns.fallback.as_ref().is_some_and(|pool| !pool.is_empty()),
+        "dns.fallback-filter.geoip requires a nonempty fallback DNS pool"
+    );
+    anyhow::ensure!(
+        filter.geoip_code.as_deref().is_none_or(valid_country_code),
+        "dns.fallback-filter.geoip-code must be two uppercase letters"
+    );
+    if let Some(verified) = verified.filter(|candidate| candidate.verified) {
+        return Ok(Some(PreparedFallbackGeoIp {
+            explicit: false,
+            ..verified.clone()
+        }));
+    }
+    let path = crate::geodata::parse_geodata(raw)?.mmdb_path.map_or_else(
+        || crate::existing_or_first(resources, &["Country.mmdb"]),
+        |path| resources.join(path),
+    );
+    let read = || -> anyhow::Result<PreparedFallbackGeoIp> {
+        use std::io::Read;
+
+        let path = path
+            .canonicalize()
+            .context("Country database is unavailable")?;
+        anyhow::ensure!(
+            path.starts_with(resources) && path.is_file(),
+            "Country database must be a regular file in the resource directory"
+        );
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.is_file()
+                && (1..=PreparedFallbackGeoIp::MAX_BYTES as u64).contains(&metadata.len()),
+            "invalid Country database size or type"
+        );
+        let mut bytes = Vec::new();
+        file.take(PreparedFallbackGeoIp::MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 == metadata.len(),
+            "Country database changed while reading"
+        );
+        let mut prepared = PreparedFallbackGeoIp::from_bytes(bytes)?;
+        // This policy has already checked the activation fields and accepts
+        // an omitted country code, which uses the kernel default.
+        prepared.explicit = false;
+        Ok(prepared)
+    };
+    read()
+        .map(Some)
+        .context(DnsAdmissionError::GeoIpUnavailable)
+}
+
 fn valid_country_code(code: &str) -> bool {
     code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+pub(crate) fn check_dns_proxy_capabilities(
+    raw: &RawConfig,
+    registry: &HashMap<smol_str::SmolStr, Arc<dyn meowz_common::Proxy>>,
+    checks: crate::DnsProxyChecks,
+) -> anyhow::Result<()> {
+    use crate::DnsProxyChecks;
+    use meowz_common::AdapterType;
+    use meowz_dns::NameServerUrl;
+
+    if checks == DnsProxyChecks::None {
+        return Ok(());
+    }
+    let Some(dns) = raw.dns.as_ref().filter(|dns| dns.enable == Some(true)) else {
+        return Ok(());
+    };
+    let check = |section: &'static str, urls: Vec<&str>| -> anyhow::Result<()> {
+        for (index, url) in urls.into_iter().enumerate() {
+            let Ok(entry) = NameServerEntry::parse(url) else {
+                // The DNS parser reports syntax errors with its usual diagnostics.
+                continue;
+            };
+            let Some(name) = entry.proxy else { continue };
+            let node = registry.get(name.as_str()).filter(|node| {
+                !node.has_configured_dialer()
+                    && matches!(
+                        node.adapter_type(),
+                        AdapterType::Shadowsocks
+                            | AdapterType::Socks5
+                            | AdapterType::Http
+                            | AdapterType::Vmess
+                            | AdapterType::Vless
+                            | AdapterType::Trojan
+                            | AdapterType::Hysteria2
+                            | AdapterType::TrustTunnel
+                            | AdapterType::Anytls
+                            | AdapterType::Snell
+                            | AdapterType::WireGuard
+                    )
+            });
+            let Some(node) = node else {
+                return Err(DnsAdmissionError::ProxyUnavailable {
+                    section,
+                    index: index + 1,
+                }
+                .into());
+            };
+            let requires_udp = matches!(
+                entry.url,
+                NameServerUrl::Udp { .. }
+                    | NameServerUrl::Quic { .. }
+                    | NameServerUrl::Https {
+                        h3: meowz_dns::upstream::H3Policy::Force,
+                        ..
+                    }
+            );
+            if requires_udp && !node.support_udp() {
+                return Err(DnsAdmissionError::ProxyUdpUnsupported {
+                    section,
+                    index: index + 1,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    };
+    if let Some(entries) = &dns.nameserver {
+        check(
+            "dns.nameserver",
+            entries.iter().map(String::as_str).collect(),
+        )?;
+    }
+    if checks == DnsProxyChecks::Primary {
+        return Ok(());
+    }
+    for (name, entries) in [
+        ("dns.fallback", &dns.fallback),
+        ("dns.direct-nameserver", &dns.direct_nameserver),
+        ("dns.proxy-server-nameserver", &dns.proxy_server_nameserver),
+    ] {
+        if let Some(entries) = entries {
+            check(name, entries.iter().map(String::as_str).collect())?;
+        }
+    }
+    for (name, entries) in [
+        ("dns.nameserver-policy", dns.nameserver_policy.as_ref()),
+        (
+            "dns.proxy-server-nameserver-policy",
+            active_node_policy(raw),
+        ),
+    ] {
+        if let Some(entries) = entries {
+            for value in entries.values() {
+                check(name, value.as_urls())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `prior` is the resolver generation being replaced (config reload); its
@@ -147,6 +351,9 @@ pub(crate) async fn parse_dns_with_fallback_geoip(
 ) -> Result<DnsConfig, anyhow::Error> {
     if let Some(prepared) = prepared {
         prepared.check_config(raw)?;
+    }
+    if let Ok(checks) = crate::LOAD_SCOPE.try_with(|scope| scope.dns_proxy_checks) {
+        check_dns_proxy_capabilities(raw, proxy_registry, checks)?;
     }
     validate_node_policy_sources(raw)?;
     // `strict` (top-level `strict: true`, issue #533): static config defects
@@ -934,7 +1141,7 @@ fn circular_proxy_tags(
             if is_ip_literal_addr(proxy.addr()) {
                 return None;
             }
-            Some((entry.url.to_string(), name.to_string()))
+            Some((entry.url.redacted_endpoint(), name.to_string()))
         })
         .collect()
 }
@@ -1104,6 +1311,41 @@ fn main_nameserver_entries(
         "https://223.5.5.5/dns-query".to_owned(),
     ];
     parse_nameserver_entries(&prefer_h3_list(&defaults, prefer_h3))
+}
+
+pub(crate) fn dns_upstream_summary(raw: &RawConfig) -> serde_json::Value {
+    let dns = raw.dns.as_ref().filter(|dns| dns.enable == Some(true));
+    let summarise = |entry: NameServerEntry, rule_routed| {
+        serde_json::json!({
+            "endpoint": entry.url.redacted_endpoint(),
+            "egress": if entry.proxy.is_some() { "namedProxy" }
+                      else if rule_routed { "rules" } else { "direct" },
+        })
+    };
+    let respect_rules = dns.is_some_and(|dns| dns.respect_rules == Some(true));
+    let list = |entries: Option<&Vec<String>>, rule_routed| {
+        entries
+            .into_iter()
+            .flatten()
+            .filter_map(|url| NameServerEntry::parse(url).ok())
+            .map(|entry| summarise(entry, rule_routed))
+            .collect::<Vec<_>>()
+    };
+    let primary = dns
+        .and_then(|dns| main_nameserver_entries(raw, dns, dns.prefer_h3 == Some(true)).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| summarise(entry, respect_rules))
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "primary": primary,
+        "fallback": list(dns.and_then(|dns| dns.fallback.as_ref()), respect_rules),
+        "direct": list(dns.and_then(|dns| dns.direct_nameserver.as_ref()), false),
+        "node": list(dns.and_then(|dns| dns.proxy_server_nameserver.as_ref()), false),
+        "bootstrap": list(dns.and_then(|dns| dns.default_nameserver.as_ref()), false),
+        "policyEntries": dns.and_then(|dns| dns.nameserver_policy.as_ref()).map_or(0, crate::raw::RawNameserverPolicy::len),
+        "nodePolicyEntries": dns.and_then(|_| active_node_policy(raw)).map_or(0, crate::raw::RawNameserverPolicy::len),
+    })
 }
 
 /// Parse nameserver strings into `NameServerEntry`s — every entry must
@@ -1288,8 +1530,10 @@ fn validate_node_policy_proxy_tags(
                                 })
                                 .is_some()
                         });
-                anyhow::ensure!(is_ip_literal_addr(proxy.addr()) && !chained,
-                    "dns.proxy-server-nameserver-policy: proxy '{name}' needs independent bootstrap; use an unchained IP-literal node or an untagged nameserver (hostname nodes and groups can re-enter the node resolver)");
+                anyhow::ensure!(
+                    is_ip_literal_addr(proxy.addr()) && !chained,
+                    "dns.proxy-server-nameserver-policy: proxy '{name}' needs independent bootstrap; use an unchained IP-literal node or an untagged nameserver (hostname nodes and groups can re-enter the node resolver)"
+                );
             }
         }
     }
@@ -1615,6 +1859,7 @@ async fn build_policy_resolvers(
     for (index, url_str) in url_strs.iter().enumerate() {
         match NameServerEntry::parse(url_str) {
             Ok(entry) => {
+                let endpoint = entry.url.redacted_endpoint();
                 // Migration aid identical to the main/fallback path in
                 // `Resolver::new_with_bootstrap_with_proxies`: `#X` on a
                 // tls:///https:// entry is SNI, so a migrated config that
@@ -1632,7 +1877,7 @@ async fn build_policy_resolvers(
                             "nameserver-policy entry '{}': URL '{}' looks like it tags proxy \
                              '{}' with '#': `#X` on encrypted entries is SNI — did you mean \
                              `?proxy=X`?",
-                            key, url_str, sni
+                            key, endpoint, sni
                         );
                     }
                 }
@@ -1648,7 +1893,7 @@ async fn build_policy_resolvers(
                         Some(handle) => Some(handle),
                         None if strict => {
                             return Err(anyhow::anyhow!(
-                                "nameserver-policy entry '{key}': URL '{url_str}' references \
+                                "nameserver-policy entry '{key}': URL '{endpoint}' references \
                                  unknown proxy '{name}' (strict mode)"
                             ));
                         }
@@ -1657,7 +1902,7 @@ async fn build_policy_resolvers(
                                 "nameserver-policy entry '{}': URL '{}' references unknown \
                                 proxy '{}'; ignoring the tag — resolving locally and \
                                 dialing direct",
-                                key, url_str, name
+                                key, endpoint, name
                             );
                             None
                         }
@@ -1720,9 +1965,9 @@ async fn build_policy_resolvers(
                     // is what tips a Windows main thread (1 MiB) over in
                     // debug builds. The runtime path below keeps the full
                     // resolution, where genuine awaits break the cascade.
-                    offline_policy_url(entry.url, key, url_str, bootstrap_clients)
+                    offline_policy_url(entry.url, key, &endpoint, bootstrap_clients)
                 } else {
-                    resolve_policy_hostname_url(entry.url, key, url_str, bootstrap_clients).await
+                    resolve_policy_hostname_url(entry.url, key, &endpoint, bootstrap_clients).await
                 };
                 let Some(url) = url else {
                     continue;
@@ -1740,7 +1985,9 @@ async fn build_policy_resolvers(
                          (strict mode): {reason}"
                     ));
                 }
-                warn!("nameserver-policy entry '{key}': skipping invalid URL at position {entry}: {reason}");
+                warn!(
+                    "nameserver-policy entry '{key}': skipping invalid URL at position {entry}: {reason}"
+                );
             }
         }
     }

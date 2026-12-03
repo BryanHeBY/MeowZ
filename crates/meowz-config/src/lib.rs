@@ -5,7 +5,8 @@
 
 pub mod auth;
 pub mod dns_parser;
-pub use dns_parser::PreparedFallbackGeoIp;
+pub use dns_parser::{DnsAdmissionError, PreparedFallbackGeoIp};
+pub use meowz_common::dns_mode::DnsProxyChecks;
 mod dns_proxy;
 mod dns_response_rules;
 pub mod dropped_providers;
@@ -1227,7 +1228,9 @@ fn parse_tun_stack(raw: Option<&serde_json::Value>) -> TunStack {
             TunStack::Lwip
         }
         Some("mips") => {
-            warn!("tun.stack: mips (mihomo's own stack) is not available; using the userspace (lwip) stack");
+            warn!(
+                "tun.stack: mips (mihomo's own stack) is not available; using the userspace (lwip) stack"
+            );
             TunStack::Lwip
         }
         Some("lwip" | "") => TunStack::Lwip,
@@ -1721,6 +1724,7 @@ struct LoadScope {
     offline: bool,
     provider_deadline: Option<std::time::Duration>,
     resources: PathBuf,
+    dns_proxy_checks: DnsProxyChecks,
 }
 
 tokio::task_local! {
@@ -1843,14 +1847,34 @@ pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error
 /// Validate against the host's local resources without fetching remote
 /// providers, installing process-wide settings, or opening listeners.
 pub async fn validate_config_in_dir(content: &str, resources: &Path) -> Result<(), anyhow::Error> {
+    validate_config_in_dir_with_dns(content, resources, false, DnsProxyChecks::None, None).await
+}
+
+/// Offline validation with the same opt-in DNS checks used at embedded startup.
+pub async fn validate_config_in_dir_with_dns(
+    content: &str,
+    resources: &Path,
+    require_geoip: bool,
+    proxy_checks: DnsProxyChecks,
+    snapshot: Option<&PreparedFallbackGeoIp>,
+) -> Result<(), anyhow::Error> {
     let raw = parse_raw_yaml(content)?;
+    let prepared = if require_geoip {
+        prepare_required_fallback_geoip(&raw, resources, snapshot)?
+    } else {
+        None
+    };
     let scope = LoadScope {
         offline: true,
         provider_deadline: Some(std::time::Duration::ZERO),
         resources: resources.to_path_buf(),
+        dns_proxy_checks: proxy_checks,
     };
     LOAD_SCOPE
-        .scope(scope, build_config(raw, Some(resources)))
+        .scope(
+            scope,
+            build_config_with_optional_fallback_geoip(raw, Some(resources), prepared.as_ref()),
+        )
         .await?;
     Ok(())
 }
@@ -1862,14 +1886,60 @@ pub async fn build_embedded_config(
     resources: &Path,
     provider_deadline: std::time::Duration,
 ) -> Result<Config, anyhow::Error> {
+    build_embedded_config_with_dns(
+        raw,
+        resources,
+        provider_deadline,
+        DnsProxyChecks::None,
+        None,
+    )
+    .await
+}
+
+/// Configure embedded DNS admission and bind it to an already verified reader.
+pub async fn build_embedded_config_with_dns(
+    raw: raw::RawConfig,
+    resources: &Path,
+    provider_deadline: std::time::Duration,
+    proxy_checks: DnsProxyChecks,
+    prepared: Option<&PreparedFallbackGeoIp>,
+) -> Result<Config, anyhow::Error> {
     let scope = LoadScope {
         offline: false,
         provider_deadline: Some(provider_deadline),
         resources: resources.to_path_buf(),
+        dns_proxy_checks: proxy_checks,
     };
     LOAD_SCOPE
-        .scope(scope, build_config(raw, Some(resources)))
+        .scope(
+            scope,
+            build_config_with_optional_fallback_geoip(raw, Some(resources), prepared),
+        )
         .await
+}
+
+/// Verify and retain the Country database for an explicitly requested DNS
+/// GeoIP gate. Reuse a verified snapshot if the caller has retained one.
+pub fn prepare_required_fallback_geoip(
+    raw: &raw::RawConfig,
+    resources: &Path,
+    verified: Option<&PreparedFallbackGeoIp>,
+) -> anyhow::Result<Option<PreparedFallbackGeoIp>> {
+    dns_parser::prepare_required_fallback_geoip(raw, resources, verified)
+}
+
+/// Check the actual proxy registry against explicit DNS upstream tags.
+pub fn check_dns_proxy_capabilities(
+    raw: &raw::RawConfig,
+    registry: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    checks: DnsProxyChecks,
+) -> anyhow::Result<()> {
+    dns_parser::check_dns_proxy_capabilities(raw, registry, checks)
+}
+
+/// Redacted summary of a prepared or published DNS configuration.
+pub fn dns_upstream_summary(raw: &raw::RawConfig) -> serde_json::Value {
+    dns_parser::dns_upstream_summary(raw)
 }
 
 /// Upper bound on YAML document nesting for remote-controlled documents.
@@ -2873,7 +2943,9 @@ fn collect_dialer_edges(
                 // `dialable` check below and never collides with a real
                 // name by construction.
                 _ => {
-                    warn!("proxy '{name}': malformed dialer-proxy value; the node will fail its dials");
+                    warn!(
+                        "proxy '{name}': malformed dialer-proxy value; the node will fail its dials"
+                    );
                     SmolStr::from(format!("{MALFORMED_DIALER_PREFIX}{name}"))
                 }
             },
@@ -16647,8 +16719,7 @@ mod listener_surface_tests {
 
     const ANYTLS_USERS: &str = "    users: {alice: pw1, bob: pw2}\n";
     const ANYTLS_INSECURE: &str = "    allow-insecure: true\n";
-    const ANYTLS_CERT: &str =
-        "    certificate: \"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\"\n    private-key: \"-----BEGIN PRIVATE KEY-----\\nMIIB\\n-----END PRIVATE KEY-----\"\n";
+    const ANYTLS_CERT: &str = "    certificate: \"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\"\n    private-key: \"-----BEGIN PRIVATE KEY-----\\nMIIB\\n-----END PRIVATE KEY-----\"\n";
 
     #[test]
     fn anytls_users_multi_in_declaration_order() {
@@ -16911,10 +16982,8 @@ mod listener_surface_tests {
     // unknown-key rejection, ALPN, `decryption`, multi-address `listen`
     // and the static REALITY self-loop gate.
 
-    const VLESS_USER_A: &str =
-        "      - username: alice\n        uuid: \"71884bd4-d6a0-4e19-9895-3e1d8b469317\"\n        flow: xtls-rprx-vision\n";
-    const VLESS_CERT: &str =
-        "    certificate: \"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\"\n    private-key: \"-----BEGIN PRIVATE KEY-----\\nMIIB\\n-----END PRIVATE KEY-----\"\n";
+    const VLESS_USER_A: &str = "      - username: alice\n        uuid: \"71884bd4-d6a0-4e19-9895-3e1d8b469317\"\n        flow: xtls-rprx-vision\n";
+    const VLESS_CERT: &str = "    certificate: \"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\"\n    private-key: \"-----BEGIN PRIVATE KEY-----\\nMIIB\\n-----END PRIVATE KEY-----\"\n";
     // RFC 7748 Alice scalar — a real X25519 private key, unpadded
     // URL-safe base64 exactly as `xray x25519` prints it.
     const REALITY_KEY: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
