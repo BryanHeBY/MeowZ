@@ -1024,7 +1024,7 @@ impl Resolver {
         for entry in &default_ns {
             if let Some(p) = entry.proxy.as_ref() {
                 return Err(BootstrapError::UnknownProxy {
-                    nameserver: entry.url.to_string(),
+                    nameserver: entry.url.redacted_endpoint(),
                     proxy: format!("{p} (default-nameserver may not use #PROXY or ?proxy=)"),
                 });
             }
@@ -1033,7 +1033,7 @@ impl Resolver {
             if let Some(p) = entry.proxy.as_ref() {
                 if !proxy_registry.contains_key(p.as_str()) {
                     return Err(BootstrapError::UnknownProxy {
-                        nameserver: entry.url.to_string(),
+                        nameserver: entry.url.redacted_endpoint(),
                         proxy: p.clone(),
                     });
                 }
@@ -1054,7 +1054,7 @@ impl Resolver {
                 tracing::warn!(
                     "nameserver '{entry}' looks like it tags proxy '{sni}' with '#': \
                      `#X` on encrypted entries is SNI — did you mean `?proxy=X`?",
-                    entry = entry.url
+                    entry = entry.url.redacted_endpoint()
                 );
             }
         }
@@ -1083,7 +1083,7 @@ impl Resolver {
         for ns in &default_ns {
             if ns.needs_bootstrap().is_some() {
                 return Err(BootstrapError::DefaultNameserverNotPlain {
-                    entry: ns.to_string(),
+                    entry: ns.redacted_endpoint(),
                 });
             }
         }

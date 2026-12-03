@@ -218,13 +218,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
-          key: release-${{ matrix.target }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+          key: release-${{ matrix.target }}-zigbuild-0.23.2-zig-official-${{ hashFiles('.cargo/config.toml') }}
 
-      - name: Install cargo-zigbuild and zig
+      # Use the workflow's installer when rebuilding an older source tag.
+      - name: Check out the Zig installer
         if: runner.os == 'Linux' && matrix.toolchain == ''
-        uses: mlugg/setup-zig@v2.2.1
+        uses: actions/checkout@v7.0.1
         with:
-          version: 0.13.0
+          ref: ${{ github.workflow_sha }}
+          path: .build-tools
+          sparse-checkout: .github/actions/setup-zig
+          persist-credentials: false
+
+      - name: Install pinned Zig
+        if: runner.os == 'Linux' && matrix.toolchain == ''
+        uses: ./.build-tools/.github/actions/setup-zig
 
       # Pinned: from 0.23.3 on, every 32-bit ARM link also compiles an
       # `aeabi_unaligned.c` shim (unaligned-access helpers that only
@@ -232,8 +240,11 @@ jobs:
       # first compiles of it race in zig's cache (`FileNotFound`), which
       # intermittently fails boring-sys's CMake compiler check on armv7.
       # Lift the pin once upstream builds the shim race-free.
-      - run: cargo install --locked cargo-zigbuild --version 0.23.2
+      - shell: bash
         if: runner.os == 'Linux' && matrix.toolchain == ''
+        run: |
+          toolchain=$(rustup show active-toolchain | cut -d ' ' -f 1)
+          cargo "+$toolchain" install --locked cargo-zigbuild --version 0.23.2
 
       # Targets with a `toolchain:` image build inside it, with the checkout
       # bind-mounted at /src. The script writes target/<triple>/release/meowz

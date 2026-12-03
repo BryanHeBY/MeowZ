@@ -30,6 +30,9 @@ pub(crate) struct Options {
     pub yaml: String,
     pub home: PathBuf,
     pub controller: Option<(u16, String)>,
+    pub dashboard: Option<(u16, String)>,
+    pub dns_checks: crate::diagnostics::DnsChecks,
+    pub fallback_geoip: Option<meowz_config::PreparedFallbackGeoIp>,
     pub host: Arc<Host>,
     pub owner_lookup: Option<crate::owner::Callback>,
     pub traffic_context: crate::history::TrafficContext,
@@ -43,7 +46,9 @@ pub(crate) struct Ready {
     pub tunnel: Tunnel,
     pub runtime: Handle,
     pub port: u16,
+    pub dashboard_port: u16,
     pub resources: PathBuf,
+    pub dns_checks: crate::diagnostics::DnsChecks,
     pub fallback_geoip: Arc<Mutex<Option<meowz_config::PreparedFallbackGeoIp>>>,
     pub raw: Arc<RwLock<meowz_config::raw::RawConfig>>,
     pub proxies: Arc<ProxyProviders>,
@@ -82,6 +87,44 @@ impl Engine {
             probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             options: Mutex::new(Some(options)),
         })
+    }
+
+    pub(crate) fn set_dashboard(&self, port: u16, credential: String) -> Status {
+        let mut options = self.options.lock();
+        if self.stop.is_cancelled() {
+            return Status::Closed;
+        }
+        let Some(options) = options.as_mut() else {
+            return Status::Busy;
+        };
+        if options
+            .controller
+            .as_ref()
+            .is_some_and(|(internal_port, internal_credential)| {
+                (port != 0 && port == *internal_port) || credential == *internal_credential
+            })
+        {
+            return Status::Invalid;
+        }
+        options.dashboard = Some((port, credential));
+        Status::Ok
+    }
+
+    pub(crate) fn set_dns_checks(
+        &self,
+        checks: crate::diagnostics::DnsChecks,
+        snapshot: Option<&meowz_config::PreparedFallbackGeoIp>,
+    ) -> Status {
+        let mut options = self.options.lock();
+        if self.stop.is_cancelled() {
+            return Status::Closed;
+        }
+        let Some(options) = options.as_mut() else {
+            return Status::Busy;
+        };
+        options.dns_checks = checks;
+        options.fallback_geoip = snapshot.cloned();
+        Status::Ok
     }
 
     pub(crate) fn set_owner_lookup(&self, lookup: Option<crate::owner::Callback>) -> Status {
@@ -166,12 +209,12 @@ impl Engine {
                 #[cfg(target_os = "android")]
                 meowz_common::clear_socket_protector();
                 ACTIVE.store(false, Ordering::Release);
-                engine.finish(result.err().map(|error| format!("{error:#}")));
+                engine.finish(result.err());
             }) {
             Ok(_) => Status::Ok,
             Err(error) => {
                 ACTIVE.store(false, Ordering::Release);
-                self.finish(Some(format!("start engine worker: {error}")));
+                self.finish(Some(anyhow::anyhow!("start engine worker: {error}")));
                 Status::Failed
             }
         }
@@ -188,15 +231,18 @@ impl Engine {
         }
     }
 
-    fn finish(&self, error: Option<String>) {
+    fn finish(&self, error: Option<anyhow::Error>) {
         let mut state = self.state.lock();
         state.ready = None;
-        state.stopped = Some(if error.is_some() {
-            Status::Failed
-        } else {
-            Status::Ok
-        });
-        state.error = error;
+        state.stopped =
+            Some(error.as_ref().map_or(
+                Status::Ok,
+                |failure| match crate::diagnostics::config_status(failure) {
+                    Status::Invalid => Status::Failed,
+                    status => status,
+                },
+            ));
+        state.error = error.map(|failure| format!("{failure:#}"));
         self.changed.notify_all();
     }
 
@@ -265,6 +311,11 @@ async fn run(
         .canonicalize()
         .context("open MeowZ data directory")?;
     ensure!(home.is_dir(), "MeowZ data path is not a directory");
+    let prepared_geoip = if options.dns_checks.require_geoip {
+        meowz_config::prepare_required_fallback_geoip(&raw, &home, options.fallback_geoip.as_ref())?
+    } else {
+        None
+    };
     meowz_common::set_home_dir(home.clone());
     ensure!(
         meowz_common::meowz_home_dir().as_ref() == Some(&home),
@@ -298,13 +349,17 @@ async fn run(
         )) as Arc<dyn meowz_tunnel::ConnectionOwnerLookup>
     });
     let config = tokio::select! {
-        config = meowz_config::build_embedded_config(raw, &home, PROVIDER_STARTUP_WINDOW) => {
+        config = meowz_config::build_embedded_config_with_dns(
+            raw, &home, PROVIDER_STARTUP_WINDOW, options.dns_checks.proxy,
+            prepared_geoip.as_ref(),
+        ) => {
             config.context("build engine configuration")?
         }
         () = engine.stop.cancelled() => return Ok(()),
     };
     let mut tunnel =
         Tunnel::new_with_connection_owner(Arc::clone(&config.dns.resolver_slot), owner_lookup);
+    tunnel.set_dns_proxy_checks(options.dns_checks.proxy);
     let _resolver_lease = meowz_common::HostResolverLease::claim_optional(
         crate::runtime::host_resolver(&options.host, &config.dns),
     )?;
@@ -346,34 +401,45 @@ async fn run(
     proxy_refresh.reconcile(&proxies, raw.read().proxy_providers.as_ref());
 
     config.dropped_providers.record();
-    let mut controller = None;
-    let mut port = 0;
-    if let Some((requested_port, credential)) = options.controller {
+    let mut controller_listeners = Vec::with_capacity(2);
+    let mut controller_ports = [0; 2];
+    for (slot, settings) in controller_ports
+        .iter_mut()
+        .zip([options.controller, options.dashboard])
+    {
+        let Some((requested_port, credential)) = settings else {
+            continue;
+        };
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, requested_port));
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .with_context(|| format!("bind loopback controller {address}"))?;
-        port = listener.local_addr()?.port();
+        *slot = listener.local_addr()?.port();
+        controller_listeners.push((listener, credential));
+    }
+
+    let mut controllers = tokio::task::JoinSet::new();
+    for (listener, credential) in controller_listeners {
         let server = ApiServer::new(
             tunnel.clone(),
             Some(listener.local_addr()?),
             Some(credential),
-            config.api.cors,
+            config.api.cors.clone(),
             None,
             Arc::clone(&raw),
-            logs,
+            logs.clone(),
             Arc::clone(&proxies),
             Arc::clone(&rules),
-            rule_refresh,
-            proxy_refresh,
+            Arc::clone(&rule_refresh),
+            Arc::clone(&proxy_refresh),
             Vec::new(),
             None,
             Arc::default(),
-            config.provider_dialer_registry,
+            config.provider_dialer_registry.clone(),
             None,
         )
         .with_managed_effective_config();
-        controller = Some(tokio::spawn(async move { server.serve_on(listener).await }));
+        controllers.spawn(async move { server.serve_on(listener).await });
     }
 
     meowz_common::logbook::engine_started("embedded configuration");
@@ -383,11 +449,15 @@ async fn run(
         state.ready = Some(Ready {
             tunnel: tunnel.clone(),
             runtime: Handle::current(),
-            port,
+            port: controller_ports[0],
+            dashboard_port: controller_ports[1],
             resources: home,
-            fallback_geoip: Arc::new(Mutex::new(
-                meowz_config::PreparedFallbackGeoIp::from_resolver(&config.dns.resolver),
-            )),
+            dns_checks: options.dns_checks,
+            fallback_geoip: Arc::new(Mutex::new(if options.dns_checks.require_geoip {
+                prepared_geoip.or(options.fallback_geoip)
+            } else {
+                meowz_config::PreparedFallbackGeoIp::from_resolver(&config.dns.resolver)
+            })),
             raw,
             proxies: Arc::clone(&proxies),
             rule_providers: rules,
@@ -396,19 +466,13 @@ async fn run(
     }
     meowz_config::proxy_provider::spawn_deferred_initial_fetches(&proxies);
 
-    let controller_error = if let Some(mut task) = controller {
-        tokio::select! {
-            () = engine.stop.cancelled() => {
-                task.abort();
-                let _ = task.await;
-                None
-            }
-            outcome = &mut task => Some(io::Error::other(format!("controller exited: {outcome:?}"))),
+    let controller_error = tokio::select! {
+        () = engine.stop.cancelled() => None,
+        Some(outcome) = controllers.join_next() => {
+            Some(io::Error::other(format!("controller exited: {outcome:?}")))
         }
-    } else {
-        engine.stop.cancelled().await;
-        None
     };
+    controllers.shutdown().await;
     engine.stop.cancel();
     let attachment = engine.state.lock().attachment.clone();
     if let Some(attachment) = attachment {

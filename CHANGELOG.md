@@ -8,6 +8,12 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-03
+
+- Embedded hosts can opt into strict GeoIP fallback checks, reuse verified Country MMDB snapshots across restarts, and read redacted DNS candidate and effective upstream details. The app can validate its primary upstreams separately from the profile's inherited policy. Controller rule edits retain the active DNS checks and reader while the host owns the DNS listener.
+- The App and Dashboard controllers share one engine with independent loopback credentials. Both ports are reserved before serving requests, and HTTP and WebSocket sessions close when the engine stops.
+- Android Full validates Moon files and reports their World ID, can return to managed ZeroTier routes on the same node, and can hand eligible excluded apps' DNS stub traffic to the host's protected direct path. The adapter fences replies from retired policy or network epochs.
+
 ## [1.2.0] - 2026-12-03
 
 - Embedded engines validate configurations independently, use their private data directory for relative resources, and start with bounded provider waits. Runtime provider state and startup diagnostics are available to hosts.

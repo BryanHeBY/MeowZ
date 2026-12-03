@@ -1639,7 +1639,7 @@ async fn update_configs(
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({ "message": e.to_string() })),
                 )
-                    .into_response()
+                    .into_response();
             }
         }
     } else {
@@ -2333,6 +2333,14 @@ async fn apply_raw_to_tunnel(
     // same `None` startup used — reloads cannot admit paths startup would
     // have rejected (issue #717).
     let cache_dir = state.resource_cache_dir();
+    let prior_resolver = state.tunnel.resolver();
+    let prepared_geoip = state.managed_fallback_geoip.clone().or_else(|| {
+        if state.managed_effective_config {
+            meowz_config::PreparedFallbackGeoIp::from_resolver(&prior_resolver)
+        } else {
+            None
+        }
+    });
     // Share the tunnel's resolver slot so the rebuilt map's DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).
     let resolver_slot = state.tunnel.resolver_slot();
@@ -2346,7 +2354,7 @@ async fn apply_raw_to_tunnel(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
-        state.managed_fallback_geoip.clone(),
+        prepared_geoip.clone(),
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -2360,6 +2368,8 @@ async fn apply_raw_to_tunnel(
         prefetched_payloads,
         dropped_providers,
     } = result;
+    meowz_config::check_dns_proxy_capabilities(&raw, &proxies, state.tunnel.dns_proxy_checks())
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
     if let Some(missing) = expected_groups
         .iter()
         .find(|name| !proxies.contains_key(name.as_str()))
@@ -2385,23 +2395,26 @@ async fn apply_raw_to_tunnel(
     // against the freshly rebuilt proxy registry so circular
     // `proxy-server-nameserver` detection sees current names; a parse
     // failure rejects the whole mutation before anything is published.
-    let dns = reconcile_dns_config_at(
-        &state.raw_config,
-        &raw,
-        cache_dir.as_deref(),
-        &proxies,
-        Some(&rule_providers),
-        Some(&prefetched_payloads),
-        Some(state.tunnel.resolver()),
-        Some(&dialer_registry),
-        state.managed_fallback_geoip.as_ref(),
-    )
-    .await?;
-    // Snapshot the resolver being replaced before the commit — the swap
-    // compares its fake-IP inputs against the candidate's; reading
-    // `tunnel.resolver()` at the commit still sees the old generation
-    // because nothing has installed yet (issue #533 review).
-    let prior_resolver = state.tunnel.resolver();
+    let dns = if state.managed_effective_config
+        && raw.dns.as_ref().is_none_or(|dns| dns.enable != Some(true))
+    {
+        // A disabled embedded resolver uses the host's DNS bridge. Inert
+        // DNS tags in the profile must not cause the CLI hook to replace it.
+        None
+    } else {
+        reconcile_dns_config_at(
+            &state.raw_config,
+            &raw,
+            cache_dir.as_deref(),
+            &proxies,
+            Some(&rule_providers),
+            Some(&prefetched_payloads),
+            Some(Arc::clone(&prior_resolver)),
+            Some(&dialer_registry),
+            prepared_geoip.as_ref(),
+        )
+        .await?
+    };
     // The named-TUN fake-IP pin gates first so a rejected candidate never
     // publishes the moving pool. The resolver itself — and every other
     // install this rebuild produced — stays unpublished until the swap's
@@ -2446,6 +2459,9 @@ fn prepare_mutation_outbound_binding(
     state: &AppState,
     candidate: &RawConfig,
 ) -> Result<PreinstalledBinding, (StatusCode, String)> {
+    if state.managed_effective_config {
+        return Ok(PreinstalledBinding::default());
+    }
     // Shared by PATCH, PUT and warm rebuilds: reject a held off->on
     // acquisition before installing a binding or starting candidate I/O.
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
@@ -2529,7 +2545,8 @@ async fn commit_raw_candidate(
     // must not be blocked by it).
     let restarts_tun = {
         let committed = state.raw_config.read();
-        candidate.tun.as_ref().is_some_and(|t| t.enable)
+        !state.managed_effective_config
+            && candidate.tun.as_ref().is_some_and(|t| t.enable)
             && (committed.tun != candidate.tun
                 || committed.max_connections != candidate.max_connections
                 || committed.sniffer != candidate.sniffer
@@ -4764,7 +4781,8 @@ async fn swap_config_and_reconcile_tun(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
-    let new_enable = candidate.tun.as_ref().is_some_and(|t| t.enable);
+    let manages_listeners = !state.managed_effective_config;
+    let new_enable = manages_listeners && candidate.tun.as_ref().is_some_and(|t| t.enable);
     // Read the committed document for the old-side diffs — a read guard
     // only: `CONFIG_MUTATION` is the sole writer lane, so these stay true
     // through the candidate-stage settles below. Nothing here may await:
@@ -4782,7 +4800,7 @@ async fn swap_config_and_reconcile_tun(
         listeners_changed,
     ) = {
         let guard = state.raw_config.read();
-        let old = guard.tun.as_ref().is_some_and(|t| t.enable);
+        let old = manages_listeners && guard.tun.as_ref().is_some_and(|t| t.enable);
         // Semantic diff (issue #543): compare the PARSED `TunConfig`s so
         // any real listener-parameter change (`mtu`, `auto-route`,
         // `dns-hijack`, addresses, `stack`, inherited `max-connections`,
@@ -4910,6 +4928,7 @@ async fn swap_config_and_reconcile_tun(
 
     let tun_will_spawn = new_enable && (!old_enable || fake_ip_changed || tun_changed);
     let mut dns_plan = match &publish.dns {
+        Some(_) if !manages_listeners => Some(DnsListenPlan::Remove),
         Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
         None => None,
     };
@@ -5133,6 +5152,10 @@ async fn swap_config_and_reconcile_tun(
         // (`publish_respect_rules`), so a dial in between fails closed instead
         // of dialling the new upstreams through the old rule table.
         let dns = if let Some((dns, plan)) = dns {
+            if state.managed_effective_config {
+                dns.resolver
+                    .restore_reverse_cache(prior_resolver.reverse_cache_snapshot());
+            }
             install_dns_publish(&state.tunnel, &state.dns_server, &dns, plan);
             Some(dns)
         } else {
@@ -5471,7 +5494,7 @@ async fn put_configs(
             match String::from_utf8(bytes) {
                 Ok(s) => s,
                 Err(_) => {
-                    return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid UTF-8")
+                    return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid UTF-8");
                 }
             }
         }
@@ -5479,7 +5502,7 @@ async fn put_configs(
             return reload_rejected(
                 StatusCode::BAD_REQUEST,
                 "request body must contain 'path' or 'payload'",
-            )
+            );
         }
     };
 
@@ -5489,7 +5512,7 @@ async fn put_configs(
     let mut raw_config: RawConfig = match meowz_config::parse_raw_yaml(&yaml) {
         Ok(c) => c,
         Err(e) => {
-            return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"))
+            return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"));
         }
     };
 
@@ -5568,7 +5591,7 @@ async fn put_configs(
             return reload_rejected(
                 StatusCode::BAD_REQUEST,
                 &format!("listeners config error: {e}"),
-            )
+            );
         }
     };
     // The `type: anytls`/`type: vless` feature gates are unbypassable,
@@ -9465,6 +9488,38 @@ mod managed_fallback_geoip_tests {
         assert_eq!(committed.ipv6, Some(false));
         assert!(committed.geodata.is_none());
         assert!(Arc::ptr_eq(&original, &tunnel.resolver()));
+    }
+
+    #[tokio::test]
+    async fn managed_rule_edit_leaves_profile_dns_listener_under_host_control() {
+        let host_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = host_socket.local_addr().unwrap();
+        for enabled in [true, false] {
+            let initial = meowz_config::parse_raw_yaml(&format!(
+                "dns:\n  enable: {enabled}\n  listen: '{address}'\n  nameserver: ['tcp://127.0.0.1:9#DIRECT']\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .unwrap();
+            let (router, tunnel, raw) = managed_router_without_reader(initial).await;
+            let original = tunnel.resolver();
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/rules/append")
+                        .header("content-type", "application/json")
+                        .header("authorization", "Bearer test-managed")
+                        .body(Body::from(r#"{"rule":"DOMAIN,managed.test,DIRECT"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                raw.read().rules.as_deref().unwrap(),
+                ["MATCH,DIRECT", "DOMAIN,managed.test,DIRECT"]
+            );
+            assert_eq!(Arc::ptr_eq(&original, &tunnel.resolver()), !enabled);
+        }
     }
 
     #[tokio::test]

@@ -44,6 +44,9 @@ pub enum Status {
     BufferTooSmall = 8,
     Expired = 9,
     RequiresReattach = 10,
+    DnsGeoIpUnavailable = 11,
+    DnsProxyUnavailable = 12,
+    DnsProxyUdpUnsupported = 13,
 }
 
 const ABI_VERSION: u32 = 1 << 16;
@@ -221,6 +224,8 @@ pub extern "C" fn meowz_capabilities() -> u64 {
         | 512
         | 1024
         | (u64::from(history::AVAILABLE) << 11)
+        | (1 << 12)
+        | (1 << 13)
 }
 
 #[no_mangle]
@@ -284,11 +289,35 @@ pub unsafe extern "C" fn meowz_engine_create(
         yaml,
         home: PathBuf::from(home),
         controller,
+        dashboard: None,
+        dns_checks: diagnostics::DnsChecks::default(),
+        fallback_geoip: None,
         host,
         owner_lookup: None,
         traffic_context: history::TrafficContext::default(),
     })));
     Status::Ok
+}
+
+/// # Safety
+/// The engine handle remains valid throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_set_dns_validation(
+    handle: *const EngineHandle,
+    flags: u32,
+    snapshot: *const meowz_config::PreparedFallbackGeoIp,
+) -> Status {
+    let (Some(engine), Some(checks)) = (
+        unsafe { handle.as_ref() },
+        diagnostics::DnsChecks::from_flags(flags),
+    ) else {
+        return Status::Invalid;
+    };
+    let snapshot = unsafe { snapshot.as_ref() };
+    if snapshot.is_some() && !checks.require_geoip {
+        return Status::Invalid;
+    }
+    engine.set_dns_checks(checks, snapshot)
 }
 
 /// # Safety
@@ -324,6 +353,45 @@ pub unsafe extern "C" fn meowz_engine_get_controller_port(
     };
     *port = ready.port;
     Status::Ok
+}
+
+/// # Safety
+/// The handle and credential bytes are valid throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_set_dashboard_controller(
+    handle: *const EngineHandle,
+    port: u16,
+    credential: Bytes,
+) -> Status {
+    let (Some(engine), Some(credential)) =
+        (unsafe { (handle.as_ref(), credential.to_string(256)) })
+    else {
+        return Status::Invalid;
+    };
+    if credential.is_empty() || !credential.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Status::Invalid;
+    }
+    engine.set_dashboard(port, credential)
+}
+
+/// # Safety
+/// The handle and writable port are valid throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_get_dashboard_controller_port(
+    handle: *const EngineHandle,
+    port: *mut u16,
+) -> Status {
+    let (Some(engine), Some(port)) = (unsafe { (handle.as_ref(), port.as_mut()) }) else {
+        return Status::Invalid;
+    };
+    match runtime::ready(engine) {
+        Ok(ready) if ready.dashboard_port != 0 => {
+            *port = ready.dashboard_port;
+            Status::Ok
+        }
+        Ok(_) => Status::Unsupported,
+        Err(status) => status,
+    }
 }
 
 /// # Safety

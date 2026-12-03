@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -49,9 +50,7 @@ static void finish_provider(int listener) {
     close(listener);
 }
 
-static void check_controller(uint16_t port, const char *token, unsigned expected_code) {
-    char request[256];
-    char response[256];
+static int controller_socket(uint16_t port) {
     struct sockaddr_in address = {0};
     struct timeval timeout = {5, 0};
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -61,15 +60,60 @@ static void check_controller(uint16_t port, const char *token, unsigned expected
     address.sin_port = htons(port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     assert(connect(sock, (struct sockaddr *)&address, sizeof(address)) == 0);
-    int n = snprintf(request, sizeof(request), "GET /version HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n", token);
-    assert(n > 0 && n < (int)sizeof(request));
-    assert(write(sock, request, (size_t)n) == n);
+    return sock;
+}
+
+static void check_response_code(int sock, unsigned expected_code) {
+    char response[512];
     ssize_t size = read(sock, response, sizeof(response) - 1);
     assert(size > 0);
     response[size] = '\0';
     unsigned code = 0;
     assert(sscanf(response, "HTTP/1.1 %u", &code) == 1);
     assert(code == expected_code);
+}
+
+static void controller_request(int sock, const char *token, unsigned expected_code, int websocket) {
+    char request[512];
+    const char *headers = websocket ?
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" : "";
+    int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n%s\r\n",
+                     websocket ? "/logs" : "/version", token, headers);
+    assert(n > 0 && n < (int)sizeof(request));
+    assert(write(sock, request, (size_t)n) == n);
+    check_response_code(sock, expected_code);
+}
+
+static void check_controller(uint16_t port, const char *token, unsigned expected_code) {
+    int sock = controller_socket(port);
+    controller_request(sock, token, expected_code, 0);
+    close(sock);
+}
+
+static void controller_append_rule(uint16_t port, const char *token, const char *domain) {
+    char body[128];
+    int body_len = snprintf(body, sizeof(body), "{\"rule\":\"DOMAIN,%s,DIRECT\"}", domain);
+    assert(body_len > 0 && body_len < (int)sizeof(body));
+    char request[512];
+    int length = snprintf(request, sizeof(request),
+        "POST /rules/append HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n"
+        "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+        token, body_len, body);
+    assert(length > 0 && length < (int)sizeof(request));
+    int sock = controller_socket(port);
+    assert(write(sock, request, (size_t)length) == length);
+    check_response_code(sock, 204);
+    close(sock);
+}
+
+static void check_controller_closed(int sock) {
+    char response[512];
+    ssize_t size;
+    do {
+        size = read(sock, response, sizeof(response));
+    } while (size > 0);
+    assert(size == 0 || (size < 0 && errno == ECONNRESET));
     close(sock);
 }
 
@@ -217,6 +261,8 @@ int main(int argc, char **argv) {
     assert(meowz_abi_version() == (1u << 16));
     assert(meowz_capabilities() & MEOWZ_CAP_CONNECTION_OWNER);
     assert(meowz_capabilities() & MEOWZ_CAP_CONFIG_DIAGNOSTICS);
+    assert(meowz_capabilities() & MEOWZ_CAP_DASHBOARD_CONTROLLER);
+    assert(meowz_capabilities() & MEOWZ_CAP_DNS_VALIDATION);
     char path[4096];
     int length = snprintf(path, sizeof(path), "%s/rules.yaml", argv[1]);
     assert(length > 0 && (size_t)length < sizeof(path));
@@ -226,12 +272,21 @@ int main(int argc, char **argv) {
     assert(fclose(file) == 0);
     atomic_uint owner_calls = 0;
     const char *token = "safe_contract_test_token_aaaaa999999";
+    const char *dashboard_token = "old-secret";
+    const uint32_t strict_dns = MEOWZ_DNS_REQUIRE_FALLBACK_GEOIP | MEOWZ_DNS_REQUIRE_PROXY_CAPABILITIES;
+    const char *strict_geoip =
+        "enable: true\nnameserver: [127.0.0.1:9]\nfallback: [127.0.0.1:9]\nfallback-filter: {geoip: true}";
+    const char *missing_country =
+        "dns: {enable: true, nameserver: ['127.0.0.1:9'], fallback: ['127.0.0.1:9'], fallback-filter: {geoip: true}}\n";
+    char diagnostic[2048];
+    size_t required = 0;
     uint16_t provider_port = 0;
     int provider = delayed_provider(&provider_port);
     char yaml[2048];
     int yaml_length = snprintf(yaml, sizeof(yaml),
         "mode: rule\ntcp-concurrent: false\nunified-delay: true\n"
         "proxies:\n  - {name: owner-dns, type: dns}\n"
+        "  - {name: tcp-only, type: http, server: 127.0.0.1, port: 9}\n"
         "rules:\n  - AND,((UID,10042),(PROCESS-NAME,dev.meowz.owner)),owner-dns\n"
         "  - MATCH,REJECT\nhosts:\n  meow.test: 192.0.2.5\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:9\n"
         "logbook: {enable: true}\ntraffic-ledger: {enable: true}\n"
@@ -248,7 +303,37 @@ int main(int argc, char **argv) {
         .context = &owner_calls,
     };
     meowz_engine *engine = NULL;
+    assert(meowz_config_validate_ex(bytes(missing_country), bytes(""), MEOWZ_CONFIG_STRUCTURE_ONLY,
+        NULL, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(meowz_config_validate_ex(bytes(missing_country), config.data_dir, strict_dns,
+        NULL, diagnostic, sizeof(diagnostic), &required) == MEOWZ_DNS_GEOIP_UNAVAILABLE);
+    assert(strstr(diagnostic, "verified GeoIP database required") != NULL);
+    const char *inherited_proxy =
+        "dns: {enable: true, nameserver: ['127.0.0.1:9'], "
+        "fallback: ['tcp://127.0.0.1:9#DIRECT'], fallback-filter: {geoip: false}}";
+    assert(meowz_config_validate_ex(bytes(inherited_proxy), config.data_dir, strict_dns,
+        NULL, diagnostic, sizeof(diagnostic), &required) == MEOWZ_DNS_PROXY_UNAVAILABLE);
+    assert(meowz_config_validate_ex(bytes(inherited_proxy), config.data_dir,
+        MEOWZ_DNS_REQUIRE_PRIMARY_PROXY_CAPABILITIES, NULL,
+        diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    meowz_fallback_geoip *snapshot = NULL;
+    assert(meowz_fallback_geoip_create(bytes("invalid MMDB"), &snapshot, NULL, 0, NULL)
+        == MEOWZ_DNS_GEOIP_UNAVAILABLE && snapshot == NULL);
+    meowz_engine_config strict_config = config;
+    strict_config.yaml = bytes(missing_country);
+    assert(meowz_engine_create(&strict_config, &engine) == MEOWZ_OK);
+    assert(meowz_engine_set_dns_validation(engine, strict_dns, NULL) == MEOWZ_OK);
+    assert(meowz_engine_start(engine) == MEOWZ_OK);
+    assert(meowz_engine_wait_ready(engine, 15000) == MEOWZ_DNS_GEOIP_UNAVAILABLE);
+    assert(meowz_engine_error(engine, diagnostic, sizeof(diagnostic), NULL) == MEOWZ_OK);
+    assert(strstr(diagnostic, "verified GeoIP database required") != NULL);
+    assert(meowz_engine_destroy(engine) == MEOWZ_OK);
+    engine = NULL;
     assert(meowz_engine_create(&config, &engine) == MEOWZ_OK);
+    assert(meowz_engine_set_dns_validation(engine, strict_dns, NULL) == MEOWZ_OK);
+    assert(meowz_engine_set_dashboard_controller(engine, 0, bytes(token)) == MEOWZ_INVALID);
+    assert(meowz_engine_set_dashboard_controller(engine, 0, bytes("")) == MEOWZ_INVALID);
+    assert(meowz_engine_set_dashboard_controller(engine, 0, bytes(dashboard_token)) == MEOWZ_OK);
     assert(meowz_engine_wait_ready(engine, 0) == MEOWZ_TIMEOUT);
     assert(meowz_capabilities() & MEOWZ_CAP_HISTORY);
     assert(meowz_capabilities() & MEOWZ_CAP_NETWORK_EVENTS);
@@ -266,11 +351,18 @@ int main(int argc, char **argv) {
     }
     assert(readiness == MEOWZ_OK);
     uint16_t port = 0;
+    uint16_t dashboard_port = 0;
     assert(meowz_engine_get_controller_port(engine, &port) == MEOWZ_OK && port != 0);
+    assert(meowz_engine_get_dashboard_controller_port(engine, &dashboard_port) == MEOWZ_OK);
+    assert(dashboard_port != 0 && dashboard_port != port);
     check_controller(port, token, 200);
-    check_controller(port, "wrong", 401);
-    char diagnostic[1024];
-    size_t required = 0;
+    check_controller(port, dashboard_token, 401);
+    check_controller(dashboard_port, dashboard_token, 200);
+    check_controller(dashboard_port, token, 401);
+    int internal_http = controller_socket(port);
+    int dashboard_logs = controller_socket(dashboard_port);
+    controller_request(internal_http, token, 200, 0);
+    controller_request(dashboard_logs, dashboard_token, 101, 1);
     assert(meowz_engine_get_provider_states(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
     assert(strstr(diagnostic, "\"local\":\"ready\"") != NULL);
     assert(strstr(diagnostic, "\"late\":\"pending\"") != NULL);
@@ -316,6 +408,40 @@ int main(int argc, char **argv) {
     assert(meowz_engine_replace_dns(engine, revision, bytes("enhanced-mode: invalid"), &revision) == MEOWZ_INVALID);
     assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 1);
     meowz_dns_candidate *candidate = NULL;
+    assert(meowz_engine_prepare_dns(engine, revision, bytes(strict_geoip),
+        &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_DNS_GEOIP_UNAVAILABLE);
+    assert(candidate == NULL && strstr(diagnostic, "verified GeoIP database required") != NULL);
+    assert(meowz_engine_prepare_dns_ex(engine, revision, bytes(strict_geoip), 0,
+        &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_DNS_GEOIP_UNAVAILABLE);
+    assert(candidate == NULL);
+    const char *inherited_dns =
+        "enable: true\nnameserver: ['127.0.0.1:9']\n"
+        "fallback: ['tcp://127.0.0.1:9#DIRECT']\nfallback-filter: {geoip: false}";
+    assert(meowz_engine_prepare_dns(engine, revision, bytes(inherited_dns),
+        &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_DNS_PROXY_UNAVAILABLE);
+    assert(meowz_engine_prepare_dns_ex(engine, revision, bytes(inherited_dns),
+        MEOWZ_DNS_REQUIRE_PRIMARY_PROXY_CAPABILITIES,
+        &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    meowz_dns_candidate_release(candidate);
+    candidate = NULL;
+    assert(meowz_engine_prepare_dns(engine, revision, bytes("enable: true\nnameserver: ['tcp://127.0.0.1:9#missing']"),
+        &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_DNS_PROXY_UNAVAILABLE);
+    assert(candidate == NULL);
+    assert(meowz_engine_prepare_dns(engine, revision, bytes("enable: true\nnameserver: ['udp://127.0.0.1:9#tcp-only']"),
+        &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_DNS_PROXY_UDP_UNSUPPORTED);
+    assert(candidate == NULL);
+    assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 1);
+    assert(meowz_engine_prepare_dns(engine, revision,
+        bytes("enable: true\nnameserver: ['https://192.0.2.1/private-path?token=raw-token']\n"
+              "fallback: ['192.0.2.2']\nfallback-filter: {geoip: false}\n"
+              "direct-nameserver: ['192.0.2.3']\nproxy-server-nameserver: ['192.0.2.4']\n"
+              "default-nameserver: ['192.0.2.5']"),
+        &candidate, NULL, 0, NULL) == MEOWZ_OK);
+    assert(meowz_dns_candidate_get_details(candidate, NULL, 0, &required) == MEOWZ_BUFFER_TOO_SMALL);
+    assert(meowz_dns_candidate_get_details(candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(strstr(diagnostic, "https://192.0.2.1:443") && strstr(diagnostic, "192.0.2.5:53"));
+    assert(!strstr(diagnostic, "raw-token") && !strstr(diagnostic, "private-path"));
+    meowz_dns_candidate_release(candidate);
     assert(meowz_engine_prepare_dns(engine, revision, bytes("enhanced-mode: foo"),
         &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_INVALID);
     assert(candidate == NULL && strstr(diagnostic, "enhanced-mode") != NULL);
@@ -338,7 +464,19 @@ int main(int argc, char **argv) {
     assert(meowz_engine_get_dns_state(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
     assert(strstr(diagnostic, "\"mode\":\"redir-host\"") != NULL);
     assert(strstr(diagnostic, "127.0.0.1") == NULL);
+    assert(meowz_engine_get_dns_details(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(strstr(diagnostic, "udp://127.0.0.1:9") != NULL);
     assert(meowz_engine_replace_dns(engine, 1, bytes("enable: false"), &revision) == MEOWZ_EXPIRED);
+    assert(meowz_engine_prepare_dns_ex(engine, revision, bytes(inherited_dns),
+        MEOWZ_DNS_REQUIRE_PRIMARY_PROXY_CAPABILITIES, &candidate, NULL, 0, NULL) == MEOWZ_OK);
+    assert(meowz_engine_commit_dns(engine, candidate, NULL, NULL, &revision) == MEOWZ_OK && revision == 3);
+    meowz_dns_candidate_release(candidate);
+    controller_append_rule(port, token, "app.example.test");
+    controller_append_rule(dashboard_port, dashboard_token, "dashboard.example.test");
+    assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 3);
+    assert(meowz_engine_get_dns_details(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(strstr(diagnostic, "\"fallback\":[{") != NULL);
+    assert(strstr(diagnostic, "\"egress\":\"namedProxy\"") != NULL);
     assert(meowz_engine_network_changed(engine, 2) == MEOWZ_OK);
     assert(meowz_engine_network_changed(engine, 2) == MEOWZ_OK);
     assert(meowz_engine_network_changed(engine, 1) == MEOWZ_EXPIRED);
@@ -397,6 +535,8 @@ int main(int argc, char **argv) {
         close(pair[1]);
     }
     assert(meowz_engine_record_network_change(engine, 2, 0, bytes("Stopped"), bytes("")) == MEOWZ_CLOSED);
+    check_controller_closed(internal_http);
+    check_controller_closed(dashboard_logs);
     assert(meowz_engine_destroy(engine) == MEOWZ_OK);
     char history[8192];
     assert(meowz_history_read_events(config.data_dir, bytes(""), NULL, 0, &required) == MEOWZ_BUFFER_TOO_SMALL);
