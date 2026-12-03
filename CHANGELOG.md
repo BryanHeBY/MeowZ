@@ -8,6 +8,21 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-03
+
+### Added
+
+- Ship an Android Full native library and its C header for downstream VPN
+  integration. The library shares the MeowZ forwarding stack and includes
+  the Android ZeroTier adapter.
+
+### Changed
+
+- Include `version.txt` in the stable release workflow and check the platform
+  archive names against the release version.
+- Skip existing usable crate versions when resuming publication, including
+  versions uploaded manually before CI.
+
 ## [1.0.1] - 2026-12-02
 
 ### Changed

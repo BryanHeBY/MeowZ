@@ -20,13 +20,13 @@ async-trait.workspace = true
 dashmap.workspace = true
 ipnet.workspace = true
 libc = "0.2"
-meowz = { path = "../meowz", version = "1.0.1", default-features = false, optional = true }
+meowz = { path = "../meowz", version = "1.0.2", default-features = false, optional = true }
 meowz-api.workspace = true
 meowz-common.workspace = true
 meowz-config.workspace = true
 meowz-dns.workspace = true
 meowz-listener = { workspace = true, features = ["listener-tun"] }
-meowz-overlay-policy = { path = "../meowz-overlay-policy", version = "1.0.1", optional = true }
+meowz-overlay-policy = { path = "../meowz-overlay-policy", version = "1.0.2", optional = true }
 meowz-tunnel.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, optional = true }
