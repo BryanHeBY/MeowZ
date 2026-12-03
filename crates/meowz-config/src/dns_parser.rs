@@ -4825,7 +4825,10 @@ mod tests {
         else {
             panic!("strict must reject an invalid policy URL");
         };
-        assert!(err.to_string().contains("bogus"), "unexpected: {err}");
+        let message = err.to_string();
+        assert!(message.contains("entry 'example.com': invalid URL at position 1"));
+        assert!(message.contains("unsupported nameserver scheme"));
+        assert!(!message.contains("bogus://8.8.8.8"));
     }
 
     /// `geosite:` policy keys with no loaded DB silently dropped the whole
