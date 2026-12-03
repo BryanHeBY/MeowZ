@@ -7,8 +7,7 @@ name: Toolchain drift canary
 # a red run means "bump rust-toolchain.toml and fix the new warnings".
 on:
   schedule:
-    # GitHub only fires `schedule` from the default branch — the canary can
-    # be exercised via workflow_dispatch only after this file lands on main.
+    # GitHub schedules this from the default branch (dev).
     - cron: "17 5 * * 1" # Mondays 05:17 UTC
   workflow_dispatch:
 
@@ -26,10 +25,6 @@ permissions:
 jobs:
   stable-lint:
     runs-on: ubuntu-latest
-    # Scheduled workflows also fire on forks that enable Actions — don't
-    # burn the fork owner's minutes on a canary only the upstream cares
-    # about.
-    if: github.event.repository.fork == false
     steps:
       - uses: actions/checkout@v7.0.1
 
