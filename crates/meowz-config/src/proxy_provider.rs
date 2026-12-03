@@ -3781,6 +3781,14 @@ header:
         );
     }
 
+    fn bound_without_listening() -> tokio::net::TcpSocket {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        // Reserve an OS-selected port so the direct dial gets a refusal.
+        // A fixed privileged port can be filtered by the host.
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket
+    }
+
     /// `override.dialer-proxy: ""` is upstream's "clear the chain" knob:
     /// `Apply` writes the empty string unconditionally, stripping both the
     /// provider-level field and the node's own — the node must dial
@@ -3788,10 +3796,14 @@ header:
     #[tokio::test]
     async fn provider_override_empty_dialer_proxy_clears_chain() {
         let dir = tempfile::tempdir().unwrap();
+        let endpoint = bound_without_listening();
+        let port = endpoint.local_addr().unwrap().port();
         std::fs::write(
             dir.path().join("nodes.yaml"),
-            "proxies:\n  - {name: n1, type: socks5, server: 127.0.0.1, \
-             port: 1, dialer-proxy: node-hop}\n",
+            format!(
+                "proxies:\n  - {{name: n1, type: socks5, server: 127.0.0.1, \
+                     port: {port}, dialer-proxy: node-hop}}\n"
+            ),
         )
         .unwrap();
         let mut raw = raw_file_provider("nodes.yaml");
@@ -3816,7 +3828,7 @@ header:
             "a cleared chain declares no dialer names"
         );
 
-        // The dial must go direct: refusal from 127.0.0.1:1, not a
+        // The dial must go direct: refusal from the test endpoint, not a
         // registry miss naming either lower-level hop.
         let node = p.proxies().into_iter().next().expect("node must parse");
         let meta = meowz_common::Metadata {
@@ -3828,7 +3840,7 @@ header:
             .dial_tcp(&meta)
             .await
             .err()
-            .expect("127.0.0.1:1 refuses");
+            .expect("the test endpoint refuses");
         assert!(
             !err.to_string().contains("hop"),
             "cleared chain must not resolve any dialer name: {err}"
@@ -4355,11 +4367,15 @@ header:
     #[tokio::test]
     async fn provider_refresh_reapplies_dialer_proxy() {
         let dir = tempfile::tempdir().unwrap();
+        let endpoint = bound_without_listening();
+        let port = endpoint.local_addr().unwrap().port();
         let path = dir.path().join("nodes.yaml");
         std::fs::write(
             &path,
-            "proxies:\n  - {name: n1, type: socks5, server: 127.0.0.1, \
-             port: 1, dialer-proxy: front}\n",
+            format!(
+                "proxies:\n  - {{name: n1, type: socks5, server: 127.0.0.1, \
+                     port: {port}, dialer-proxy: front}}\n"
+            ),
         )
         .unwrap();
         let registry = meowz_proxy::dialer::ProxyRegistry::default();
@@ -4393,10 +4409,10 @@ header:
         assert_eq!(front.seen.lock().unwrap().len(), 1);
 
         // Generation 2 drops the field — the rebuilt node dials its server
-        // directly (127.0.0.1:1 refuses fast) and the declaration clears.
+        // directly and the declaration clears.
         std::fs::write(
             &path,
-            "proxies:\n  - {name: n1, type: socks5, server: 127.0.0.1, port: 1}\n",
+            format!("proxies:\n  - {{name: n1, type: socks5, server: 127.0.0.1, port: {port}}}\n"),
         )
         .unwrap();
         p.refresh().await.unwrap();
