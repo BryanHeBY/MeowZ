@@ -24,7 +24,7 @@ Mihomo-style configurations continue to work. Starting in 1.0.1, fresh installat
 
 ### Proxy Protocols
 - **Shadowsocks** -- TCP and UDP relay, AEAD and stream ciphers (aes-256-gcm, chacha20-ietf-poly1305, etc.)
-- **Trojan** -- TLS 1.2/1.3 (BoringSSL), SNI, optional skip-cert-verify
+- **Trojan** -- TLS 1.2/1.3 (BoringSSL), raw TCP and WebSocket (WSS) transports, native UDP relay, SNI, optional skip-cert-verify
 - **Hysteria2** -- QUIC-based TCP and UDP relay, Salamander obfs, port hopping, down bandwidth auth hint, SNI, skip-cert-verify, and certificate pinning
 - **VLESS** -- Plain VLESS and XTLS-Vision splice; TLS, WebSocket, gRPC, H2, HTTPUpgrade transports
 - **VMess** -- AEAD VMess outbound with TCP/WebSocket transports

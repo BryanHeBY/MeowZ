@@ -38,6 +38,10 @@ const MAX_STREAM_PENDING_FRAMES: usize = 1024;
 /// Maximum live streams per server session.
 const MAX_STREAMS_PER_SESSION: usize = 128;
 
+const ENCODE_SCRATCH_BASELINE: usize = 64 * 1024;
+const ENCODE_SCRATCH_RETAIN_LIMIT: usize = 4 * ENCODE_SCRATCH_BASELINE;
+const ENCODE_SCRATCH_COOLDOWN: Duration = Duration::from_millis(100);
+
 /// The shared control-write deadline — upstream's 5 s `writeAndRetry`
 /// bound on every control frame. Applied twice by design: at admission
 /// (`write_control_frame` — queue wait plus completion) and at the
@@ -1826,13 +1830,22 @@ impl Session {
         // non-vectored and padding write paths fill.
         let mut requests: Vec<WriteRequest> = Vec::new();
         let mut frames: Vec<WireFrame> = Vec::new();
-        let mut encode_scratch = BytesMut::with_capacity(64 * 1024);
+        let mut encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+        let mut scratch_deadline = None;
         loop {
             let closed = self.close_notify.notified();
             tokio::pin!(closed);
             closed.as_mut().enable();
             if self.is_closed() {
                 break;
+            }
+            // Ready batches can reuse a burst allocation. Release it before
+            // parking on an empty queue, including on runtimes without a timer.
+            if scratch_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || (scratch_deadline.is_some() && receiver.is_empty())
+            {
+                encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+                scratch_deadline = None;
             }
             let first = tokio::select! {
                 biased;
@@ -1855,6 +1868,9 @@ impl Session {
             };
             requests.clear();
             frames.clear();
+            if encode_scratch.capacity() > ENCODE_SCRATCH_RETAIN_LIMIT {
+                scratch_deadline.get_or_insert_with(|| Instant::now() + ENCODE_SCRATCH_COOLDOWN);
+            }
             if let Err(error) = &result {
                 tracing::debug!(session_id = self.id(), %error, "AnyTLS session writer failed");
             }
@@ -2087,13 +2103,17 @@ impl Session {
                 for frame in frames.iter() {
                     frame.encode_into(encode_scratch);
                 }
-                self.write_with_padding_locked(
-                    &mut **writer,
-                    padding_factory.as_deref(),
-                    encode_scratch.split(),
-                    force_deadline,
-                )
-                .await
+                let capacity = encode_scratch.capacity();
+                let result = self
+                    .write_with_padding_locked(
+                        &mut **writer,
+                        padding_factory.as_deref(),
+                        encode_scratch.split(),
+                        force_deadline,
+                    )
+                    .await;
+                let _ = encode_scratch.try_reclaim(capacity);
+                result
             } else {
                 self.write_wire_locked(
                     &mut **writer,

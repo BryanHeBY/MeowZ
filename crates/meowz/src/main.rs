@@ -255,6 +255,23 @@ struct Logging {
 
 type ReadyCallback = Box<dyn FnOnce() -> Result<()> + Send>;
 
+/// Install subscriber and `log` bridge manually: `tracing_subscriber`'s
+/// `init()` would register a *plain* `tracing_log::LogTracer` (and panic
+/// over an already-registered logger), but dependency frame dumps must be
+/// dropped before they ever become tracing events — see
+/// [`meowz::log_sanitizer`]. The bridge goes in first so no record can
+/// race past it during startup.
+fn install_subscriber_and_log_bridge<S>(subscriber: S) -> Result<()>
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    log::set_boxed_logger(Box::new(meowz::log_sanitizer::SanitizingLogTracer::new()))
+        .map_err(|e| anyhow::anyhow!("failed to install the sanitizing log bridge: {e}"))?;
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|e| anyhow::anyhow!("failed to install the tracing subscriber: {e}"))?;
+    Ok(())
+}
+
 fn main() -> std::process::ExitCode {
     match run_cli() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -388,10 +405,10 @@ fn init_logging(target: &LogTarget) -> Result<Logging> {
             let filter = env_filter();
             let log_level = log_max_level(&filter);
             let (filter_layer, reload_handle) = tracing_subscriber::reload::Layer::new(filter);
-            tracing_subscriber::registry()
+            let subscriber = tracing_subscriber::registry()
                 .with(tracing_subscriber::fmt::layer().with_filter(filter_layer))
-                .with(log_layer)
-                .init();
+                .with(log_layer);
+            install_subscriber_and_log_bridge(subscriber)?;
             log::set_max_level(log_level);
             meowz_api::log_stream::install_log_reloader(move |level| {
                 let filter = tracing_subscriber::EnvFilter::new(normalize_level(level));
@@ -432,15 +449,15 @@ fn init_logging(target: &LogTarget) -> Result<Logging> {
             let filter = env_filter();
             let log_level = log_max_level(&filter);
             let (filter_layer, reload_handle) = tracing_subscriber::reload::Layer::new(filter);
-            tracing_subscriber::registry()
+            let subscriber = tracing_subscriber::registry()
                 .with(
                     tracing_subscriber::fmt::layer()
                         .with_writer(writer)
                         .with_ansi(false)
                         .with_filter(filter_layer),
                 )
-                .with(log_layer)
-                .init();
+                .with(log_layer);
+            install_subscriber_and_log_bridge(subscriber)?;
             log::set_max_level(log_level);
             meowz_api::log_stream::install_log_reloader(move |level| {
                 let filter = tracing_subscriber::EnvFilter::new(normalize_level(level));
