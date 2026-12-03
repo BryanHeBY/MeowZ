@@ -32,6 +32,7 @@ pub(crate) struct Options {
     pub controller: Option<(u16, String)>,
     pub host: Arc<Host>,
     pub owner_lookup: Option<crate::owner::Callback>,
+    pub traffic_context: crate::history::TrafficContext,
 }
 
 pub(crate) type ProxyProviders =
@@ -43,6 +44,7 @@ pub(crate) struct Ready {
     pub runtime: Handle,
     pub port: u16,
     pub resources: PathBuf,
+    pub fallback_geoip: Arc<Mutex<Option<meowz_config::PreparedFallbackGeoIp>>>,
     pub raw: Arc<RwLock<meowz_config::raw::RawConfig>>,
     pub proxies: Arc<ProxyProviders>,
     pub rule_providers: Arc<
@@ -90,6 +92,47 @@ impl Engine {
         };
         options.owner_lookup = lookup;
         Status::Ok
+    }
+
+    pub(crate) fn set_raw_dns(
+        &self,
+        start: Option<crate::dns::Start<u8>>,
+        cancel: Option<crate::dns::Cancel>,
+    ) -> Status {
+        let options = self.options.lock();
+        if self.stop.is_cancelled() {
+            return Status::Closed;
+        }
+        if options.is_none() {
+            return Status::Busy;
+        }
+        self.host.dns.set_raw(start, cancel);
+        Status::Ok
+    }
+
+    pub(crate) fn set_traffic_context(
+        &self,
+        generation: u64,
+        context: crate::history::TrafficContext,
+    ) -> Status {
+        let mut options = self.options.lock();
+        let state = self.state.lock();
+        if self.stop.is_cancelled() {
+            return Status::Closed;
+        }
+        if state.network_generation != generation {
+            return Status::Expired;
+        }
+        if state.ready.is_some() {
+            drop(options);
+            context.apply();
+            return Status::Ok;
+        }
+        if let Some(options) = options.as_mut() {
+            options.traffic_context = context;
+            return Status::Ok;
+        }
+        Status::Busy
     }
 
     pub(crate) fn start(self: &Arc<Self>) -> Status {
@@ -230,6 +273,7 @@ async fn run(
     meowz_common::set_socket_protector(options.host.clone());
 
     meowz_common::logbook::apply(meowz_config::raw::RawLogbook::enabled(raw.logbook.as_ref()));
+    options.traffic_context.apply();
     meowz_common::traffic_ledger::apply(
         meowz_config::raw::RawTrafficLedger::enabled(raw.traffic_ledger.as_ref()),
         meowz_config::raw::RawTrafficLedger::options(raw.traffic_ledger.as_ref()),
@@ -336,6 +380,9 @@ async fn run(
             runtime: Handle::current(),
             port,
             resources: home,
+            fallback_geoip: Arc::new(Mutex::new(
+                meowz_config::PreparedFallbackGeoIp::from_resolver(&config.dns.resolver),
+            )),
             raw,
             proxies: Arc::clone(&proxies),
             rule_providers: rules,

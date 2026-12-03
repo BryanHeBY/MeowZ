@@ -30,7 +30,7 @@ fn prepared_fallback_geoip_owns_verified_reader_and_preserves_unknown_addresses(
             .unwrap();
     assert!(Arc::ptr_eq(
         compiled.geoip_reader.as_ref().unwrap(),
-        &prepared.0
+        &prepared.reader
     ));
     let ip = |bytes| IpAddr::from(Ipv4Addr::from(bytes));
     assert!(!compiled.ip_gated(&[ip(DOMESTIC)]));

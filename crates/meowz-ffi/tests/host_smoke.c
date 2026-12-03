@@ -9,10 +9,44 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static meowz_bytes bytes(const char *text) {
     return (meowz_bytes){(const uint8_t *)text, strlen(text)};
+}
+
+static int delayed_provider(uint16_t *port) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    assert(sock >= 0);
+    struct timeval timeout = {10, 0};
+    assert(setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    struct sockaddr_in endpoint = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    assert(bind(sock, (struct sockaddr *)&endpoint, sizeof(endpoint)) == 0);
+    socklen_t size = sizeof(endpoint);
+    assert(getsockname(sock, (struct sockaddr *)&endpoint, &size) == 0);
+    *port = ntohs(endpoint.sin_port);
+    assert(listen(sock, 4) == 0);
+    return sock;
+}
+
+static void finish_provider(int listener) {
+    int sock = accept(listener, NULL, NULL);
+    assert(sock >= 0);
+    char request[4096];
+    assert(read(sock, request, sizeof(request)) > 0);
+    static const char content[] = "proxies: [{name: late-provider-node, type: direct}]\n";
+    char response[512];
+    int length = snprintf(response, sizeof(response),
+        "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+        sizeof(content) - 1, content);
+    assert(length > 0 && (size_t)length < sizeof(response));
+    assert(write(sock, response, (size_t)length) == length);
+    close(sock);
+    close(listener);
 }
 
 static void check_controller(uint16_t port, const char *token, unsigned expected_code) {
@@ -58,16 +92,19 @@ static int32_t connection_owner(
     return 1;
 }
 
-static void check_dns(int fd, uint8_t last_octet, int route_through_owner) {
+#define DNS_QUERY_LENGTH 55
+
+static void dns_query(uint8_t request[DNS_QUERY_LENGTH], uint8_t last_octet, int route_through_owner) {
     static const uint8_t question[] = {
         0xc0, 0xde, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         4, 'm', 'e', 'o', 'w', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1,
     };
-    uint8_t request[28 + sizeof(question)] = {
-        0x45, 0, 0, sizeof(request), 0, 0, 0, 0, 64, 17, 0, 0,
+    static const uint8_t header[] = {
+        0x45, 0, 0, DNS_QUERY_LENGTH, 0, 0, 0, 0, 64, 17, 0, 0,
         172, 19, 0, 1, 172, 19, 0, 2,
         0xcf, 0x08, 0, 53, 0, 8 + sizeof(question), 0, 0,
     };
+    memcpy(request, header, sizeof(header));
     request[19] = last_octet;
     if (route_through_owner) {
         memcpy(request + 16, (uint8_t[]){203, 0, 113, 53}, 4);
@@ -83,6 +120,12 @@ static void check_dns(int fd, uint8_t last_octet, int route_through_owner) {
     request[10] = (uint8_t)(checksum >> 8);
     request[11] = (uint8_t)checksum;
     memcpy(request + 28, question, sizeof(question));
+    assert(28 + sizeof(question) == DNS_QUERY_LENGTH);
+}
+
+static void check_dns(int fd, uint8_t last_octet, int route_through_owner) {
+    uint8_t request[DNS_QUERY_LENGTH];
+    dns_query(request, last_octet, route_through_owner);
     struct timeval timeout = {5, 0};
     assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
     assert(send(fd, request, sizeof(request), 0) == (ssize_t)sizeof(request));
@@ -93,6 +136,80 @@ static void check_dns(int fd, uint8_t last_octet, int route_through_owner) {
     assert(dns + 12u <= (size_t)length);
     assert(reply[dns] == 0xc0 && reply[dns + 1] == 0xde);
     assert((reply[dns + 2] & 0x80u) != 0 && reply[dns + 7] >= 1);
+}
+
+static void queue_dns(meowz_attachment *attachment, uint8_t qtype) {
+    uint8_t packet[DNS_QUERY_LENGTH];
+    dns_query(packet, 2, 0);
+    packet[DNS_QUERY_LENGTH - 3] = qtype;
+    meowz_packet_view_v1 view = {packet, sizeof(packet)};
+    size_t accepted = 0;
+    assert(meowz_packets_submit(attachment, &view, 1, &accepted) == MEOWZ_OK && accepted == 1);
+    for (int i = 0; i < 500; i++) {
+        uint32_t ready = 0;
+        assert(meowz_packets_arm(attachment, MEOWZ_PACKETS_READABLE, &ready) == MEOWZ_OK);
+        if (ready) {
+            return;
+        }
+        const struct timespec tick = {0, 10000000};
+        assert(nanosleep(&tick, NULL) == 0);
+    }
+    assert(!"DNS reply was not queued");
+}
+
+static void check_queued_dns_isolation(meowz_engine *engine, const meowz_attachment_config *tun) {
+    meowz_attachment *attachment = NULL;
+    assert(meowz_attachment_from_packets(engine, tun, &attachment) == MEOWZ_OK);
+    assert(meowz_attachment_wait_ready(attachment, 15000) == MEOWZ_OK);
+    uint8_t packet[512];
+    meowz_packet_buffer_v1 buffer = {packet, sizeof(packet), 0};
+    size_t written = 0;
+    queue_dns(attachment, 1);
+    assert(meowz_engine_network_changed(engine, 3) == MEOWZ_OK);
+    assert(meowz_packets_drain(attachment, &buffer, 1, &written) == MEOWZ_OK && written == 0);
+    queue_dns(attachment, 1);
+    uint64_t revision = 0;
+    assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK);
+    assert(meowz_engine_replace_dns(engine, revision, bytes("enable: false"), &revision) == MEOWZ_OK);
+    assert(meowz_packets_drain(attachment, &buffer, 1, &written) == MEOWZ_OK && written == 0);
+    queue_dns(attachment, 1);
+    assert(meowz_packets_drain(attachment, &buffer, 1, &written) == MEOWZ_OK && written == 1);
+    assert(buffer.len > 40 && (packet[31] & 15) == 2 && packet[35] == 0);
+    queue_dns(attachment, 16);
+    assert(meowz_packets_drain(attachment, &buffer, 1, &written) == MEOWZ_OK && written == 1);
+    assert(buffer.len > 60 && (packet[31] & 15) == 0 && packet[35] == 1);
+    assert(memcmp(packet + buffer.len - 10, "system-dns", 10) == 0);
+    assert(meowz_engine_replace_dns(engine, revision,
+        bytes("enable: true\nenhanced-mode: redir-host\nnameserver: [127.0.0.1:9]"), &revision) == MEOWZ_OK);
+    assert(meowz_attachment_request_stop(attachment) == MEOWZ_OK);
+    assert(meowz_attachment_wait_stopped(attachment, 15000) == MEOWZ_OK);
+    assert(meowz_attachment_destroy(attachment) == MEOWZ_OK);
+}
+
+static int32_t raw_dns(void *context, uint64_t id, uint64_t generation,
+                       meowz_bytes query, meowz_dns_wire_request *request) {
+    (void)context;
+    assert(id >= 1 && generation == 3 && query.len == 27);
+    if (query.data[24] != 16) {
+        return 0;
+    }
+    uint8_t answer[50];
+    memcpy(answer, query.data, query.len);
+    answer[2] |= 0x80;
+    answer[7] = 1;
+    static const uint8_t record[] = {
+        0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 0, 60, 0, 11,
+        10, 's', 'y', 's', 't', 'e', 'm', '-', 'd', 'n', 's',
+    };
+    memcpy(answer + query.len, record, sizeof(record));
+    assert(meowz_dns_wire_complete(request, 0, (meowz_bytes){answer, sizeof(answer)}) == MEOWZ_OK);
+    meowz_dns_wire_request_release(request);
+    return 1;
+}
+
+static int32_t persist_dns(void *context) {
+    int *attempts = context;
+    return ++*attempts > 1;
 }
 
 int main(int argc, char **argv) {
@@ -109,13 +226,23 @@ int main(int argc, char **argv) {
     assert(fclose(file) == 0);
     atomic_uint owner_calls = 0;
     const char *token = "safe_contract_test_token_aaaaa999999";
+    uint16_t provider_port = 0;
+    int provider = delayed_provider(&provider_port);
+    char yaml[2048];
+    int yaml_length = snprintf(yaml, sizeof(yaml),
+        "mode: rule\ntcp-concurrent: false\nunified-delay: true\n"
+        "proxies:\n  - {name: owner-dns, type: dns}\n"
+        "rules:\n  - AND,((UID,10042),(PROCESS-NAME,dev.meowz.owner)),owner-dns\n"
+        "  - MATCH,REJECT\nhosts:\n  meow.test: 192.0.2.5\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:9\n"
+        "logbook: {enable: true}\ntraffic-ledger: {enable: true}\n"
+        "rule-providers:\n  local: {type: file, path: rules.yaml, behavior: classical}\n"
+        "proxy-providers:\n  late: {type: http, url: 'http://127.0.0.1:%u/provider', path: late.yaml}\n",
+        provider_port);
+    assert(yaml_length > 0 && (size_t)yaml_length < sizeof(yaml));
     meowz_engine_config config = {
         .struct_size = sizeof(config),
         .flags = MEOWZ_ENGINE_CONTROLLER,
-        .yaml = bytes("mode: rule\nproxies:\n  - {name: owner-dns, type: dns}\n"
-                      "rules:\n  - AND,((UID,10042),(PROCESS-NAME,dev.meowz.owner)),owner-dns\n"
-                      "  - MATCH,REJECT\nhosts:\n  meow.test: 192.0.2.5\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:9\n"
-                      "rule-providers:\n  local: {type: file, path: rules.yaml, behavior: classical}\n"),
+        .yaml = bytes(yaml),
         .data_dir = bytes(argv[1]),
         .credential = bytes(token),
         .context = &owner_calls,
@@ -123,7 +250,10 @@ int main(int argc, char **argv) {
     meowz_engine *engine = NULL;
     assert(meowz_engine_create(&config, &engine) == MEOWZ_OK);
     assert(meowz_engine_wait_ready(engine, 0) == MEOWZ_TIMEOUT);
+    assert(meowz_capabilities() & MEOWZ_CAP_HISTORY);
+    assert(meowz_engine_set_traffic_context(engine, 0, bytes("Wi-Fi"), 28800, 0, 0) == MEOWZ_OK);
     assert(meowz_engine_set_connection_owner_lookup(engine, connection_owner) == MEOWZ_OK);
+    assert(meowz_engine_set_raw_dns(engine, raw_dns, NULL) == MEOWZ_OK);
     assert(meowz_engine_start(engine) == MEOWZ_OK);
     assert(meowz_engine_set_connection_owner_lookup(engine, NULL) == MEOWZ_BUSY);
     meowz_status readiness = meowz_engine_wait_ready(engine, 15000);
@@ -139,6 +269,19 @@ int main(int argc, char **argv) {
     check_controller(port, "wrong", 401);
     char diagnostic[1024];
     size_t required = 0;
+    assert(meowz_engine_get_provider_states(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(strstr(diagnostic, "\"local\":\"ready\"") != NULL);
+    assert(strstr(diagnostic, "\"late\":\"pending\"") != NULL);
+    finish_provider(provider);
+    for (int i = 0; i < 500; i++) {
+        assert(meowz_engine_get_provider_states(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+        if (strstr(diagnostic, "\"late\":\"ready\"") != NULL) {
+            break;
+        }
+        const struct timespec tick = {0, 10000000};
+        assert(nanosleep(&tick, NULL) == 0);
+    }
+    assert(strstr(diagnostic, "\"late\":\"ready\"") != NULL);
     assert(meowz_config_validate(config.yaml, config.data_dir, diagnostic,
                                  sizeof(diagnostic), &required) == MEOWZ_OK);
     assert(required == 1 && diagnostic[0] == '\0');
@@ -152,15 +295,32 @@ int main(int argc, char **argv) {
     assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 1);
     assert(meowz_engine_replace_dns(engine, revision, bytes("enhanced-mode: invalid"), &revision) == MEOWZ_INVALID);
     assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 1);
-    assert(meowz_engine_replace_dns(engine, revision,
-        bytes("enable: true\nenhanced-mode: redir-host\nnameserver: [127.0.0.1:9]"), &revision) == MEOWZ_OK);
+    meowz_dns_candidate *candidate = NULL;
+    assert(meowz_engine_prepare_dns(engine, revision, bytes("enhanced-mode: foo"),
+        &candidate, diagnostic, sizeof(diagnostic), &required) == MEOWZ_INVALID);
+    assert(candidate == NULL && strstr(diagnostic, "enhanced-mode") != NULL);
+    assert(meowz_engine_prepare_dns(engine, revision,
+        bytes("enable: true\nenhanced-mode: redir-host\nnameserver: [127.0.0.1:9]"),
+        &candidate, NULL, 0, NULL) == MEOWZ_OK);
+    int persist_attempts = 0;
+    assert(meowz_engine_commit_dns(engine, candidate, persist_dns, &persist_attempts, &revision) == MEOWZ_FAILED);
+    assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK && revision == 1);
+    assert(meowz_engine_commit_dns(engine, candidate, persist_dns, &persist_attempts, &revision) == MEOWZ_OK);
     assert(revision == 2);
+    assert(meowz_engine_commit_dns(engine, candidate, persist_dns, &persist_attempts, &revision) == MEOWZ_EXPIRED);
+    assert(persist_attempts == 2);
+    meowz_dns_candidate_release(candidate);
+    assert(meowz_engine_get_dns_state(engine, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(strstr(diagnostic, "\"mode\":\"redir-host\"") != NULL);
+    assert(strstr(diagnostic, "127.0.0.1") == NULL);
     assert(meowz_engine_replace_dns(engine, 1, bytes("enable: false"), &revision) == MEOWZ_EXPIRED);
     assert(meowz_engine_network_changed(engine, 2) == MEOWZ_OK);
     assert(meowz_engine_network_changed(engine, 2) == MEOWZ_OK);
     assert(meowz_engine_network_changed(engine, 1) == MEOWZ_EXPIRED);
     uint64_t generation = 0;
     assert(meowz_engine_get_network_generation(engine, &generation) == MEOWZ_OK && generation == 2);
+    assert(meowz_engine_set_traffic_context(engine, 1, bytes("Cellular"), 28800, 0, 0) == MEOWZ_EXPIRED);
+    assert(meowz_engine_set_traffic_context(engine, 2, bytes("Cellular"), 28800, 0, 0) == MEOWZ_OK);
 
     meowz_attachment_config tun = {
         .struct_size = sizeof(tun),
@@ -169,6 +329,7 @@ int main(int argc, char **argv) {
         .dns_stub_ipv4 = {172, 19, 0, 2},
     };
     meowz_attachment *attachment = NULL;
+    check_queued_dns_isolation(engine, &tun);
     for (int i = 0; i < 2; i++) {
         int pair[2];
         assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
@@ -207,5 +368,13 @@ int main(int argc, char **argv) {
         close(pair[1]);
     }
     assert(meowz_engine_destroy(engine) == MEOWZ_OK);
+    char history[8192];
+    assert(meowz_history_read_events(config.data_dir, bytes(""), NULL, 0, &required) == MEOWZ_BUFFER_TOO_SMALL);
+    assert(required > 32 && required <= sizeof(history));
+    assert(meowz_history_read_events(config.data_dir, bytes(""), history, sizeof(history), &required) == MEOWZ_OK);
+    assert(strstr(history, "embedded configuration") != NULL);
+    assert(meowz_history_read_traffic(config.data_dir, bytes("{\"by\":\"interface\"}"),
+                                      history, sizeof(history), &required) == MEOWZ_OK);
+    assert(strstr(history, "\"by\":\"interface\"") != NULL);
     return 0;
 }

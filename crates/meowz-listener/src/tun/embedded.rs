@@ -4,22 +4,48 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize},
-    Arc, Mutex,
+    atomic::{AtomicU32, AtomicUsize},
+    Arc,
 };
 
 use futures::{SinkExt, StreamExt};
+use meowz_common::packet_epoch::PacketEpoch;
+use meowz_dns::server::WireResolver;
 use meowz_tunnel::Tunnel;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;
 
-use super::{acquire_lwip, handle_tcp_flow, sniff_first_payload, tcp_loop_guard, udp, TunTcpConn};
+use super::{acquire_lwip, direct_udp, handle_tcp_flow, sniff_first_payload, tcp_loop_guard, udp};
 use crate::TunListenerConfig;
+
+pub const DNS_HIJACK: u32 = 1;
+pub const BLOCK_UDP_443: u32 = 2;
+
+pub struct Forwarding {
+    pub stub: Option<IpAddr>,
+    pub flags: Arc<AtomicU32>,
+    pub wire_dns: Option<Arc<dyn WireResolver>>,
+}
 
 /// Each operation receives or writes one plain IP packet, without a link header.
 pub trait PacketDevice: Send + Sync + 'static {
     fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// A buffering device carries the epoch through to its actual delivery.
+    fn send_dns(
+        &self,
+        packet: &[u8],
+        epoch: PacketEpoch,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async move {
+            tokio::select! {
+                biased;
+                () = epoch.retired() => Ok(()),
+                result = self.send(packet) => result,
+            }
+        }
+    }
 }
 
 /// Use the same lwIP admission barrier and forwarding as the managed TUN.
@@ -27,14 +53,14 @@ pub trait PacketDevice: Send + Sync + 'static {
 pub async fn run(
     tunnel: Tunnel,
     config: TunListenerConfig,
-    capture: (Option<IpAddr>, Arc<AtomicBool>),
+    forwarding: Forwarding,
     device: impl PacketDevice,
     stop: impl Future<Output = ()> + Send,
     ready: oneshot::Sender<()>,
 ) -> io::Result<()> {
     let (stack, mut tcp, udp_socket) = acquire_lwip(config.mtu).await?;
     let mut core_done = stack.core_done();
-    let (mut stack_tx, mut stack_rx) = stack.split();
+    let (mut stack_tx, mut stack_rx) = stack.split_packets();
     let device = Arc::new(device);
     let recv_device = Arc::clone(&device);
     let nets = udp::TunNets {
@@ -42,7 +68,13 @@ pub async fn run(
         v6: config.inet6_address,
         nat: None,
     };
-    let capture = udp::DnsCapture::live(capture.0, capture.1);
+    let (dns_tx, mut dns_rx) = mpsc::channel::<udp::GuardedReply>(64);
+    let capture = udp::DnsCapture::live(
+        forwarding.stub,
+        forwarding.flags,
+        dns_tx,
+        forwarding.wire_dns,
+    );
     let udp_capture = capture.clone();
 
     let mut pumps = JoinSet::new();
@@ -56,6 +88,9 @@ pub async fn run(
                     "packet input closed",
                 ));
             }
+            if nets.v6.is_none() && packet[0] >> 4 == 6 {
+                continue;
+            }
             stack_tx
                 .send(packet[..size].to_vec())
                 .await
@@ -63,8 +98,24 @@ pub async fn run(
         }
     });
     pumps.spawn(async move {
-        while let Some(packet) = stack_rx.next().await {
-            device.send(&packet.map_err(io::Error::other)?).await?;
+        let mut dns_packet = Vec::new();
+        let mut ip_id = 0;
+        loop {
+            tokio::select! {
+                Some(((response, source, dest), epoch)) = dns_rx.recv() => {
+                    if direct_udp::build(&mut dns_packet, false, &response, source, dest, &mut ip_id) {
+                        device.send_dns(&dns_packet, epoch).await?;
+                    }
+                }
+                packet = stack_rx.recv() => {
+                    let Some(packet) = packet else { break };
+                    if let Some(epoch) = packet.epoch {
+                        device.send_dns(&packet.data, epoch).await?;
+                    } else {
+                        device.send(&packet.data).await?;
+                    }
+                }
+            }
         }
         Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -118,12 +169,19 @@ pub async fn run(
                 }
                 let tunnel = tunnel.clone();
                 let dns_budget = Arc::clone(&dns_budget);
+                let wire_dns = capture.wire.clone().filter(|_| dns);
                 flows.spawn(async move {
-                    let Ok(prefix) = sniff_first_payload(&mut stream).await else { return };
                     if dns {
-                        let stream = TunTcpConn { prefix, pos: 0, inner: Mutex::new(stream) };
-                        let _ = meowz_dns::server::serve_tcp_stream(stream, tunnel.resolver_slot(), dns_budget).await;
+                        let (query, enabled, epoch) = {
+                            let slot = tunnel.resolver_slot();
+                            let current = slot.read();
+                            (current.snapshot_query(), current.enabled, current.resolver.reply_epoch())
+                        };
+                        if stream.guard_delivery(epoch.clone()).is_ok() {
+                            let _ = meowz_dns::server::serve_embedded_tcp(stream, query, enabled, epoch, dns_budget, wire_dns.as_deref()).await;
+                        }
                     } else {
+                        let Ok(prefix) = sniff_first_payload(&mut stream).await else { return };
                         handle_tcp_flow(tunnel, stream, prefix, source, dest, "embedded-tun", None, None).await;
                     }
                 });

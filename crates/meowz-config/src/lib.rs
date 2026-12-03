@@ -33,6 +33,14 @@ pub use safe_path::resolve_home_contained;
 pub mod sub_rules_parser;
 pub mod subscription;
 pub mod subscription_userinfo;
+
+fn provider_load_state(filled: bool, failed: bool) -> &'static str {
+    match (filled, failed) {
+        (true, _) => "ready",
+        (false, true) => "failed",
+        (false, false) => "pending",
+    }
+}
 #[cfg(test)]
 mod test_support;
 
@@ -2048,6 +2056,26 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     // parse — not to the rebuild passes it later fans out to (issue #974).
     validation::warn_store_fake_ip_alias(&raw);
     Ok(raw)
+}
+
+/// Parse a standalone DNS section submitted by an embedded host.
+pub fn parse_dns_yaml(content: &str) -> Result<raw::RawDns, anyhow::Error> {
+    if !yaml_within_depth(content) {
+        anyhow::bail!("DNS YAML exceeds {MAX_YAML_DEPTH} levels of nesting");
+    }
+    let dns = meowz_common::yaml::run_on_parse_stack(content, |doc| {
+        serde_saphyr::from_str_with_options::<raw::RawDns>(doc, yaml_options())
+    })
+    .map_err(|e| anyhow::anyhow!("cannot spawn DNS parse thread: {e}"))??;
+    anyhow::ensure!(dns.extra.is_empty(), "unsupported DNS configuration field");
+    anyhow::ensure!(
+        matches!(
+            dns.enhanced_mode.as_deref(),
+            None | Some("fake-ip" | "redir-host")
+        ),
+        "dns.enhanced-mode must be fake-ip or redir-host"
+    );
+    Ok(dns)
 }
 
 /// Unique-per-call scratch sibling for atomic write-then-rename saves —

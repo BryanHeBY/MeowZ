@@ -28,19 +28,28 @@
 //! finished tearing down — await [`NetStack::core_done`] after dropping the
 //! stack handles.
 
-use std::{collections::HashMap, net::SocketAddr, os::raw, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::raw,
+    time::Duration,
+};
 
 use log::*;
+use meowz_common::packet_epoch::PacketEpoch;
 use tokio::sync::{
     mpsc::{error::TryRecvError, Receiver, Sender, UnboundedReceiver, UnboundedSender},
     watch,
 };
 
 use super::lwip::*;
+use super::stack::StackPacket;
 use super::tcp_stream::TcpStream;
 use super::util;
 
 pub(crate) type StreamId = u64;
+pub(crate) type TcpTuple = (SocketAddr, SocketAddr);
 
 /// Max bytes handed to `tcp_write` per chunk travelling the per-stream write
 /// channel. Together with [`WRITE_CHAN_CAP`] this bounds per-stream buffering
@@ -91,6 +100,7 @@ pub(crate) enum Cmd {
     /// iteration later than the old under-lock call, which lwIP is fine
     /// with.)
     Recved(StreamId, usize),
+    GuardDelivery(StreamId, TcpTuple, PacketEpoch),
     /// The per-stream write channel has new data / was closed — drain it.
     Kick(StreamId),
     /// `tcp_sent_cb` fired — retry a parked chunk, then drain more.
@@ -145,7 +155,41 @@ pub(crate) struct ListenerCtx {
 /// paired the try_send with a hand-rolled waker; the channel's own receiver
 /// waker makes that redundant.
 pub(crate) struct OutputCtx {
-    egress_tx: Sender<Vec<u8>>,
+    egress_tx: Sender<StackPacket>,
+    leases: RefCell<HashMap<TcpTuple, (usize, PacketEpoch)>>,
+}
+
+fn tcp_payload_tuple(packet: &[u8]) -> Option<TcpTuple> {
+    let (offset, source, dest) = match packet.first()? >> 4 {
+        4 if packet.get(9) == Some(&6) => (
+            usize::from(packet[0] & 15) * 4,
+            IpAddr::V4(Ipv4Addr::from(
+                <[u8; 4]>::try_from(packet.get(12..16)?).ok()?,
+            )),
+            IpAddr::V4(Ipv4Addr::from(
+                <[u8; 4]>::try_from(packet.get(16..20)?).ok()?,
+            )),
+        ),
+        6 if packet.get(6) == Some(&6) => (
+            40,
+            IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(packet.get(8..24)?).ok()?,
+            )),
+            IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(packet.get(24..40)?).ok()?,
+            )),
+        ),
+        _ => return None,
+    };
+    let tcp = packet.get(offset..)?;
+    let header = usize::from(tcp.get(12)? >> 4) * 4;
+    // Pure ACKs, FINs and RSTs can still close a retired connection.
+    (header >= 20 && header < tcp.len()).then(|| {
+        (
+            SocketAddr::new(source, u16::from_be_bytes([tcp[0], tcp[1]])),
+            SocketAddr::new(dest, u16::from_be_bytes([tcp[2], tcp[3]])),
+        )
+    })
 }
 
 /// `OUTPUT_CB_PTR`-style hook target. Only touched from the constructor
@@ -163,9 +207,17 @@ fn output(p: *mut pbuf) -> err_t {
         pbuf_copy_partial(p, buf.as_mut_ptr() as *mut _, pbuflen, 0);
         buf.set_len(pbuflen as usize);
         let ctx = &*(OUTPUT_PTR as *const OutputCtx);
+        let leases = ctx.leases.borrow();
+        let epoch = if leases.is_empty() {
+            None
+        } else {
+            tcp_payload_tuple(&buf)
+                .and_then(|tuple| leases.get(&tuple))
+                .map(|(_, epoch)| epoch.clone())
+        };
         // Egress saturation drops the frame (IP is allowed to; TCP
         // retransmits) — blocking here would wedge the whole core.
-        let _ = ctx.egress_tx.try_send(buf);
+        let _ = ctx.egress_tx.try_send(StackPacket { data: buf, epoch });
         err_enum_t_ERR_OK as err_t
     }
 }
@@ -324,6 +376,16 @@ pub extern "C" fn tcp_accept_cb(arg: *mut raw::c_void, newpcb: *mut tcp_pcb, err
             util::to_socket_addr(&pcb_v.local_ip, pcb_v.local_port),
         )
     };
+    // Reuse of a tuple starts a new connection. Packets already queued from
+    // the earlier connection keep the lease stamped on them when emitted.
+    unsafe {
+        if OUTPUT_PTR != 0 {
+            (*(OUTPUT_PTR as *const OutputCtx))
+                .leases
+                .borrow_mut()
+                .remove(&(dest_addr, src_addr));
+        }
+    }
 
     let cbctx = Box::into_raw(Box::new(CbCtx {
         id,
@@ -458,7 +520,7 @@ pub(crate) struct LwipCore {
 pub(crate) struct CoreParts {
     pub core: LwipCore,
     pub accept_rx: Receiver<(TcpStream, SocketAddr, SocketAddr)>,
-    pub egress_rx: Receiver<Vec<u8>>,
+    pub egress_rx: Receiver<StackPacket>,
     pub udp_in_rx: Receiver<super::udp::UdpPkt>,
     pub udp_out_tx: Sender<UdpOut>,
     pub udp_local_addr: SocketAddr,
@@ -489,7 +551,10 @@ impl LwipCore {
         let (udp_out_tx, udp_out_rx) = tokio::sync::mpsc::channel(udp_buffer_size);
         let (done_tx, done_rx) = watch::channel(false);
 
-        let output_ctx = Box::into_raw(Box::new(OutputCtx { egress_tx })) as usize;
+        let output_ctx = Box::into_raw(Box::new(OutputCtx {
+            egress_tx,
+            leases: RefCell::default(),
+        })) as usize;
         unsafe {
             (*netif_list).output = Some(output_ip4);
             (*netif_list).output_ip6 = Some(output_ip6);
@@ -586,10 +651,34 @@ impl LwipCore {
                         self.handle_cmd(cmd);
                     }
                 },
-                _ = tick.tick() => unsafe { sys_check_timeouts() },
+                _ = tick.tick() => {
+                    unsafe { sys_check_timeouts() };
+                    self.prune_delivery_leases();
+                },
             }
         }
         self.teardown();
+    }
+
+    fn prune_delivery_leases(&self) {
+        // Graceful close hands the PCB back to lwIP. Preserve its lease
+        // until the last possible retransmission, even after the Rust
+        // stream disappears.
+        let mut leases = unsafe { &*(self.output_ctx as *const OutputCtx) }
+            .leases
+            .borrow_mut();
+        if leases.is_empty() {
+            return;
+        }
+        let mut active = HashSet::new();
+        unsafe {
+            let mut pcb = tcp_active_pcbs;
+            while !pcb.is_null() {
+                active.insert(pcb as usize);
+                pcb = (*pcb).next;
+            }
+        }
+        leases.retain(|_, (pcb, _)| active.contains(pcb));
     }
 
     fn input(&mut self, frame: Vec<u8>) {
@@ -682,6 +771,12 @@ impl LwipCore {
                             n -= step;
                         }
                     }
+                }
+            }
+            Cmd::GuardDelivery(id, tuple, epoch) => {
+                if let Some(st) = self.streams.get(&id).filter(|st| st.pcb_alive()) {
+                    let ctx = unsafe { &*(self.output_ctx as *const OutputCtx) };
+                    ctx.leases.borrow_mut().insert(tuple, (st.pcb, epoch));
                 }
             }
             Cmd::Kick(id) | Cmd::Sent(id) | Cmd::PollTick(id) => self.drain_writes(id),

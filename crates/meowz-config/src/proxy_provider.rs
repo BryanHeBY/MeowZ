@@ -121,6 +121,7 @@ pub struct ProxyProvider {
     /// flag because `fetch_source` clears `deferred_initial` as soon as the
     /// `proxy:` name resolves, which would race a straggling fetch.
     background_pending: AtomicBool,
+    load_failed: AtomicBool,
     /// A remote payload has been committed (or matched the committed one)
     /// at least once — lets a queued background attempt skip the fetch a
     /// straggling startup fetch just completed.
@@ -642,6 +643,7 @@ impl ProxyProvider {
             dns_cell: dns_cell.unwrap_or_else(meowz_dns::new_dns_outbound_cell),
             deferred_initial: AtomicBool::new(false),
             background_pending: AtomicBool::new(false),
+            load_failed: AtomicBool::new(false),
             fetched_remote: AtomicBool::new(false),
             members_changed: tokio::sync::Notify::new(),
             ech_pending: AtomicBool::new(false),
@@ -948,6 +950,7 @@ impl ProxyProvider {
         if *self.content_hash.lock() == Some((hash, strict))
             && !self.ech_pending.load(Ordering::Relaxed)
         {
+            self.load_failed.store(false, Ordering::Release);
             if let Source::Fetched(userinfo) = source {
                 self.fetched_remote.store(true, Ordering::Relaxed);
                 // The usage moves on most fetches, the payload on few.
@@ -978,6 +981,7 @@ impl ProxyProvider {
         };
         self.commit(proxies);
         *self.content_hash.lock() = Some((hash, strict));
+        self.load_failed.store(false, Ordering::Release);
         // Committed bytes are retained for a fingerprint-only rebuild to
         // re-parse — the content counterpart of the hash above.
         *self.last_payload.lock() = Some(content);
@@ -1025,7 +1029,12 @@ impl ProxyProvider {
     /// Logbook: fetching or parsing the payload failed. Repeats fold while
     /// the provider keeps failing.
     fn logbook_failed(&self, error: &str) {
+        self.load_failed.store(true, Ordering::Release);
         record_failure(&self.name, error);
+    }
+
+    pub fn load_state(&self) -> &'static str {
+        crate::provider_load_state(self.has_content(), self.load_failed.load(Ordering::Acquire))
     }
 
     /// Whether any payload generation has been committed — from the remote
@@ -2118,6 +2127,7 @@ fn warn_initial_load_failure(provider: &ProxyProvider, error: &str) {
             "initial provider load failed (proxy not resolvable yet); \
              starting empty — will retry once the route map is published");
     } else if provider.is_local_vehicle() {
+        provider.load_failed.store(true, Ordering::Release);
         // A `file:` read failure owes no startup background fetch —
         // `background_pending` is only set for remote vehicles — so it
         // heals on an `interval:` tick, a manual refresh, or the detached
@@ -2125,6 +2135,7 @@ fn warn_initial_load_failure(provider: &ProxyProvider, error: &str) {
         warn!(provider = %provider.name, error = %error,
             "initial provider load failed; starting empty until a refresh succeeds");
     } else {
+        provider.load_failed.store(true, Ordering::Release);
         warn!(provider = %provider.name, error = %error,
             "initial provider load failed; starting empty until a background fetch succeeds");
     }

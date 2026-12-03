@@ -2,6 +2,7 @@ use std::{cmp::min, io, net::SocketAddr, pin::Pin};
 
 use bytes::BytesMut;
 use futures::task::{Context, Poll};
+use meowz_common::packet_epoch::PacketEpoch;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::PollSender;
@@ -53,6 +54,18 @@ impl TcpStream {
 
     pub fn remote_addr(&self) -> &SocketAddr {
         &self.dest_addr
+    }
+
+    /// Set before writing any application bytes. All queued TCP payloads,
+    /// including retransmissions, carry this epoch out to the device.
+    pub fn guard_delivery(&self, epoch: PacketEpoch) -> io::Result<()> {
+        self.cmd_tx
+            .send(Cmd::GuardDelivery(
+                self.id,
+                (*self.remote_addr(), *self.local_addr()),
+                epoch,
+            ))
+            .map_err(|_| broken_pipe())
     }
 }
 

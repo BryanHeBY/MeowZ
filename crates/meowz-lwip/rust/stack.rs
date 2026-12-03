@@ -3,6 +3,7 @@ use std::{io, pin::Pin};
 use futures::sink::Sink;
 use futures::stream::Stream;
 use futures::task::{Context, Poll};
+use meowz_common::packet_epoch::PacketEpoch;
 use tokio::sync::{mpsc::Receiver, watch};
 use tokio_util::sync::PollSender;
 
@@ -23,10 +24,17 @@ use crate::Error;
 /// corrupt them (the same one-live-stack contract the old global-mutex design
 /// had, now enforced in exactly one place).
 pub struct NetStack {
-    ingress: PollSender<Vec<u8>>,
-    egress_rx: Receiver<Vec<u8>>,
+    ingress: Ingress,
+    egress_rx: Receiver<StackPacket>,
     done_rx: watch::Receiver<bool>,
 }
+
+pub struct StackPacket {
+    pub data: Vec<u8>,
+    pub epoch: Option<PacketEpoch>,
+}
+
+struct Ingress(PollSender<Vec<u8>>);
 
 impl NetStack {
     pub fn new() -> Result<(Self, TcpListener, Box<UdpSocket>), Error> {
@@ -59,7 +67,7 @@ impl NetStack {
         let parts = LwipCore::build(stack_buffer_size, udp_buffer_size, mtu)?;
 
         let stack = NetStack {
-            ingress: PollSender::new(parts.ingress_tx),
+            ingress: Ingress(PollSender::new(parts.ingress_tx)),
             egress_rx: parts.egress_rx,
             done_rx: parts.done_rx,
         };
@@ -83,6 +91,16 @@ impl NetStack {
     pub fn core_done(&self) -> watch::Receiver<bool> {
         self.done_rx.clone()
     }
+
+    /// Split the device pumps while preserving per-flow delivery epochs.
+    pub fn split_packets(
+        self,
+    ) -> (
+        impl Sink<Vec<u8>, Error = io::Error> + Unpin,
+        Receiver<StackPacket>,
+    ) {
+        (self.ingress, self.egress_rx)
+    }
 }
 
 impl Stream for NetStack {
@@ -90,7 +108,7 @@ impl Stream for NetStack {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.egress_rx.poll_recv(cx) {
-            Poll::Ready(Some(pkt)) => Poll::Ready(Some(Ok(pkt))),
+            Poll::Ready(Some(pkt)) => Poll::Ready(Some(Ok(pkt.data))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -101,13 +119,33 @@ impl Sink<Vec<u8>> for NetStack {
     type Error = io::Error;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.ingress
+        Pin::new(&mut self.ingress).poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: Vec<u8>) -> Result<(), Self::Error> {
+        Pin::new(&mut self.ingress).start_send(item)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.ingress).poll_close(cx)
+    }
+}
+
+impl Sink<Vec<u8>> for Ingress {
+    type Error = io::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0
             .poll_reserve(cx)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "netstack core gone"))
     }
 
     fn start_send(mut self: Pin<&mut Self>, item: Vec<u8>) -> Result<(), Self::Error> {
-        self.ingress
+        self.0
             .send_item(item)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "netstack core gone"))
     }
@@ -120,7 +158,7 @@ impl Sink<Vec<u8>> for NetStack {
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        self.ingress.close();
+        self.0.close();
         Poll::Ready(Ok(()))
     }
 }

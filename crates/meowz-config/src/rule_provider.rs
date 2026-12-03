@@ -147,6 +147,7 @@ pub struct RuleProvider {
     /// Holds a payload: false only for the empty set a provider whose
     /// payload was unavailable is registered with, until one lands.
     filled: AtomicBool,
+    load_failed: AtomicBool,
 }
 
 /// What a provider's load leaves for the logbook.
@@ -248,6 +249,13 @@ impl RuleProvider {
             reason = "identity on 64-bit; widens u32 on targets without 64-bit atomics"
         )]
         self.updated_at.load(Ordering::Relaxed).into()
+    }
+
+    pub fn load_state(&self) -> &'static str {
+        crate::provider_load_state(
+            self.filled.load(Ordering::Acquire),
+            self.load_failed.load(Ordering::Acquire),
+        )
     }
 
     /// Fetch a fresh payload and swap the rule set atomically: http
@@ -391,6 +399,7 @@ impl RuleProvider {
     /// Logbook: a payload of `count` rules replaced `previous` ones, or
     /// filled the provider (`None`).
     fn logbook_updated(&self, previous: Option<usize>, count: usize) {
+        self.load_failed.store(false, Ordering::Release);
         let name = &self.name;
         let failing = || logbook::failing(logbook::kind::RULE_PROVIDER_UPDATE, name);
         if let Some(message) = update_message(name, previous, count, failing) {
@@ -404,6 +413,7 @@ impl RuleProvider {
     /// Logbook: fetching or parsing the payload failed. Repeats fold while
     /// the provider keeps failing.
     fn logbook_failed(&self, error: &str) {
+        self.load_failed.store(true, Ordering::Release);
         record_failure(&self.name, error);
     }
 
@@ -1655,6 +1665,7 @@ fn make_provider(
         initial_fetch: parking_lot::Mutex::new(InitialFetch::Settled),
         load_note: parking_lot::Mutex::new(None),
         filled: AtomicBool::new(false),
+        load_failed: AtomicBool::new(false),
     }
 }
 

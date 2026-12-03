@@ -43,6 +43,13 @@ def main():
         'meowz_engine_set_network_generation', 'meowz_dns_complete', 'meowz_dns_request_release',
         'meowz_engine_network_changed', 'meowz_engine_get_network_generation',
         'meowz_engine_get_dns_revision', 'meowz_engine_replace_dns',
+        'meowz_engine_prepare_dns', 'meowz_engine_commit_dns',
+        'meowz_dns_candidate_release', 'meowz_engine_get_dns_state',
+        'meowz_engine_get_provider_states',
+        'meowz_engine_set_raw_dns', 'meowz_dns_wire_complete', 'meowz_dns_wire_request_release',
+        'meowz_config_validate', 'meowz_engine_error', 'meowz_attachment_error',
+        'meowz_engine_set_traffic_context',
+        'meowz_history_read_traffic', 'meowz_history_read_events', 'meowz_history_clear_traffic',
         'meowz_attachment_get_policy_revision', 'meowz_attachment_apply_policy',
     }
     if missing := expected - symbols:

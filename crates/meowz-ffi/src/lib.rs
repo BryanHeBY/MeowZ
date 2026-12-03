@@ -16,6 +16,7 @@ mod attachment;
 mod diagnostics;
 mod dns;
 mod engine;
+mod history;
 #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
 mod overlay;
 mod owner;
@@ -204,7 +205,15 @@ pub extern "C" fn meowz_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn meowz_capabilities() -> u64 {
-    u64::from(cfg!(unix)) | 4 | 8 | 16 | 32
+    u64::from(cfg!(unix))
+        | 4
+        | 8
+        | 16
+        | 32
+        | 64
+        | (u64::from(history::AVAILABLE) << 7)
+        | 256
+        | 512
 }
 
 #[no_mangle]
@@ -270,6 +279,7 @@ pub unsafe extern "C" fn meowz_engine_create(
         controller,
         host,
         owner_lookup: None,
+        traffic_context: history::TrafficContext::default(),
     })));
     Status::Ok
 }

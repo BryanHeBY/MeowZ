@@ -88,6 +88,7 @@ struct AnswerGeneration {
     cache: DnsCache,
     /// Singleflight registries, one per queried family set.
     inflight: [InflightMap; 3],
+    replies: meowz_common::packet_epoch::PacketEpoch,
 }
 
 impl AnswerGeneration {
@@ -95,6 +96,7 @@ impl AnswerGeneration {
         Self {
             cache: DnsCache::new(4096),
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
+            replies: meowz_common::packet_epoch::PacketEpoch::default(),
         }
     }
 }
@@ -2530,8 +2532,20 @@ impl Resolver {
         self.mode
     }
 
+    pub fn fallback_geoip_reader(&self) -> Option<Arc<maxminddb::Reader<Vec<u8>>>> {
+        self.fallback_filter.as_ref()?.geoip_reader.clone()
+    }
+
     fn answer_generation(&self) -> Arc<AnswerGeneration> {
         Arc::clone(&self.answers.read())
+    }
+
+    pub fn reply_epoch(&self) -> meowz_common::packet_epoch::PacketEpoch {
+        self.answers.read().replies.clone()
+    }
+
+    pub fn retire_reply_epoch(&self) {
+        self.answers.read().replies.retire();
     }
 
     fn answer_cache_peers(&self) -> impl Iterator<Item = &Arc<Resolver>> {
@@ -2550,8 +2564,11 @@ impl Resolver {
     /// allocations, pooled transports, and application flows are untouched.
     pub fn clear_cache(&self) {
         let fresh = Arc::new(AnswerGeneration::new());
-        let retired = std::mem::replace(&mut *self.answers.write(), fresh);
-        drop(retired);
+        {
+            let mut answers = self.answers.write();
+            answers.replies.retire();
+            *answers = fresh;
+        }
         for peer in self.answer_cache_peers() {
             peer.clear_cache();
         }

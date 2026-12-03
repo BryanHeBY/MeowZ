@@ -415,7 +415,6 @@ fn run(
                     continue;
                 }
                 while client.receive().is_ok() {}
-                policy.write().applied_network_generation = generation;
                 current = None;
                 last_routes = None;
             }
@@ -455,7 +454,7 @@ fn run(
                 };
                 dns = new_dns
                     .into_iter()
-                    .filter(|server| config.acceptable_address(*server))
+                    .filter(|server| policy.read().acceptable_address(*server))
                     .collect();
                 status.nameservers.clone_from(&dns);
                 last_routes = Some(clock);
@@ -469,7 +468,8 @@ fn run(
                         .map(|p| p.to_string())
                         .collect();
                     let mut state = policy.write();
-                    state.set_managed(config.managed_policy(subnet, &routes));
+                    let managed = Config::managed_policy(&state.conflicts, subnet, &routes);
+                    state.set_managed(managed);
                 } else {
                     status.effective_routes.clear();
                     policy.write().set_managed(OverlayPolicy::membership_only());
@@ -482,7 +482,9 @@ fn run(
                     bridge_epoch = state.epoch;
                     dns_flows.clear();
                     bridge = next.and_then(|(ip, _, mac, mtu)| {
-                        if client.subscribe_arp(network, u32::from(ip)) != 0 {
+                        if !state.acceptable_address(ip)
+                            || client.subscribe_arp(network, u32::from(ip)) != 0
+                        {
                             return None;
                         }
                         Bridge::new(TUN_IP, ip, mac, mtu)
@@ -502,6 +504,12 @@ fn run(
                     } else {
                         Vec::new()
                     };
+                }
+            }
+            if let Some(generation) = network_generation {
+                let mut state = policy.write();
+                if state.network_generation == generation {
+                    state.applied_network_generation = generation;
                 }
             }
             ready.store(bridge.is_some(), Ordering::Release);

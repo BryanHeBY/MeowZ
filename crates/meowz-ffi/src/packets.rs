@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::io;
 use std::sync::Arc;
 
+use meowz_common::packet_epoch::PacketEpoch;
 use meowz_listener::tun::embedded::PacketDevice;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -33,8 +34,19 @@ pub struct Buffer {
 #[derive(Default)]
 struct State {
     input: VecDeque<Vec<u8>>,
-    output: VecDeque<Vec<u8>>,
+    output: VecDeque<OutputPacket>,
     armed: u32,
+}
+
+pub(crate) struct OutputPacket {
+    pub(crate) data: Vec<u8>,
+    pub(crate) epoch: Option<PacketEpoch>,
+}
+
+impl OutputPacket {
+    fn current(&self) -> bool {
+        self.epoch.as_ref().is_none_or(PacketEpoch::is_current)
+    }
 }
 
 pub(crate) struct Queues {
@@ -63,6 +75,12 @@ impl State {
         let ready = self.ready() & interests;
         self.armed = (self.armed & !interests) | (interests & !ready);
         ready
+    }
+
+    fn discard_retired(&mut self) -> bool {
+        let len = self.output.len();
+        self.output.retain(OutputPacket::current);
+        self.output.len() != len
     }
 }
 
@@ -103,11 +121,40 @@ impl PacketDevice for PacketQueues {
     }
 
     async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        self.enqueue(packet, None).await;
+        Ok(())
+    }
+
+    async fn send_dns(&self, packet: &[u8], epoch: PacketEpoch) -> io::Result<()> {
+        tokio::select! {
+            biased;
+            () = epoch.retired() => {}
+            () = self.enqueue(packet, Some(&epoch)) => {}
+        }
+        Ok(())
+    }
+}
+
+impl PacketQueues {
+    async fn enqueue(&self, packet: &[u8], epoch: Option<&PacketEpoch>) {
         loop {
             let ready = {
                 let mut state = self.0.state.lock();
+                let _delivery = match epoch {
+                    Some(epoch) => match epoch.acquire() {
+                        Some(delivery) => Some(delivery),
+                        None => return,
+                    },
+                    None => None,
+                };
+                if epoch.is_some() || state.output.len() == CAPACITY {
+                    state.discard_retired();
+                }
                 if state.output.len() < CAPACITY {
-                    state.output.push_back(packet.to_vec());
+                    state.output.push_back(OutputPacket {
+                        data: packet.to_vec(),
+                        epoch: epoch.cloned(),
+                    });
                     Some(state.take_ready())
                 } else {
                     None
@@ -119,7 +166,7 @@ impl PacketDevice for PacketQueues {
                 if let Some(companion) = &self.0.companion {
                     companion.output_added.notify_one();
                 }
-                return Ok(());
+                return;
             }
             self.0.output_space.notified().await;
         }
@@ -170,11 +217,14 @@ impl PacketQueues {
         }
     }
 
-    pub(crate) async fn pop(&self) -> Vec<u8> {
+    pub(crate) async fn pop(&self) -> OutputPacket {
         loop {
             if let Some(packet) = self.0.state.lock().output.pop_front() {
                 self.0.output_space.notify_one();
-                return packet;
+                if packet.current() {
+                    return packet;
+                }
+                continue;
             }
             self.0
                 .companion
@@ -209,7 +259,7 @@ pub unsafe extern "C" fn meowz_attachment_from_packets(
         return Status::Invalid;
     };
     *out = std::ptr::null_mut();
-    let (config_tun, local_dns, exit) = match unsafe { attachment::settings(config) } {
+    let settings = match unsafe { attachment::settings(config) } {
         Ok(settings) => settings,
         Err(status) => return status,
     };
@@ -224,11 +274,11 @@ pub unsafe extern "C" fn meowz_attachment_from_packets(
         companion: None,
     });
     let device = PacketQueues(Arc::clone(&queues));
-    let policy = attachment::ForwardingPolicy::new(&config_tun, local_dns, true);
+    let policy = attachment::ForwardingPolicy::new(&settings, true);
     attachment::launch(
         engine,
         out,
-        exit,
+        settings.exit,
         policy,
         Some(queues),
         move |worker, owner, tunnel| async move {
@@ -236,8 +286,8 @@ pub unsafe extern "C" fn meowz_attachment_from_packets(
                 &worker,
                 &owner,
                 tunnel,
-                config_tun,
-                local_dns,
+                settings.tun,
+                settings.stub,
                 device,
                 &worker.stop,
             )
@@ -266,6 +316,9 @@ pub unsafe extern "C" fn meowz_packets_arm(
         Err(status) => return status,
     };
     let mut state = queues.state.lock();
+    if state.discard_retired() {
+        queues.output_space.notify_one();
+    }
     *ready = state.arm(interests);
     Status::Ok
 }
@@ -329,21 +382,39 @@ pub unsafe extern "C" fn meowz_packets_drain(
     };
     let mut state = queues.state.lock();
     for buffer in unsafe { std::slice::from_raw_parts_mut(packets, capacity) } {
-        let Some(packet) = state.output.front() else {
-            return Status::Ok;
-        };
-        buffer.len = packet.len();
-        if buffer.capacity < packet.len() {
-            return Status::BufferTooSmall;
+        loop {
+            let Some(packet) = state.output.front() else {
+                return Status::Ok;
+            };
+            let copied = match &packet.epoch {
+                Some(epoch) => epoch.acquire().map(|_delivery| copy_output(packet, buffer)),
+                None => Some(copy_output(packet, buffer)),
+            };
+            if let Some(status) = copied {
+                if status != Status::Ok {
+                    return status;
+                }
+                *written += 1;
+            }
+            state.output.pop_front();
+            queues.output_space.notify_one();
+            if copied.is_some() {
+                break;
+            }
         }
-        if buffer.data.is_null() {
-            return Status::Invalid;
-        }
-        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), buffer.data, packet.len()) };
-        state.output.pop_front();
-        *written += 1;
-        queues.output_space.notify_one();
     }
+    Status::Ok
+}
+
+fn copy_output(packet: &OutputPacket, buffer: &mut Buffer) -> Status {
+    buffer.len = packet.data.len();
+    if buffer.capacity < packet.data.len() {
+        return Status::BufferTooSmall;
+    }
+    if buffer.data.is_null() {
+        return Status::Invalid;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(packet.data.as_ptr(), buffer.data, packet.data.len()) };
     Status::Ok
 }
 
@@ -380,10 +451,10 @@ mod tests {
         assert!(timeout(Duration::from_millis(10), core.send(&[255]))
             .await
             .is_err());
-        assert_eq!(host.pop().await, vec![0]);
+        assert_eq!(host.pop().await.data, vec![0]);
         core.send(&[64]).await.unwrap();
         for n in 1..=64 {
-            assert_eq!(host.pop().await, vec![n]);
+            assert_eq!(host.pop().await.data, vec![n]);
         }
     }
 
@@ -391,12 +462,18 @@ mod tests {
     fn reading_and_arming_cannot_miss_an_intervening_packet() {
         let mut state = State::default();
         assert!(state.output.pop_front().is_none());
-        state.output.push_back(vec![1]);
+        state.output.push_back(OutputPacket {
+            data: vec![1],
+            epoch: None,
+        });
         assert_eq!(state.arm(READABLE), READABLE);
         assert_eq!(state.take_ready(), 0);
-        assert_eq!(state.output.pop_front(), Some(vec![1]));
+        assert_eq!(state.output.pop_front().unwrap().data, vec![1]);
         assert_eq!(state.arm(READABLE), 0);
-        state.output.push_back(vec![2]);
+        state.output.push_back(OutputPacket {
+            data: vec![2],
+            epoch: None,
+        });
         assert_eq!(state.take_ready(), READABLE);
         assert_eq!(state.take_ready(), 0);
     }

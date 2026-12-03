@@ -25,7 +25,10 @@ pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
 /// deliberately not a YAML option; inherited configurations use the normal
 /// geodata lookup and its existing warn-and-continue behavior.
 #[derive(Clone)]
-pub struct PreparedFallbackGeoIp(Arc<maxminddb::Reader<Vec<u8>>>);
+pub struct PreparedFallbackGeoIp {
+    reader: Arc<maxminddb::Reader<Vec<u8>>>,
+    explicit: bool,
+}
 
 impl PreparedFallbackGeoIp {
     const MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -58,10 +61,24 @@ impl PreparedFallbackGeoIp {
             has_country,
             "fallback GeoIP database has no compatible Country records"
         );
-        Ok(Self(Arc::new(reader)))
+        Ok(Self {
+            reader: Arc::new(reader),
+            explicit: true,
+        })
+    }
+
+    /// Keep a database already selected by a running resolver.
+    pub fn from_resolver(resolver: &Resolver) -> Option<Self> {
+        Some(Self {
+            reader: resolver.fallback_geoip_reader()?,
+            explicit: false,
+        })
     }
 
     pub(crate) fn check_config(&self, raw: &RawConfig) -> anyhow::Result<()> {
+        if !self.explicit {
+            return Ok(());
+        }
         let dns = raw
             .dns
             .as_ref()
@@ -2016,9 +2033,11 @@ fn build_fallback_filter_inner(
     }
 
     // Attempt to load GeoIP MMDB for the geoip gate.
-    let geoip_reader = if let Some(prepared) = prepared {
-        Some(prepared.0)
-    } else if geoip {
+    let geoip_reader = if !geoip {
+        None
+    } else if let Some(prepared) = prepared {
+        Some(prepared.reader)
+    } else {
         let mmdb_path =
             explicit_mmdb_path.map_or_else(crate::default_geoip_path, std::path::PathBuf::from);
         match std::fs::read(&mmdb_path)
@@ -2037,8 +2056,6 @@ fn build_fallback_filter_inner(
                 None
             }
         }
-    } else {
-        None
     };
 
     let geoip_enabled = geoip && geoip_reader.is_some();

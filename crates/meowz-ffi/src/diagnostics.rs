@@ -5,7 +5,12 @@ use crate::{AttachmentHandle, Bytes, EngineHandle, Status};
 
 /// Write a NUL-terminated string when space permits, returning the required size
 /// including the terminator. A zero-capacity call can query the size.
-unsafe fn copy_message(message: &str, buffer: *mut c_char, capacity: usize, required: *mut usize) {
+pub(crate) unsafe fn copy_message(
+    message: &str,
+    buffer: *mut c_char,
+    capacity: usize,
+    required: *mut usize,
+) {
     if let Some(required) = unsafe { required.as_mut() } {
         *required = message.len() + 1;
     }

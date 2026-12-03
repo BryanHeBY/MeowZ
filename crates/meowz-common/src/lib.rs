@@ -41,6 +41,7 @@ pub mod metadata;
 pub mod network;
 pub mod nftset;
 pub mod outbound_iface;
+pub mod packet_epoch;
 pub mod process_lookup;
 pub mod protocol_clock;
 pub mod replay_window;

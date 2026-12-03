@@ -6994,6 +6994,7 @@ struct ProviderInfo {
     provider_type: String,
     vehicle_type: String,
     proxies: Vec<ProxyInfo>,
+    load_state: &'static str,
     #[serde(rename = "testUrl")]
     test_url: String,
     #[serde(rename = "expectedStatus")]
@@ -7048,6 +7049,7 @@ fn provider_to_info(name: &str, provider: &ProxyProvider) -> ProviderInfo {
         provider_type: "Proxy".to_string(),
         vehicle_type: provider.vehicle_type.to_string(),
         proxies,
+        load_state: provider.load_state(),
         test_url: provider
             .health_check
             .as_ref()
@@ -7210,6 +7212,8 @@ struct RuleProviderInfo {
     format: &'static str,
     #[serde(rename = "ruleCount")]
     rule_count: usize,
+    #[serde(rename = "loadState")]
+    load_state: &'static str,
     #[serde(rename = "updatedAt")]
     updated_at: String,
     #[serde(rename = "vehicleType")]
@@ -7240,6 +7244,7 @@ impl RuleProviderInfo {
             behavior: p.behavior.to_string(),
             format: rule_format_name(p.format()),
             rule_count: p.rule_count(),
+            load_state: p.load_state(),
             updated_at: unix_rfc3339(p.updated_at_secs()).unwrap_or_default(),
             vehicle_type: vehicle_type.to_string(),
         }

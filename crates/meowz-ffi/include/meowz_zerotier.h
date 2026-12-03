@@ -15,6 +15,9 @@ typedef size_t (*meowz_owner_packages)(void *context, uint32_t protocol,
                                       const meowz_endpoint *source,
                                       const meowz_endpoint *destination,
                                       uint8_t *output, size_t capacity);
+/* One IP packet for the host's protected direct path. Copy before returning.
+ * Perform direct I/O asynchronously and enforce the platform VPN policy. */
+typedef void (*meowz_direct_packet)(void *context, uint64_t epoch, meowz_bytes packet);
 
 typedef struct {
     uint32_t struct_size;
@@ -30,7 +33,8 @@ enum {
     MEOWZ_ZEROTIER_FORWARDING_ENABLED = 2,
     MEOWZ_ZEROTIER_ATTACHED = 4,
     MEOWZ_ZEROTIER_FORWARDING_ACTIVE = 8,
-    MEOWZ_ZEROTIER_FAILED = 16
+    MEOWZ_ZEROTIER_FAILED = 16,
+    MEOWZ_ZEROTIER_PROXY_ENABLED = 32
 };
 
 typedef struct {
@@ -53,9 +57,11 @@ typedef struct {
                               int32_t fd, const meowz_attachment_config *, meowz_attachment **);
     meowz_status (*get_status)(const meowz_zerotier_node *, meowz_zerotier_status_v1 *);
     /* Atomically applies any supplied fields: forwarding, routes, app_mode
-     * ("all", "allow", "exclude"), packages, allow_fallback. A route list
+     * ("all", "allow", "exclude"), packages, allow_fallback, meow_forwarding,
+     * clash_app_mode, clash_packages and allow_direct. A route list
      * replaces the effective overlay allowlist. [] withdraws all such routes.
-     * On success, previous-epoch overlay packets and replies are retired.
+     * On success, old packets and replies are retired. Proxy flows reopen
+     * on the same TUN, and the engine and node retain their state.
      * An outdated expected_revision returns MEOWZ_EXPIRED. */
     meowz_status (*update)(const meowz_zerotier_node *, uint64_t expected_revision,
                            meowz_bytes json, uint64_t *applied_revision);
@@ -64,6 +70,17 @@ typedef struct {
     meowz_status (*network_changed)(const meowz_zerotier_node *, uint64_t generation);
     /* Returns MEOWZ_BUSY while attached. Waits for all node callbacks to end. */
     meowz_status (*destroy)(meowz_zerotier_node *);
+    /* Check struct_size through the requested field before use. Supply the
+     * current physical network's local IPv4 CIDRs as a JSON array. */
+    meowz_status (*network_changed_with_routes)(const meowz_zerotier_node *, uint64_t generation,
+                                                meowz_bytes local_cidrs_json);
+    /* Configure while detached. The callback covers known apps explicitly
+     * excluded from MeowZ proxying when allow_direct is true. The host
+     * owns sockets, system DNS and VPN lockdown checks. */
+    meowz_status (*set_direct_handler)(const meowz_zerotier_node *, meowz_direct_packet);
+    /* Copy one IP reply into the TUN queue. A retired epoch returns EXPIRED.
+     * Use a host worker and serialize calls against node destruction. */
+    meowz_status (*direct_reply)(const meowz_zerotier_node *, uint64_t epoch, meowz_bytes packet);
 } meowz_zerotier_api_v1_table;
 
 const meowz_zerotier_api_v1_table *meowz_zerotier_api_v1(void);

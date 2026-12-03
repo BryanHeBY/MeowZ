@@ -43,6 +43,51 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Serializes the stack-building tests (one live generation per process).
 static STACK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[tokio::test]
+async fn queued_tcp_payload_carries_its_delivery_epoch() {
+    let _serial = STACK_LOCK.lock().await;
+    let (stack, mut listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+    let (mut ingress, mut output) = stack.split_packets();
+    let sport = 41235;
+    ingress
+        .send(tcp_frame(sport, CLIENT_ISN, 0, SYN, &[]))
+        .await
+        .unwrap();
+    let syn_ack = timeout(STEP_TIMEOUT, output.recv()).await.unwrap().unwrap();
+    let seg = parse(&syn_ack.data).unwrap();
+    assert_eq!(seg.flags & (SYN | ACK), SYN | ACK);
+    assert!(syn_ack.epoch.is_none());
+    ingress
+        .send(tcp_frame(sport, CLIENT_ISN + 1, seg.seq + 1, ACK, &[]))
+        .await
+        .unwrap();
+    let (mut stream, _, _) = timeout(STEP_TIMEOUT, listener.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let epoch = meowz_common::packet_epoch::PacketEpoch::default();
+    stream.guard_delivery(epoch.clone()).unwrap();
+    stream.write_all(b"old answer").await.unwrap();
+    let payload = timeout(STEP_TIMEOUT, async {
+        loop {
+            let packet = output.recv().await.unwrap();
+            if parse(&packet.data).is_some_and(|seg| seg.len > 0) {
+                break packet;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    epoch.retire();
+    assert!(payload.epoch.unwrap().acquire().is_none());
+    drop((stream, listener, udp, ingress));
+    timeout(STEP_TIMEOUT, done.wait_for(|finished| *finished))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// A segment the stack emitted, reduced to the fields the test checks.
 #[derive(Debug, Clone, Copy)]
 struct Seg {

@@ -26,11 +26,16 @@ enum {
 enum {
     MEOWZ_ENGINE_CONTROLLER = 1,
     MEOWZ_ATTACHMENT_DNS_HIJACK = 1,
+    MEOWZ_ATTACHMENT_BLOCK_UDP_443 = 2,
     MEOWZ_CAP_FD = 1,
     MEOWZ_CAP_PACKETS = 4,
     MEOWZ_CAP_HOST_DNS = 8,
     MEOWZ_CAP_CONNECTION_OWNER = 16,
     MEOWZ_CAP_CONFIG_DIAGNOSTICS = 32,
+    MEOWZ_CAP_ATTACHMENT_UDP_443 = 64,
+    MEOWZ_CAP_HISTORY = 128,
+    MEOWZ_CAP_DNS_UPDATE = 256,
+    MEOWZ_CAP_RAW_DNS = 512,
     MEOWZ_PACKETS_READABLE = 1,
     MEOWZ_PACKETS_WRITABLE = 2
 };
@@ -38,6 +43,8 @@ enum {
 typedef struct meowz_engine meowz_engine;
 typedef struct meowz_attachment meowz_attachment;
 typedef struct meowz_dns_request meowz_dns_request;
+typedef struct meowz_dns_candidate meowz_dns_candidate;
+typedef struct meowz_dns_wire_request meowz_dns_wire_request;
 
 typedef struct {
     const uint8_t *data;
@@ -160,17 +167,66 @@ meowz_status meowz_engine_destroy(meowz_engine *);
 meowz_status meowz_engine_set_network_generation(const meowz_engine *, uint64_t generation);
 meowz_status meowz_engine_network_changed(const meowz_engine *, uint64_t generation);
 meowz_status meowz_engine_get_network_generation(const meowz_engine *, uint64_t *applied);
+/* Optional accounting context. Set generation 0 before start, or pass the
+ * last applied network generation while running. Offsets are seconds east
+ * of UTC, next_change is a Unix second or 0 when no change is known. */
+meowz_status meowz_engine_set_traffic_context(const meowz_engine *, uint64_t generation,
+                                             meowz_bytes network_label, int32_t utc_offset,
+                                             int64_t next_change, int32_t next_utc_offset);
+/* Read the installed history format from an absolute data directory, even
+ * after stopping the engine. Use empty query bytes for defaults or a JSON
+ * object with the same keys as GET /traffic/ledger and GET /logbook.
+ * BUFFER_TOO_SMALL reports required NUL-terminated JSON capacity. Reads see
+ * the last flushed state. Use the controller for live queries and clearing. */
+meowz_status meowz_history_read_traffic(meowz_bytes data_dir, meowz_bytes query_json,
+                                       char *buffer, size_t capacity, size_t *required);
+meowz_status meowz_history_read_events(meowz_bytes data_dir, meowz_bytes query_json,
+                                      char *buffer, size_t capacity, size_t *required);
+meowz_status meowz_history_clear_traffic(meowz_bytes data_dir);
 /* Revision starts at 1. Call replace_dns on a host control thread. Supply
  * the YAML contents of the dns section, including unchanged pool settings. */
 meowz_status meowz_engine_get_dns_revision(const meowz_engine *, uint64_t *revision);
 meowz_status meowz_engine_replace_dns(const meowz_engine *, uint64_t expected_revision,
                                      meowz_bytes dns_yaml, uint64_t *applied_revision);
+/* Prepare without changing the live resolver. Reattach after a pool-envelope
+ * change by stopping the attachment, preparing and committing again, then
+ * installing the new capture routes. DNS listener rebinding is unsupported. */
+meowz_status meowz_engine_prepare_dns(const meowz_engine *, uint64_t expected_revision,
+                                     meowz_bytes dns_yaml, meowz_dns_candidate **,
+                                     char *error, size_t capacity, size_t *required);
+/* Optional atomic persistence step, called on this thread after validating
+ * the candidate's engine, DNS revision and network generation. Return 1
+ * to commit. Any other value returns FAILED with the previous DNS intact.
+ * The callback must not call MeowZ. Keep the candidate until it is released. */
+typedef int32_t (*meowz_dns_persist)(void *context);
+meowz_status meowz_engine_commit_dns(const meowz_engine *, const meowz_dns_candidate *,
+                                    meowz_dns_persist, void *context, uint64_t *applied_revision);
+void meowz_dns_candidate_release(meowz_dns_candidate *);
+/* Redacted effective state, with the same buffer contract as history. */
+meowz_status meowz_engine_get_dns_state(const meowz_engine *, char *buffer,
+                                       size_t capacity, size_t *required);
+/* Configured provider names and load states (pending, ready, failed). A
+ * provider serving its last good payload reports ready during a retry. */
+meowz_status meowz_engine_get_provider_states(const meowz_engine *, char *buffer,
+                                              size_t capacity, size_t *required);
 
 /* A success has result 0 and one or more addresses; report a DNS failure
  * with no address records. Release each accepted token exactly once. */
 meowz_status meowz_dns_complete(const meowz_dns_request *, int32_t result,
                                 const meowz_endpoint *addresses, size_t count);
 void meowz_dns_request_release(meowz_dns_request *);
+/* Optional platform DNS for captured packets while core DNS is disabled.
+ * Register before engine start. Each callback borrows one unframed DNS
+ * query, copies it before returning and takes the request by returning 1.
+ * Complete with a matching full response or a failure and no bytes. The
+ * token remains safe to complete after TUN stop or network change and
+ * reports EXPIRED. Release each accepted token exactly once. Without a
+ * raw resolver the configured stub replies SERVFAIL. */
+typedef int32_t (*meowz_dns_wire_start)(void *context, uint64_t id, uint64_t generation,
+                                        meowz_bytes query, meowz_dns_wire_request *);
+meowz_status meowz_engine_set_raw_dns(const meowz_engine *, meowz_dns_wire_start, meowz_dns_cancel);
+meowz_status meowz_dns_wire_complete(const meowz_dns_wire_request *, int32_t result, meowz_bytes response);
+void meowz_dns_wire_request_release(meowz_dns_wire_request *);
 
 /* The host retains its original TUN fd. MeowZ duplicates it and sets the
  * shared open-file description nonblocking. The fd carries plain IP packets.
@@ -184,7 +240,8 @@ meowz_status meowz_attachment_wait_ready(const meowz_attachment *, uint32_t time
 meowz_status meowz_attachment_request_stop(const meowz_attachment *);
 meowz_status meowz_attachment_wait_stopped(const meowz_attachment *, uint32_t timeout_ms);
 meowz_status meowz_attachment_destroy(meowz_attachment *);
-/* Revision starts at 1. Apply flags to new TCP flows and UDP DNS queries.
+/* Revision starts at 1. DNS hijack applies to new TCP flows and UDP DNS
+ * queries. BLOCK_UDP_443 drops incoming app datagrams before route matching.
  * A changed address, prefix, MTU or DNS stub returns REQUIRES_REATTACH.
  * Existing callback references stay associated with this attachment. */
 meowz_status meowz_attachment_get_policy_revision(const meowz_attachment *, uint64_t *revision);

@@ -2678,6 +2678,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "tracing",
  "windows-sys 0.60.2",
 ]
@@ -2774,7 +2775,6 @@ dependencies = [
  "meowz-tunnel",
  "parking_lot",
  "serde",
- "serde-saphyr",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -2844,6 +2844,7 @@ dependencies = [
  "cc",
  "futures",
  "log",
+ "meowz-common",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
