@@ -36,6 +36,7 @@ enum {
     MEOWZ_CAP_HISTORY = 128,
     MEOWZ_CAP_DNS_UPDATE = 256,
     MEOWZ_CAP_RAW_DNS = 512,
+    MEOWZ_CAP_RUNTIME_PROBES = 1024,
     MEOWZ_PACKETS_READABLE = 1,
     MEOWZ_PACKETS_WRITABLE = 2
 };
@@ -45,6 +46,7 @@ typedef struct meowz_attachment meowz_attachment;
 typedef struct meowz_dns_request meowz_dns_request;
 typedef struct meowz_dns_candidate meowz_dns_candidate;
 typedef struct meowz_dns_wire_request meowz_dns_wire_request;
+typedef struct meowz_probe meowz_probe;
 
 typedef struct {
     const uint8_t *data;
@@ -209,6 +211,17 @@ meowz_status meowz_engine_get_dns_state(const meowz_engine *, char *buffer,
  * provider serving its last good payload reports ready during a retry. */
 meowz_status meowz_engine_get_provider_states(const meowz_engine *, char *buffer,
                                               size_t capacity, size_t *required);
+
+/* Run one probe with JSON fields kind, timeout_ms (1–30000), optional proxy
+ * and provider, and url for http-get. Kinds: http-get, udp-latency, nat,
+ * download, upload. Omit proxy to use the current route. wait uses the
+ * history buffer contract and returns stable JSON, including code/error
+ * on probe failure. A wait timeout leaves the probe running. */
+meowz_status meowz_engine_probe_start(const meowz_engine *, meowz_bytes request_json, meowz_probe **);
+meowz_status meowz_probe_wait(const meowz_probe *, uint32_t timeout_ms,
+                              char *buffer, size_t capacity, size_t *required);
+meowz_status meowz_probe_cancel(const meowz_probe *);
+void meowz_probe_release(meowz_probe *);
 
 /* A success has result 0 and one or more addresses; report a DNS failure
  * with no address records. Release each accepted token exactly once. */

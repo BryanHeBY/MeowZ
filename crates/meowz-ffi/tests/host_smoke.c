@@ -282,6 +282,18 @@ int main(int argc, char **argv) {
         assert(nanosleep(&tick, NULL) == 0);
     }
     assert(strstr(diagnostic, "\"late\":\"ready\"") != NULL);
+    char probe_request[512];
+    int request_length = snprintf(probe_request, sizeof(probe_request),
+        "{\"kind\":\"http-get\",\"proxy\":\"DIRECT\",\"timeout_ms\":5000,"
+        "\"url\":\"http://127.0.0.1:%u/version\"}", port);
+    assert(request_length > 0 && (size_t)request_length < sizeof(probe_request));
+    meowz_probe *probe = NULL;
+    assert(meowz_engine_probe_start(engine, bytes(probe_request), &probe) == MEOWZ_OK);
+    assert(meowz_probe_wait(probe, 6000, NULL, 0, &required) == MEOWZ_BUFFER_TOO_SMALL);
+    assert(required <= sizeof(diagnostic));
+    assert(meowz_probe_wait(probe, 0, diagnostic, sizeof(diagnostic), &required) == MEOWZ_OK);
+    assert(strstr(diagnostic, "\"status\":401") != NULL);
+    meowz_probe_release(probe);
     assert(meowz_config_validate(config.yaml, config.data_dir, diagnostic,
                                  sizeof(diagnostic), &required) == MEOWZ_OK);
     assert(required == 1 && diagnostic[0] == '\0');

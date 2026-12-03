@@ -68,6 +68,7 @@ pub struct Engine {
     pub(crate) changed: Condvar,
     pub(crate) stop: CancellationToken,
     pub(crate) host: Arc<Host>,
+    pub(crate) probe_slots: Arc<tokio::sync::Semaphore>,
     options: Mutex<Option<Options>>,
 }
 
@@ -78,6 +79,7 @@ impl Engine {
             changed: Condvar::new(),
             stop: CancellationToken::new(),
             host: Arc::clone(&options.host),
+            probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             options: Mutex::new(Some(options)),
         })
     }

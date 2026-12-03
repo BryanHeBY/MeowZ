@@ -21,6 +21,7 @@ mod history;
 mod overlay;
 mod owner;
 mod packets;
+mod probe;
 mod runtime;
 #[cfg(unix)]
 mod tun_fd;
@@ -214,6 +215,7 @@ pub extern "C" fn meowz_capabilities() -> u64 {
         | (u64::from(history::AVAILABLE) << 7)
         | 256
         | 512
+        | 1024
 }
 
 #[no_mangle]
