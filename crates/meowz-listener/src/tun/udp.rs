@@ -67,6 +67,40 @@ pub(super) type ReplyMsg = (Vec<u8>, SocketAddr, SocketAddr);
 /// A client datagram: `(payload, client source, destination)`.
 pub(super) type UdpPkt = meowz_lwip::UdpPkt;
 
+#[derive(Clone)]
+pub(super) struct DnsCapture {
+    initial: bool,
+    stub: Option<IpAddr>,
+    live: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl DnsCapture {
+    pub(super) fn fixed(enabled: bool) -> Self {
+        Self {
+            initial: enabled,
+            stub: None,
+            live: None,
+        }
+    }
+
+    pub(super) fn live(stub: Option<IpAddr>, capture: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            initial: false,
+            stub,
+            live: Some(capture),
+        }
+    }
+
+    pub(super) fn matches(&self, destination: SocketAddr) -> bool {
+        destination.port() == 53
+            && (self.stub == Some(destination.ip())
+                || self
+                    .live
+                    .as_ref()
+                    .map_or(self.initial, |capture| capture.load(Ordering::Acquire)))
+    }
+}
+
 /// Where the TUN's UDP comes from and its replies go.
 pub(super) enum UdpIo {
     /// lwIP's packet-level UDP socket.
@@ -243,7 +277,7 @@ fn fit_tun_dns_reply(
 pub(super) async fn run_udp(
     tunnel: Tunnel,
     io: UdpIo,
-    dns_hijack: bool,
+    dns_hijack: DnsCapture,
     dns_reply_mtu: Option<u16>,
     udp_timeout: Duration,
     in_name: String,
@@ -327,7 +361,7 @@ pub(super) async fn run_udp(
             debug!("tun UDP: dropping datagram forged from NAT peer {src} -> {dst}");
             continue;
         }
-        if dns_hijack && dst.port() == 53 {
+        if dns_hijack.matches(dst) {
             let resolver = tunnel.resolver_for_query();
             debug!(
                 "tun dns-hijack: recv {} bytes from {src} to {dst} | {}",
@@ -642,6 +676,11 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         in_name: in_name.into(),
         ..Default::default()
     };
+    tokio::select! {
+        biased;
+        () = flush.flushed() => return Ok(()),
+        () = tunnel.apply_connection_owner(&mut metadata, src, dst) => {}
+    }
     // A named entry's `proxy`/`rule` override stamps before sniffing and
     // routing, as on every socket listener (upstream's `Additions`).
     if let Some(ov) = &route_override {
@@ -1084,7 +1123,7 @@ mod tests {
             let task = tokio::spawn(super::run_udp(
                 super::cleanup_tests::live_tunnel(),
                 super::UdpIo::Direct { incoming, replies },
-                false,
+                super::DnsCapture::fixed(false),
                 None,
                 Duration::from_secs(60),
                 "tun".to_string(),
@@ -1169,7 +1208,7 @@ mod tests {
         let task = tokio::spawn(super::run_udp(
             super::cleanup_tests::live_tunnel(),
             super::UdpIo::Direct { incoming, replies },
-            false,
+            super::DnsCapture::fixed(false),
             None,
             Duration::from_secs(60),
             "tun".to_string(),
@@ -1498,7 +1537,7 @@ mod cleanup_tests {
         let task = tokio::spawn(run_udp(
             tunnel,
             UdpIo::Direct { incoming, replies },
-            false,
+            super::DnsCapture::fixed(false),
             None,
             Duration::from_secs(60),
             "tun".into(),
@@ -1553,7 +1592,7 @@ mod cleanup_tests {
         let task = tokio::spawn(run_udp(
             tunnel.clone(),
             UdpIo::Direct { incoming, replies },
-            true,
+            super::DnsCapture::fixed(true),
             None,
             Duration::from_secs(60),
             "tun".into(),
@@ -1724,7 +1763,7 @@ mod cleanup_tests {
         let task = tokio::spawn(run_udp(
             tunnel,
             UdpIo::Direct { incoming, replies },
-            false,
+            super::DnsCapture::fixed(false),
             None,
             Duration::from_secs(60),
             "tun".into(),

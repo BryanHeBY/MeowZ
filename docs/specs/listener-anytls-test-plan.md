@@ -52,7 +52,7 @@ real frames over `Session::new_inbound` + `run_server`:
 
 | Case | Test | Where |
 | --- | --- | --- |
-| per-stream pending overflow evicts only that stream | `per_stream_pending_overflow_evicts_only_that_stream` | meowz-anytls |
+| The server parks at the first frame over its pending limit and resumes in wire order after the reader returns credit | `server_overflow_resumes_in_wire_order_when_the_reader_returns_credit` | meowz-anytls |
 | SOCKS address decode all families + errors | `socks_addr_decodes_every_family` | `uot.rs` |
 | exact `sp.v2.udp-over-tcp.arpa:0` marker; legacy name & non-zero port rejected | `uot_marker_is_exact_and_rejects_never_route` | `uot.rs` |
 | uot family table ≠ SOCKS5 table; IPv4-mapped unmap | `uot_family_table_differs_from_socks` | `uot.rs` |

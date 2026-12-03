@@ -54,16 +54,43 @@ class ReleaseScripts(unittest.TestCase):
         self.env['TEST_JOBS'] = json.dumps({'jobs': [dict(name=job, conclusion='success')
                                                     for job in JOBS]})
         self.write_tool('gh', '''import os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['workflow', 'run']:
+    if os.environ.get('FAIL_DISPATCH'):
+        sys.exit('dispatch failed')
+    with Path(os.environ['DISPATCH_LOG']).open('a') as log:
+        print(' '.join(sys.argv[3:]), file=log)
+    sys.exit(0)
 if sys.argv[1:4] != ['api', '--method', 'GET']:
     sys.exit('unexpected gh command')
 path = sys.argv[4]
 if path.endswith('/workflows/test.yml/runs'):
     print(os.environ['TEST_RUNS'])
+elif path.endswith('/workflows/release.yml/runs'):
+    print(os.environ['RELEASE_RUNS'])
 elif path.endswith('/runs/10/attempts/2/jobs'):
     print(os.environ['TEST_JOBS'])
 else:
     sys.exit('unexpected API path: ' + path)
 ''')
+
+    def make_automatic_candidate(self):
+        self.make_tag()
+        origin = self.root / 'origin.git'
+        self.git('init', '--bare', str(origin))
+        self.git('remote', 'add', 'origin', str(origin))
+        self.git('push', 'origin', 'refs/tags/v1.0.0')
+        (self.repo / 'Cargo.toml').write_text('[workspace.package]\nversion = "1.0.1"\n')
+        (self.repo / 'CHANGELOG.md').write_text('## [1.0.1]\n\nFixes a regression.\n')
+        self.git('add', 'Cargo.toml', 'CHANGELOG.md')
+        self.git('commit', '-m', 'Prepare 1.0.1')
+        self.git('push', 'origin', 'HEAD:refs/heads/main')
+        sha = self.git('rev-parse', 'HEAD')
+        runs = json.loads(self.env['TEST_RUNS'])
+        runs['workflow_runs'][0].update(head_sha=sha, head_branch='main')
+        self.env.update(TEST_RUNS=json.dumps(runs), RELEASE_RUNS='{"workflow_runs":[]}',
+                        DISPATCH_LOG=str(self.root / 'dispatch'))
+        return sha
 
     def run_script(self, name, *args, error=None):
         result = subprocess.run(['bash', str(SCRIPTS / name), *map(str, args)],
@@ -110,32 +137,97 @@ else:
         self.env['GITHUB_REF'] = 'refs/tags/v1.0.1'
         self.run_script('verify-release.sh', error='does not match workspace version')
 
+    def test_automatic_tagging_uses_verified_main_and_dispatches_once(self):
+        sha = self.make_automatic_candidate()
+        self.run_script('tag-release.sh', sha)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v1.0.1^{}').split()[0], sha)
+        log = Path(self.env['DISPATCH_LOG'])
+        self.assertEqual(log.read_text().splitlines(), [
+            'release.yml --repo test/meowz --ref v1.0.1 -f tag=v1.0.1 -F publish_crates=true'])
+
+        self.env['RELEASE_RUNS'] = '{"workflow_runs":[{"head_branch":"v1.0.1"}]}'
+        self.run_script('tag-release.sh', sha)
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+
+    def test_automatic_tagging_skips_stale_commits_and_rejects_incomplete_ci(self):
+        sha = self.make_automatic_candidate()
+        self.run_script('tag-release.sh', self.sha)
+        jobs = json.loads(self.env['TEST_JOBS'])
+        jobs['jobs'][-1]['conclusion'] = 'skipped'
+        self.env['TEST_JOBS'] = json.dumps(jobs)
+        self.run_script('tag-release.sh', sha, error='No full Test run succeeded')
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v1.0.1'), '')
+        self.assertFalse(Path(self.env['DISPATCH_LOG']).exists())
+
+    def test_automatic_tagging_resumes_a_failed_dispatch(self):
+        sha = self.make_automatic_candidate()
+        self.env['FAIL_DISPATCH'] = 'true'
+        self.run_script('tag-release.sh', sha, error='dispatch failed')
+        tag = self.git('ls-remote', 'origin', 'refs/tags/v1.0.1')
+        self.assertTrue(tag)
+
+        del self.env['FAIL_DISPATCH']
+        self.run_script('tag-release.sh', sha)
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/tags/v1.0.1'), tag)
+        self.assertTrue(Path(self.env['DISPATCH_LOG']).exists())
+
+    def test_automatic_tagging_keeps_existing_maintainer_tag(self):
+        sha = self.make_automatic_candidate()
+        self.git('tag', '-am', 'Maintainer release', 'v1.0.1')
+        self.git('push', 'origin', 'refs/tags/v1.0.1')
+        self.run_script('tag-release.sh', sha)
+        self.assertFalse(Path(self.env['DISPATCH_LOG']).exists())
+
     def test_asset_manifest_covers_nested_archives_and_detects_tampering(self):
         incoming = self.root / 'incoming'
         incoming.mkdir()
-        for index, name in enumerate(['linux.tar.gz', 'win.zip', 'meowz_1.0.1_x86_64.ipk',
-                                      'luci-app-meowz_1.0.1_all.apk']):
+        tag = 'v1.0.1'
+        linux = f'meowz-{tag}-x86_64-unknown-linux-gnu.tar.gz'
+        windows = f'meowz-{tag}-x86_64-pc-windows-msvc.zip'
+        for index, name in enumerate([linux, windows, f'meowz-android-ffi-{tag}-full.zip',
+                                      'meowz_1.0.1_x86_64.ipk', 'luci-app-meowz_1.0.1_all.apk']):
             nested = incoming / str(index)
             nested.mkdir()
             payload = name.encode()
             (nested / name).write_bytes(payload)
             digest = hashlib.sha256(payload).hexdigest()
-            line = f'{digest} *{name}\r\n' if name == 'win.zip' else f'{digest}  {name}\n'
+            line = f'{digest} *{name}\r\n' if name == windows else f'{digest}  {name}\n'
             (nested / (name + '.sha256')).write_bytes(line.encode())
         dist = self.root / 'dist'
-        self.run_script('stage-assets.sh', incoming, dist)
+        self.run_script('stage-assets.sh', incoming, dist, tag, '1.0.1')
         subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=dist,
                        check=True, capture_output=True)
-        checksum = (dist / 'win.zip.sha256').read_bytes()
-        self.assertEqual(checksum, f'{hashlib.sha256(b"win.zip").hexdigest()}  win.zip\n'.encode())
-        (incoming / '0/linux.tar.gz').write_bytes(b'modified')
-        self.run_script('stage-assets.sh', incoming, self.root / 'bad', error='incorrect')
+        checksum = (dist / (windows + '.sha256')).read_bytes()
+        self.assertEqual(checksum, f'{hashlib.sha256(windows.encode()).hexdigest()}  {windows}\n'.encode())
+        self.assertEqual((dist / 'version.txt').read_bytes(), b'1.0.1\n')
+        rebuild = self.root / 'rebuild'
+        self.run_script('stage-assets.sh', incoming, rebuild, tag)
+        self.assertFalse((rebuild / 'version.txt').exists())
+        (incoming / '0' / linux).write_bytes(b'modified')
+        self.run_script('stage-assets.sh', incoming, self.root / 'bad', tag, error='incorrect')
+
+    def test_asset_staging_rejects_inconsistent_archive_names_and_versions(self):
+        incoming = self.root / 'incoming'
+        incoming.mkdir()
+        for index, name in enumerate([
+            'meowz-v1.0.0-x86_64-unknown-linux-gnu.tar.gz',
+            'meowz-v1.0.1-x86_64-unknown-linux-gnu.zip',
+            'meowz-v1.0.1-x86_64-pc-windows-msvc.tar.gz',
+        ]):
+            with self.subTest(name=name):
+                archive = incoming / name
+                archive.touch()
+                self.run_script('stage-assets.sh', incoming, self.root / f'bad-{index}',
+                                'v1.0.1', '1.0.1', error=f'Unexpected release asset: {archive}')
+                archive.unlink()
+        self.run_script('stage-assets.sh', incoming, self.root / 'bad-version',
+                        'v1.0.1', '1.0.2', error='does not match published version')
 
     def test_asset_staging_rejects_old_openwrt_package_names(self):
         incoming = self.root / 'incoming'
         incoming.mkdir()
         (incoming / 'luci-app-meow_1.0.1_all.ipk').touch()
-        self.run_script('stage-assets.sh', incoming, self.root / 'dist',
+        self.run_script('stage-assets.sh', incoming, self.root / 'dist', 'v1.0.1',
                         error='Unexpected OpenWrt package name')
 
     def test_publish_skips_registry_versions_and_uses_locked_publish(self):
@@ -172,9 +264,15 @@ else:
         self.run_script('publish-crates.sh', 'v1.0.0', error='HTTP 503')
         self.assertFalse(log.exists())
         del self.env['FAIL_INDEX']
+        self.run_script('publish-crates.sh', 'v1.0.0', '--check')
+        self.assertEqual(self.output.read_text(), 'needs_publish=true\n')
+        self.assertFalse(log.exists())
         self.run_script('publish-crates.sh', 'v1.0.0')
         self.run_script('publish-crates.sh', 'v1.0.0')
         self.assertEqual(log.read_text().splitlines(), order[1:])
+        self.output.unlink()
+        self.run_script('publish-crates.sh', 'v1.0.0', '--check')
+        self.assertEqual(self.output.read_text(), 'needs_publish=false\n')
 
     def test_publish_needs_a_clean_checkout_of_the_tag(self):
         self.make_tag()

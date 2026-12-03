@@ -10,7 +10,7 @@
 # The package is published as `meowz-anytls` and imported as `meowz_anytls`.
 [package]
 name = "meowz-anytls"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Vendored AnyTLS protocol implementation (madeye fork) for the MeowZ proxy kernel."
@@ -41,7 +41,7 @@ server = [
 ]
 
 [dependencies]
-meowz-common = { path = "../meowz-common", version = "1.0.1" }
+meowz-common = { path = "../meowz-common", version = "1.1.0" }
 tokio = { version = "1.48", features = [
     "macros",
     "rt-multi-thread",

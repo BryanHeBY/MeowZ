@@ -146,6 +146,11 @@ pub struct HostResolverLease(HostResolverPublisher);
 impl HostResolverLease {
     /// Claim an empty slot without replacing any existing resolver.
     pub fn claim(hook: Arc<dyn HostResolver>) -> io::Result<Self> {
+        Self::claim_optional(Some(hook))
+    }
+
+    /// Own the slot even when initial configuration has no resolver hook.
+    pub fn claim_optional(hook: Option<Arc<dyn HostResolver>>) -> io::Result<Self> {
         let mut slot = RESOLVER.write();
         if slot.is_some() {
             return Err(io::Error::new(
@@ -155,7 +160,7 @@ impl HostResolverLease {
         }
         let owner = Arc::new(ResolverOwner);
         *slot = Some(ResolverInstallation {
-            hook: Some(hook),
+            hook,
             owner: Some(Arc::clone(&owner)),
         });
         Ok(Self(HostResolverPublisher(owner)))

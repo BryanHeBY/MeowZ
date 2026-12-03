@@ -34,6 +34,7 @@ jobs:
       label: ${{ steps.verify.outputs.label }}
       version: ${{ steps.verify.outputs.version }}
       publish: ${{ steps.verify.outputs.publish }}
+      android: ${{ steps.verify.outputs.android }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -58,13 +59,25 @@ jobs:
       ipk_version: ${{ needs.verify.outputs.version }}
       apk_version: ${{ needs.verify.outputs.version }}
 
+  android:
+    needs: verify
+    if: needs.verify.outputs.android == 'true'
+    uses: ./.github/workflows/android-ffi.yml
+    with:
+      source_sha: ${{ needs.verify.outputs.source_sha }}
+
   assets:
     name: Assemble and verify release assets
-    needs: [verify, build]
+    needs: [verify, build, android]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' && needs.build.result == 'success' &&
+      (needs.android.result == 'success' || (needs.verify.outputs.android == 'false' && needs.android.result == 'skipped'))
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.verify.outputs.version }}
-      RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+      RELEASE_LABEL: ${{ needs.verify.outputs.label }}
+      PUBLISHED_VERSION: ${{ needs.verify.outputs.publish == 'true' && needs.verify.outputs.version || '' }}
+      SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -87,6 +100,15 @@ jobs:
           pattern: meowz-*
           path: incoming
 
+      - uses: actions/download-artifact@v4
+        if: needs.verify.outputs.android == 'true'
+        with:
+          pattern: android-ffi-*
+          path: android-ffi
+      - name: Package verified Android Full libraries
+        if: needs.verify.outputs.android == 'true'
+        run: python3 scripts/release/package-android-ffi.py android-ffi incoming/android "$RELEASE_LABEL" "$VERSION" "$SOURCE_SHA"
+
       - name: Cache apk-tools
         uses: actions/cache@v4
         with:
@@ -105,12 +127,13 @@ jobs:
           cd incoming/luci
           for file in *.ipk *.apk; do sha256sum "$file" > "$file.sha256"; done
 
-      - name: Verify checksums and assemble SHA256SUMS
-        run: bash .release-tools/scripts/release/stage-assets.sh incoming dist "$RELEASE_TAG"
+      - name: Verify and assemble release assets
+        run: bash .release-tools/scripts/release/stage-assets.sh incoming dist "$RELEASE_LABEL" "$PUBLISHED_VERSION"
 
-      - name: Prepare curated release notes
+      - name: Prepare release notes
         if: needs.verify.outputs.publish == 'true'
-        run: bash .release-tools/scripts/release/changelog-section.sh "$VERSION" CHANGELOG.md > dist/RELEASE-NOTES.md
+        run: |
+          bash .release-tools/scripts/release/changelog-section.sh "$VERSION" CHANGELOG.md > dist/RELEASE-NOTES.md
 
       - uses: actions/upload-artifact@v4
         with:
@@ -172,6 +195,7 @@ jobs:
             dist/*.apk
             dist/*.sha256
             dist/SHA256SUMS
+            dist/version.txt
           generate_release_notes: true
           fail_on_unmatched_files: true
 

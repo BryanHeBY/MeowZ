@@ -9,8 +9,9 @@
 //! case some platforms report "route exists").
 
 use ipnet::IpNet;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 use route_manager::{Route, RouteManager};
+#[cfg(not(target_os = "android"))]
 use tracing::{debug, warn};
 
 #[cfg(target_os = "linux")]
@@ -19,6 +20,7 @@ use super::{
     startup_host::AcquisitionEvidence,
 };
 
+#[cfg(not(target_os = "android"))]
 pub(super) struct RouteGuard {
     #[cfg(not(target_os = "linux"))]
     manager: RouteManager,
@@ -30,6 +32,7 @@ pub(super) struct RouteGuard {
     acquisition: AcquisitionEvidence,
 }
 
+#[cfg(not(target_os = "android"))]
 impl RouteGuard {
     /// Install one route per net. Ignore explicit rejections, but keep
     /// uncertain acquisition evidence for Linux cooperative cleanup.
@@ -106,9 +109,23 @@ impl RouteGuard {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl Drop for RouteGuard {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(super) struct RouteGuard;
+
+#[cfg(target_os = "android")]
+impl RouteGuard {
+    pub(super) fn setup(_: u32, _: &[IpNet]) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Android VpnService owns VPN routes",
+        ))
     }
 }
 

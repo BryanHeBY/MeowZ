@@ -1,0 +1,194 @@
+#ifndef MEOWZ_FFI_H
+#define MEOWZ_FFI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef int32_t meowz_status;
+enum {
+    MEOWZ_OK = 0,
+    MEOWZ_INVALID = 1,
+    MEOWZ_BUSY = 2,
+    MEOWZ_TIMEOUT = 3,
+    MEOWZ_CLOSED = 4,
+    MEOWZ_FAILED = 5,
+    MEOWZ_UNSUPPORTED = 6,
+    MEOWZ_WOULD_BLOCK = 7,
+    MEOWZ_BUFFER_TOO_SMALL = 8,
+    MEOWZ_EXPIRED = 9,
+    MEOWZ_REQUIRES_REATTACH = 10
+};
+
+enum {
+    MEOWZ_ENGINE_CONTROLLER = 1,
+    MEOWZ_ATTACHMENT_DNS_HIJACK = 1,
+    MEOWZ_CAP_FD = 1,
+    MEOWZ_CAP_PACKETS = 4,
+    MEOWZ_CAP_HOST_DNS = 8,
+    MEOWZ_CAP_CONNECTION_OWNER = 16,
+    MEOWZ_PACKETS_READABLE = 1,
+    MEOWZ_PACKETS_WRITABLE = 2
+};
+
+typedef struct meowz_engine meowz_engine;
+typedef struct meowz_attachment meowz_attachment;
+typedef struct meowz_dns_request meowz_dns_request;
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+} meowz_bytes;
+
+typedef struct {
+    uint8_t address[16]; /* Network byte order; IPv4 occupies the first 4 bytes. */
+    uint16_t port;      /* Host byte order. */
+    uint8_t family;     /* 4 or 6. */
+    uint8_t reserved;
+} meowz_endpoint;
+
+/* Return 1 after excluding this socket from the VPN, 0 on failure. */
+typedef int32_t (*meowz_protect_fd)(void *context, int32_t fd);
+
+/* Optional physical-network hostname lookup used when YAML DNS is disabled.
+ * Copy hostname before returning. Return 1 to take ownership of request.
+ * Cancellation reports request ID and generation. The host may still safely
+ * complete and release an expired request after its engine stops. */
+typedef int32_t (*meowz_dns_start)(void *context, uint64_t id, uint64_t generation,
+                                   meowz_bytes hostname, meowz_dns_request *request);
+typedef void (*meowz_dns_cancel)(void *context, uint64_t id, uint64_t generation);
+
+typedef struct {
+    uint32_t uid;      /* UINT32_MAX means unknown. UID 0 is valid. */
+    uint32_t name_len;
+    uint32_t path_len;
+} meowz_connection_owner_v1;
+
+/* Original TCP (6) or UDP (17) tuple, before DNS and address rewriting.
+ * Return 1 and write optional UTF-8 process name then path in text, using the
+ * byte lengths in result and no terminating NUL. All output fields start
+ * empty/unknown. Return 0 for a miss. The buffer is valid for this call only. */
+typedef int32_t (*meowz_connection_owner_lookup)(
+    void *context, uint32_t protocol, const meowz_endpoint *source,
+    const meowz_endpoint *destination, meowz_connection_owner_v1 *result,
+    uint8_t *text, size_t capacity);
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t flags;
+    meowz_bytes yaml;
+    meowz_bytes data_dir;
+    meowz_bytes credential; /* 32–256 base64url characters when enabled. */
+    uint16_t controller_port; /* 0 selects an ephemeral loopback port. */
+    void *context;
+    meowz_protect_fd protect;
+    meowz_dns_start dns_start;
+    meowz_dns_cancel dns_cancel;
+} meowz_engine_config;
+
+typedef void (*meowz_attachment_exit)(void *context, meowz_status status);
+typedef void (*meowz_packet_ready)(void *context, uint32_t readiness);
+
+/* These v1 array element layouts are fixed. */
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+} meowz_packet_view_v1;
+
+typedef struct {
+    uint8_t *data;
+    size_t capacity;
+    size_t len;
+} meowz_packet_buffer_v1;
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t flags;
+    meowz_bytes ipv4; /* IPv4 CIDR assigned by the host. */
+    meowz_bytes ipv6; /* IPv6 CIDR, or empty. */
+    uint16_t mtu;
+    uint8_t dns_stub_ipv4[4]; /* Network byte order. All zero disables the stub. */
+    void *context;
+    meowz_attachment_exit on_exit;
+    meowz_packet_ready on_packets_ready;
+} meowz_attachment_config;
+
+/* Use sizeof to initialize struct_size. Input byte slices are borrowed for
+ * the call. Handles are owned by the caller. Callbacks may arrive from any
+ * worker thread. They must return promptly and must not wait on or destroy
+ * a MeowZ handle. Keep context valid until wait_stopped returns a terminal
+ * result. Callers must serialize destroy with calls on the same handle. */
+
+uint32_t meowz_abi_version(void); /* Major in high 16 bits, minor in low 16. */
+uint64_t meowz_capabilities(void);
+const char *meowz_native_version(void); /* Library-owned and NUL-terminated. */
+
+/* The data directory is process-scoped. One engine can run at a time. */
+meowz_status meowz_engine_create(const meowz_engine_config *, meowz_engine **);
+/* Register after create and before start when MEOWZ_CAP_CONNECTION_OWNER
+ * is available. The callback uses the engine's context. NULL clears it
+ * before start. It can run on
+ * parallel blocking workers. Keep callback state alive through engine stop,
+ * including across TUN reattachment. Only new TUN flows use this lookup. */
+meowz_status meowz_engine_set_connection_owner_lookup(const meowz_engine *,
+                                                     meowz_connection_owner_lookup);
+meowz_status meowz_engine_start(const meowz_engine *);
+meowz_status meowz_engine_wait_ready(const meowz_engine *, uint32_t timeout_ms);
+meowz_status meowz_engine_get_controller_port(const meowz_engine *, uint16_t *port);
+meowz_status meowz_engine_request_stop(const meowz_engine *);
+meowz_status meowz_engine_wait_stopped(const meowz_engine *, uint32_t timeout_ms);
+meowz_status meowz_engine_destroy(meowz_engine *);
+/* Legacy generation-only update for hostname callbacks. A physical network
+ * switch uses network_changed after the host selects the new socket binding. */
+meowz_status meowz_engine_set_network_generation(const meowz_engine *, uint64_t generation);
+meowz_status meowz_engine_network_changed(const meowz_engine *, uint64_t generation);
+meowz_status meowz_engine_get_network_generation(const meowz_engine *, uint64_t *applied);
+/* Revision starts at 1. Call replace_dns on a host control thread. Supply
+ * the YAML contents of the dns section, including unchanged pool settings. */
+meowz_status meowz_engine_get_dns_revision(const meowz_engine *, uint64_t *revision);
+meowz_status meowz_engine_replace_dns(const meowz_engine *, uint64_t expected_revision,
+                                     meowz_bytes dns_yaml, uint64_t *applied_revision);
+
+/* A success has result 0 and one or more addresses; report a DNS failure
+ * with no address records. Release each accepted token exactly once. */
+meowz_status meowz_dns_complete(const meowz_dns_request *, int32_t result,
+                                const meowz_endpoint *addresses, size_t count);
+void meowz_dns_request_release(meowz_dns_request *);
+
+/* The host retains its original TUN fd. MeowZ duplicates it and sets the
+ * shared open-file description nonblocking. The fd carries plain IP packets.
+ * Only one attachment can forward at a time. Stop and acknowledge the old
+ * attachment before attaching a replacement to the same running engine. */
+meowz_status meowz_attachment_from_fd(const meowz_engine *, int32_t fd,
+                                     const meowz_attachment_config *, meowz_attachment **);
+meowz_status meowz_attachment_from_packets(const meowz_engine *, const meowz_attachment_config *,
+                                          meowz_attachment **);
+meowz_status meowz_attachment_wait_ready(const meowz_attachment *, uint32_t timeout_ms);
+meowz_status meowz_attachment_request_stop(const meowz_attachment *);
+meowz_status meowz_attachment_wait_stopped(const meowz_attachment *, uint32_t timeout_ms);
+meowz_status meowz_attachment_destroy(meowz_attachment *);
+/* Revision starts at 1. Apply flags to new TCP flows and UDP DNS queries.
+ * A changed address, prefix, MTU or DNS stub returns REQUIRES_REATTACH.
+ * Existing callback references stay associated with this attachment. */
+meowz_status meowz_attachment_get_policy_revision(const meowz_attachment *, uint64_t *revision);
+meowz_status meowz_attachment_apply_policy(const meowz_attachment *, uint64_t expected_revision,
+                                          const meowz_attachment_config *, uint64_t *applied_revision);
+
+/* Check and arm atomically. Ready bits are returned immediately. Other
+ * requested bits fire one callback when ready; process them and rearm.
+ * Submissions copy an ordered prefix, reporting the accepted count even on
+ * WOULD_BLOCK. A short output buffer leaves the next packet in the queue
+ * and sets its required size in len. Each batch has at most 64 entries. */
+meowz_status meowz_packets_arm(const meowz_attachment *, uint32_t interests, uint32_t *ready);
+meowz_status meowz_packets_submit(const meowz_attachment *, const meowz_packet_view_v1 *,
+                                 size_t count, size_t *accepted);
+meowz_status meowz_packets_drain(const meowz_attachment *, meowz_packet_buffer_v1 *,
+                                size_t capacity, size_t *written);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

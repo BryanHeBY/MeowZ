@@ -92,10 +92,11 @@ Session semantics (upstream `session.go`):
 - Heartbeats ping-pong `HeartRequest`/`HeartResponse`; the client-side
   SYN watchdog never arms on a server session or against a pre-v2 peer.
 
-Resource bounds: 256 KiB per-stream pending input (evict just that
-stream), 4 MiB session pending input (close the session), 64 queued
-frames writer budget, `u16` frame payload ceiling
-(`64 KiB − 7` — a relay-sized fill plus header ships as one frame).
+Servers cap pending input at 256 KiB and 1,024 frames per stream and
+4 MiB per session. If the next frame exceeds those limits, the reader
+parks until credit returns. Subsequent frames are processed in wire order.
+The writer has a budget of 64 queued frames and a payload ceiling of
+`64 KiB − 7` bytes per frame.
 
 ## Stream routing
 

@@ -348,6 +348,8 @@ pub struct Resolver {
     fakeip_v4: Option<Arc<Pool>>,
     /// IPv6 fake-IP pool.
     fakeip_v6: Option<Arc<Pool>>,
+    // Mobile hosts can keep old aliases routable while synthesis is disabled.
+    retained_fakeip: std::sync::OnceLock<Vec<Arc<Pool>>>,
     /// Optional bypass filter (BlackList by default). Hosts that match are
     /// resolved normally instead of being assigned a fake IP.
     fakeip_skipper: Option<Skipper>,
@@ -931,6 +933,7 @@ impl Resolver {
             fallback_filter: None,
             fakeip_v4: None,
             fakeip_v6: None,
+            retained_fakeip: std::sync::OnceLock::new(),
             fakeip_skipper: None,
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
@@ -1228,6 +1231,7 @@ impl Resolver {
             fallback_filter,
             fakeip_v4: None,
             fakeip_v6: None,
+            retained_fakeip: std::sync::OnceLock::new(),
             fakeip_skipper: None,
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
@@ -2331,18 +2335,36 @@ impl Resolver {
         self.answer_generation().cache.restore_reverse(entries);
     }
 
+    fn fakeip_pools(&self) -> impl Iterator<Item = &Arc<Pool>> {
+        [&self.fakeip_v4, &self.fakeip_v6]
+            .into_iter()
+            .flatten()
+            .chain(self.retained_fakeip.get().into_iter().flatten())
+    }
+
+    /// Preserve the reverse mappings of a retired DNS mode while its host
+    /// still routes the old prefixes through this engine. A replacement
+    /// using the same family must reuse the same pool, including its store.
+    pub fn retain_fakeip_mappings(&self, previous: &Self) -> bool {
+        let mut retired = Vec::new();
+        for old in previous.fakeip_pools() {
+            let active = match old.ipnet() {
+                ipnet::IpNet::V4(_) => &self.fakeip_v4,
+                ipnet::IpNet::V6(_) => &self.fakeip_v6,
+            };
+            match active {
+                Some(new) if !Arc::ptr_eq(old, new) => return false,
+                Some(_) => {}
+                None => retired.push(Arc::clone(old)),
+            }
+        }
+        retired.is_empty() || self.retained_fakeip.set(retired).is_ok()
+    }
+
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<SmolStr> {
-        if let Some(pool) = &self.fakeip_v4 {
-            if let Some(host) = pool.look_back(ip) {
-                return Some(host);
-            }
-        }
-        if let Some(pool) = &self.fakeip_v6 {
-            if let Some(host) = pool.look_back(ip) {
-                return Some(host);
-            }
-        }
-        self.answer_generation().cache.reverse_lookup(ip)
+        self.fakeip_pools()
+            .find_map(|pool| pool.look_back(ip))
+            .or_else(|| self.answer_generation().cache.reverse_lookup(ip))
     }
 
     /// True when fake-IP synthesis applies to `host` — i.e. its A/AAAA
@@ -2399,17 +2421,7 @@ impl Resolver {
     /// for range membership regardless of allocation state (e.g. deciding
     /// whether a destination is dialable) see [`Self::in_fake_ip_range`].
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
-        if let Some(pool) = &self.fakeip_v4 {
-            if pool.is_fake_ip(ip) {
-                return true;
-            }
-        }
-        if let Some(pool) = &self.fakeip_v6 {
-            if pool.is_fake_ip(ip) {
-                return true;
-            }
-        }
-        false
+        self.fakeip_pools().any(|pool| pool.is_fake_ip(ip))
     }
 
     /// True if `ip` lies inside any configured fake-IP pool range,
@@ -2419,28 +2431,15 @@ impl Resolver {
     /// be dropped rather than dialed: a fake-IP-routed inbound (TUN
     /// `auto-route`) would loop the dial back into itself (issue #618).
     pub fn in_fake_ip_range(&self, ip: IpAddr) -> bool {
-        if let Some(pool) = &self.fakeip_v4 {
-            if pool.in_range(ip) {
-                return true;
-            }
-        }
-        if let Some(pool) = &self.fakeip_v6 {
-            if pool.in_range(ip) {
-                return true;
-            }
-        }
-        false
+        self.fakeip_pools().any(|pool| pool.in_range(ip))
     }
 
     /// Clear every fake-IP allocation; resets cursors. No-op when fake-ip
     /// is disabled. Returns `Ok` unless persistence fails (currently
     /// infallible — failures are logged, not returned).
     pub fn flush_fake_ip(&self) -> Result<(), std::io::Error> {
-        if let Some(p) = &self.fakeip_v4 {
-            p.flush();
-        }
-        if let Some(p) = &self.fakeip_v6 {
-            p.flush();
+        for pool in self.fakeip_pools() {
+            pool.flush();
         }
         Ok(())
     }
@@ -2479,9 +2478,7 @@ impl Resolver {
     /// `host → 198.18.x.y` answers and lets the cursor reissue their
     /// addresses to other hosts (issue #514 review follow-up).
     pub fn fakeip_pool_over(&self, prefix: ipnet::IpNet) -> Option<Arc<Pool>> {
-        [&self.fakeip_v4, &self.fakeip_v6]
-            .into_iter()
-            .flatten()
+        self.fakeip_pools()
             .find(|p| {
                 // Semantic range equality: `198.18.0.1/16` and
                 // `198.18.0.0/16` describe the same pool (anchors derive
@@ -3821,6 +3818,33 @@ mod tests {
             .expect("fake-IP synthesis");
         assert!(resolver.is_fake_ip(ip));
         assert_eq!(ttl, DEFAULT_FAKE_IP_TTL);
+    }
+
+    #[tokio::test]
+    async fn retained_fakeip_aliases_reverse_without_resuming_synthesis() {
+        use crate::fakeip::MemoryStore;
+        let make = |mode| Resolver::new(vec![], vec![], mode, DomainTrie::new(), true, true);
+        let range = "198.18.0.0/16".parse().unwrap();
+        let pool = Arc::new(Pool::new(range, Arc::new(MemoryStore::new(1024))).unwrap());
+        let ip = pool.lookup("retained.example");
+        let mut initial = make(DnsMode::FakeIp);
+        initial.set_fakeip_v4(Arc::clone(&pool));
+
+        let normal = make(DnsMode::Normal);
+        assert!(normal.retain_fakeip_mappings(&initial));
+        assert_eq!(
+            normal.reverse_lookup(ip).as_deref(),
+            Some("retained.example")
+        );
+        assert!(!normal.fake_ip_active_for("retained.example"));
+        assert!(normal.in_fake_ip_range(ip));
+        assert!(Arc::ptr_eq(&normal.fakeip_pool_over(range).unwrap(), &pool));
+
+        let mut conflicting = make(DnsMode::FakeIp);
+        conflicting.set_fakeip_v4(Arc::new(
+            Pool::new(range, Arc::new(MemoryStore::new(1024))).unwrap(),
+        ));
+        assert!(!conflicting.retain_fakeip_mappings(&normal));
     }
 
     /// `in_fake_ip_range` vs `is_fake_ip`: range membership ignores

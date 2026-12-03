@@ -25,10 +25,8 @@ use tokio_util::codec::Decoder;
 /// per-stream timeout (issue #625).
 const SYN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Client and server admission caps on inbound PSH bytes still unconsumed by
-/// the stream handler — the "stall a stream, starve the session" bound.
-/// Per-stream saturation evicts that stream; session saturation kills
-/// the session.
+/// Receive caps for unread PSH data. Clients keep their stream eviction
+/// behavior. Servers park at the first frame that exceeds available credit.
 const MAX_STREAM_PENDING: usize = 256 * 1024;
 const MAX_SESSION_PENDING: usize = 4 * 1024 * 1024;
 /// Per-stream queued-item bound, independent of the byte budget: many
@@ -37,6 +35,10 @@ const MAX_SESSION_PENDING: usize = 4 * 1024 * 1024;
 const MAX_STREAM_PENDING_FRAMES: usize = 1024;
 /// Maximum live streams per server session.
 const MAX_STREAMS_PER_SESSION: usize = 128;
+
+const ENCODE_SCRATCH_BASELINE: usize = 64 * 1024;
+const ENCODE_SCRATCH_RETAIN_LIMIT: usize = 4 * ENCODE_SCRATCH_BASELINE;
+const ENCODE_SCRATCH_COOLDOWN: Duration = Duration::from_millis(100);
 
 /// The shared control-write deadline — upstream's 5 s `writeAndRetry`
 /// bound on every control frame. Applied twice by design: at admission
@@ -55,6 +57,7 @@ pub struct PendingBudget {
     stream: std::sync::atomic::AtomicUsize,
     frames: std::sync::atomic::AtomicUsize,
     session: Arc<std::sync::atomic::AtomicUsize>,
+    credit: Option<Arc<Notify>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,6 +135,9 @@ impl Drop for PendingBytes {
             budget
                 .session
                 .fetch_sub(self.bytes.len(), std::sync::atomic::Ordering::Relaxed);
+            if let Some(credit) = &budget.credit {
+                credit.notify_waiters();
+            }
         }
     }
 }
@@ -146,6 +152,7 @@ impl StreamRx {
     fn new(
         tx: mpsc::UnboundedSender<PendingBytes>,
         session: &Arc<std::sync::atomic::AtomicUsize>,
+        credit: Option<&Arc<Notify>>,
     ) -> Self {
         Self {
             tx,
@@ -153,7 +160,16 @@ impl StreamRx {
                 stream: std::sync::atomic::AtomicUsize::new(0),
                 frames: std::sync::atomic::AtomicUsize::new(0),
                 session: Arc::clone(session),
+                credit: credit.cloned(),
             }),
+        }
+    }
+}
+
+impl Drop for StreamRx {
+    fn drop(&mut self) {
+        if let Some(credit) = &self.budget.credit {
+            credit.notify_waiters();
         }
     }
 }
@@ -245,6 +261,7 @@ pub struct Session {
     // Total inbound PSH bytes still pending consumption
     // across every stream (the shared half of each `PendingBudget`).
     pending_in: Arc<std::sync::atomic::AtomicUsize>,
+    server_credit: Arc<Notify>,
 
     // Server side: the client's Settings frame arrived. A SYN ahead of
     // it is a protocol violation (upstream refuses the session), not a
@@ -325,6 +342,7 @@ impl Session {
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            server_credit: Arc::new(Notify::new()),
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -371,6 +389,7 @@ impl Session {
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            server_credit: Arc::new(Notify::new()),
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -659,6 +678,47 @@ impl Session {
         Ok(())
     }
 
+    async fn deliver_server_psh(&self, stream_id: u32, data: Bytes) {
+        let mut original = None;
+        loop {
+            let closed = self.close_notify.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            let credit = self.server_credit.notified();
+            tokio::pin!(credit);
+            credit.as_mut().enable();
+
+            let receiver = {
+                let map = self.stream_receive_tx.read().await;
+                let Some(slot) = map.get(&stream_id) else {
+                    return;
+                };
+                if self.is_closed()
+                    || slot.tx.is_closed()
+                    || original
+                        .as_ref()
+                        .is_some_and(|budget| !Arc::ptr_eq(budget, &slot.budget))
+                {
+                    return;
+                }
+                if let Ok(pending) = slot.budget.admit(data.clone()) {
+                    let _ = slot.tx.send(pending);
+                    return;
+                }
+                original.get_or_insert_with(|| Arc::clone(&slot.budget));
+                slot.tx.clone()
+            };
+            // Arm before testing credit. Retiring an instance also wakes the
+            // waiter, so a recycled SID never receives the old parked frame.
+            tokio::select! {
+                biased;
+                _ = &mut closed => return,
+                _ = receiver.closed() => return,
+                _ = &mut credit => {}
+            }
+        }
+    }
+
     /// Handle an incoming frame from connection
     async fn handle_frame(&self, frame: Frame) -> Result<()> {
         let session_id = self.id();
@@ -676,6 +736,10 @@ impl Session {
                 // it would both bypass the byte budget (0 bytes) and
                 // surface a spurious 0-length read == EOF downstream.
                 if frame.data.is_empty() {
+                    return Ok(());
+                }
+                if !self.is_client {
+                    self.deliver_server_psh(frame.stream_id, frame.data).await;
                     return Ok(());
                 }
                 // Data frame — forward to the stream. `frame.data` MOVES
@@ -849,7 +913,10 @@ impl Session {
                                 .await?;
                             return Ok(());
                         }
-                        receive_map.insert(stream_id, StreamRx::new(receive_tx, &self.pending_in));
+                        receive_map.insert(
+                            stream_id,
+                            StreamRx::new(receive_tx, &self.pending_in, Some(&self.server_credit)),
+                        );
                         streams.insert(stream_id, stream.clone());
                     }
 
@@ -1256,7 +1323,7 @@ impl Session {
             if self.is_closed() || self.is_pool_retired() {
                 return Err(AnyTlsError::SessionClosed);
             }
-            receive_map.insert(stream_id, StreamRx::new(receive_tx, &self.pending_in));
+            receive_map.insert(stream_id, StreamRx::new(receive_tx, &self.pending_in, None));
             streams.insert(stream_id, stream.clone());
         }
         let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
@@ -1826,13 +1893,22 @@ impl Session {
         // non-vectored and padding write paths fill.
         let mut requests: Vec<WriteRequest> = Vec::new();
         let mut frames: Vec<WireFrame> = Vec::new();
-        let mut encode_scratch = BytesMut::with_capacity(64 * 1024);
+        let mut encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+        let mut scratch_deadline = None;
         loop {
             let closed = self.close_notify.notified();
             tokio::pin!(closed);
             closed.as_mut().enable();
             if self.is_closed() {
                 break;
+            }
+            // Ready batches can reuse a burst allocation. Release it before
+            // parking on an empty queue, including on runtimes without a timer.
+            if scratch_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || (scratch_deadline.is_some() && receiver.is_empty())
+            {
+                encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+                scratch_deadline = None;
             }
             let first = tokio::select! {
                 biased;
@@ -1855,6 +1931,9 @@ impl Session {
             };
             requests.clear();
             frames.clear();
+            if encode_scratch.capacity() > ENCODE_SCRATCH_RETAIN_LIMIT {
+                scratch_deadline.get_or_insert_with(|| Instant::now() + ENCODE_SCRATCH_COOLDOWN);
+            }
             if let Err(error) = &result {
                 tracing::debug!(session_id = self.id(), %error, "AnyTLS session writer failed");
             }
@@ -2087,13 +2166,17 @@ impl Session {
                 for frame in frames.iter() {
                     frame.encode_into(encode_scratch);
                 }
-                self.write_with_padding_locked(
-                    &mut **writer,
-                    padding_factory.as_deref(),
-                    encode_scratch.split(),
-                    force_deadline,
-                )
-                .await
+                let capacity = encode_scratch.capacity();
+                let result = self
+                    .write_with_padding_locked(
+                        &mut **writer,
+                        padding_factory.as_deref(),
+                        encode_scratch.split(),
+                        force_deadline,
+                    )
+                    .await;
+                let _ = encode_scratch.try_reclaim(capacity);
+                result
             } else {
                 self.write_wire_locked(
                     &mut **writer,
@@ -3740,7 +3823,6 @@ mod server_protocol_tests {
     use super::*;
     use crate::StreamIo;
     use crate::padding::PaddingFactory;
-    use crate::session::writer::MAX_FRAME_PAYLOAD;
     use crate::util::StringMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio::time;
@@ -4015,46 +4097,48 @@ mod server_protocol_tests {
     }
 
     #[tokio::test]
-    async fn per_stream_pending_overflow_evicts_only_that_stream() {
+    async fn server_overflow_resumes_in_wire_order_when_the_reader_returns_credit() {
         let (io, mut peer) = duplex(1 << 16);
         let padding = test_padding();
-        let (session, mut accept, _task) = spawn_server(io);
+        let (session, mut accept, task) = spawn_server(io);
 
         write_frame(
             &mut peer,
             &settings_frame(&[("v", "1"), ("padding-md5", padding.md5())]),
         )
         .await;
-        for sid in [1u32, 2] {
-            write_frame(&mut peer, &Frame::control(Command::Syn, sid)).await;
-            accept.recv().await.unwrap();
-        }
+        write_frame(&mut peer, &Frame::control(Command::Syn, 1)).await;
+        let mut blocked = StreamIo(accept.recv().await.unwrap());
+        write_frame(&mut peer, &Frame::control(Command::Syn, 2)).await;
+        let mut following = StreamIo(accept.recv().await.unwrap());
 
-        // Nobody drains stream 1: flood it past the 256 KiB per-stream
-        // pending bound. MAX_FRAME_PAYLOAD-sized PSH frames reach it in
-        // five sends.
-        let chunk = vec![0xAA; MAX_FRAME_PAYLOAD];
-        let mut sent = 0usize;
-        while sent <= MAX_STREAM_PENDING {
-            write_frame(&mut peer, &Frame::data(1, Bytes::copy_from_slice(&chunk))).await;
-            sent += chunk.len();
+        let chunk = MAX_STREAM_PENDING / 8;
+        for n in 0..=8 {
+            write_frame(&mut peer, &Frame::data(1, Bytes::from(vec![n; chunk]))).await;
         }
-
-        // Stream 1 is evicted; the session and stream 2 stay healthy —
-        // prove it by pushing one PSH to stream 2 and reading it back
-        // through the stream API.
         write_frame(&mut peer, &Frame::data(2, Bytes::from_static(b"ok"))).await;
-        // The eviction is synchronous inside the read loop that just
-        // consumed the flood, so by the time a new frame lands the map
-        // already reflects it.
-        for _ in 0..50 {
-            if !session.has_active_streams().await || session.is_closed() {
-                break;
-            }
-            tokio::task::yield_now().await;
+        let mut next = [0; 2];
+        assert!(
+            time::timeout(Duration::from_millis(50), following.read_exact(&mut next))
+                .await
+                .is_err()
+        );
+        let mut output = vec![0; chunk];
+        for n in 0..=8 {
+            time::timeout(Duration::from_secs(2), blocked.read_exact(&mut output))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(output.iter().all(|byte| *byte == n));
         }
+        time::timeout(Duration::from_secs(2), following.read_exact(&mut next))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&next, b"ok");
         assert!(!session.is_closed());
-        assert!(session.has_active_streams().await, "stream 2 must survive");
+        drop(peer);
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -4215,7 +4299,7 @@ mod receive_budget_tests {
     fn receive_accounting_releases_both_budgets_on_drop() {
         let total = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let slot = StreamRx::new(tx, &total);
+        let slot = StreamRx::new(tx, &total, None);
         let data = slot.budget.admit(Bytes::from_static(b"abc")).ok().unwrap();
         slot.tx.send(data).ok().unwrap();
         assert_eq!(slot.budget.stream.load(Relaxed), 3);
@@ -4230,8 +4314,8 @@ mod receive_budget_tests {
     #[test]
     fn receive_budget_distinguishes_stream_and_shared_limits() {
         let total = Arc::new(AtomicUsize::new(0));
-        let local = StreamRx::new(mpsc::unbounded_channel().0, &total);
-        let sibling = StreamRx::new(mpsc::unbounded_channel().0, &total);
+        let local = StreamRx::new(mpsc::unbounded_channel().0, &total, None);
+        let sibling = StreamRx::new(mpsc::unbounded_channel().0, &total, None);
         local
             .budget
             .frames
