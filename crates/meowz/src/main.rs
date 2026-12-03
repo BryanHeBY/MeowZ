@@ -19,6 +19,15 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// The combined feature build selects dhat while Cargo still enables the
+// platform's mimalloc dependency.
+#[cfg(all(
+    feature = "dhat-heap",
+    any(target_os = "linux", target_os = "android"),
+    any(feature = "alloc-mimalloc", target_env = "musl")
+))]
+use mimalloc as _;
+
 use anyhow::Context as _;
 use anyhow::Result;
 use clap::{Parser, Subcommand};

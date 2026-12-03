@@ -2541,7 +2541,6 @@ dependencies = [
 name = "meowz-anytls"
 version = "1.2.0"
 dependencies = [
- "anyhow",
  "bytes",
  "hickory-resolver",
  "libc",

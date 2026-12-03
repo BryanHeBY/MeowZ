@@ -278,11 +278,18 @@ impl FlowTable {
     /// Saturating subtract: a delta missed by a future change must never
     /// wrap the shared gauge to `usize::MAX`.
     fn sub(&self, n: usize) {
-        let _ = self
-            .gauge
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(n))
-            });
+        let mut count = self.gauge.load(Ordering::Relaxed);
+        loop {
+            match self.gauge.compare_exchange_weak(
+                count,
+                count.saturating_sub(n),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(current) => count = current,
+            }
+        }
     }
 }
 

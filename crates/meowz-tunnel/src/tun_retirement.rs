@@ -264,6 +264,8 @@ impl LinuxTunStartupCommit<'_> {
 pub struct LinuxTunAdmission(AtomicU8);
 
 const FINAL_SHUTDOWN: u8 = 1 << 7;
+const HELD: u8 = 1;
+const POISONED: u8 = 2;
 
 pub struct LinuxTunPermit<'a> {
     admission: &'a LinuxTunAdmission,
@@ -294,7 +296,7 @@ impl LinuxTunAdmission {
     pub fn acquire(&self) -> Option<LinuxTunPermit<'_>> {
         use std::sync::atomic::Ordering;
         self.0
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(0, HELD, Ordering::AcqRel, Ordering::Acquire)
             .ok()
             .map(|_| LinuxTunPermit {
                 admission: self,
@@ -319,17 +321,14 @@ impl LinuxTunPermit<'_> {
 
 impl Drop for LinuxTunPermit<'_> {
     fn drop(&mut self) {
-        let next = match self.stage {
-            AdmissionStage::BeforeHostWork => 0,
-            AdmissionStage::HostMayBeOwned => 2,
+        let changed_bits = match self.stage {
+            AdmissionStage::BeforeHostWork => HELD,
+            AdmissionStage::HostMayBeOwned => HELD | POISONED,
             AdmissionStage::Released => return,
         };
-        let _ = self
-            .admission
-            .0
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
-                Some((state & FINAL_SHUTDOWN) | next)
-            });
+        // This permit still holds the slot. Only the shutdown bit can
+        // change concurrently, and it is outside the transition mask.
+        self.admission.0.fetch_xor(changed_bits, Ordering::Release);
     }
 }
 

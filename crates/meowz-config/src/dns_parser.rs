@@ -1374,7 +1374,7 @@ async fn build_nameserver_policy(
                 let category = category.to_string();
                 let db = Arc::clone(db);
                 patterns.push(PolicyPattern::Matcher {
-                    key: expanded_key.clone(),
+                    key: expanded_key,
                     matcher: Arc::new(move |domain| db.lookup(&category, domain)),
                 });
                 continue;
