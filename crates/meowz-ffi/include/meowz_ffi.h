@@ -20,7 +20,10 @@ enum {
     MEOWZ_WOULD_BLOCK = 7,
     MEOWZ_BUFFER_TOO_SMALL = 8,
     MEOWZ_EXPIRED = 9,
-    MEOWZ_REQUIRES_REATTACH = 10
+    MEOWZ_REQUIRES_REATTACH = 10,
+    MEOWZ_DNS_GEOIP_UNAVAILABLE = 11,
+    MEOWZ_DNS_PROXY_UNAVAILABLE = 12,
+    MEOWZ_DNS_PROXY_UDP_UNSUPPORTED = 13
 };
 
 enum {
@@ -38,14 +41,24 @@ enum {
     MEOWZ_CAP_RAW_DNS = 512,
     MEOWZ_CAP_RUNTIME_PROBES = 1024,
     MEOWZ_CAP_NETWORK_EVENTS = 2048,
+    MEOWZ_CAP_DASHBOARD_CONTROLLER = 4096,
+    MEOWZ_CAP_DNS_VALIDATION = 8192,
     MEOWZ_PACKETS_READABLE = 1,
     MEOWZ_PACKETS_WRITABLE = 2
+};
+
+enum {
+    MEOWZ_DNS_REQUIRE_FALLBACK_GEOIP = 1,
+    MEOWZ_DNS_REQUIRE_PROXY_CAPABILITIES = 2,
+    MEOWZ_CONFIG_STRUCTURE_ONLY = 4,
+    MEOWZ_DNS_REQUIRE_PRIMARY_PROXY_CAPABILITIES = 8
 };
 
 typedef struct meowz_engine meowz_engine;
 typedef struct meowz_attachment meowz_attachment;
 typedef struct meowz_dns_request meowz_dns_request;
 typedef struct meowz_dns_candidate meowz_dns_candidate;
+typedef struct meowz_fallback_geoip meowz_fallback_geoip;
 typedef struct meowz_dns_wire_request meowz_dns_wire_request;
 typedef struct meowz_probe meowz_probe;
 
@@ -145,6 +158,17 @@ const char *meowz_native_version(void); /* Library-owned and NUL-terminated. */
  * endpoint contents. Other diagnostics may still refer to user input. */
 meowz_status meowz_config_validate(meowz_bytes yaml, meowz_bytes data_dir,
                                   char *error, size_t capacity, size_t *required);
+/* STRUCTURE_ONLY checks YAML and field types without opening data_dir.
+ * Otherwise use zero or the same DNS flags as engine_set_dns_validation. */
+meowz_status meowz_config_validate_ex(meowz_bytes yaml, meowz_bytes data_dir, uint32_t flags,
+                                     const meowz_fallback_geoip *snapshot,
+                                     char *error, size_t capacity, size_t *required);
+/* Copy and verify a Country MMDB (up to 128 MiB) on a host control thread.
+ * The result may be shared across validations and engine restarts. Serialize
+ * release against any call borrowing the snapshot. */
+meowz_status meowz_fallback_geoip_create(meowz_bytes mmdb, meowz_fallback_geoip **,
+                                       char *error, size_t capacity, size_t *required);
+void meowz_fallback_geoip_release(meowz_fallback_geoip *);
 /* A live handle returns its terminal diagnostic or an empty message. */
 meowz_status meowz_engine_error(const meowz_engine *, char *buffer,
                                 size_t capacity, size_t *required);
@@ -153,6 +177,20 @@ meowz_status meowz_attachment_error(const meowz_attachment *, char *buffer,
 
 /* The data directory is process-scoped. One engine can run at a time. */
 meowz_status meowz_engine_create(const meowz_engine_config *, meowz_engine **);
+/* Set before start. The flags apply to startup and hot DNS candidates.
+ * REQUIRE_FALLBACK_GEOIP requires verified local Country data for explicitly
+ * enabled GeoIP fallback and retains the verified snapshot for this engine.
+ * REQUIRE_PROXY_CAPABILITIES checks all tagged upstreams against real proxy
+ * nodes, including UDP support when required. Use REQUIRE_PRIMARY_PROXY_CAPABILITIES
+ * instead to check only the primary pool and preserve inherited DNS policy.
+ * Null snapshot discovers
+ * Country.mmdb in the data directory, or uses the configured MMDB path
+ * inside that directory. The engine keeps its own reference to a supplied
+ * snapshot. A startup admission failure is reported by wait_ready and
+ * wait_stopped as the corresponding MEOWZ_DNS_* status. Zero flags and a
+ * null snapshot preserve v1 defaults. */
+meowz_status meowz_engine_set_dns_validation(const meowz_engine *, uint32_t flags,
+                                             const meowz_fallback_geoip *snapshot);
 /* Register after create and before start when MEOWZ_CAP_CONNECTION_OWNER
  * is available. The callback uses the engine's context. NULL clears it
  * before start. It can run on
@@ -163,6 +201,14 @@ meowz_status meowz_engine_set_connection_owner_lookup(const meowz_engine *,
 meowz_status meowz_engine_start(const meowz_engine *);
 meowz_status meowz_engine_wait_ready(const meowz_engine *, uint32_t timeout_ms);
 meowz_status meowz_engine_get_controller_port(const meowz_engine *, uint16_t *port);
+/* Configure before start. A second loopback endpoint shares the engine's
+ * runtime with the primary controller and has independent authentication.
+ * Port 0 selects an ephemeral port. The nonempty dashboard credential
+ * accepts up to 256 visible ASCII characters and must differ from the
+ * primary controller's credential. Both endpoints retire on engine stop. */
+meowz_status meowz_engine_set_dashboard_controller(const meowz_engine *, uint16_t port,
+                                                   meowz_bytes credential);
+meowz_status meowz_engine_get_dashboard_controller_port(const meowz_engine *, uint16_t *port);
 meowz_status meowz_engine_request_stop(const meowz_engine *);
 meowz_status meowz_engine_wait_stopped(const meowz_engine *, uint32_t timeout_ms);
 meowz_status meowz_engine_destroy(meowz_engine *);
@@ -206,6 +252,12 @@ meowz_status meowz_engine_replace_dns(const meowz_engine *, uint64_t expected_re
 meowz_status meowz_engine_prepare_dns(const meowz_engine *, uint64_t expected_revision,
                                      meowz_bytes dns_yaml, meowz_dns_candidate **,
                                      char *error, size_t capacity, size_t *required);
+/* Override only proxy admission for this candidate. Pass 0, REQUIRE_PROXY_CAPABILITIES
+ * or REQUIRE_PRIMARY_PROXY_CAPABILITIES. Engine GeoIP requirements remain active. */
+meowz_status meowz_engine_prepare_dns_ex(const meowz_engine *, uint64_t expected_revision,
+                                        meowz_bytes dns_yaml, uint32_t proxy_flags,
+                                        meowz_dns_candidate **, char *error,
+                                        size_t capacity, size_t *required);
 /* Optional atomic persistence step, called on this thread after validating
  * the candidate's engine, DNS revision and network generation. Return 1
  * to commit. Any other value returns FAILED with the previous DNS intact.
@@ -217,6 +269,14 @@ void meowz_dns_candidate_release(meowz_dns_candidate *);
 /* Redacted effective state, with the same buffer contract as history. */
 meowz_status meowz_engine_get_dns_state(const meowz_engine *, char *buffer,
                                        size_t capacity, size_t *required);
+/* Detailed redacted JSON adds configured/effective primary, fallback, direct,
+ * node and bootstrap pools, with endpoint and egress for each entry. Omits
+ * request paths, parameters, SNI and proxy names. The candidate's revision is
+ * its base revision. A candidate snapshot does not change after prepare. */
+meowz_status meowz_engine_get_dns_details(const meowz_engine *, char *buffer,
+                                         size_t capacity, size_t *required);
+meowz_status meowz_dns_candidate_get_details(const meowz_dns_candidate *, char *buffer,
+                                            size_t capacity, size_t *required);
 /* Configured provider names and load states (pending, ready, failed). A
  * provider serving its last good payload reports ready during a retry. */
 meowz_status meowz_engine_get_provider_states(const meowz_engine *, char *buffer,

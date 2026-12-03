@@ -4,6 +4,7 @@ use crate::statistics::Statistics;
 use crate::udp::{self, NatTable};
 use meowz_common::conn_note;
 use meowz_common::conn_notes::ConnNotes;
+use meowz_common::dns_mode::DnsProxyChecks;
 use meowz_common::{
     is_valid_host, metadata_ip_literal, AdapterType, Metadata, Network, ProcessInfo,
     ProcessLookupMode, ProcessLookupPolicy, Proxy, ProxyAdapter, Rule, TargetCheck, TargetProbe,
@@ -270,6 +271,7 @@ pub struct TunnelInner {
     /// existed, and providers reused across rebuilds, resolve the
     /// *current* generation through it.
     dns_outbound_cell: std::sync::OnceLock<meowz_dns::DnsOutboundCell>,
+    dns_proxy_checks: RwLock<DnsProxyChecks>,
     /// UDP flush signal (issue #695): bumped by
     /// [`Tunnel::close_all_udp_sessions`]; every listener-owned UDP flow
     /// holds a receiver ([`udp::UdpFlushWatch`]).
@@ -1928,6 +1930,7 @@ impl Tunnel {
                 startup_tun: crate::tun_retirement::LinuxTunStartupRegistry::default(),
                 dialer_registry: std::sync::OnceLock::new(),
                 dns_outbound_cell: std::sync::OnceLock::new(),
+                dns_proxy_checks: RwLock::default(),
                 selection_backing: std::sync::OnceLock::new(),
                 udp_flush: tokio::sync::watch::Sender::new(0),
                 connection_notes: AtomicBool::new(false),
@@ -2599,6 +2602,17 @@ impl Tunnel {
             current.resolver.retire_reply_epoch();
         }
         *current = meowz_dns::ResolverGen { resolver, enabled };
+    }
+
+    /// Store the DNS admission policy published by the host. At runtime,
+    /// callers update it while holding the configuration mutation lane.
+    pub fn set_dns_proxy_checks(&self, checks: DnsProxyChecks) {
+        *self.inner.dns_proxy_checks.write() = checks;
+    }
+
+    /// Read the DNS admission policy for a controller route rebuild.
+    pub fn dns_proxy_checks(&self) -> DnsProxyChecks {
+        *self.inner.dns_proxy_checks.read()
     }
 
     /// Snapshot of the current route table (rules + domain index + proxies).

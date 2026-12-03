@@ -435,8 +435,8 @@ impl ApiServer {
         }
     }
 
-    /// Keep full configuration replacement and writes to the effective DNS
-    /// document under the embedder's control, even without a prepared reader.
+    /// Keep full configuration replacement, effective DNS configuration and
+    /// network listener lifecycle under the embedder's control.
     #[must_use]
     pub fn with_managed_effective_config(mut self) -> Self {
         Arc::get_mut(&mut self.state)

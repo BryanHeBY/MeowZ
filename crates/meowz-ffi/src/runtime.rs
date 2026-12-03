@@ -104,6 +104,9 @@ pub struct DnsCandidate {
     route: std::sync::Weak<meowz_tunnel::tunnel::RouteTable>,
     raw: RawDns,
     dns: DnsConfig,
+    verified_geoip: Option<meowz_config::PreparedFallbackGeoIp>,
+    proxy_checks: meowz_config::DnsProxyChecks,
+    summary: serde_json::Value,
     capture_changed: bool,
 }
 
@@ -175,18 +178,20 @@ fn prepare_dns(
     engine: &Arc<Engine>,
     expected_revision: u64,
     yaml: &str,
+    proxy_checks: Option<meowz_config::DnsProxyChecks>,
 ) -> Result<DnsCandidate, (Status, String)> {
     let dns = meowz_config::parse_dns_yaml(yaml)
         .map_err(|error| (Status::Invalid, format!("{error:#}")))?;
     let ready = ready(engine).map_err(|status| (status, String::new()))?;
     let runtime = ready.runtime.clone();
+    let proxy_checks = proxy_checks.unwrap_or(ready.dns_checks.proxy);
     let engine = Arc::clone(engine);
     let (sender, result) = mpsc::channel();
     runtime.spawn(async move {
         let result = tokio::select! {
             biased;
             () = engine.stop.cancelled() => Err((Status::Closed, String::new())),
-            result = build_candidate(&engine, &ready, expected_revision, dns) => result,
+            result = build_candidate(&engine, &ready, expected_revision, dns, proxy_checks) => result,
         };
         let _ = sender.send(result);
     });
@@ -207,13 +212,74 @@ pub unsafe extern "C" fn meowz_engine_prepare_dns(
     capacity: usize,
     required: *mut usize,
 ) -> Status {
+    unsafe {
+        prepare_dns_ffi(
+            engine,
+            expected_revision,
+            yaml,
+            None,
+            out,
+            error,
+            capacity,
+            required,
+        )
+    }
+}
+
+/// # Safety
+/// The live engine, input bytes and writable output slots are valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_prepare_dns_ex(
+    engine: *const EngineHandle,
+    expected_revision: u64,
+    yaml: Bytes,
+    proxy_flags: u32,
+    out: *mut *mut DnsCandidate,
+    error: *mut std::ffi::c_char,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    let Some(proxy_checks) = crate::diagnostics::DnsChecks::proxy_from_flags(proxy_flags) else {
+        if let Some(out) = unsafe { out.as_mut() } {
+            *out = std::ptr::null_mut();
+        }
+        unsafe {
+            crate::diagnostics::copy_message("invalid DNS proxy flags", error, capacity, required);
+        };
+        return Status::Invalid;
+    };
+    unsafe {
+        prepare_dns_ffi(
+            engine,
+            expected_revision,
+            yaml,
+            Some(proxy_checks),
+            out,
+            error,
+            capacity,
+            required,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_dns_ffi(
+    engine: *const EngineHandle,
+    expected_revision: u64,
+    yaml: Bytes,
+    proxy_checks: Option<meowz_config::DnsProxyChecks>,
+    out: *mut *mut DnsCandidate,
+    error: *mut std::ffi::c_char,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
     let (Some(engine), Some(out)) = (unsafe { (engine.as_ref(), out.as_mut()) }) else {
         return Status::Invalid;
     };
     *out = std::ptr::null_mut();
     let result = unsafe { yaml.to_string(256 * 1024) }
         .ok_or_else(|| (Status::Invalid, "invalid DNS YAML input".into()))
-        .and_then(|yaml| prepare_dns(engine, expected_revision, &yaml));
+        .and_then(|yaml| prepare_dns(engine, expected_revision, &yaml, proxy_checks));
     let (status, message) = match result {
         Ok(candidate) => {
             *out = Box::into_raw(Box::new(candidate));
@@ -270,6 +336,28 @@ pub unsafe extern "C" fn meowz_engine_get_dns_state(
     capacity: usize,
     required: *mut usize,
 ) -> Status {
+    unsafe { engine_dns_state(engine, buffer, capacity, required, false) }
+}
+
+/// # Safety
+/// The live engine and writable output slots are valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_engine_get_dns_details(
+    engine: *const EngineHandle,
+    buffer: *mut std::ffi::c_char,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    unsafe { engine_dns_state(engine, buffer, capacity, required, true) }
+}
+
+unsafe fn engine_dns_state(
+    engine: *const EngineHandle,
+    buffer: *mut std::ffi::c_char,
+    capacity: usize,
+    required: *mut usize,
+    include_upstreams: bool,
+) -> Status {
     let Some(engine) = (unsafe { engine.as_ref() }) else {
         return Status::Invalid;
     };
@@ -287,20 +375,55 @@ pub unsafe extern "C" fn meowz_engine_get_dns_state(
     let raw = ready.raw.read();
     let slot = ready.tunnel.resolver_slot();
     let dns = slot.read();
-    let mode = dns.resolver.mode().to_string();
-    let effective = serde_json::json!({
-        "revision": state.dns_revision,
-        "networkGeneration": state.network_generation,
-        "enabled": dns.enabled,
-        "mode": mode,
-        "ipv6Lookups": raw.dns.as_ref().and_then(|dns| dns.ipv6).unwrap_or_else(|| meowz_config::effective_ipv6(raw.ipv6)),
-        "ipv6Explicit": raw.dns.as_ref().is_some_and(|dns| dns.ipv6.is_some()),
-        "fallbackGeoIp": dns.resolver.fallback_geoip_reader().is_some(),
-    });
+    let mut effective = dns_state(
+        &raw,
+        &dns.resolver,
+        dns.enabled,
+        state.dns_revision,
+        state.network_generation,
+    );
+    if include_upstreams {
+        effective["upstreams"] = meowz_config::dns_upstream_summary(&raw);
+    }
     drop(dns);
     drop(raw);
     drop(state);
     unsafe { crate::history::write_result(Ok(effective), buffer, capacity, required) }
+}
+
+fn dns_state(
+    raw: &meowz_config::raw::RawConfig,
+    resolver: &meowz_dns::Resolver,
+    enabled: bool,
+    revision: u64,
+    network_generation: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "revision": revision,
+        "networkGeneration": network_generation,
+        "enabled": enabled,
+        "mode": resolver.mode().to_string(),
+        "ipv6Lookups": raw.dns.as_ref().and_then(|dns| dns.ipv6).unwrap_or_else(|| meowz_config::effective_ipv6(raw.ipv6)),
+        "ipv6Explicit": raw.dns.as_ref().is_some_and(|dns| dns.ipv6.is_some()),
+        "fallbackGeoIp": resolver.fallback_geoip_reader().is_some(),
+    })
+}
+
+/// # Safety
+/// The candidate and output storage remain valid throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_dns_candidate_get_details(
+    candidate: *const DnsCandidate,
+    buffer: *mut std::ffi::c_char,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    let Some(candidate) = (unsafe { candidate.as_ref() }) else {
+        return Status::Invalid;
+    };
+    unsafe {
+        crate::history::write_result(Ok(candidate.summary.clone()), buffer, capacity, required)
+    }
 }
 
 /// # Safety
@@ -317,7 +440,7 @@ pub unsafe extern "C" fn meowz_engine_replace_dns(
     else {
         return Status::Invalid;
     };
-    match prepare_dns(engine, expected_revision, &yaml)
+    match prepare_dns(engine, expected_revision, &yaml, None)
         .map_err(|(status, _)| status)
         .and_then(|candidate| apply_candidate(engine, &candidate, || true))
     {
@@ -334,6 +457,7 @@ async fn build_candidate(
     ready: &crate::engine::Ready,
     revision: u64,
     raw: RawDns,
+    proxy_checks: meowz_config::DnsProxyChecks,
 ) -> Result<DnsCandidate, (Status, String)> {
     let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
     let (network_generation, attached) = {
@@ -366,6 +490,26 @@ async fn build_candidate(
     let route = ready.tunnel.route_snapshot();
     let rules = ready.rule_providers.read().clone();
     let geoip = ready.fallback_geoip.lock().clone();
+    let invalid = |error| {
+        (
+            crate::diagnostics::config_status(&error),
+            format!("{error:#}"),
+        )
+    };
+    meowz_config::check_dns_proxy_capabilities(&candidate, &route.proxies, proxy_checks)
+        .map_err(invalid)?;
+    let verified_geoip = if ready.dns_checks.require_geoip {
+        tokio::task::block_in_place(|| {
+            meowz_config::prepare_required_fallback_geoip(
+                &candidate,
+                &ready.resources,
+                geoip.as_ref(),
+            )
+        })
+        .map_err(invalid)?
+    } else {
+        None
+    };
     let dns = meowz_config::parse_dns_from_raw_with_fallback_geoip(
         &candidate,
         Some(&ready.resources),
@@ -374,16 +518,28 @@ async fn build_candidate(
         None,
         Some(&previous),
         Some(&route.dialer_registry),
-        geoip.as_ref(),
+        if ready.dns_checks.require_geoip {
+            verified_geoip.as_ref()
+        } else {
+            geoip.as_ref()
+        },
     )
     .await
-    .map_err(|error| (Status::Invalid, format!("{error:#}")))?;
+    .map_err(invalid)?;
     if !capture_changed && !dns.resolver.retain_fakeip_mappings(&previous) {
         return Err((
             Status::RequiresReattach,
             "DNS candidate would replace a live fake-IP pool".into(),
         ));
     }
+    let mut summary = dns_state(
+        &candidate,
+        &dns.resolver,
+        dns.enabled,
+        revision,
+        network_generation,
+    );
+    summary["upstreams"] = meowz_config::dns_upstream_summary(&candidate);
     Ok(DnsCandidate {
         engine: Arc::downgrade(engine),
         revision,
@@ -391,6 +547,9 @@ async fn build_candidate(
         route: Arc::downgrade(&route),
         raw,
         dns,
+        verified_geoip,
+        proxy_checks,
+        summary,
         capture_changed,
     })
 }
@@ -444,7 +603,13 @@ fn apply_candidate(
     ready.tunnel.invalidate_owned_system_dns_cache();
     *ready.tunnel.dns_outbound_cell().write() = Some(ready.tunnel.resolver_slot());
     ready.raw.write().dns = Some(candidate.raw.clone());
-    if let Some(geoip) = meowz_config::PreparedFallbackGeoIp::from_resolver(&next.resolver) {
+    ready.tunnel.set_dns_proxy_checks(candidate.proxy_checks);
+    let geoip = if ready.dns_checks.require_geoip {
+        candidate.verified_geoip.clone()
+    } else {
+        meowz_config::PreparedFallbackGeoIp::from_resolver(&next.resolver)
+    };
+    if let Some(geoip) = geoip {
         *ready.fallback_geoip.lock() = Some(geoip);
     }
     state.dns_revision += 1;

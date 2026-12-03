@@ -303,10 +303,13 @@ fn attach_tls(
             stream.ssl().servername(NameType::HOST_NAME),
             Some(check.host())
         );
-        assert_eq!(read_request(&mut stream).await, format!(
-            "GET /generate_204 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n",
-            check.host(),
-        ));
+        assert_eq!(
+            read_request(&mut stream).await,
+            format!(
+                "GET /generate_204 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n",
+                check.host(),
+            )
+        );
         stream.write_all(response).await.unwrap();
         stream.flush().await.unwrap();
     })
