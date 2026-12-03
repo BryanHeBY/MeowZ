@@ -32,7 +32,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake
       - name: Package and verify the workspace
         # The staging registry resolves new workspace crates before their first publication.
-        run: cargo package --locked --workspace --exclude meowz-cli --exclude meowz-bench
+        run: cargo package --locked --workspace --exclude meowz-cli --exclude meowz-bench --exclude meowz-ffi --exclude meowz-overlay-policy
 
   registry:
     name: Check which versions already exist on crates.io

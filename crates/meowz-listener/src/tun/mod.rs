@@ -151,6 +151,53 @@ static PREVIOUS_CORE: tokio::sync::Mutex<Option<tokio::sync::watch::Receiver<boo
 /// cores risk corrupting lwIP's process-global pcb lists.
 const PREVIOUS_CORE_TEARDOWN_WAIT: Duration = Duration::from_secs(10);
 
+async fn acquire_lwip(
+    mtu: u16,
+) -> io::Result<(
+    meowz_lwip::NetStack,
+    meowz_lwip::TcpListener,
+    Box<meowz_lwip::UdpSocket>,
+)> {
+    let mut prev_slot = PREVIOUS_CORE.lock().await;
+    // Clone, not take: if this task is dropped mid-wait (startup
+    // timeout, `NetStack::new` error via `?`), the slot must keep the
+    // barrier so the next generation still gates on this core's
+    // teardown rather than building a second stack over a live one.
+    if let Some(mut prev_done) = prev_slot.clone() {
+        match timeout(
+            PREVIOUS_CORE_TEARDOWN_WAIT,
+            prev_done.wait_for(|done| *done),
+        )
+        .await
+        {
+            // Teardown signalled, or the core's sender vanished entirely
+            // (core panicked/exited without signalling — nothing left to
+            // wait on either way).
+            Ok(_) => {}
+            // A still-living predecessor owns the process-global pcb
+            // lists `NetStack::new` is about to overwrite — proceeding
+            // is a data race on C state, not a recoverable wait. Fail
+            // the listener; the caller rolls `tun.enable` back.
+            Err(_) => {
+                return Err(io::Error::other(format!(
+                    "previous lwIP core did not finish teardown within \
+                     {PREVIOUS_CORE_TEARDOWN_WAIT:?}; refusing to build \
+                     a second stack over live pcb globals"
+                )));
+            }
+        }
+    }
+    let (stack, tcp_listener, udp_socket) = meowz_lwip::NetStack::with_mtu(mtu)
+        .map_err(|e| io::Error::other(format!("lwIP netstack: {e}")))?;
+    // Publish this generation's done signal so the next stack build
+    // gates on it — including the case where this listener is aborted
+    // before readiness fires.
+    *prev_slot = Some(stack.core_done());
+    Ok((stack, tcp_listener, udp_socket))
+}
+
+pub mod embedded;
+
 /// Tracks all child `JoinHandle`s spawned by a TUN listener. On drop,
 /// aborts every tracked task — this guarantees the TUN device and all its
 /// resources are fully released even when the parent task is externally
@@ -592,6 +639,13 @@ impl TunListener {
         eager_startup_owner: bool,
         #[cfg(target_os = "linux")] admission: &mut LinuxTunPermit<'_>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if cfg!(target_os = "android") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Android VpnService supplies the TUN descriptor",
+            )
+            .into());
+        }
         let t0 = Instant::now();
         info!("TUN listener '{}' starting...", self.name);
 
@@ -674,8 +728,10 @@ impl TunListener {
 
             // Copy the values we need inside `spawn_blocking` so we don't
             // borrow `cfg` across the closure boundary.
+            #[cfg(not(target_os = "android"))]
             let mtu = cfg.mtu;
             let inet6 = cfg.inet6_address.map(|net| rotate_v6(net, attempt));
+            #[cfg(not(target_os = "android"))]
             let name_for_closure = name.clone();
             #[cfg(target_os = "windows")]
             let wintun_file = wintun_file.clone();
@@ -709,6 +765,11 @@ impl TunListener {
                     });
                 #[cfg(not(target_os = "linux"))]
                 let already_present = false;
+                #[cfg(target_os = "android")]
+                let make = |_: bool| -> io::Result<tun_rs::AsyncDevice> {
+                    Err(io::Error::new(io::ErrorKind::Unsupported, "Android VpnService supplies the TUN descriptor"))
+                };
+                #[cfg(not(target_os = "android"))]
                 let make = |offload: bool| {
                 #[cfg(target_os = "windows")]
                 let mut builder = tun_rs::DeviceBuilder::new();
@@ -761,19 +822,22 @@ impl TunListener {
                         }
                     }
                 }
-                builder
+                builder.build_async()
                 };
                 // A kernel without TSO on TUN keeps the plain framing.
-                let device = match make(offload).build_async() {
+                let device = match make(offload) {
                     Err(e) if offload => {
                         warn!("tun: offload unavailable ({e}); the system stack runs without TSO/GRO");
-                        make(false).build_async()?
+                        make(false)?
                     }
                     r => r?,
                 };
                 // One read of the index serves both the address setup
                 // and the caller.
+                #[cfg(not(target_os = "android"))]
                 let if_index = device.if_index()?;
+                #[cfg(target_os = "android")]
+                let if_index = 0;
                 // Reject the selected physical interface before updating
                 // either MTU or addresses of a reused Windows adapter.
                 // As before, ordinary MTU and address failures can retry.
@@ -797,9 +861,14 @@ impl TunListener {
             .await
             {
                 Ok(Ok((d, idx, already_present))) => {
-                    dev_name = d
-                        .name()
-                        .unwrap_or_else(|_| name.clone().unwrap_or_default());
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        dev_name = d.name().unwrap_or_else(|_| name.clone().unwrap_or_default());
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        dev_name = name.unwrap_or_default();
+                    }
                     used_addr = addr;
                     used_addr6 = inet6.map(|net| net.addr());
                     device = Some(d);
@@ -1071,44 +1140,8 @@ impl TunListener {
         // that reaping, so gate construction on the previous core's
         // `core_done` signal instead of trusting task ordering.
         let t_stack = Instant::now();
-        let mut prev_slot = PREVIOUS_CORE.lock().await;
-        // Clone, not take: if this task is dropped mid-wait (startup
-        // timeout, `NetStack::new` error via `?`), the slot must keep the
-        // barrier so the next generation still gates on this core's
-        // teardown rather than building a second stack over a live one.
-        if let Some(mut prev_done) = prev_slot.clone() {
-            match timeout(
-                PREVIOUS_CORE_TEARDOWN_WAIT,
-                prev_done.wait_for(|done| *done),
-            )
-            .await
-            {
-                // Teardown signalled, or the core's sender vanished entirely
-                // (core panicked/exited without signalling — nothing left to
-                // wait on either way).
-                Ok(_) => {}
-                // A still-living predecessor owns the process-global pcb
-                // lists `NetStack::new` is about to overwrite — proceeding
-                // is a data race on C state, not a recoverable wait. Fail
-                // the listener; the caller rolls `tun.enable` back.
-                Err(_) => {
-                    return Err(io::Error::other(format!(
-                        "previous lwIP core did not finish teardown within \
-                         {PREVIOUS_CORE_TEARDOWN_WAIT:?}; refusing to build \
-                         a second stack over live pcb globals"
-                    ))
-                    .into());
-                }
-            }
-        }
-        let (stack, tcp_listener, udp_socket) = meowz_lwip::NetStack::with_mtu(cfg.mtu)
-            .map_err(|e| io::Error::other(format!("lwIP netstack: {e}")))?;
-        // Publish this generation's done signal so the next stack build
-        // gates on it — including the case where this listener is aborted
-        // before readiness fires.
+        let (stack, tcp_listener, udp_socket) = acquire_lwip(cfg.mtu).await?;
         let core_done = stack.core_done();
-        *prev_slot = Some(core_done.clone());
-        drop(prev_slot);
 
         let stack_ms = t_stack.elapsed().as_secs_f64() * 1000.0;
         info!("lwIP netstack built in {stack_ms:.0}ms");
@@ -1202,7 +1235,7 @@ impl TunListener {
         tasks.spawn(udp::run_udp(
             self.tunnel.clone(),
             udp_io,
-            cfg.dns_hijack,
+            udp::DnsCapture(cfg.dns_hijack, None),
             self.tcp_dns_hijack.then_some(cfg.mtu),
             cfg.udp_timeout,
             self.name.clone(),
@@ -1215,7 +1248,7 @@ impl TunListener {
             tasks.spawn(udp::run_udp(
                 self.tunnel.clone(),
                 udp::UdpIo::Lwip(socket),
-                cfg.dns_hijack,
+                udp::DnsCapture(cfg.dns_hijack, None),
                 self.tcp_dns_hijack.then_some(cfg.mtu),
                 cfg.udp_timeout,
                 self.name.clone(),

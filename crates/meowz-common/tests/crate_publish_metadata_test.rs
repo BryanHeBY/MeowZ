@@ -30,7 +30,12 @@ const PUBLISHABLE: &[&str] = &[
     "meowz",
 ];
 
-const UNPUBLISHED: &[&str] = &["meowz-bench", "meowz-cli"];
+const UNPUBLISHED: &[&str] = &[
+    "meowz-bench",
+    "meowz-cli",
+    "meowz-ffi",
+    "meowz-overlay-policy",
+];
 
 fn workspace_root() -> PathBuf {
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

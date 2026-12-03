@@ -18,7 +18,9 @@
 //! similarly non-fatal.
 
 use std::net::{IpAddr, Ipv4Addr};
-use tracing::{debug, warn};
+use tracing::debug;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use tracing::warn;
 
 #[cfg(target_os = "linux")]
 mod resolved_linux;

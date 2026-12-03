@@ -67,6 +67,15 @@ pub(super) type ReplyMsg = (Vec<u8>, SocketAddr, SocketAddr);
 /// A client datagram: `(payload, client source, destination)`.
 pub(super) type UdpPkt = meowz_lwip::UdpPkt;
 
+#[derive(Clone, Copy)]
+pub(super) struct DnsCapture(pub(super) bool, pub(super) Option<IpAddr>);
+
+impl DnsCapture {
+    pub(super) fn matches(self, destination: SocketAddr) -> bool {
+        destination.port() == 53 && (self.0 || self.1 == Some(destination.ip()))
+    }
+}
+
 /// Where the TUN's UDP comes from and its replies go.
 pub(super) enum UdpIo {
     /// lwIP's packet-level UDP socket.
@@ -243,7 +252,7 @@ fn fit_tun_dns_reply(
 pub(super) async fn run_udp(
     tunnel: Tunnel,
     io: UdpIo,
-    dns_hijack: bool,
+    dns_hijack: DnsCapture,
     dns_reply_mtu: Option<u16>,
     udp_timeout: Duration,
     in_name: String,
@@ -327,7 +336,7 @@ pub(super) async fn run_udp(
             debug!("tun UDP: dropping datagram forged from NAT peer {src} -> {dst}");
             continue;
         }
-        if dns_hijack && dst.port() == 53 {
+        if dns_hijack.matches(dst) {
             let resolver = tunnel.resolver_for_query();
             debug!(
                 "tun dns-hijack: recv {} bytes from {src} to {dst} | {}",

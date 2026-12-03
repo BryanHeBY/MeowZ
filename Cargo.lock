@@ -2716,6 +2716,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "meowz-ffi"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dashmap",
+ "ipnet",
+ "libc",
+ "meowz",
+ "meowz-api",
+ "meowz-common",
+ "meowz-config",
+ "meowz-dns",
+ "meowz-listener",
+ "meowz-overlay-policy",
+ "meowz-tunnel",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "meowz-listener"
 version = "1.0.1"
 dependencies = [
@@ -2781,6 +2806,10 @@ dependencies = [
  "tokio",
  "tokio-util",
 ]
+
+[[package]]
+name = "meowz-overlay-policy"
+version = "1.0.1"
 
 [[package]]
 name = "meowz-proxy"

@@ -16,6 +16,8 @@ members = [
     "crates/meowz-api",
     "crates/meowz-config",
     "crates/meowz",
+    "crates/meowz-ffi",
+    "crates/meowz-overlay-policy",
     "crates/meowz-bench",
     "crates/meowz-cli",
 ]
