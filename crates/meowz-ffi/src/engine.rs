@@ -25,6 +25,7 @@ pub(crate) struct Options {
     pub home: PathBuf,
     pub controller: Option<(u16, String)>,
     pub host: Arc<Host>,
+    pub owner_lookup: Option<crate::owner::Callback>,
 }
 
 pub(crate) type ProxyProviders =
@@ -69,6 +70,18 @@ impl Engine {
             host: Arc::clone(&options.host),
             options: Mutex::new(Some(options)),
         })
+    }
+
+    pub(crate) fn set_owner_lookup(&self, lookup: Option<crate::owner::Callback>) -> Status {
+        let mut options = self.options.lock();
+        if self.stop.is_cancelled() {
+            return Status::Closed;
+        }
+        let Some(options) = options.as_mut() else {
+            return Status::Busy;
+        };
+        options.owner_lookup = lookup;
+        Status::Ok
     }
 
     pub(crate) fn start(self: &Arc<Self>) -> Status {
@@ -165,11 +178,19 @@ async fn run(engine: &Engine, options: Options) -> anyhow::Result<()> {
     #[cfg(target_os = "android")]
     meowz_common::set_socket_protector(options.host.clone());
 
+    let owner_lookup = options.owner_lookup.map(|callback| {
+        meowz_common::process_lookup::enable_inbound_process_info();
+        Arc::new(crate::owner::Lookup::new(
+            Arc::clone(&options.host),
+            callback,
+        )) as Arc<dyn meowz_tunnel::ConnectionOwnerLookup>
+    });
     let config = tokio::select! {
         config = meowz_config::load_config_from_str(&options.yaml) => config?,
         () = engine.stop.cancelled() => return Ok(()),
     };
-    let mut tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    let mut tunnel =
+        Tunnel::new_with_connection_owner(Arc::clone(&config.dns.resolver_slot), owner_lookup);
     let _resolver_lease = meowz_common::HostResolverLease::claim_optional(
         crate::runtime::host_resolver(&options.host, &config.dns),
     )?;

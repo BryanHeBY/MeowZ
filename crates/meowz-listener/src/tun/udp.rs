@@ -676,6 +676,11 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         in_name: in_name.into(),
         ..Default::default()
     };
+    tokio::select! {
+        biased;
+        () = flush.flushed() => return Ok(()),
+        () = tunnel.apply_connection_owner(&mut metadata, src, dst) => {}
+    }
     // A named entry's `proxy`/`rule` override stamps before sniffing and
     // routing, as on every socket listener (upstream's `Additions`).
     if let Some(ov) = &route_override {

@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -30,17 +30,6 @@ type OwnerPackages = unsafe extern "C" fn(
     usize,
 ) -> usize;
 
-fn endpoint(value: SocketAddrV4) -> Endpoint {
-    let mut address = [0; 16];
-    address[..4].copy_from_slice(&value.ip().octets());
-    Endpoint {
-        address,
-        port: value.port(),
-        family: 4,
-        reserved: 0,
-    }
-}
-
 pub(super) struct AdapterHost {
     context: usize,
     protect: Protect,
@@ -67,8 +56,8 @@ impl AdapterHost {
             wire::Transport::Udp => 17,
             wire::Transport::Echo => return Vec::new(),
         };
-        let source = endpoint(SocketAddrV4::new(flow.src, flow.src_port));
-        let dest = endpoint(SocketAddrV4::new(flow.dst, flow.dst_port));
+        let source = Endpoint::from(SocketAddr::from((flow.src, flow.src_port)));
+        let dest = Endpoint::from(SocketAddr::from((flow.dst, flow.dst_port)));
         let mut response = [0; 4096];
         // SAFETY: each buffer is valid for the synchronous host callback.
         let size = unsafe {

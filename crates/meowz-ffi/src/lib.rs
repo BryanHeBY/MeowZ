@@ -17,6 +17,7 @@ mod dns;
 mod engine;
 #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
 mod overlay;
+mod owner;
 mod packets;
 mod runtime;
 #[cfg(unix)]
@@ -77,6 +78,28 @@ pub struct Endpoint {
     port: u16,
     family: u8,
     reserved: u8,
+}
+
+impl From<std::net::SocketAddr> for Endpoint {
+    fn from(value: std::net::SocketAddr) -> Self {
+        let mut address = [0; 16];
+        let family = match value.ip() {
+            std::net::IpAddr::V4(ip) => {
+                address[..4].copy_from_slice(&ip.octets());
+                4
+            }
+            std::net::IpAddr::V6(ip) => {
+                address = ip.octets();
+                6
+            }
+        };
+        Self {
+            address,
+            port: value.port(),
+            family,
+            reserved: 0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -179,7 +202,7 @@ pub extern "C" fn meowz_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn meowz_capabilities() -> u64 {
-    u64::from(cfg!(unix)) | 4 | 8
+    u64::from(cfg!(unix)) | 4 | 8 | 16
 }
 
 #[no_mangle]
@@ -244,6 +267,7 @@ pub unsafe extern "C" fn meowz_engine_create(
         home: PathBuf::from(home),
         controller,
         host,
+        owner_lookup: None,
     })));
     Status::Ok
 }

@@ -1915,6 +1915,7 @@ async fn handle_tcp_flow(
         in_name: in_name.into(),
         ..Default::default()
     };
+    tunnel.apply_connection_owner(&mut metadata, src, dst).await;
     // The named entry's `proxy`/`rule` override stamps before sniffing
     // and routing, as on every socket listener (upstream's `Additions`).
     if let Some(ov) = route_override {

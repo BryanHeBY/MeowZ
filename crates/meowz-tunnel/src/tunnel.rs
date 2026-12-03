@@ -50,6 +50,17 @@ pub struct SubRuleRoute {
     pub compiled: CompiledRuleSet,
 }
 
+/// Identifies the owner of an inbound flow using the original socket tuple.
+#[async_trait::async_trait]
+pub trait ConnectionOwnerLookup: Send + Sync {
+    async fn lookup(
+        &self,
+        network: Network,
+        source: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) -> Option<ProcessInfo>;
+}
+
 pub struct RouteTable {
     pub rules: Arc<Vec<Box<dyn Rule>>>,
     pub domain_index: Arc<DomainIndex>,
@@ -224,6 +235,7 @@ pub struct TunnelInner {
     /// Per-tunnel and shared with the traffic ledger's app-lookup lane, so
     /// `off` suppresses queued ledger scans too.
     process_policy: Arc<ProcessLookupPolicy>,
+    connection_owner_lookup: Option<Arc<dyn ConnectionOwnerLookup>>,
     /// Test seam: a deterministic counted replacement for the platform
     /// socket-table scan in [`Self::flow_process`]. `None` in production.
     #[cfg(test)]
@@ -1879,6 +1891,14 @@ impl Tunnel {
     /// to `rebuild_from_raw_*` so the map's `DIRECT` adapter and
     /// `inner.direct` observe `set_resolver` swaps identically.
     pub fn new_with_slot(resolver: meowz_dns::ResolverSlot) -> Self {
+        Self::new_with_connection_owner(resolver, None)
+    }
+
+    /// Install a per-tunnel lookup for inbounds that retain the original tuple.
+    pub fn new_with_connection_owner(
+        resolver: meowz_dns::ResolverSlot,
+        lookup: Option<Arc<dyn ConnectionOwnerLookup>>,
+    ) -> Self {
         let direct = Arc::new(DirectAdapter::new().with_resolver_slot(Arc::clone(&resolver)));
         let stats = Arc::new(Statistics::new());
         // One live `find-process-mode` cell for the tunnel and its ledger.
@@ -1900,6 +1920,7 @@ impl Tunnel {
                 health_checks: Mutex::new(crate::health_check::HealthCheckSupervisor::default()),
                 needs_ip_resolution: AtomicBool::new(false),
                 process_policy,
+                connection_owner_lookup: lookup,
                 #[cfg(test)]
                 process_lookup_hook: Mutex::new(None),
                 tun_handle: RwLock::new(None),
@@ -1912,6 +1933,31 @@ impl Tunnel {
                 connection_notes: AtomicBool::new(false),
                 tcp_idle_timeout: AtomicU64::new(0),
             }),
+        }
+    }
+
+    /// Attribute an inbound flow before address rewriting and rule matching.
+    /// As on the Android embedder, strict and always attribute new TUN flows
+    /// eagerly so the connection list can show the owner without a rule.
+    pub async fn apply_connection_owner(
+        &self,
+        metadata: &mut Metadata,
+        source: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) {
+        let Some(lookup) = &self.inner.connection_owner_lookup else {
+            return;
+        };
+        if self.process_lookup_mode() == ProcessLookupMode::Off || metadata.is_internal() {
+            return;
+        }
+        let network = metadata.network;
+        if let Some(owner) = metadata
+            .flow_lookup
+            .process_or_scan(|| lookup.lookup(network, source, destination))
+            .await
+        {
+            fill_process_fields(metadata, &owner);
         }
     }
 
@@ -5161,6 +5207,60 @@ mod tests {
         tunnel.set_mode(TunnelMode::Rule);
         tunnel.update_routing(res.proxies, rules, Default::default(), res.dialer_registry);
         tunnel
+    }
+
+    #[tokio::test]
+    async fn inbound_owner_uses_the_original_tuple_and_memoizes_the_result() {
+        use std::{
+            net::SocketAddr,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct OwnerLookup(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl ConnectionOwnerLookup for OwnerLookup {
+            async fn lookup(
+                &self,
+                network: Network,
+                source: SocketAddr,
+                destination: SocketAddr,
+            ) -> Option<ProcessInfo> {
+                assert_eq!(network, Network::Tcp);
+                assert_eq!(source, "[fd00::1]:53000".parse().unwrap());
+                assert_eq!(destination, "[2001:db8::80]:443".parse().unwrap());
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(owner())
+            }
+        }
+
+        let lookup = Arc::new(OwnerLookup(AtomicUsize::new(0)));
+        let tunnel = Tunnel::new_with_connection_owner(
+            test_tunnel().resolver_slot(),
+            Some(Arc::clone(&lookup) as Arc<dyn ConnectionOwnerLookup>),
+        );
+        let source = "[fd00::1]:53000".parse().unwrap();
+        let destination = "[2001:db8::80]:443".parse().unwrap();
+        let mut metadata = Metadata {
+            network: Network::Tcp,
+            ..Default::default()
+        };
+        let mut clone = metadata.clone();
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        tunnel
+            .apply_connection_owner(&mut metadata, source, destination)
+            .await;
+        assert!(!metadata.flow_lookup.process_attempted());
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Strict);
+        tunnel
+            .apply_connection_owner(&mut metadata, source, destination)
+            .await;
+        tunnel
+            .apply_connection_owner(&mut clone, source, destination)
+            .await;
+        assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
+        assert_eq!(metadata.uid, owner().uid);
+        assert_eq!(clone.process.as_str(), owner().name);
     }
 
     /// `always`: the pre-dispatch scan runs with NO process rule at all —

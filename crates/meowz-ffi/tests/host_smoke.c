@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -38,7 +39,26 @@ static void check_controller(uint16_t port, const char *token, unsigned expected
     close(sock);
 }
 
-static void check_dns(int fd, uint8_t last_octet) {
+static int32_t connection_owner(
+    void *context, uint32_t protocol, const meowz_endpoint *source,
+    const meowz_endpoint *destination, meowz_connection_owner_v1 *result,
+    uint8_t *text, size_t capacity) {
+    static const char package[] = "dev.meowz.owner";
+    assert(protocol == 17);
+    assert(source->family == 4 && source->port == 53000);
+    assert(memcmp(source->address, (uint8_t[]){172, 19, 0, 1}, 4) == 0);
+    assert(destination->family == 4 && destination->port == 53);
+    assert(memcmp(destination->address, (uint8_t[]){203, 0, 113, 53}, 4) == 0);
+    assert(result->uid == UINT32_MAX && result->name_len == 0 && result->path_len == 0);
+    assert(capacity >= sizeof(package) - 1);
+    result->uid = 10042;
+    result->name_len = sizeof(package) - 1;
+    memcpy(text, package, result->name_len);
+    atomic_fetch_add((atomic_uint *)context, 1);
+    return 1;
+}
+
+static void check_dns(int fd, uint8_t last_octet, int route_through_owner) {
     static const uint8_t question[] = {
         0xc0, 0xde, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         4, 'm', 'e', 'o', 'w', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1,
@@ -49,6 +69,9 @@ static void check_dns(int fd, uint8_t last_octet) {
         0xcf, 0x08, 0, 53, 0, 8 + sizeof(question), 0, 0,
     };
     request[19] = last_octet;
+    if (route_through_owner) {
+        memcpy(request + 16, (uint8_t[]){203, 0, 113, 53}, 4);
+    }
     uint32_t checksum = 0;
     for (size_t i = 0; i < 20; i += 2) {
         checksum += (uint32_t)request[i] << 8 | request[i + 1];
@@ -75,18 +98,25 @@ static void check_dns(int fd, uint8_t last_octet) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     assert(meowz_abi_version() == (2u << 16));
+    assert(meowz_capabilities() & MEOWZ_CAP_CONNECTION_OWNER);
+    atomic_uint owner_calls = 0;
     const char *token = "safe_contract_test_token_aaaaa999999";
     meowz_engine_config config = {
         .struct_size = sizeof(config),
         .flags = MEOWZ_ENGINE_CONTROLLER,
-        .yaml = bytes("mode: rule\nrules:\n  - MATCH,DIRECT\nhosts:\n  meow.test: 192.0.2.5\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:9\n"),
+        .yaml = bytes("mode: rule\nproxies:\n  - {name: owner-dns, type: dns}\n"
+                      "rules:\n  - AND,((UID,10042),(PROCESS-NAME,dev.meowz.owner)),owner-dns\n"
+                      "  - MATCH,REJECT\nhosts:\n  meow.test: 192.0.2.5\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:9\n"),
         .data_dir = bytes(argv[1]),
         .credential = bytes(token),
+        .context = &owner_calls,
     };
     meowz_engine *engine = NULL;
     assert(meowz_engine_create(&config, &engine) == MEOWZ_OK);
     assert(meowz_engine_wait_ready(engine, 0) == MEOWZ_TIMEOUT);
+    assert(meowz_engine_set_connection_owner_lookup(engine, connection_owner) == MEOWZ_OK);
     assert(meowz_engine_start(engine) == MEOWZ_OK);
+    assert(meowz_engine_set_connection_owner_lookup(engine, NULL) == MEOWZ_BUSY);
     assert(meowz_engine_wait_ready(engine, 15000) == MEOWZ_OK);
     uint16_t port = 0;
     assert(meowz_engine_get_controller_port(engine, &port) == MEOWZ_OK && port != 0);
@@ -118,7 +148,10 @@ int main(int argc, char **argv) {
         assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
         assert(meowz_attachment_from_fd(engine, pair[0], &tun, &attachment) == MEOWZ_OK);
         assert(meowz_attachment_wait_ready(attachment, 15000) == MEOWZ_OK);
-        check_dns(pair[1], 2);
+        check_dns(pair[1], 2, 0);
+        check_dns(pair[1], 53, 1);
+        check_dns(pair[1], 53, 1);
+        assert(atomic_load(&owner_calls) == (unsigned)(i + 1));
         assert(meowz_attachment_get_policy_revision(attachment, &revision) == MEOWZ_OK && revision == 1);
         meowz_attachment_config patch = tun;
         patch.mtu = 1400;
@@ -128,7 +161,7 @@ int main(int argc, char **argv) {
         assert(meowz_attachment_apply_policy(attachment, revision, &patch, &revision) == MEOWZ_OK);
         assert(revision == 2);
         assert(meowz_attachment_apply_policy(attachment, 1, &tun, &revision) == MEOWZ_EXPIRED);
-        check_dns(pair[1], 53);
+        check_dns(pair[1], 53, 0);
         assert(meowz_attachment_destroy(attachment) == MEOWZ_BUSY);
         if (i == 0) {
             assert(meowz_attachment_request_stop(attachment) == MEOWZ_OK);

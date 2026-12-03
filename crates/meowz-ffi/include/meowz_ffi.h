@@ -29,6 +29,7 @@ enum {
     MEOWZ_CAP_FD = 1,
     MEOWZ_CAP_PACKETS = 4,
     MEOWZ_CAP_HOST_DNS = 8,
+    MEOWZ_CAP_CONNECTION_OWNER = 16,
     MEOWZ_PACKETS_READABLE = 1,
     MEOWZ_PACKETS_WRITABLE = 2
 };
@@ -59,6 +60,21 @@ typedef int32_t (*meowz_protect_fd)(void *context, int32_t fd);
 typedef int32_t (*meowz_dns_start)(void *context, uint64_t id, uint64_t generation,
                                    meowz_bytes hostname, meowz_dns_request *request);
 typedef void (*meowz_dns_cancel)(void *context, uint64_t id, uint64_t generation);
+
+typedef struct {
+    uint32_t uid;      /* UINT32_MAX means unknown. UID 0 is valid. */
+    uint32_t name_len;
+    uint32_t path_len;
+} meowz_connection_owner_v1;
+
+/* Original TCP (6) or UDP (17) tuple, before DNS and address rewriting.
+ * Return 1 and write optional UTF-8 process name then path in text, using the
+ * byte lengths in result and no terminating NUL. All output fields start
+ * empty/unknown. Return 0 for a miss. The buffer is valid for this call only. */
+typedef int32_t (*meowz_connection_owner_lookup)(
+    void *context, uint32_t protocol, const meowz_endpoint *source,
+    const meowz_endpoint *destination, meowz_connection_owner_v1 *result,
+    uint8_t *text, size_t capacity);
 
 typedef struct {
     uint32_t struct_size;
@@ -112,6 +128,13 @@ const char *meowz_native_version(void); /* Library-owned and NUL-terminated. */
 
 /* The data directory is process-scoped. One engine can run at a time. */
 meowz_status meowz_engine_create(const meowz_engine_config *, meowz_engine **);
+/* Register after create and before start when MEOWZ_CAP_CONNECTION_OWNER
+ * is available. The callback uses the engine's context. NULL clears it
+ * before start. It can run on
+ * parallel blocking workers. Keep callback state alive through engine stop,
+ * including across TUN reattachment. Only new TUN flows use this lookup. */
+meowz_status meowz_engine_set_connection_owner_lookup(const meowz_engine *,
+                                                     meowz_connection_owner_lookup);
 meowz_status meowz_engine_start(const meowz_engine *);
 meowz_status meowz_engine_wait_ready(const meowz_engine *, uint32_t timeout_ms);
 meowz_status meowz_engine_get_controller_port(const meowz_engine *, uint16_t *port);

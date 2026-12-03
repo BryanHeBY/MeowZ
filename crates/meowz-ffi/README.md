@@ -6,9 +6,9 @@ arm64-v8a, armeabi-v7a, x86_64 and x86. Builds target API 24. Link the JNI shim
 against the matching ZIP headers, pin its Release SHA-256, check
 `meowz_abi_version()` and use `manifest.json` to verify the artifact.
 
-The generic C ABI is version 2.0. It replaces the development layout used
-during initial integration. Rebuild a JNI shim built with the old header
-against both new headers. The separately versioned ZeroTier table is v1.
+The generic C ABI is version 2.0. Call
+`meowz_engine_set_connection_owner_lookup` when the library advertises
+`MEOWZ_CAP_CONNECTION_OWNER`. The separately versioned ZeroTier table is v1.
 
 ## Engine and TUN
 
@@ -31,6 +31,25 @@ Each queue holds at most 64 packets. `meowz_packets_arm` checks and arms
 readiness under the queue lock. Process ready bits returned by the call
 immediately. The callback handles bits that become ready later. The v1
 packet descriptor layout is fixed.
+
+## Connection ownership
+
+Register the optional owner lookup after Engine creation and before start.
+It receives the original TCP or UDP socket tuple for each new TUN flow,
+including the MeowZ path in combination mode. On Android, the JNI host can
+query the owning UID and return its primary package as the process name.
+Those fields feed UID and PROCESS-NAME rules and connection metadata. Desktop
+hosts can also return a process path. Leave unsupported fields empty.
+
+Both `strict` and `always` attribute embedded flows before routing, matching
+the existing Android behavior. `off` skips the host lookup. An unavailable
+owner, timeout, or exhausted lookup budget is treated as unknown. The host
+should keep callback state valid through engine stop, including across
+TUN replacements, and return promptly. Android can omit the callback when
+the VPN service or platform owner lookup is unavailable.
+
+The ZeroTier adapter's package-list callback continues to supply all
+packages of a shared UID for its own filtering.
 
 ## Runtime changes
 

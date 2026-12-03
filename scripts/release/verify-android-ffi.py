@@ -32,6 +32,7 @@ def main():
     expected = {
         'meowz_abi_version', 'meowz_native_version', 'meowz_capabilities', 'meowz_zerotier_api_v1',
         'meowz_engine_create', 'meowz_engine_start', 'meowz_engine_wait_ready',
+        'meowz_engine_set_connection_owner_lookup',
         'meowz_engine_get_controller_port', 'meowz_engine_request_stop',
         'meowz_engine_wait_stopped', 'meowz_engine_destroy',
         'meowz_attachment_from_fd', 'meowz_attachment_wait_ready',
