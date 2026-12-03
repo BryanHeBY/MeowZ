@@ -8,20 +8,28 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
-## [1.0.2] - 2026-12-03
-
 ### Added
 
-- Ship an Android Full native library and its C header for downstream VPN
-  integration. The library shares the MeowZ forwarding stack and includes
-  the Android ZeroTier adapter.
+- Ship the Android Full native library for ARM64, ARMv7, x86-64 and x86,
+  with a versioned C ABI and optional ZeroTier forwarding. The Android host
+  can replace its TUN attachment while the engine and controller stay up.
+- Add runtime DNS and forwarding policy updates, network-change handling
+  and connection ownership for UID and process-name rules in embedded TUN
+  flows.
+- Support WebSocket transport for Trojan outbounds, including early data.
+
+### Fixed
+
+- Apply backpressure to AnyTLS server streams when the inbound buffer fills,
+  and release oversized writer buffers after bursts.
+- Keep Trojan WebSocket credentials and payloads out of CLI trace logs.
 
 ### Changed
 
-- Include `version.txt` in the stable release workflow and check the platform
-  archive names against the release version.
-- Skip existing usable crate versions when resuming publication, including
-  versions uploaded manually before CI.
+- Include `version.txt` with stable releases and verify download filenames,
+  library source stamps and checksums.
+- Skip usable crate versions that are already on crates.io when resuming
+  publication.
 
 ## [1.0.1] - 2026-12-02
 
