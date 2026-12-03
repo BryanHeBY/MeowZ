@@ -20,7 +20,7 @@ All publishable crates share a workspace version. `meowz-cli` is included in des
 
 ## Cut a stable release
 
-1. **Prepare from `main`.** Bring the intended changes onto `main`, review `[Unreleased]` in `CHANGELOG.md`, and dispatch **Prepare release** on `main`. Enter the intended version, for example `1.0.0`. The [prepare script](../scripts/release/prepare.sh) updates the workspace, internal crate version pins and `Cargo.lock`, and cuts the changelog section. If the lockfile changes `boring`, check that the ARMv7 musl [toolchain script](../scripts/build-armv7-musl.sh) still applies its patch.
+1. **Prepare the release commit.** Review `[Unreleased]` in `CHANGELOG.md`. Run the prepare script on the release branch, or dispatch **Prepare release** on `main` with the intended version. The script updates the workspace, internal crate version pins, and `Cargo.lock`, then cuts the changelog section. Bring the release commit onto `main` and verify its Test run before tagging. [Prepare script](../scripts/release/prepare.sh)
 2. **Review the release PR and verify its final SHA.** Open the PR from the run summary and merge it into `main`. The release gate requires a complete successful [`Test`](../.github/workflows/test.yml) run for that exact SHA. Run **Test** manually on `main` when a change falls outside the workflow's path filters.
 3. **Push the release tag.** After **Test** succeeds on the release commit on `main`, create and push an annotated `vX.Y.Z` tag on its verified SHA. A full `dev` run also qualifies when `main` contains that exact commit.
 
