@@ -47,7 +47,14 @@ version=$(git show "$source_sha:Cargo.toml" | awk '
 label="preview-${source_sha:0:7}"
 if [[ -n $tag ]]; then
   [[ $tag == "v$version" ]] || fail "$tag does not match workspace version $version"
-  ci_url=$(bash "$(dirname "$0")/find-successful-ci.sh" "$source_sha")
+  release_scripts=$(dirname "$0")
+  if [[ $publish == true ]]; then
+    changelog=$(mktemp)
+    trap 'rm -f -- "$changelog"' EXIT
+    git show "$source_sha:CHANGELOG.md" >"$changelog"
+    bash "$release_scripts/changelog-section.sh" "$version" "$changelog" >/dev/null
+  fi
+  ci_url=$(bash "$release_scripts/find-successful-ci.sh" "$source_sha")
   echo "Verified full Test for $source_sha at $ci_url"
   {
     printf '### Verified release source\n\n'
