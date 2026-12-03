@@ -282,10 +282,6 @@ jobs:
   warmup-windows:
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      # Exact LLVM pin — the cache key names it. Keep in sync with the
-      # windows leg in test.yml.
-      LLVM_VERSION: "18.1.8"
     steps:
       # Needed for hashFiles('scripts/fetch-wintun.sh') and the fetch
       # script itself.
@@ -313,27 +309,6 @@ jobs:
             ~/.install-action/bin/cargo-nextest*
             ~/.cargo/bin/cargo-nextest*
           key: install-action-nextest-${{ runner.os }}-${{ runner.arch }}-v1
-
-      - name: Cache LLVM
-        id: cache-llvm
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: 'C:\Program Files\LLVM'
-          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}
-
-      - name: Install LLVM
-        id: install-llvm
-        if: steps.cache-llvm.outputs.cache-hit != 'true'
-        uses: KyleMayes/install-llvm-action@v2.0.9
-        with:
-          version: ${{ env.LLVM_VERSION }}
-
-      - name: Save LLVM cache
-        if: steps.cache-llvm.outputs.cache-hit != 'true' && steps.install-llvm.outcome == 'success'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: 'C:\Program Files\LLVM'
-          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}
 
       - name: Cache wintun.dll
         id: cache-wintun

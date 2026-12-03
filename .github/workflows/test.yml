@@ -729,10 +729,6 @@ jobs:
   windows:
     runs-on: windows-latest
     needs: lint
-    env:
-      # Exact LLVM pin — the cache key names it, so a stale-key restore
-      # can never hide a minor-version bump behind a floating "18".
-      LLVM_VERSION: "18.1.8"
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -771,29 +767,16 @@ jobs:
         if: steps.cache-nextest.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@nextest
 
-      - name: Cache LLVM
-        id: cache-llvm
-        uses: actions/cache@v6.1.0
-        with:
-          path: "C:\\Program Files\\LLVM"
-          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}
-
-      # Mirrors the env block install-llvm-action exports for bindgen
-      # (LLVM_PATH + <bin> on PATH; lib dirs for the LLVM dylibs).
-      - name: Restore LLVM environment
-        if: steps.cache-llvm.outputs.cache-hit == 'true'
+      - name: Use the runner's LLVM for bindgen
+        shell: pwsh
         run: |
-          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "LLVM_PATH=C:\Program Files\LLVM"
-          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "LD_LIBRARY_PATH=C:\Program Files\LLVM\lib"
-          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "DYLD_LIBRARY_PATH=C:\Program Files\LLVM\lib"
-          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
-
-      # lwIP (listener-tun, in the `full` default bundle) uses bindgen.
-      - name: Install LLVM
-        if: steps.cache-llvm.outputs.cache-hit != 'true'
-        uses: KyleMayes/install-llvm-action@v2.0.9
-        with:
-          version: ${{ env.LLVM_VERSION }}
+          $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (!(Test-Path (Join-Path $llvmBin 'libclang.dll') -PathType Leaf)) {
+            throw "GitHub's Windows image is missing libclang.dll in $llvmBin"
+          }
+          & (Join-Path $llvmBin 'clang.exe') --version
+          "LIBCLANG_PATH=$llvmBin" >> $env:GITHUB_ENV
+          $llvmBin >> $env:GITHUB_PATH
 
       - name: Cache wintun.dll
         id: cache-wintun
