@@ -29,11 +29,11 @@ ss = ["dep:shadowsocks"]
 # to true.
 ss-obfs = ["ss", "meowz-transport/simple-obfs"]
 ss-v2ray-plugin = ["ss"]
-shadow-tls = ["ss", "meowz-transport/shadow-tls"]
-restls = ["ss", "meowz-transport/restls"]
+shadow-tls = ["ss", "dep:hex", "meowz-transport/shadow-tls"]
+restls = ["ss", "dep:hex", "meowz-transport/restls"]
 jls = ["ss", "meowz-transport/jls"]
-gost-plugin = ["ss", "mux"]
-trojan = []
+gost-plugin = ["ss", "mux", "dep:hex"]
+trojan = ["dep:hex"]
 vless = []
 vmess = ["dep:md-5", "dep:hmac", "dep:aes", "dep:boring", "dep:crc32fast"]
 vless-vision = ["vless"]
@@ -60,12 +60,12 @@ snell = ["dep:argon2", "dep:boring", "dep:blake2", "meowz-transport/simple-obfs"
 # Opt-in anytls outbound (uses the vendored `meowz-anytls` crate, lib name
 # `meowz_anytls`). The client's TLS is supplied by meowz-transport's BoringSSL
 # TlsLayer through anytls-rs's `TlsConnect` hook, so no second TLS stack.
-anytls = ["dep:meowz-anytls"]
+anytls = ["dep:meowz-anytls", "dep:hex"]
 # Hysteria2 outbound implemented in-tree on top of quiche (BoringSSL-native
 # QUIC + HTTP/3), so it links no rustls and no second crypto library.
 # `meowz-transport/datagram` provides `SocketIo` — the injected
 # `dialer-proxy` UDP endpoint the QUIC driver can run on.
-hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:tokio-util", "meowz-transport/tls", "meowz-transport/datagram"]
+hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:hex", "dep:tokio-util", "meowz-transport/tls", "meowz-transport/datagram"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["dep:h2", "dep:tokio-util"]
 # The HTTP/3 transport for that outbound (`quic: true`). Rides quiche on the
@@ -138,7 +138,7 @@ blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
 sha2 = { workspace = true }
-hex = { workspace = true }
+hex = { workspace = true, optional = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
