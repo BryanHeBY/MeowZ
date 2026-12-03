@@ -34,9 +34,29 @@ jobs:
         # The staging registry resolves new workspace crates before their first publication.
         run: cargo package --locked --workspace --exclude meowz-cli --exclude meowz-bench
 
+  registry:
+    name: Check which versions already exist on crates.io
+    if: inputs.release_tag != '' && github.repository == 'BryanHeBY/meowz'
+    runs-on: ubuntu-latest
+    outputs:
+      needs_publish: ${{ steps.registry.outputs.needs_publish }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the registry without publishing
+        id: registry
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: bash scripts/release/publish-crates.sh "$RELEASE_TAG" --check
+
   publish:
     name: Publish the verified tag
-    if: inputs.release_tag != '' && github.repository == 'BryanHeBY/meowz'
+    needs: registry
+    if: needs.registry.outputs.needs_publish == 'true'
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:

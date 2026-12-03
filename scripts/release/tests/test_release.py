@@ -264,9 +264,15 @@ else:
         self.run_script('publish-crates.sh', 'v1.0.0', error='HTTP 503')
         self.assertFalse(log.exists())
         del self.env['FAIL_INDEX']
+        self.run_script('publish-crates.sh', 'v1.0.0', '--check')
+        self.assertEqual(self.output.read_text(), 'needs_publish=true\n')
+        self.assertFalse(log.exists())
         self.run_script('publish-crates.sh', 'v1.0.0')
         self.run_script('publish-crates.sh', 'v1.0.0')
         self.assertEqual(log.read_text().splitlines(), order[1:])
+        self.output.unlink()
+        self.run_script('publish-crates.sh', 'v1.0.0', '--check')
+        self.assertEqual(self.output.read_text(), 'needs_publish=false\n')
 
     def test_publish_needs_a_clean_checkout_of_the_tag(self):
         self.make_tag()

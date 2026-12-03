@@ -2,7 +2,12 @@
 # Publish the lockstep workspace in dependency order from a verified release tag.
 set -euo pipefail
 
-tag=${1:?usage: publish-crates.sh RELEASE_TAG}
+tag=${1:?usage: publish-crates.sh RELEASE_TAG [--check]}
+mode=${2:-}
+if [[ -n $mode && $mode != --check ]]; then
+  echo "Unknown publication option: $mode" >&2
+  exit 1
+fi
 if [[ ! $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
   echo "Expected a vX.Y.Z release tag, got $tag" >&2
   exit 1
@@ -51,10 +56,22 @@ registry_status() {
   esac
 }
 
+needs_publish=false
 for crate in "${crates[@]}"; do
   echo "::group::$crate $version"
   status=$(registry_status "$crate")
+  if [[ $status == published ]]; then
+    echo "Skipping existing crates.io release $crate@$version"
+    echo '::endgroup::'
+    continue
+  fi
   if [[ $status == missing ]]; then
+    if [[ $mode == --check ]]; then
+      needs_publish=true
+      echo "Pending crates.io release $crate@$version"
+      echo '::endgroup::'
+      continue
+    fi
     cargo publish --locked --registry crates-io -p "$crate"
     for attempt in {1..60}; do
       status=$(registry_status "$crate")
@@ -70,3 +87,7 @@ for crate in "${crates[@]}"; do
   echo "Confirmed $crate@$version in the crates.io index"
   echo '::endgroup::'
 done
+
+if [[ $mode == --check && -n ${GITHUB_OUTPUT:-} ]]; then
+  printf 'needs_publish=%s\n' "$needs_publish" >>"$GITHUB_OUTPUT"
+fi

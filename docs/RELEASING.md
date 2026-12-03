@@ -71,9 +71,11 @@ bash scripts/release/publish-crates.sh vX.Y.Z
 cargo logout --registry crates-io
 ```
 
-The script uses `cargo publish --locked` and skips versions already visible in
-the registry. If crates.io rate-limits new names, rerun it from the same tag
-after the registry's retry time.
+The script uses `cargo publish --locked` and skips usable versions already
+visible in the registry, including manually uploaded new crates. The CI
+registry check runs before the `crates-io` approval and OIDC exchange. It
+skips the publishing job when every selected version is already available.
+If crates.io rate-limits new names, rerun from the same tag after its retry time.
 
 In each crate's **Settings → Trusted Publishing**, register:
 
