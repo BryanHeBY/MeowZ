@@ -68,11 +68,6 @@ It validates ELF architecture, shared library dependencies, C exports and
 `manifest.json` records the kernel commit, adapter source, the two native
 interface versions and per-ABI hashes.
 
-Before making an Android release public, validate the ZIP through the
-downstream JNI shim on an arm64 device and an x86_64 emulator. Cover VPN
-start, TUN mode handoff with the controller still reachable, DNS and
-TCP/UDP on both paths after a network switch, and ZeroTier route or app
-revocation while packets are in flight. See the native host contract.
 [Native host guide](../crates/meowz-ffi/README.md)
 
 ## First publication
