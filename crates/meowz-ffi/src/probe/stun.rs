@@ -421,9 +421,8 @@ async fn transact(relay: &mut Relay, dst: SocketAddr, change: u32, schedule: Sch
 mod tests {
     use super::*;
     use meowz_common::{MeowZError, ProxyPacketConn};
-    use std::collections::HashMap;
+    use std::net::SocketAddrV4;
     use std::sync::Arc;
-    use tokio::net::UdpSocket;
     use tokio::sync::mpsc;
 
     const TEST_SCHEDULE: Schedule = Schedule {
@@ -517,91 +516,32 @@ mod tests {
             .collect()
     }
 
-    // -----------------------------------------------------------------------
-    // An RFC 5780 server on loopback: 127.0.0.1 and 127.0.0.2, two ports each
-    // -----------------------------------------------------------------------
+    const PRIMARY: SocketAddr =
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 3478));
+    const OTHER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 20), 3479));
 
     #[derive(Clone, Copy)]
     enum ServerMode {
         Full,
-        /// Answers without OTHER-ADDRESS, as a plain server does.
         Plain,
-        /// Rejects CHANGE-REQUEST with an error response.
         RefusesChange,
+        Silent,
     }
 
-    async fn stun_server(mode: ServerMode) -> SocketAddr {
-        let (a1, a2): (IpAddr, IpAddr) =
-            ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
-        let (sockets, p1, p2) = loop {
-            let first = UdpSocket::bind((a1, 0)).await.unwrap();
-            let p1 = first.local_addr().unwrap().port();
-            let second = UdpSocket::bind((a1, 0)).await.unwrap();
-            let p2 = second.local_addr().unwrap().port();
-            let (Ok(third), Ok(fourth)) = (
-                UdpSocket::bind((a2, p1)).await,
-                UdpSocket::bind((a2, p2)).await,
-            ) else {
-                continue;
-            };
-            break ([first, second, third, fourth].map(Arc::new), p1, p2);
-        };
-        let by_addr: HashMap<SocketAddr, Arc<UdpSocket>> = sockets
-            .iter()
-            .map(|s| (s.local_addr().unwrap(), Arc::clone(s)))
-            .collect();
-        for socket in sockets {
-            let by_addr = by_addr.clone();
-            tokio::spawn(async move {
-                let me = socket.local_addr().unwrap();
-                let mut buf = [0u8; 512];
-                while let Ok((n, from)) = socket.recv_from(&mut buf).await {
-                    let request = &buf[..n];
-                    let tid: [u8; 12] = request[8..20].try_into().unwrap();
-                    let change = if n >= 28 {
-                        u32::from_be_bytes(request[24..28].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    let flip_ip = |ip: IpAddr| if ip == a1 { a2 } else { a1 };
-                    let flip_port = |p: u16| if p == p1 { p2 } else { p1 };
-                    if change != 0 && matches!(mode, ServerMode::RefusesChange) {
-                        let mut error = Vec::new();
-                        error.extend_from_slice(&BINDING_ERROR.to_be_bytes());
-                        error.extend_from_slice(&0u16.to_be_bytes());
-                        error.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
-                        error.extend_from_slice(&tid);
-                        let _ = socket.send_to(&error, from).await;
-                        continue;
-                    }
-                    let reply_from = SocketAddr::new(
-                        if change & CHANGE_IP != 0 {
-                            flip_ip(me.ip())
-                        } else {
-                            me.ip()
-                        },
-                        if change & CHANGE_PORT != 0 {
-                            flip_port(me.port())
-                        } else {
-                            me.port()
-                        },
-                    );
-                    let other = SocketAddr::new(flip_ip(me.ip()), flip_port(me.port()));
-                    let mut attrs = xor_address_attr(from);
-                    if !matches!(mode, ServerMode::Plain) {
-                        attrs.extend_from_slice(&address_attr(ATTR_OTHER_ADDRESS, other));
-                    }
-                    let mut reply = Vec::new();
-                    reply.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
-                    reply.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
-                    reply.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
-                    reply.extend_from_slice(&tid);
-                    reply.extend_from_slice(&attrs);
-                    let _ = by_addr[&reply_from].send_to(&reply, from).await;
-                }
-            });
+    fn other_ip(addr: SocketAddr) -> IpAddr {
+        if addr.ip() == PRIMARY.ip() {
+            OTHER.ip()
+        } else {
+            PRIMARY.ip()
         }
-        SocketAddr::new(a1, p1)
+    }
+
+    fn other_port(addr: SocketAddr) -> u16 {
+        if addr.port() == PRIMARY.port() {
+            OTHER.port()
+        } else {
+            PRIMARY.port()
+        }
     }
 
     fn address_attr(kind: u16, addr: SocketAddr) -> Vec<u8> {
@@ -629,59 +569,47 @@ mod tests {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Relays with a NAT's behaviour, over real loopback sockets
-    // -----------------------------------------------------------------------
-
-    /// Maps and filters like a NAT of the given behaviour: one socket per
-    /// mapping key, and inbound datagrams dropped unless the filter admits
-    /// their source.
+    // Use simulated endpoints so the STUN fixture needs two IP addresses
+    // and ports without requiring loopback aliases on the host. The probe
+    // still sends and receives wire packets through its real relay wrapper.
     struct SimNat {
         mapping: Behavior,
         filtering: Behavior,
-        sockets: parking_lot::Mutex<HashMap<String, Arc<UdpSocket>>>,
+        server_mode: ServerMode,
         contacted: parking_lot::Mutex<Vec<SocketAddr>>,
         tx: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
         rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
-        /// Report this source for every datagram instead of the real one.
+        bound_to: Option<SocketAddr>,
         reported_source: Option<SocketAddr>,
     }
 
     impl SimNat {
-        fn new(mapping: Behavior, filtering: Behavior) -> Self {
+        fn new(mapping: Behavior, filtering: Behavior, server_mode: ServerMode) -> Self {
             let (tx, rx) = mpsc::unbounded_channel();
             Self {
                 mapping,
                 filtering,
-                sockets: parking_lot::Mutex::default(),
+                server_mode,
                 contacted: parking_lot::Mutex::default(),
                 tx,
                 rx: tokio::sync::Mutex::new(rx),
+                bound_to: None,
                 reported_source: None,
             }
         }
 
-        async fn socket_for(&self, dst: SocketAddr) -> Arc<UdpSocket> {
-            let key = match self.mapping {
-                Behavior::EndpointIndependent => String::new(),
-                Behavior::AddressDependent => dst.ip().to_string(),
-                _ => dst.to_string(),
+        fn mapped_addr(&self, dst: SocketAddr) -> SocketAddr {
+            let other_ip = u16::from(dst.ip() == OTHER.ip());
+            let other_port = u16::from(dst.port() == OTHER.port());
+            let offset = match self.mapping {
+                Behavior::EndpointIndependent => 0,
+                Behavior::AddressDependent => other_ip,
+                _ => 2 * other_ip + other_port,
             };
-            if let Some(socket) = self.sockets.lock().get(&key) {
-                return Arc::clone(socket);
-            }
-            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-            let (reader, tx) = (Arc::clone(&socket), self.tx.clone());
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1500];
-                while let Ok((n, from)) = reader.recv_from(&mut buf).await {
-                    if tx.send((buf[..n].to_vec(), from)).is_err() {
-                        break;
-                    }
-                }
-            });
-            self.sockets.lock().insert(key, Arc::clone(&socket));
-            socket
+            SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(198, 51, 100, 1),
+                50000 + offset,
+            ))
         }
 
         fn admits(&self, from: SocketAddr) -> bool {
@@ -697,26 +625,67 @@ mod tests {
     #[async_trait::async_trait]
     impl ProxyPacketConn for SimNat {
         async fn read_packet(&self, buf: &mut [u8]) -> meowz_common::Result<(usize, SocketAddr)> {
-            let mut rx = self.rx.lock().await;
-            loop {
-                let (data, from) = rx
-                    .recv()
-                    .await
-                    .ok_or_else(|| MeowZError::Other("closed".into()))?;
-                if self.admits(from) {
-                    buf[..data.len()].copy_from_slice(&data);
-                    return Ok((data.len(), self.reported_source.unwrap_or(from)));
-                }
-            }
+            let (data, from) = self
+                .rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| MeowZError::Other("closed".into()))?;
+            buf[..data.len()].copy_from_slice(&data);
+            Ok((data.len(), from))
         }
 
         async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meowz_common::Result<usize> {
-            self.contacted.lock().push(*addr);
-            Ok(self.socket_for(*addr).await.send_to(buf, addr).await?)
+            let dst = self.bound_to.unwrap_or(*addr);
+            assert!([PRIMARY.ip(), OTHER.ip()].contains(&dst.ip()));
+            assert!([PRIMARY.port(), OTHER.port()].contains(&dst.port()));
+            self.contacted.lock().push(dst);
+            if matches!(self.server_mode, ServerMode::Silent) {
+                return Ok(buf.len());
+            }
+            let change = if buf.len() >= 28 {
+                u32::from_be_bytes(buf[24..28].try_into().unwrap())
+            } else {
+                0
+            };
+            let (kind, from, attrs) =
+                if change != 0 && matches!(self.server_mode, ServerMode::RefusesChange) {
+                    (BINDING_ERROR, dst, Vec::new())
+                } else {
+                    let ip = if change & CHANGE_IP == 0 {
+                        dst.ip()
+                    } else {
+                        other_ip(dst)
+                    };
+                    let port = if change & CHANGE_PORT == 0 {
+                        dst.port()
+                    } else {
+                        other_port(dst)
+                    };
+                    let mut attrs = xor_address_attr(self.mapped_addr(dst));
+                    if !matches!(self.server_mode, ServerMode::Plain) {
+                        let other = SocketAddr::new(other_ip(dst), other_port(dst));
+                        attrs.extend_from_slice(&address_attr(ATTR_OTHER_ADDRESS, other));
+                    }
+                    (BINDING_SUCCESS, SocketAddr::new(ip, port), attrs)
+                };
+            if self.admits(from) {
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&kind.to_be_bytes());
+                reply.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+                reply.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+                reply.extend_from_slice(&buf[8..20]);
+                reply.extend_from_slice(&attrs);
+                self.tx
+                    .send((reply, self.reported_source.unwrap_or(from)))
+                    .expect("fixture receiver is alive");
+            }
+            Ok(buf.len())
         }
 
         fn local_addr(&self) -> meowz_common::Result<SocketAddr> {
-            Ok("127.0.0.1:0".parse().unwrap())
+            Ok(self.mapped_addr(PRIMARY))
         }
 
         fn close(&self) -> meowz_common::Result<()> {
@@ -724,46 +693,15 @@ mod tests {
         }
     }
 
-    /// Sends every datagram to the destination it was opened for and reports
-    /// that destination as every datagram's source, as relays bound to one
-    /// destination do.
-    struct BoundRelay {
-        socket: UdpSocket,
-        remote: SocketAddr,
-    }
-
-    #[async_trait::async_trait]
-    impl ProxyPacketConn for BoundRelay {
-        async fn read_packet(&self, buf: &mut [u8]) -> meowz_common::Result<(usize, SocketAddr)> {
-            let (n, _) = self.socket.recv_from(buf).await?;
-            Ok((n, self.remote))
-        }
-
-        async fn write_packet(
-            &self,
-            buf: &[u8],
-            _addr: &SocketAddr,
-        ) -> meowz_common::Result<usize> {
-            Ok(self.socket.send_to(buf, self.remote).await?)
-        }
-
-        fn local_addr(&self) -> meowz_common::Result<SocketAddr> {
-            Ok(self.socket.local_addr()?)
-        }
-
-        fn close(&self) -> meowz_common::Result<()> {
-            Ok(())
-        }
-    }
-
-    async fn run(conn: impl ProxyPacketConn + 'static, server: SocketAddr) -> Option<Report> {
+    async fn run(conn: SimNat) -> Option<Report> {
         let mut relay = Relay::new(Arc::new(conn));
-        classify(&mut relay, server, TEST_SCHEDULE).await
+        classify(&mut relay, PRIMARY, TEST_SCHEDULE).await
     }
 
     async fn behaviour(mapping: Behavior, filtering: Behavior) -> (Behavior, Behavior) {
-        let server = stun_server(ServerMode::Full).await;
-        let report = run(SimNat::new(mapping, filtering), server).await.unwrap();
+        let report = run(SimNat::new(mapping, filtering, ServerMode::Full))
+            .await
+            .unwrap();
         assert!(report.mapped.is_some());
         (report.mapping, report.filtering)
     }
@@ -799,12 +737,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_relay_bound_to_one_destination_is_not_misread() {
-        let server = stun_server(ServerMode::Full).await;
-        let relay = BoundRelay {
-            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-            remote: server,
-        };
-        let report = run(relay, server).await.unwrap();
+        let mut relay = SimNat::new(Ei, Ei, ServerMode::Full);
+        relay.bound_to = Some(PRIMARY);
+        relay.reported_source = Some(PRIMARY);
+        let report = run(relay).await.unwrap();
         assert_eq!(
             (report.mapping, report.filtering, report.note),
             (Unknown, Unknown, Some(NOTE_SOURCE_HIDDEN))
@@ -813,10 +749,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_relay_without_sources_is_not_misread() {
-        let server = stun_server(ServerMode::Full).await;
-        let mut nat = SimNat::new(Ei, Ei);
+        let mut nat = SimNat::new(Ei, Ei, ServerMode::Full);
         nat.reported_source = Some("0.0.0.0:0".parse().unwrap());
-        let report = run(nat, server).await.unwrap();
+        let report = run(nat).await.unwrap();
         assert_eq!(
             (report.mapping, report.filtering, report.note),
             (Unknown, Unknown, Some(NOTE_SOURCE_HIDDEN))
@@ -825,35 +760,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_change_request_leaves_filtering_unknown() {
-        let server = stun_server(ServerMode::RefusesChange).await;
-        let report = run(SimNat::new(Ei, Apd), server).await.unwrap();
+        let report = run(SimNat::new(Ei, Apd, ServerMode::RefusesChange))
+            .await
+            .unwrap();
         assert_eq!((report.mapping, report.filtering), (Ei, Unknown));
     }
 
     #[tokio::test]
     async fn a_plain_server_is_passed_over() {
-        let server = stun_server(ServerMode::Plain).await;
-        assert_eq!(run(SimNat::new(Ei, Ei), server).await, None);
+        assert_eq!(run(SimNat::new(Ei, Ei, ServerMode::Plain)).await, None);
     }
 
     #[tokio::test]
     async fn a_silent_server_is_passed_over() {
-        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        assert_eq!(
-            run(SimNat::new(Ei, Ei), silent.local_addr().unwrap()).await,
-            None
-        );
+        assert_eq!(run(SimNat::new(Ei, Ei, ServerMode::Silent)).await, None);
     }
 
     #[tokio::test]
     async fn two_plain_servers_tell_the_mapping_only() {
-        let (first, second) = (
-            stun_server(ServerMode::Plain).await,
-            stun_server(ServerMode::Plain).await,
-        );
         for (nat, expected) in [(Ei, Ei), (Apd, Behavior::Dependent)] {
-            let mut relay = Relay::new(Arc::new(SimNat::new(nat, Apd)));
-            let report = mapping_only(&mut relay, first, second, TEST_SCHEDULE)
+            let mut relay = Relay::new(Arc::new(SimNat::new(nat, Apd, ServerMode::Plain)));
+            let report = mapping_only(&mut relay, PRIMARY, OTHER, TEST_SCHEDULE)
                 .await
                 .unwrap();
             assert_eq!((report.mapping, report.filtering), (expected, Unknown));
