@@ -816,8 +816,17 @@ async fn query_pool_generic(
             tokio::pin!(f1);
             tokio::pin!(f2);
             tokio::select! {
-                r = &mut f1 => r.ok().or((&mut f2).await.ok()),
-                r = &mut f2 => r.ok().or((&mut f1).await.ok()),
+                // Await the remaining flight only after a transport or
+                // validation error. Option::or eagerly awaits it even
+                // when the winner returned a valid (possibly negative) reply.
+                r = &mut f1 => match r {
+                    Ok(message) => Some(message),
+                    Err(_) => f2.await.ok(),
+                },
+                r = &mut f2 => match r {
+                    Ok(message) => Some(message),
+                    Err(_) => f1.await.ok(),
+                },
             }
         }
         _ => {
@@ -4501,6 +4510,61 @@ mod tests {
             })),
         )];
         (resolver, dials)
+    }
+
+    #[tokio::test]
+    async fn generic_pool_accepts_a_valid_reply_without_waiting_for_the_other_client() {
+        use futures::FutureExt as _;
+
+        let host = "svc.example";
+        let name = Name::from_ascii(host).unwrap();
+        for record_type in [RecordType::HTTPS, RecordType::SVCB] {
+            for code in [
+                ResponseCode::NoError,
+                ResponseCode::NXDomain,
+                ResponseCode::ServFail,
+            ] {
+                for reverse in [false, true] {
+                    // One responder waits indefinitely unless explicitly
+                    // released; assert the result on the initial poll.
+                    let gate = Arc::new(tokio::sync::Barrier::new(2));
+                    let (mut resolver, _) = emfile_resolver_gated(Some(gate));
+                    resolver.main.push(Arc::new(DnsClient::rcode(code)));
+                    if reverse {
+                        resolver.main.reverse();
+                    }
+                    resolver.fallback =
+                        Some(vec![Arc::new(DnsClient::rcode(ResponseCode::Refused))]);
+                    let message = resolver
+                        .forward_generic(host, &name, record_type)
+                        .now_or_never()
+                        .expect("a valid wire reply must not wait for the pending peer")
+                        .unwrap();
+                    assert_eq!(message.metadata.response_code, code);
+                    assert_eq!(message.queries[0].query_type, record_type);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_pool_exhaustion_preserves_tier_fallback() {
+        let host = "svc.example";
+        let name = Name::from_ascii(host).unwrap();
+        let (mut resolver, dials) = emfile_resolver_gated(None);
+        resolver.main.push(Arc::clone(&resolver.main[0]));
+        assert!(resolver
+            .forward_generic(host, &name, RecordType::HTTPS)
+            .await
+            .is_none());
+        assert_eq!(dials.swap(0, Ordering::SeqCst), 2);
+        resolver.fallback = Some(vec![Arc::new(DnsClient::rcode(ResponseCode::NXDomain))]);
+        let message = resolver
+            .forward_generic(host, &name, RecordType::HTTPS)
+            .await
+            .unwrap();
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
     }
 
     /// An `exclusive` policy confines a matched query to the entry's pool

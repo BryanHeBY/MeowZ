@@ -56,6 +56,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Return the first valid reply for generic DNS queries without waiting for the other nameserver.
+
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to
