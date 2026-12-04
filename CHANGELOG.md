@@ -56,6 +56,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Apply the negotiated UDP DNS size and the path MTU to TUN interception when TCP DNS interception can answer the retry.
+
 - Honor the client-advertised UDP DNS payload size and send a truncated response when a full answer requires TCP.
 
 - AnyTLS outbound sessions are exclusively checked out per concurrent

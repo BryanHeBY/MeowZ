@@ -1793,7 +1793,18 @@ fn udp_payload_bound(query: &Message) -> usize {
 }
 
 fn fit_listener_udp_reply(wire: &[u8], response: Vec<u8>) -> Option<Vec<u8>> {
-    if response.len() <= CLASSIC_UDP_REPLY {
+    fit_udp_reply_for_transport(wire, response, MAX_UDP_REPLY)
+}
+
+/// Fit a DNS UDP reply to the client advertisement and a transport-specific
+/// ceiling (DNS payload bytes, excluding IP and UDP headers). The caller
+/// must provide a matching TCP answer path for a truncated reply.
+pub fn fit_udp_reply_for_transport(
+    wire: &[u8],
+    response: Vec<u8>,
+    transport_ceiling: usize,
+) -> Option<Vec<u8>> {
+    if response.len() <= CLASSIC_UDP_REPLY.min(transport_ceiling) {
         return Some(response);
     }
     // Do not add a second full decode to the normal small-reply fast
@@ -1807,7 +1818,7 @@ fn fit_listener_udp_reply(wire: &[u8], response: Vec<u8>) -> Option<Vec<u8>> {
     } else {
         CLASSIC_UDP_REPLY
     };
-    fit_udp_response(bound, response)
+    fit_udp_response(bound.min(transport_ceiling), response)
 }
 
 fn fit_udp_response(bound: usize, response: Vec<u8>) -> Option<Vec<u8>> {
@@ -5213,6 +5224,17 @@ mod tests {
         edns_query.set_edns(edns);
         let fitted = fit_udp_response(udp_payload_bound(&edns_query), response.clone()).unwrap();
         assert_eq!(fitted, response);
+
+        let edns_wire = edns_query.to_vec().unwrap();
+        let capped = fit_udp_reply_for_transport(&edns_wire, response.clone(), 700).unwrap();
+        assert!(capped.len() <= 700);
+        assert!(Message::from_vec(&capped).unwrap().metadata.truncation);
+        assert_eq!(
+            fit_udp_reply_for_transport(&edns_wire, response.clone(), 1_232).unwrap(),
+            response
+        );
+        // A smaller transport ceiling also applies to the classic fast path.
+        assert!(fit_udp_reply_for_transport(&edns_wire, capped, 1).is_none());
 
         // A counted but absent OPT cannot enlarge the listener budget.
         let mut malformed = edns_query.to_vec().unwrap();
