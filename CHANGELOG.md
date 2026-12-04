@@ -56,6 +56,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Accept the mihomo-compatible DoH fragment `#h3=true` to select HTTP/3.
+
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to
