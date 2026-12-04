@@ -6,7 +6,7 @@ use meow_dns::fakeip::{FileStore, MemoryStore, Pool, Skipper, SkipperMode, Store
 use meow_dns::resolver::{
     FallbackFilter, HostEntry, NameserverPolicy, NameserverPolicyMatcher, PolicyEntry,
 };
-use meow_dns::upstream::{NameServerEntry, NameServerUrl};
+use meow_dns::upstream::{NameServerEntry, NameServerParseError, NameServerUrl};
 use meow_dns::{DnsClient, HostOrIp, Resolver};
 use meow_rules::{DomainKeyDefect, RuleSet, RuleSetBehavior};
 use meow_trie::DomainTrie;
@@ -942,11 +942,34 @@ fn prefer_h3_policy_map(
 fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, anyhow::Error> {
     servers
         .iter()
-        .map(|s| {
-            NameServerEntry::parse(s)
-                .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}': {e}"))
+        .enumerate()
+        .map(|(index, server)| {
+            NameServerEntry::parse(server).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to parse nameserver entry {}: {}",
+                    index + 1,
+                    nameserver_parse_error_reason(&error)
+                )
+            })
         })
         .collect()
+}
+
+// The underlying error may contain the URL or an extracted query value.
+fn nameserver_parse_error_reason(error: &NameServerParseError) -> &'static str {
+    match error {
+        NameServerParseError::EmptyInput => "nameserver is empty",
+        NameServerParseError::QuicNotSupported => "QUIC DNS requires the quic-dns feature",
+        NameServerParseError::UnsupportedScheme(_) => "unsupported nameserver scheme",
+        NameServerParseError::InvalidHost(_) => "invalid nameserver host",
+        NameServerParseError::InvalidPort(_) => "invalid nameserver port",
+        NameServerParseError::EncryptedFeatureDisabled => {
+            "encrypted DNS requires the encrypted feature"
+        }
+        NameServerParseError::UnsupportedRCode(_) => "unsupported DNS response code",
+        NameServerParseError::InvalidParams(_) => "invalid nameserver parameters",
+        _ => "invalid nameserver",
+    }
 }
 
 /// Pre-`NameServerEntry` shim kept for the existing tests below that build
@@ -1038,10 +1061,15 @@ fn validate_node_policy_proxy_tags(
     map: &crate::raw::RawNameserverPolicy,
     registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
 ) -> anyhow::Result<()> {
-    for value in map.values() {
-        for url in value.as_urls() {
-            let entry = NameServerEntry::parse(url)
-                .map_err(|error| anyhow::anyhow!("dns.proxy-server-nameserver-policy: {error}"))?;
+    for (key, value) in map {
+        for (index, url) in value.as_urls().iter().enumerate() {
+            let entry = NameServerEntry::parse(url).map_err(|error| {
+                anyhow::anyhow!(
+                    "dns.proxy-server-nameserver-policy '{key}' entry {}: {}",
+                    index + 1,
+                    nameserver_parse_error_reason(&error)
+                )
+            })?;
             if let Some(name) = entry.proxy {
                 let proxy = registry.get(name.as_str()).ok_or_else(|| {
                     anyhow::anyhow!("dns.proxy-server-nameserver-policy: unknown proxy '{name}'")
@@ -1384,7 +1412,7 @@ async fn build_policy_resolvers(
     let url_strs = value.as_urls();
     let empty_resolved = HashMap::new();
     let mut resolvers = Vec::new();
-    for url_str in &url_strs {
+    for (index, url_str) in url_strs.iter().enumerate() {
         match NameServerEntry::parse(url_str) {
             Ok(entry) => {
                 // Migration aid identical to the main/fallback path in
@@ -1503,16 +1531,17 @@ async fn build_policy_resolvers(
                     Resolver::build_single_resolver_with_proxy(&url, &empty_resolved, proxy);
                 resolvers.push(resolver);
             }
-            Err(e) => {
+            Err(error) => {
+                let entry = index + 1;
+                let reason = nameserver_parse_error_reason(&error);
                 if strict {
                     return Err(anyhow::anyhow!(
-                        "nameserver-policy entry '{key}': invalid URL '{url_str}' \
-                         (strict mode): {e}"
+                        "nameserver-policy entry '{key}': invalid URL at position {entry} \
+                         (strict mode): {reason}"
                     ));
                 }
                 warn!(
-                    "nameserver-policy entry '{}': skipping invalid URL '{}': {}",
-                    key, url_str, e
+                    "nameserver-policy entry '{key}': skipping invalid URL at position {entry}: {reason}"
                 );
             }
         }
@@ -4393,6 +4422,22 @@ mod tests {
         assert!(err.to_string().contains("NoSuchProxy"), "unexpected: {err}");
     }
 
+    #[test]
+    fn nameserver_parse_diagnostics_omit_endpoint_values() {
+        let url = "https://192.0.2.1/dns-query?token=fixture-token&h3=fixture-invalid";
+        let servers = ["127.0.0.1".to_string(), url.to_string()];
+        let message = parse_nameserver_entries(&servers).unwrap_err().to_string();
+        assert!(message.contains("entry 2: invalid nameserver parameters"));
+        assert!(!message.contains("fixture-"), "unexpected: {message}");
+
+        let policy = nsp_map(&[("node.test", crate::raw::RawNspValue::One(url.into()))]);
+        let message = validate_node_policy_proxy_tags(&policy, &HashMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("'node.test' entry 1: invalid nameserver parameters"));
+        assert!(!message.contains("fixture-"), "unexpected: {message}");
+    }
+
     #[tokio::test]
     async fn policy_resolver_invalid_url_fails_under_strict() {
         let registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
@@ -4412,7 +4457,10 @@ mod tests {
         else {
             panic!("strict must reject an invalid policy URL");
         };
-        assert!(err.to_string().contains("bogus"), "unexpected: {err}");
+        let message = err.to_string();
+        assert!(message.contains("entry 'example.com': invalid URL at position 1"));
+        assert!(message.contains("unsupported nameserver scheme"));
+        assert!(!message.contains("bogus://8.8.8.8"));
     }
 
     /// `geosite:` policy keys with no loaded DB silently dropped the whole
