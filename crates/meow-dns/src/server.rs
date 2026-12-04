@@ -1358,6 +1358,9 @@ impl BoundDnsServer {
             };
             match local {
                 LocalAnswer::Answer(LocalResponse { response, hook }) => {
+                    let Some(response) = fit_listener_udp_reply(&buf[..len], response) else {
+                        continue;
+                    };
                     match hook {
                         // `dns.nftset` ordering: the element must be in
                         // before this answer reaches the client. The add
@@ -1422,6 +1425,9 @@ impl BoundDnsServer {
                 .await;
                 match outcome {
                     Ok(Ok(response)) => {
+                        let Some(response) = fit_listener_udp_reply(&data, response) else {
+                            return;
+                        };
                         // Upgrade per reply; hold the strong ref only across
                         // the send so the serve loop stays the socket owner.
                         let Some(sock) = sock.upgrade() else {
@@ -1724,19 +1730,18 @@ fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
     Some(DnsServer::build_servfail(id, data, flags, question_len))
 }
 
-/// Reply ceiling a `type: dns` leaf honours per datagram (issue #974):
-/// RFC 6891's advertised-payload cap. A query without OPT gets the
-/// classic 512-byte bound, exactly like a real UDP resolver.
-const MAX_OUTBOUND_UDP_REPLY: usize = 2048;
+/// Classic DNS datagrams use 512 bytes; clients with EDNS can request
+/// a larger reply, up to the server-wide datagram ceiling.
+const CLASSIC_UDP_REPLY: usize = 512;
+const MAX_UDP_REPLY: usize = 2048;
 
 /// Answer one raw DNS datagram for a `type: dns` leaf (issue #974) — the
 /// UDP counterpart of [`serve_dns_outbound_stream`]'s exchange. The
 /// reply is fit to the client's EDNS-advertised payload (512 without
-/// OPT, capped at `MAX_OUTBOUND_UDP_REPLY`) by dropping whole records
-/// back-to-front and setting TC — what a stub resolver expects a real
-/// UDP server to do. `None` is a silent drop (undecodable wire,
-/// saturated budget), matching `handle_query`'s error verdicts and the
-/// listener's UDP semantics: the client retries.
+/// OPT, capped at `MAX_UDP_REPLY`). Oversize replies carry TC with the
+/// original question rather than shipping incomplete RRsets. `None` is
+/// a silent drop (invalid wire, saturated budget, or no encodable bounded
+/// reply), matching the listener's UDP semantics: the client retries.
 ///
 /// `budget` is *try*-acquired — a saturated pool drops rather than
 /// queues a datagram. Resolver state comes from the shared
@@ -1779,42 +1784,45 @@ pub async fn answer_outbound_datagram(
             }
         },
     };
-    Some(fit_udp_response(&query, &response))
+    fit_udp_response(udp_payload_bound(&query), response)
 }
 
-/// Bound `response` to the payload the query's OPT record advertised
-/// (no OPT → the classic 512 floor), at most `MAX_OUTBOUND_UDP_REPLY`.
-/// Oversize answers drop whole additional, then authority, then answer
-/// records and set TC — the truncation a stub retries over TCP on. A
-/// response that cannot be re-decoded passes through unfit rather than
-/// being silently mauled.
-fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
-    // `Message::max_payload` reads the OPT's advertised size, defaulting
-    // to (and flooring at) the classic 512 without one.
-    let bound = usize::from(query.max_payload()).min(MAX_OUTBOUND_UDP_REPLY);
-    if response.len() <= bound {
-        return response.to_vec();
+fn udp_payload_bound(query: &Message) -> usize {
+    // Hickory supplies the classic default and floors smaller EDNS sizes.
+    usize::from(query.max_payload()).min(MAX_UDP_REPLY)
+}
+
+fn fit_listener_udp_reply(wire: &[u8], response: Vec<u8>) -> Option<Vec<u8>> {
+    if response.len() <= CLASSIC_UDP_REPLY {
+        return Some(response);
     }
-    let Ok(mut msg) = Message::from_vec(response) else {
-        return response.to_vec();
+    // Do not add a second full decode to the normal small-reply fast
+    // path. Only a validated, supported OPT can raise the classic bound.
+    let bound = if wire.get(10..12).is_some_and(|count| count != [0, 0]) {
+        DnsServer::parse_question(wire.get(12..)?)
+            .ok()
+            .and_then(|(_, _, question_len)| DnsServer::parse_request(wire, question_len).ok())
+            .as_ref()
+            .map_or(CLASSIC_UDP_REPLY, udp_payload_bound)
+    } else {
+        CLASSIC_UDP_REPLY
     };
-    loop {
-        let removed = msg
-            .additionals
-            .pop()
-            .or_else(|| msg.authorities.pop())
-            .or_else(|| msg.answers.pop());
-        if removed.is_none() {
-            break;
-        }
-        msg.metadata.truncation = true;
-        match msg.to_vec() {
-            Ok(bytes) if bytes.len() <= bound => return bytes,
-            Ok(_) => {}
-            Err(_) => return response.to_vec(),
-        }
+    fit_udp_response(bound, response)
+}
+
+fn fit_udp_response(bound: usize, response: Vec<u8>) -> Option<Vec<u8>> {
+    if response.len() <= bound {
+        return Some(response);
     }
-    msg.to_vec().unwrap_or_else(|_| response.to_vec())
+    // Hickory's truncated envelope preserves the header, question and
+    // response OPT. It removes entire sections, so an RRset is never
+    // presented partially and no response needs repeated wire encoding.
+    let response = Message::from_vec(&response)
+        .ok()?
+        .truncate()
+        .to_vec()
+        .ok()?;
+    (response.len() <= bound).then_some(response)
 }
 
 /// `try_send_to`, not `send_to().await`: a transient full send buffer
@@ -1940,7 +1948,7 @@ mod tests {
 
     /// Build a minimal valid DNS query: header + single QNAME (`example.com`)
     /// + QTYPE A + QCLASS IN.
-    fn sample_query(id: u16, qtype: u16) -> Vec<u8> {
+    pub(super) fn sample_query(id: u16, qtype: u16) -> Vec<u8> {
         let mut q = Vec::with_capacity(64);
         q.extend_from_slice(&id.to_be_bytes());
         q.extend_from_slice(&[0x01, 0x00]); // standard query, RD=1
@@ -2374,12 +2382,12 @@ mod tests {
         );
     }
 
-    async fn tcp_frame(stream: &mut TcpStream, query: &[u8]) {
+    pub(super) async fn tcp_frame(stream: &mut TcpStream, query: &[u8]) {
         stream.write_u16(query.len() as u16).await.unwrap();
         stream.write_all(query).await.unwrap();
     }
 
-    async fn tcp_reply(stream: &mut TcpStream) -> Message {
+    pub(super) async fn tcp_reply(stream: &mut TcpStream) -> Message {
         let length = stream.read_u16().await.unwrap() as usize;
         let mut bytes = vec![0; length];
         stream.read_exact(&mut bytes).await.unwrap();
@@ -5172,8 +5180,8 @@ mod tests {
     }
 
     /// `fit_udp_response` honours the advertised EDNS bound — an oversize
-    /// answer drops records back-to-front and sets TC like a real UDP
-    /// server, and a query without OPT keeps the classic 512 ceiling.
+    /// answer drops its answer sections and sets TC, and a query without
+    /// OPT keeps the classic 512 ceiling.
     #[test]
     fn fit_udp_response_truncates_to_the_advertised_bound() {
         use hickory_proto::rr::rdata::TXT;
@@ -5194,7 +5202,7 @@ mod tests {
         assert!(response.len() > 512);
         // No OPT on the query → 512 bound, TC set, still decodable.
         let plain_query = Message::from_vec(&sample_query(1, 1)).unwrap();
-        let fitted = fit_udp_response(&plain_query, &response);
+        let fitted = fit_udp_response(udp_payload_bound(&plain_query), response.clone()).unwrap();
         assert!(fitted.len() <= 512);
         let msg = Message::from_vec(&fitted).unwrap();
         assert!(msg.metadata.truncation);
@@ -5203,8 +5211,15 @@ mod tests {
         let mut edns = hickory_proto::op::Edns::new();
         edns.set_max_payload(2048);
         edns_query.set_edns(edns);
-        let fitted = fit_udp_response(&edns_query, &response);
+        let fitted = fit_udp_response(udp_payload_bound(&edns_query), response.clone()).unwrap();
         assert_eq!(fitted, response);
+
+        // A counted but absent OPT cannot enlarge the listener budget.
+        let mut malformed = edns_query.to_vec().unwrap();
+        malformed.pop();
+        let fitted = fit_listener_udp_reply(&malformed, response).unwrap();
+        assert!(fitted.len() <= CLASSIC_UDP_REPLY);
+        assert!(Message::from_vec(&fitted).unwrap().metadata.truncation);
     }
 }
 
@@ -5214,3 +5229,7 @@ mod admission_tests;
 #[cfg(test)]
 #[path = "server_budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[path = "server_udp_truncation_tests.rs"]
+mod udp_truncation_tests;

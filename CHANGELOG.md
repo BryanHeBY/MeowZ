@@ -56,6 +56,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Honor the client-advertised UDP DNS payload size and send a truncated response when a full answer requires TCP.
+
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to
