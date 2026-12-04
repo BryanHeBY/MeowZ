@@ -8664,10 +8664,8 @@ fn dual_proto_port() -> u16 {
     panic!("no port bindable over both UDP and TCP after 16 alternating attempts");
 }
 
-/// Issue #514 review: a `dns.listen` change whose new socket FAILS to bind
-/// must keep the old listener alive — the config is already committed, and
-/// dropping the only working DNS server would silently break resolution
-/// until the next dns-changing PUT.
+/// A failed DNS bind must not publish a replacement document or resolver,
+/// whether or not a listener was previously running.
 #[tokio::test]
 async fn put_configs_dns_rebind_failure_keeps_old_listener() {
     let _globals_lane = process_globals_lane().await;
@@ -8690,6 +8688,28 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
         )
     };
 
+    // An ordinary UDP listener prevents the requested socket from binding.
+    let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port_b = blocker.local_addr().unwrap().port();
+    let yaml_b = format!(
+        "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_b}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let assert_rejected = async |previous_config, previous_resolver| {
+        let response = put(&yaml_b).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body_string(response)
+            .await
+            .contains(&format!("127.0.0.1:{port_b}")));
+        assert_eq!(
+            serde_json::to_value(&*state.raw_config.read()).unwrap(),
+            previous_config
+        );
+        assert!(Arc::ptr_eq(&state.tunnel.resolver(), &previous_resolver));
+    };
+    let previous_config = serde_json::to_value(&*state.raw_config.read()).unwrap();
+    assert_rejected(previous_config, state.tunnel.resolver()).await;
+    assert!(state.dns_server.read().is_none());
+
     let port_a = dual_proto_port();
     let yaml_a = format!(
         "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_a}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
@@ -8704,15 +8724,8 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
         "first PUT must leave a live listener on port {port_a}"
     );
 
-    // Occupy a second port so the next PUT's bind fails with EADDRINUSE.
-    let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port_b = blocker.local_addr().unwrap().port();
-    let yaml_b = format!(
-        "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_b}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
-    );
-    // The PUT itself still commits the config (204) — the listener simply
-    // keeps the old socket rather than dying with nothing bound.
-    assert_eq!(put(&yaml_b).await.unwrap().status(), StatusCode::NO_CONTENT);
+    let previous_config = serde_json::to_value(&*state.raw_config.read()).unwrap();
+    assert_rejected(previous_config, state.tunnel.resolver()).await;
     let guard = state.dns_server.read();
     let h = guard
         .as_ref()

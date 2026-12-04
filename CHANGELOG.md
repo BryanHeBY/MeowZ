@@ -56,6 +56,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Reject a config reload when the requested DNS listener cannot bind, keeping the active config and DNS resolver.
+
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to

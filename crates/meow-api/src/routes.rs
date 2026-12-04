@@ -1700,7 +1700,7 @@ async fn update_configs(
         // merged into the candidate — a rejected PATCH publishes none of
         // them (issue #974).
         let (lane, response) = run_owned_mutation(&state, mutation, |state| async move {
-            let receipt = swap_config_and_reconcile_tun(
+            let result = swap_config_and_reconcile_tun(
                 &state,
                 candidate,
                 PendingPublish::default(),
@@ -1710,6 +1710,16 @@ async fn update_configs(
                 Some(prior),
             )
             .await;
+            let receipt = match result {
+                Ok(receipt) => receipt,
+                Err(message) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({ "message": message })),
+                    )
+                        .into_response();
+                }
+            };
             if let Err(e) = receipt.tun {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2472,8 +2482,8 @@ async fn commit_raw_candidate(
     // A TUN restart that fails is rolled back and recorded there; the edit
     // itself is committed.
     let change = change.into();
-    let (lane, _receipt) = run_owned_mutation(state, lane, |state| async move {
-        let receipt = swap_config_and_reconcile_tun(
+    let (lane, result) = run_owned_mutation(state, lane, |state| async move {
+        swap_config_and_reconcile_tun(
             &state,
             candidate,
             publish,
@@ -2482,13 +2492,14 @@ async fn commit_raw_candidate(
             TrackedTcp::Cancel,
             None,
         )
-        .await;
+        .await?;
         if let Some(change) = change {
             change.record();
         }
-        receipt
+        Ok::<(), String>(())
     })
     .await;
+    result.map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message))?;
     Ok(lane)
 }
 
@@ -3168,12 +3179,9 @@ enum DnsListenPlan {
     /// The rebind's socket was bound pre-commit: spawn it and replace
     /// the handle, detaching the old listener's teardown.
     Bound(meow_dns::BoundDnsServer, meow_dns::ResolverSlot),
-    /// A rebind was wanted (`dns.enabled` + `listen`) but the socket
-    /// bind failed: keep the old listener (a live-but-stale listener
-    /// beats none; the config is already committed — issue #514 review).
-    /// Its resolver slot still follows — `install_resolver_everywhere`
-    /// moved it.
-    BindFailed,
+    /// The candidate socket failed to bind. Reject document mutations;
+    /// resolver-only republishes can retain the previously configured socket.
+    BindFailed(String),
     /// Server off or no `listen` — drop the handle; teardown detached.
     Remove,
 }
@@ -3216,8 +3224,7 @@ async fn plan_dns_listen(
             match server.bind().await {
                 Ok(bound) => DnsListenPlan::Bound(bound, slot),
                 Err(e) => {
-                    warn!("dns.listen {addr} bind failed after config reload: {e}");
-                    DnsListenPlan::BindFailed
+                    DnsListenPlan::BindFailed(format!("could not bind dns.listen {addr}: {e}"))
                 }
             }
         }
@@ -3243,7 +3250,8 @@ fn install_dns_publish(
         DnsListenPlan::Keep => {
             info!("DNS resolver hot-swapped on unchanged listen socket");
         }
-        DnsListenPlan::BindFailed => {
+        DnsListenPlan::BindFailed(error) => {
+            warn!("{error}");
             let mut guard = dns_server.write();
             match guard.as_ref() {
                 Some(h) if !h.task.is_finished() => {
@@ -4524,7 +4532,7 @@ enum RouteInstall {
     CancelTrackedTcp { mode: Option<TunnelMode> },
 }
 
-/// What a [`swap_config_and_reconcile_tun`] call settled.
+/// What a successful [`swap_config_and_reconcile_tun`] call committed.
 struct PublishReceipt {
     /// Tracked TCP flows the routing publish closed — 0 on lanes that
     /// publish no routing or keep tracked TCP.
@@ -4575,6 +4583,7 @@ where
 /// — PATCH supplies the pre-patch document so the rejected request
 /// publishes nothing of the candidate's riding fields; `None` (PUT and
 /// warm lanes) keeps the candidate with `tun.enable` rolled back.
+/// A DNS listener bind failure rejects the candidate before either path.
 async fn swap_config_and_reconcile_tun(
     state: &Arc<AppState>,
     mut candidate: RawConfig,
@@ -4583,7 +4592,7 @@ async fn swap_config_and_reconcile_tun(
     mut preinstalled: PreinstalledBinding,
     tracked_tcp: TrackedTcp,
     rollback_doc: Option<RawConfig>,
-) -> PublishReceipt {
+) -> Result<PublishReceipt, String> {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
@@ -4717,6 +4726,11 @@ async fn swap_config_and_reconcile_tun(
         Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
         None => None,
     };
+    // A failed bind cannot realize the candidate document. Keep the old
+    // document, resolver and listener, and do not begin TUN retirement.
+    if let Some(DnsListenPlan::BindFailed(error)) = dns_plan {
+        return Err(error);
+    }
     // The TUN listener snapshots both fake-IP pool prefixes, the v4 gateway
     // and DnsGuard when the stack is built; after a resolver swap those are
     // stale — restart it so either fake-ip range or enhanced-mode changes
@@ -5130,10 +5144,10 @@ async fn swap_config_and_reconcile_tun(
         meow_common::traffic_ledger::reconfigure(ledger.0, ledger.1);
     })
     .await;
-    PublishReceipt {
+    Ok(PublishReceipt {
         dropped,
         tun: tun_result,
-    }
+    })
 }
 
 /// Record a TUN listener that did not (re)start, at startup or on a config
@@ -5995,8 +6009,8 @@ async fn put_configs(
         // No `reload_routing` ran, so tracked TCP predating the binding
         // is still live. A TUN that fails to come up is rolled back and
         // recorded there; the document is committed, so the PUT succeeds.
-        let (_lane, ()) = run_owned_mutation(&state, mutation, |state| async move {
-            let _ = swap_config_and_reconcile_tun(
+        let (_lane, result) = run_owned_mutation(&state, mutation, |state| async move {
+            swap_config_and_reconcile_tun(
                 &state,
                 raw_config,
                 PendingPublish {
@@ -6008,9 +6022,12 @@ async fn put_configs(
                 TrackedTcp::Cancel,
                 None,
             )
-            .await;
+            .await
         })
         .await;
+        if let Err(message) = result {
+            return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, &message);
+        }
         logbook::event(
             logbook::kind::CONFIG_RELOAD,
             Level::Error,
@@ -6240,7 +6257,7 @@ async fn put_configs(
     // TCP flow; any admitted since dialled under the binding. A TUN
     // that fails to come up is rolled back and recorded there; the
     // document is committed, so the PUT succeeds.
-    let (_lane, receipt) = run_owned_mutation(&state, mutation, |state| async move {
+    let (_lane, result) = run_owned_mutation(&state, mutation, |state| async move {
         swap_config_and_reconcile_tun(
             &state,
             raw_config,
@@ -6253,6 +6270,10 @@ async fn put_configs(
         .await
     })
     .await;
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(message) => return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, &message),
+    };
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
 
@@ -8027,7 +8048,7 @@ mod dns_tun_handoff_tests {
         // Keep/BindFailed/absent plans do not retire the socket at all.
         for plan in [
             &Some(DnsListenPlan::Keep),
-            &Some(DnsListenPlan::BindFailed),
+            &Some(DnsListenPlan::BindFailed("test bind error".into())),
             &None,
         ] {
             assert!(
