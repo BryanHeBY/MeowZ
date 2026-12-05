@@ -8,7 +8,8 @@ against the matching ZIP headers, pin its Release SHA-256, check
 
 The generic C ABI is version 1.0. Call
 `meowz_engine_set_connection_owner_lookup` when the library advertises
-`MEOWZ_CAP_CONNECTION_OWNER`. The separately versioned ZeroTier table is v1.
+`MEOWZ_CAP_CONNECTION_OWNER`. Hosts can use the engine and TUN APIs on
+their own or opt into the separately versioned ZeroTier adapter (v1).
 
 ## Engine and TUN
 
@@ -130,7 +131,9 @@ attachment remain usable during a measurement.
 
 ## ZeroTier combination mode
 
-Resolve `meowz_zerotier_api_v1()` from the Full library. Create one node
+The adapter manages the ZeroTier node outside the core engine and attaches
+to the engine for proxy forwarding. To opt in, resolve
+`meowz_zerotier_api_v1()` from the Full library. Create one node
 using the adapter JSON, a private node directory, and Android protection
 and optional package lookup callbacks. The adapter protects every socket
 using those callbacks and stores state and status under the node directory.

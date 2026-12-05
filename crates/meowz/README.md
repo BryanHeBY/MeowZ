@@ -20,6 +20,4 @@ and the [example YAML](https://github.com/BryanHeBY/MeowZ/blob/main/config.examp
 The default feature bundle is `full`. The `minimal` bundle is available for
 smaller builds with Shadowsocks, Trojan, DNS, and a mixed HTTP/SOCKS5 listener.
 
-The kernel supports WireGuard. The
-[roadmap](https://github.com/BryanHeBY/MeowZ/blob/main/docs/roadmap.md) lists
-ZeroTier as a future addition.
+The kernel supports WireGuard.

@@ -5,7 +5,9 @@
 
 MeowZ continues development from [meow-rs](https://github.com/meow-rs/meow-rs). The fork focuses on reliable startup and reloads, clearer diagnostics, and easier deployment of mihomo-compatible configurations.
 
-**Private networking.** WireGuard support is available today. ZeroTier support is planned for a future release. Its integration details and release date are open.
+**Private networking.** The kernel supports WireGuard. ZeroTier integration
+belongs in optional host adapters, such as the one shipped with the
+[Android Full native library](RELEASING.md#android-full).
 
 Owner: pm
 Last updated: 2026-05-13 (audit — reconcile M2 item 6 [release CI, done via release.yml] and M1.H-2 [Prometheus /metrics, dropped 2026-04-19]; cite primary landing commits where the prior audit only cited follow-ups. Still open: M1.E-6, M1.F-4/5, the Go-vs-Rust shared-hw benchmark publication, and M3.)

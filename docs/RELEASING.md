@@ -66,7 +66,9 @@ It validates ELF architecture, shared library dependencies, C exports and
 16 KiB load alignment on both 64-bit targets before staging
 `meowz-android-ffi-v<version>-full.zip` and its checksum. The archive's
 `manifest.json` records the kernel commit, adapter source, the two native
-interface versions and per-ABI hashes.
+interface versions and per-ABI hashes. The Full `libmeowz_ffi.so` ships the
+generic C ABI and the separately versioned ZeroTier adapter. Host
+applications choose whether to use the adapter.
 
 [Native host guide](../crates/meowz-ffi/README.md)
 

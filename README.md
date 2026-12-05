@@ -12,8 +12,9 @@ MeowZ is an independently released fork of [meow-rs](https://github.com/meow-rs/
 - **Usability.** Clearer configuration validation, better visibility into [`dialer-proxy` chains](#dialer-proxy-chains), and a persistent [logbook](#logbook) for troubleshooting.
 - **Delivery.** MeowZ binaries and crates have their own release and package names. Existing mihomo-style configurations remain the starting point for migration.
 
-The kernel supports WireGuard. The [Android Full native library](docs/RELEASING.md#android-full)
-also includes an optional ZeroTier adapter for host applications.
+The kernel supports WireGuard and stays independent of ZeroTier. Host
+applications can opt into the ZeroTier adapter shipped with the
+[Android Full native library](docs/RELEASING.md#android-full).
 
 ## Upgrading to MeowZ
 
