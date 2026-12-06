@@ -11,6 +11,7 @@ use blake2::{
     Blake2bVar,
 };
 use rand::{Rng, RngCore};
+use smallvec::SmallVec;
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -19,6 +20,8 @@ const SALAMANDER_SALT_LEN: usize = 8;
 const HY2_MIN_HOP_INTERVAL_SECS: u64 = 5;
 const HY2_DEFAULT_HOP_INTERVAL_SECS: u64 = 30;
 const HY2_MIN_RECOVERY_HOP_INTERVAL: Duration = Duration::from_millis(250);
+const HY2_PORT_QUARANTINE_TTL: Duration = Duration::from_secs(120);
+const HY2_MAX_QUARANTINED_PORTS: usize = 8;
 
 /// First-byte bit of a Gecko fragment frame. It is also the QUIC long-header
 /// bit, so the sender fragments exactly the long-header (handshake) packets.
@@ -335,6 +338,48 @@ impl Gecko {
     }
 }
 
+/// Bounded set of ports that recently stalled during QUIC recovery.
+/// Stored inline (no heap allocation) and pruned lazily on lookup/update.
+#[derive(Debug, Default)]
+struct PortQuarantine {
+    entries: SmallVec<[(u16, Instant); HY2_MAX_QUARANTINED_PORTS]>,
+}
+
+impl PortQuarantine {
+    fn insert(&mut self, port: u16, now: Instant) {
+        if port == 0 {
+            return;
+        }
+        self.entries.retain(|(p, until)| *p != port && *until > now);
+        if self.entries.len() >= HY2_MAX_QUARANTINED_PORTS {
+            self.entries.remove(0);
+        }
+        self.entries.push((port, now + HY2_PORT_QUARANTINE_TTL));
+    }
+
+    fn clear(&mut self, port: u16) {
+        self.entries.retain(|(p, _)| *p != port);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.entries.retain(|(_, until)| *until > now);
+    }
+
+    fn contains(&self, port: u16) -> bool {
+        self.entries.iter().any(|(p, _)| *p == port)
+    }
+
+    #[cfg(test)]
+    fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Port-hopping state (hysteria2 `ports`/`hop-interval`). The server listens on
 /// a set of ports and expects the client to rotate the destination port
 /// periodically; replies may arrive from any of them, so the incoming source is
@@ -350,6 +395,11 @@ pub(crate) struct HopState {
     last_hop: Instant,
     acknowledged_bytes: u64,
     stalled_recovery_timeouts: u8,
+    /// True after a recovery hop until `current` (or a race winner) advances
+    /// `acked_bytes`. While unconfirmed, a subsequent PTO switches immediately
+    /// (subject to `HY2_MIN_RECOVERY_HOP_INTERVAL`) instead of waiting two PTOs.
+    recovery_unconfirmed: bool,
+    quarantine: PortQuarantine,
     race: Option<PortRace>,
 }
 
@@ -392,6 +442,8 @@ impl HopState {
             last_hop: now,
             acknowledged_bytes: 0,
             stalled_recovery_timeouts: 0,
+            recovery_unconfirmed: false,
+            quarantine: PortQuarantine::default(),
             race: None,
         };
         state.rotate(now);
@@ -433,30 +485,73 @@ impl HopState {
         })
     }
 
+    /// True only while the hot receive path needs `conn.stats().acked_bytes`
+    /// to settle an active race, clear PTO/recovery state, or un-quarantine a
+    /// port. Steady-state receives skip `conn.stats()` completely.
+    pub(crate) fn wants_ack_progress(&self) -> bool {
+        self.race.is_some()
+            || self.stalled_recovery_timeouts > 0
+            || self.recovery_unconfirmed
+            || self.quarantine.contains(self.current)
+    }
+
     pub(crate) fn confirm_race(&mut self, source: SocketAddr, now: Instant, acknowledged: u64) {
         self.current = source.port();
         self.acknowledged_bytes = acknowledged;
+        self.quarantine.clear(self.current);
         self.set_hop(now);
+    }
+
+    /// Record forward ACK progress outside a race.
+    ///
+    /// Always advances `acknowledged_bytes` and un-quarantines `source.port()`
+    /// if it belongs to the server, but only settles `recovery_unconfirmed` /
+    /// `stalled_recovery_timeouts` when no race is active and the reply came
+    /// from `self.current` — preventing a delayed in-flight ACK from an old
+    /// port from falsely confirming a dead newly rotated port.
+    pub(crate) fn on_ack_progress(&mut self, source: SocketAddr, acknowledged: u64) {
+        if acknowledged <= self.acknowledged_bytes {
+            return;
+        }
+        self.acknowledged_bytes = acknowledged;
+        if source.ip() == self.server_addr.ip() {
+            self.quarantine.clear(source.port());
+            if self.race.is_none() && source.port() == self.current {
+                self.stalled_recovery_timeouts = 0;
+                self.recovery_unconfirmed = false;
+            }
+        }
     }
 
     /// Reuse the QUIC recovery flight for reachability recovery. The peer
     /// can still send packets when the outbound leg is blackholed, so count
     /// newly acknowledged bytes as progress. Once the peer has acknowledged
-    /// data, tolerate an isolated loss or delayed ACK before moving ports.
+    /// data, tolerate an isolated loss or delayed ACK before moving ports,
+    /// but switch on every PTO if a recovery hop itself receives no ACK.
     pub(crate) fn on_recovery_timeout(&mut self, now: Instant, acknowledged: u64, race: bool) {
-        if acknowledged != self.acknowledged_bytes {
+        if acknowledged > self.acknowledged_bytes {
             self.acknowledged_bytes = acknowledged;
             self.stalled_recovery_timeouts = 0;
+            self.recovery_unconfirmed = false;
+            self.quarantine.clear(self.current);
         }
         self.stalled_recovery_timeouts = self.stalled_recovery_timeouts.saturating_add(1);
-        let threshold = if acknowledged == 0 { 1 } else { 2 };
+        let threshold = if acknowledged == 0 || self.recovery_unconfirmed {
+            1
+        } else {
+            2
+        };
         if self.stalled_recovery_timeouts >= threshold
             && now.duration_since(self.last_hop) >= HY2_MIN_RECOVERY_HOP_INTERVAL
         {
+            let previous = self.current;
+            self.quarantine.insert(previous, now);
             self.rotate(now);
+            self.recovery_unconfirmed = true;
             if race {
+                let backup = self.pick_port(now, &[self.current, previous]);
                 self.race = Some(PortRace {
-                    backup: self.ports.random_port_except(self.current),
+                    backup,
                     needs_probe: true,
                 });
             }
@@ -464,14 +559,34 @@ impl HopState {
     }
 
     fn rotate(&mut self, now: Instant) {
-        self.current = self.ports.random_port_except(self.current);
+        self.current = self.pick_port(now, &[self.current]);
         self.set_hop(now);
+    }
+
+    fn pick_port(&mut self, now: Instant, excluded: &[u16]) -> u16 {
+        self.quarantine.prune(now);
+        // First try to avoid both `excluded` and any recently quarantined port.
+        if let Some(port) = self
+            .ports
+            .random_port_avoiding(|p| excluded.contains(&p) || self.quarantine.contains(p))
+        {
+            return port;
+        }
+        // If quarantine leaves no candidate, still avoid all `excluded` ports.
+        if let Some(port) = self.ports.random_port_avoiding(|p| excluded.contains(&p)) {
+            return port;
+        }
+        // Final fallback (e.g. 2-port pool with both current and previous excluded):
+        // exclude only the primary port.
+        self.ports
+            .random_port_except(excluded.first().copied().unwrap_or(0))
     }
 
     fn set_hop(&mut self, now: Instant) {
         self.last_hop = now;
         self.next = now + self.next_interval();
         self.stalled_recovery_timeouts = 0;
+        self.recovery_unconfirmed = false;
         self.race = None;
     }
 
@@ -565,6 +680,39 @@ impl HopPorts {
         match self {
             Self::All => true,
             Self::List(ports) => ports.len() > 1,
+        }
+    }
+
+    fn random_port_avoiding(&self, forbidden: impl Fn(u16) -> bool) -> Option<u16> {
+        match self {
+            Self::All => {
+                // `All` has 65535 ports while forbidden sets hold at most ~10,
+                // so rejection sampling succeeds on the first draw with >99.98% probability.
+                for _ in 0..16 {
+                    let port = rand::random_range(1..=u16::MAX);
+                    if !forbidden(port) {
+                        return Some(port);
+                    }
+                }
+                None
+            }
+            Self::List(ports) => {
+                // For large ranges use rejection sampling; for small lists use exact uniform selection.
+                if ports.len() > 64 {
+                    for _ in 0..16 {
+                        let port = ports[rand::random_range(0..ports.len())];
+                        if !forbidden(port) {
+                            return Some(port);
+                        }
+                    }
+                }
+                let eligible_count = ports.iter().filter(|&&p| !forbidden(p)).count();
+                if eligible_count == 0 {
+                    return None;
+                }
+                let target = rand::random_range(0..eligible_count);
+                ports.iter().copied().filter(|&p| !forbidden(p)).nth(target)
+            }
         }
     }
 
@@ -889,5 +1037,129 @@ mod tests {
         for previous in [1, 443, u16::MAX] {
             assert_ne!(HopPorts::All.random_port_except(previous), previous);
         }
+    }
+
+    #[test]
+    fn recovery_race_avoids_stalled_port_when_three_or_more_ports_exist() {
+        let mut hop = HopState::new("127.0.0.1:443".parse().unwrap(), "443,8443,20000", 30, 30)
+            .unwrap()
+            .unwrap();
+        for _ in 0..32 {
+            let stalled = hop.current;
+            let recovery = hop.last_hop + HY2_MIN_RECOVERY_HOP_INTERVAL;
+            hop.on_recovery_timeout(recovery, 0, true);
+            let (primary, backup) = hop.outgoing();
+            assert_ne!(primary.port(), stalled);
+            let backup = backup.expect("race should emit a backup port").port();
+            assert_ne!(backup, primary.port());
+            assert_ne!(
+                backup, stalled,
+                "3-port race should not waste its backup slot on the just-stalled port"
+            );
+            // Reset quarantine so the loop can repeat cleanly on the 3-port set.
+            hop.quarantine.clear_all();
+        }
+    }
+
+    #[test]
+    fn consecutive_recovery_hops_use_single_pto_until_ack_progress_arrives() {
+        let mut hop = HopState::new("127.0.0.1:443".parse().unwrap(), "443,8443,20000", 30, 30)
+            .unwrap()
+            .unwrap();
+        let initial = hop.current;
+        // Established connection (`acked_bytes = 500`): first PTO tolerated.
+        hop.on_ack_progress(SocketAddr::new(hop.server_addr.ip(), initial), 500);
+        let t1 = hop.last_hop + Duration::from_secs(1);
+        hop.on_recovery_timeout(t1, 500, false);
+        assert_eq!(hop.current, initial);
+        // Second consecutive PTO triggers recovery hop to a new port.
+        let t2 = t1 + Duration::from_secs(1);
+        hop.on_recovery_timeout(t2, 500, false);
+        let second = hop.current;
+        assert_ne!(second, initial);
+
+        // New port is also blackholed (no ACK progress): a SINGLE PTO after
+        // HY2_MIN_RECOVERY_HOP_INTERVAL must immediately move to the 3rd port,
+        // avoiding the quarantined `initial` port.
+        let t3 = t2 + HY2_MIN_RECOVERY_HOP_INTERVAL;
+        hop.on_recovery_timeout(t3, 500, false);
+        let third = hop.current;
+        assert_ne!(third, second);
+        assert_ne!(third, initial);
+
+        // Once ACK progress arrives from `third`, threshold returns to 2 PTOs.
+        hop.on_ack_progress(SocketAddr::new(hop.server_addr.ip(), third), 900);
+        assert!(!hop.wants_ack_progress());
+        let t4 = t3 + Duration::from_secs(1);
+        hop.on_recovery_timeout(t4, 900, false);
+        assert_eq!(hop.current, third);
+        let t5 = t4 + Duration::from_secs(1);
+        hop.on_recovery_timeout(t5, 900, false);
+        assert_ne!(hop.current, third);
+    }
+
+    #[test]
+    fn delayed_ack_from_old_port_does_not_confirm_new_untested_port() {
+        let mut hop = HopState::new("127.0.0.1:443".parse().unwrap(), "443,8443,20000", 30, 30)
+            .unwrap()
+            .unwrap();
+        let old = hop.current;
+        let t1 = hop.last_hop + HY2_MIN_RECOVERY_HOP_INTERVAL;
+        hop.on_recovery_timeout(t1, 0, true);
+        let new_primary = hop.current;
+        assert_ne!(new_primary, old);
+        assert!(hop.recovery_unconfirmed);
+        assert!(hop.quarantine.contains(old));
+
+        // A delayed ACK arrives from `old` (outside the active race): it must
+        // un-quarantine `old` and advance `acknowledged_bytes`, but MUST NOT
+        // clear `recovery_unconfirmed` on the untested `new_primary`.
+        hop.on_ack_progress(SocketAddr::new(hop.server_addr.ip(), old), 1200);
+        assert!(!hop.quarantine.contains(old));
+        assert!(hop.recovery_unconfirmed);
+        assert!(hop.race.is_some());
+
+        // Next PTO with no new progress still switches on a single PTO.
+        let t2 = t1 + HY2_MIN_RECOVERY_HOP_INTERVAL;
+        hop.on_recovery_timeout(t2, 1200, false);
+        assert_ne!(hop.current, new_primary);
+    }
+
+    #[test]
+    fn scheduled_rotation_clears_unconfirmed_recovery_flag() {
+        let mut hop = HopState::new("127.0.0.1:443".parse().unwrap(), "443,8443,20000", 5, 5)
+            .unwrap()
+            .unwrap();
+        let t1 = hop.last_hop + HY2_MIN_RECOVERY_HOP_INTERVAL;
+        hop.on_recovery_timeout(t1, 0, false);
+        assert!(hop.recovery_unconfirmed);
+
+        // Scheduled rotation resets `recovery_unconfirmed` so the fresh port
+        // gets normal 2-PTO tolerance once traffic resumes.
+        hop.rotate(t1 + Duration::from_secs(6));
+        assert!(!hop.recovery_unconfirmed);
+    }
+
+    #[test]
+    fn quarantined_ports_are_avoided_until_ttl_expires_or_ack_clears_them() {
+        let mut hop = HopState::new("127.0.0.1:443".parse().unwrap(), "443,8443,20000", 30, 30)
+            .unwrap()
+            .unwrap();
+        let bad = hop.current;
+        let t1 = hop.last_hop + HY2_MIN_RECOVERY_HOP_INTERVAL;
+        hop.on_recovery_timeout(t1, 0, false);
+        assert_ne!(hop.current, bad);
+
+        // Scheduled rotations during quarantine must keep bouncing between the
+        // two healthy ports instead of returning to `bad`.
+        for step in 1..=6 {
+            hop.rotate(t1 + Duration::from_secs(step));
+            assert_ne!(hop.current, bad);
+        }
+
+        // After TTL expires, `bad` becomes eligible again.
+        let expired = t1 + HY2_PORT_QUARANTINE_TTL + Duration::from_secs(1);
+        hop.quarantine.prune(expired);
+        assert!(hop.quarantine.is_empty());
     }
 }

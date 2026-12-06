@@ -1447,13 +1447,14 @@ fn accept(
     pkt: &mut [u8],
     source: SocketAddr,
 ) -> u32 {
-    let hop = st.hop.as_mut();
-    let from = hop
+    let from = st
+        .hop
         .as_ref()
         .map_or(source, |hop| hop.normalize_source(source));
-    let race = hop
-        .filter(|hop| hop.is_racing_source(source))
-        .map(|hop| (hop, conn.stats().acked_bytes));
+    // Only snapshot `acked_bytes` before `recv` when a port race or recovery
+    // state needs progress confirmation; steady-state receives pay zero stats calls.
+    let track_ack = st.hop.as_ref().is_some_and(HopState::wants_ack_progress);
+    let acknowledged = track_ack.then(|| conn.stats().acked_bytes);
     let info = quiche::RecvInfo { from, to: st.local };
     let accepted = match st.obfs.as_mut() {
         Some(obfs) => match obfs.decode(pkt, from) {
@@ -1464,13 +1465,17 @@ fn accept(
     };
     match accepted {
         Ok(_) => {
-            if let Some((hop, acknowledged)) = race {
+            if let (Some(hop), Some(acknowledged)) = (st.hop.as_mut(), acknowledged) {
                 // A new ACK proves the outgoing leg is making progress.
                 // Packets such as an unrelated peer PING can arrive even
                 // while our sends to that port are being dropped.
                 let progress = conn.stats().acked_bytes;
                 if progress > acknowledged {
-                    hop.confirm_race(source, Instant::now(), progress);
+                    if hop.is_racing_source(source) {
+                        hop.confirm_race(source, Instant::now(), progress);
+                    } else {
+                        hop.on_ack_progress(source, progress);
+                    }
                 }
             }
             1
