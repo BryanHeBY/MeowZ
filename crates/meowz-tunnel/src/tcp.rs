@@ -1836,6 +1836,433 @@ proxy-groups:
         assert_ne!(traffic.get("Smart"), Some(&(8, 8)));
     }
 
+    #[cfg(feature = "adaptive")]
+    #[tokio::test]
+    async fn warm_update_routing_inherits_adaptive_weights_while_cold_reload_resets_to_yaml() {
+        use meowz_proxy::group::{
+            adaptive::{AdaptiveOptions, AdaptiveWeightError, AdaptiveWeightPatch},
+            load_balance::{LbStrategy, LoadBalanceGroup},
+        };
+
+        let make_proxies = |base_a: u16, base_b: u16| {
+            let raw: meowz_config::raw::RawConfig = serde_saphyr::from_str(
+                "proxies:\n  - {name: A, type: direct}\n  - {name: B, type: direct}\n",
+            )
+            .unwrap();
+            let mut proxies = meowz_config::rebuild_from_raw(&raw).unwrap().proxies;
+            let mut opts = AdaptiveOptions::default();
+            opts.member_weights.insert("A".into(), base_a);
+            opts.member_weights.insert("B".into(), base_b);
+            let smart: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+                "Smart",
+                vec![Arc::clone(&proxies["A"]), Arc::clone(&proxies["B"])],
+                LbStrategy::adaptive(opts).unwrap(),
+            ));
+            proxies.insert(SmolStr::new_static("Smart"), smart);
+            proxies
+        };
+
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            make_proxies(1, 2),
+            vec![Box::new(meowz_rules::final_rule::FinalRule::new("Smart"))],
+            Default::default(),
+            Default::default(),
+        );
+
+        let rev0 = {
+            let route = tunnel.route_snapshot();
+            let smart = route.proxies["Smart"]
+                .as_any()
+                .and_then(|p| p.downcast_ref::<LoadBalanceGroup>())
+                .unwrap();
+            let rev = smart.adaptive_snapshot().unwrap().weights_revision;
+            smart
+                .adaptive_patch_weights(
+                    &rev,
+                    &[
+                        AdaptiveWeightPatch {
+                            member: "A".into(),
+                            weight: Some(5),
+                        },
+                        AdaptiveWeightPatch {
+                            member: "B".into(),
+                            weight: Some(4),
+                        },
+                    ],
+                )
+                .unwrap()
+                .unwrap()
+                .weights_revision
+        };
+
+        // Warm rebuild (`update_routing`): A keeps YAML baseline 1 (inherits 5),
+        // B changed YAML baseline 2 -> 3 (takes new baseline 3), and revision token rotates.
+        tunnel.update_routing(
+            make_proxies(1, 3),
+            vec![Box::new(meowz_rules::final_rule::FinalRule::new("Smart"))],
+            Default::default(),
+            Default::default(),
+        );
+        {
+            let route = tunnel.route_snapshot();
+            let smart = route.proxies["Smart"]
+                .as_any()
+                .and_then(|p| p.downcast_ref::<LoadBalanceGroup>())
+                .unwrap();
+            let snap = smart.adaptive_snapshot().unwrap();
+            assert_eq!(snap.members[0].weight, 5);
+            assert_eq!(snap.members[1].weight, 3);
+            assert_ne!(snap.weights_revision, rev0);
+            assert!(matches!(
+                smart
+                    .adaptive_patch_weights(
+                        &rev0,
+                        &[AdaptiveWeightPatch {
+                            member: "A".into(),
+                            weight: Some(2),
+                        }],
+                    )
+                    .unwrap(),
+                Err(AdaptiveWeightError::Conflict(_))
+            ));
+        }
+
+        // Cold reload (`reload_routing`): resets completely to the submitted YAML baselines.
+        tunnel.reload_routing(
+            make_proxies(1, 2),
+            vec![Box::new(meowz_rules::final_rule::FinalRule::new("Smart"))],
+            Default::default(),
+            None,
+            Default::default(),
+        );
+        {
+            let route = tunnel.route_snapshot();
+            let smart = route.proxies["Smart"]
+                .as_any()
+                .and_then(|p| p.downcast_ref::<LoadBalanceGroup>())
+                .unwrap();
+            let snap = smart.adaptive_snapshot().unwrap();
+            assert_eq!(snap.members[0].weight, 1);
+            assert_eq!(snap.members[1].weight, 2);
+        }
+    }
+
+    #[cfg(feature = "adaptive")]
+    #[tokio::test]
+    async fn live_tcp_and_udp_sessions_survive_adaptive_weight_patch() {
+        use meowz_common::{
+            AdapterType, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+        };
+        use meowz_proxy::group::{
+            adaptive::{AdaptiveOptions, AdaptiveWeightPatch},
+            load_balance::{LbStrategy, LoadBalanceGroup},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        struct CountingDirect {
+            name: String,
+            inner: meowz_proxy::DirectAdapter,
+            health: ProxyHealth,
+            tcp_dials: Arc<AtomicUsize>,
+            udp_dials: Arc<AtomicUsize>,
+            resets: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProxyAdapter for CountingDirect {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Direct
+            }
+            fn addr(&self) -> &str {
+                ""
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                self.tcp_dials.fetch_add(1, Ordering::Relaxed);
+                self.inner.dial_tcp(metadata).await
+            }
+            async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                self.udp_dials.fetch_add(1, Ordering::Relaxed);
+                self.inner.dial_udp(metadata).await
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+            fn reset_sessions(&self) {
+                self.resets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl Proxy for CountingDirect {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<meowz_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let smart_tcp_dials = Arc::new(AtomicUsize::new(0));
+        let smart_udp_dials = Arc::new(AtomicUsize::new(0));
+        let smart_resets = Arc::new(AtomicUsize::new(0));
+        let make_member = |name: &str,
+                           tcp: &Arc<AtomicUsize>,
+                           udp: &Arc<AtomicUsize>,
+                           resets: &Arc<AtomicUsize>|
+         -> Arc<dyn Proxy> {
+            Arc::new(CountingDirect {
+                name: name.to_owned(),
+                inner: meowz_proxy::DirectAdapter::new(),
+                health: ProxyHealth::new(),
+                tcp_dials: Arc::clone(tcp),
+                udp_dials: Arc::clone(udp),
+                resets: Arc::clone(resets),
+            })
+        };
+
+        let a = make_member("A", &smart_tcp_dials, &smart_udp_dials, &smart_resets);
+        let b = make_member("B", &smart_tcp_dials, &smart_udp_dials, &smart_resets);
+        let other_tcp_dials = Arc::new(AtomicUsize::new(0));
+        let other_udp_dials = Arc::new(AtomicUsize::new(0));
+        let other_resets = Arc::new(AtomicUsize::new(0));
+        let u = make_member("U", &other_tcp_dials, &other_udp_dials, &other_resets);
+
+        let smart = Arc::new(LoadBalanceGroup::new(
+            "Smart",
+            vec![Arc::clone(&a), Arc::clone(&b)],
+            LbStrategy::adaptive(AdaptiveOptions::default()).unwrap(),
+        ));
+        let other = Arc::new(LoadBalanceGroup::new(
+            "Other",
+            vec![Arc::clone(&u)],
+            LbStrategy::RoundRobin,
+        ));
+        let mut proxies: std::collections::HashMap<SmolStr, Arc<dyn Proxy>> = Default::default();
+        proxies.insert(SmolStr::new_static("A"), a);
+        proxies.insert(SmolStr::new_static("B"), b);
+        proxies.insert(SmolStr::new_static("U"), u);
+        proxies.insert(
+            SmolStr::new_static("Smart"),
+            Arc::clone(&smart) as Arc<dyn Proxy>,
+        );
+        proxies.insert(
+            SmolStr::new_static("Other"),
+            Arc::clone(&other) as Arc<dyn Proxy>,
+        );
+
+        let smart_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smart_dst = smart_listener.local_addr().unwrap();
+        let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_dst = other_listener.local_addr().unwrap();
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_dst = udp_echo.local_addr().unwrap();
+
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            proxies,
+            vec![
+                Box::new(
+                    meowz_rules::port::PortRule::new(&other_dst.port().to_string(), "Other", false)
+                        .unwrap(),
+                ),
+                Box::new(meowz_rules::final_rule::FinalRule::new("Smart")),
+            ],
+            Default::default(),
+            Default::default(),
+        );
+
+        let echo_two = |listener: tokio::net::TcpListener| async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                let mut data = [0u8; 4];
+                peer.read_exact(&mut data).await.unwrap();
+                peer.write_all(&data).await.unwrap();
+            }
+        };
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            for _ in 0..2 {
+                let (n, peer) = udp_echo.recv_from(&mut buf).await.unwrap();
+                udp_echo.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+
+        let smart_meta = Metadata {
+            host: SmolStr::default(),
+            dst_ip: Some(smart_dst.ip()),
+            dst_port: smart_dst.port(),
+            ..metadata()
+        };
+        let other_meta = Metadata {
+            host: SmolStr::default(),
+            dst_ip: Some(other_dst.ip()),
+            dst_port: other_dst.port(),
+            ..metadata()
+        };
+        let udp_src: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let udp_meta = Metadata {
+            network: meowz_common::Network::Udp,
+            host: SmolStr::default(),
+            src_ip: Some(udp_src.ip()),
+            src_port: udp_src.port(),
+            dst_ip: Some(udp_dst.ip()),
+            dst_port: udp_dst.port(),
+            ..metadata()
+        };
+
+        let (mut smart_client, mut smart_in) = tokio::io::duplex(1024);
+        let (mut other_client, mut other_in) = tokio::io::duplex(1024);
+
+        let drive = async {
+            // Establish both TCP streams and the UDP session.
+            smart_client.write_all(b"tcp1").await.unwrap();
+            other_client.write_all(b"oth1").await.unwrap();
+            let mut r1 = [0u8; 4];
+            let mut r2 = [0u8; 4];
+            smart_client.read_exact(&mut r1).await.unwrap();
+            other_client.read_exact(&mut r2).await.unwrap();
+            assert_eq!(&r1, b"tcp1");
+            assert_eq!(&r2, b"oth1");
+
+            crate::udp::handle_udp(tunnel.inner(), b"udp1", udp_src, udp_meta.clone()).await;
+            let udp_session = Arc::clone(
+                tunnel
+                    .inner()
+                    .nat_table
+                    .get(&(udp_src, udp_dst))
+                    .unwrap()
+                    .value(),
+            );
+            let mut ubuf = [0u8; 32];
+            let (un, _) = udp_session.read_reply(&mut ubuf).await.unwrap();
+            assert_eq!(&ubuf[..un], b"udp1");
+
+            // Snapshot active TCP connection IDs & chains before patching weights.
+            let before_conns = tunnel.statistics().active_connections();
+            assert_eq!(before_conns.len(), 2);
+            let before_smart = before_conns
+                .iter()
+                .find(|c| c.chains.last().map(AsRef::as_ref) == Some("Smart"))
+                .unwrap()
+                .clone();
+            let before_other = before_conns
+                .iter()
+                .find(|c| c.chains.last().map(AsRef::as_ref) == Some("Other"))
+                .unwrap()
+                .clone();
+
+            // Apply a batch weight update to Smart while everything stays live.
+            let rev = smart.adaptive_snapshot().unwrap().weights_revision;
+            smart
+                .adaptive_patch_weights(
+                    &rev,
+                    &[
+                        AdaptiveWeightPatch {
+                            member: "A".into(),
+                            weight: Some(9),
+                        },
+                        AdaptiveWeightPatch {
+                            member: "B".into(),
+                            weight: Some(1),
+                        },
+                    ],
+                )
+                .unwrap()
+                .unwrap();
+
+            // Continue sending traffic on all three live sessions.
+            smart_client.write_all(b"tcp2").await.unwrap();
+            other_client.write_all(b"oth2").await.unwrap();
+            smart_client.read_exact(&mut r1).await.unwrap();
+            other_client.read_exact(&mut r2).await.unwrap();
+            assert_eq!(&r1, b"tcp2");
+            assert_eq!(&r2, b"oth2");
+
+            crate::udp::handle_udp(tunnel.inner(), b"udp2", udp_src, udp_meta.clone()).await;
+            let (un2, _) = udp_session.read_reply(&mut ubuf).await.unwrap();
+            assert_eq!(&ubuf[..un2], b"udp2");
+
+            // Verify connection IDs, chains, UDP NAT session identity, and zero extra dials/resets.
+            let after_conns = tunnel.statistics().active_connections();
+            assert_eq!(after_conns.len(), 2);
+            let after_smart = after_conns
+                .iter()
+                .find(|c| c.id == before_smart.id)
+                .expect("Smart TCP connection must stay open with same ID");
+            let after_other = after_conns
+                .iter()
+                .find(|c| c.id == before_other.id)
+                .expect("Other TCP connection must stay open with same ID");
+            assert_eq!(after_smart.chains, before_smart.chains);
+            assert_eq!(after_other.chains, before_other.chains);
+            let udp_session_after = Arc::clone(
+                tunnel
+                    .inner()
+                    .nat_table
+                    .get(&(udp_src, udp_dst))
+                    .unwrap()
+                    .value(),
+            );
+            assert!(Arc::ptr_eq(&udp_session, &udp_session_after));
+            assert_eq!(smart_tcp_dials.load(Ordering::Relaxed), 1);
+            assert_eq!(other_tcp_dials.load(Ordering::Relaxed), 1);
+            assert_eq!(smart_udp_dials.load(Ordering::Relaxed), 1);
+            assert_eq!(smart_resets.load(Ordering::Relaxed), 0);
+            assert_eq!(other_resets.load(Ordering::Relaxed), 0);
+
+            // New traffic snapshot reflects the updated 9:1 weights immediately while
+            // preserving the live TCP flow's active_flows load damping.
+            let snap = smart.adaptive_snapshot().unwrap();
+            assert_eq!(snap.members[0].weight, 9);
+            assert_eq!(snap.members[1].weight, 1);
+            assert_eq!(
+                snap.members.iter().map(|m| m.active_flows).sum::<u32>(),
+                1,
+                "live TCP flow must remain tracked on its winning member"
+            );
+            let s0 = 9.0 / (1.0 + 0.1 * f64::from(snap.members[0].active_flows));
+            let s1 = 1.0 / (1.0 + 0.1 * f64::from(snap.members[1].active_flows));
+            let expected_share0 = s0 / (s0 + s1);
+            assert!(
+                (snap.members[0].share - expected_share0).abs() < 1e-6,
+                "expected share {expected_share0}, got {}",
+                snap.members[0].share
+            );
+
+            smart_client.shutdown().await.unwrap();
+            other_client.shutdown().await.unwrap();
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                route_inbound_tcp(tunnel.inner(), &mut smart_in, smart_meta, &[]),
+                route_inbound_tcp(tunnel.inner(), &mut other_in, other_meta, &[]),
+                echo_two(smart_listener),
+                echo_two(other_listener),
+                drive,
+            )
+        })
+        .await
+        .unwrap();
+        udp_task.await.unwrap();
+    }
+
     /// `/connections` `chains` names the member every group on the path
     /// picked, leaf first like upstream — not just the rule's group, which
     /// left a dashboard unable to tell which node a flow actually uses.

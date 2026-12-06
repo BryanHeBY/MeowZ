@@ -175,6 +175,38 @@ fn compile_sub_rule_routes(
         .collect()
 }
 
+/// Carry runtime adaptive member-weight overrides from `prior` into rebuilt
+/// same-named adaptive groups during a warm [`Tunnel::update_routing`] swap.
+/// Cold [`Tunnel::reload_routing`] intentionally skips this so explicit full
+/// YAML replacements start cleanly from the submitted document.
+#[cfg(feature = "adaptive")]
+fn inherit_adaptive_weight_overrides(
+    prior: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    next: &HashMap<SmolStr, Arc<dyn Proxy>>,
+) {
+    use meowz_proxy::LoadBalanceGroup;
+
+    for (name, new_proxy) in next {
+        let Some(old_proxy) = prior.get(name) else {
+            continue;
+        };
+        if Arc::ptr_eq(old_proxy, new_proxy) {
+            continue;
+        }
+        let (Some(old_group), Some(new_group)) = (
+            old_proxy
+                .as_any()
+                .and_then(|p| p.downcast_ref::<LoadBalanceGroup>()),
+            new_proxy
+                .as_any()
+                .and_then(|p| p.downcast_ref::<LoadBalanceGroup>()),
+        ) else {
+            continue;
+        };
+        new_group.inherit_adaptive_weights_from(old_group);
+    }
+}
+
 /// Whether [`Tunnel::flush_for_outbound_interface_change`] cancels tracked
 /// TCP flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2366,13 +2398,10 @@ impl Tunnel {
         sub_rules: HashMap<String, meowz_rules::sub_rule::SubRuleBlock>,
         dialer_registry: meowz_proxy::dialer::ProxyRegistry,
     ) {
-        let route = RouteTable::new(
-            proxies,
-            rules,
-            sub_rules,
-            dialer_registry,
-            Some(&self.route_snapshot()),
-        );
+        let prior = self.route_snapshot();
+        #[cfg(feature = "adaptive")]
+        inherit_adaptive_weight_overrides(&prior.proxies, &proxies);
+        let route = RouteTable::new(proxies, rules, sub_rules, dialer_registry, Some(&prior));
         drop(self.install_routing(Arc::new(route)));
         info!("Routing configuration updated");
     }
