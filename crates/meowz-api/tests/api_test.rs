@@ -14356,13 +14356,21 @@ async fn adaptive_speed_test_uses_member_and_honors_payload_cap() {
             .unwrap();
     });
     let state = test_state_ephemeral(RawConfig {
-        proxy_groups: Some(vec![RawProxyGroup {
-            name: "smart".into(),
-            group_type: "load-balance".into(),
-            strategy: Some("adaptive".into()),
-            proxies: Some(vec!["DIRECT".into()]),
-            ..Default::default()
-        }]),
+        proxy_groups: Some(vec![
+            RawProxyGroup {
+                name: "smart".into(),
+                group_type: "load-balance".into(),
+                strategy: Some("adaptive".into()),
+                proxies: Some(vec!["DIRECT".into()]),
+                ..Default::default()
+            },
+            RawProxyGroup {
+                name: "plain".into(),
+                group_type: "load-balance".into(),
+                proxies: Some(vec!["DIRECT".into()]),
+                ..Default::default()
+            },
+        ]),
         ..Default::default()
     });
     let router = create_router(state);
@@ -14392,7 +14400,42 @@ async fn adaptive_speed_test_uses_member_and_honors_payload_cap() {
         .body(axum::body::Body::from(r#"{"network":"metered"}"#))
         .unwrap();
     assert_eq!(
-        router.oneshot(request).await.unwrap().status(),
+        router.clone().oneshot(request).await.unwrap().status(),
         StatusCode::NO_CONTENT
     );
+
+    let status_req = Request::get("/group/smart/adaptive")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let status_resp = router.clone().oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+    let status: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+    assert_eq!(status["network"], "metered");
+    assert_eq!(status["members"].as_array().unwrap().len(), 1);
+    assert_eq!(status["members"][0]["name"], "DIRECT");
+    assert_eq!(status["members"][0]["available"], true);
+    assert_eq!(status["members"][0]["reliability"], 1.0);
+    assert_eq!(status["members"][0]["share"], 1.0);
+
+    let missing_resp = router
+        .clone()
+        .oneshot(
+            Request::get("/group/nonexistent/adaptive")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    let plain_resp = router
+        .oneshot(
+            Request::get("/group/plain/adaptive")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_resp.status(), StatusCode::BAD_REQUEST);
 }

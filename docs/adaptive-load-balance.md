@@ -59,25 +59,40 @@ Let `α = latency-weight / (latency-weight + bandwidth-weight)`.
 The scheduler draws from the candidates in proportion to their scores.
 
 ```text
-score = member weight × health factor × load factor
+score = member weight × stability factor × health factor × load factor
       × delay factor^α × throughput factor^(1−α)
 ```
 
-Delay and throughput factors are relative to 100 ms and 100 Mbps and
-are limited to the range 0.25–4. Missing or expired measurements have a
-neutral factor of 1. The load penalty counts pending dials. A failed
-outbound attempt moves the same new connection on to a different member
-if the deadline allows it. Definite proxy transport failures enter
-cooldown immediately. Repeated timeouts also enter cooldown. After
-cooldown a single recovery attempt is admitted per transport.
+Delay and throughput factors are normalized against the median of currently
+measured available members in the group (falling back to 100 ms and 100 Mbps
+when no member has a sample yet) and are limited to the range 0.25–4. Missing
+or expired measurements keep a neutral factor of 1. Effective latency combines
+the smoothed delay with half of its observed jitter (`latency + 0.5 × jitter`).
+Warm multiplexed stream opens (such as Hysteria2 `fast-open`) do not overwrite
+setup latency; TCP first-byte response time (TTFB) updates latency and jitter
+instead.
 
-The scheduler uses successful real dials for latency and the TCP relay's
-existing byte counters for passive throughput. Short flows are skipped.
-Live connections and per-proxy byte totals use the winning member. The
-traffic ledger groups the TCP flow under its adaptive policy.
-Observed throughput is sensitive to application demand and remote server
-limits. An established connection or UDP flow keeps its chosen path.
-UDP protocols that return a local association before the peer responds
+Recent stability tracks a time-decayed success ratio (3-minute half-life) and
+enters the score as `reliability²`, so flapping paths stay throttled and paths
+exiting cooldown ramp back up gradually via slow start. The load factor counts
+pending dials plus a mild damping term for active flows (`1 + 0.1 × active`).
+A failed outbound attempt (including protocol-level TLS/QUIC/DNS failures)
+moves the same new connection on to a different member if the deadline allows
+it. Definite proxy transport failures enter cooldown immediately; repeated
+timeouts, protocol faults, or consecutive zero-reply post-dial relay failures
+also enter cooldown. After cooldown a single recovery attempt is admitted per
+transport, and if every member is cooled at once, one in-flight recovery trial
+is admitted on the soonest-expiring path. When an outer `fallback` or
+`url-test` group probes an adaptive group, the probe fails over across members
+so one broken member does not mark the whole group dead.
+
+The scheduler uses cold dials and TCP TTFB for latency, and active transfer
+windows (excluding keep-alive idle gaps longer than one second) for passive
+throughput. Short flows are skipped. Live connections and per-proxy byte totals
+use the winning member. The traffic ledger groups the TCP flow under its
+adaptive policy. Observed throughput is sensitive to application demand and
+remote server limits. An established connection or UDP flow keeps its chosen
+path. UDP protocols that return a local association before the peer responds
 can only report reachability failures they detect during setup.
 
 Each named member has its own measurements. Where supported, define
@@ -90,15 +105,28 @@ For Hysteria2 servers that expose multiple UDP ports on the same backend,
 configure the ports that the server actually forwards in `ports`. The
 outbound can move QUIC recovery packets to another configured port when
 replies stall. This recovery uses the existing socket and runs independently
-of `hop-interval`. Regular rotation also skips the current port when an
-alternative exists. A `dialer-proxy` association is bound to one server port,
-so port hopping is available on direct Hysteria2 outbounds.
+of `hop-interval`. Once a recovery hop has occurred without receiving a new
+ACK, subsequent recovery PTOs switch on a single timeout instead of waiting
+for two, and recently stalled ports are briefly quarantined (120 s) while
+other ports are available. Regular rotation also skips the current port when
+an alternative exists. A `dialer-proxy` association is bound to one server
+port, so port hopping is available on direct Hysteria2 outbounds.
 
 `hop-race: true` on a Hysteria2 node allows one recovery packet to use two
-ports on the same server. A QUIC reply that acknowledges new data selects
-the candidate port. Normal rotation, idle connections and single-port nodes
-use just one port. Racing defaults on for desktop and off for Android and
-iOS. Set `hop-race: false` to use a single port per recovery attempt.
+ports on the same server (excluding both the new primary and the just-stalled
+port when three or more ports are configured). A QUIC reply that acknowledges
+new data selects the candidate port. Normal rotation, idle connections and
+single-port nodes use just one port. Racing defaults on for desktop and off
+for Android and iOS. Set `hop-race: false` to use a single port per recovery
+attempt.
+
+### Inspecting adaptive state
+
+Send `GET /group/{name}/adaptive` to the authenticated controller to inspect
+the scheduler's live per-member state: configured weight, availability, current
+score and normalized TCP share, smoothed latency and jitter, probe delay,
+passive/manual throughput, recent reliability, recent failures, pending dials,
+active flows, and remaining cooldown time.
 
 ### Battery settings for hosts
 
