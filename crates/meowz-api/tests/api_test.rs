@@ -14413,6 +14413,12 @@ async fn adaptive_speed_test_uses_member_and_honors_payload_cap() {
     let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
     let status: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
     assert_eq!(status["network"], "metered");
+    assert!(
+        status["weightsRevision"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "GET /group/{{name}}/adaptive must include non-empty weightsRevision: {status}"
+    );
     assert_eq!(status["members"].as_array().unwrap().len(), 1);
     assert_eq!(status["members"][0]["name"], "DIRECT");
     assert_eq!(status["members"][0]["available"], true);
@@ -14439,4 +14445,564 @@ async fn adaptive_speed_test_uses_member_and_honors_payload_cap() {
         .await
         .unwrap();
     assert_eq!(plain_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[cfg(feature = "adaptive")]
+#[tokio::test]
+async fn adaptive_weights_patch_contract_validation_and_rollback() {
+    use meowz_proxy::group::{
+        adaptive::AdaptiveOptions,
+        load_balance::{LbStrategy, LoadBalanceGroup},
+    };
+
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"proxies:
+  - {name: '东京-hy', type: direct}
+  - {name: '东京-trojan', type: direct}
+  - {name: '东京-nb', type: direct}
+proxy-groups:
+  - name: '日本'
+    type: load-balance
+    strategy: adaptive
+    proxies: ['东京-hy', '东京-trojan', '东京-nb']
+    adaptive:
+      member-weights:
+        '东京-hy': 2
+        '东京-trojan': 1
+  - {name: plain, type: load-balance, proxies: ['东京-hy']}
+"#,
+    )
+    .unwrap();
+    let mut state = Arc::try_unwrap(test_state_ephemeral(raw)).ok().unwrap();
+    state.secret = Some("secret-token".into());
+    // Also attach an ambiguous-member adaptive group to test 409 conflict on duplicate names.
+    {
+        let mut route_proxies = (*state.tunnel.route_snapshot().proxies).clone();
+        let dup_raw: RawConfig =
+            serde_saphyr::from_str("proxies:\n  - {name: dup, type: direct}\n").unwrap();
+        let dup_a = Arc::clone(&meowz_config::rebuild_from_raw(&dup_raw).unwrap().proxies["dup"]);
+        let dup_b = Arc::clone(&meowz_config::rebuild_from_raw(&dup_raw).unwrap().proxies["dup"]);
+        let ambig: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+            "ambig",
+            vec![dup_a, dup_b],
+            LbStrategy::adaptive(AdaptiveOptions::default()).unwrap(),
+        ));
+        route_proxies.insert(smol_str::SmolStr::new_static("ambig"), ambig);
+        state
+            .tunnel
+            .update_proxies(route_proxies, Default::default());
+    }
+    let router = create_router(Arc::new(state));
+    let url_group = "/group/%E6%97%A5%E6%9C%AC/adaptive";
+    let url_weights = "/group/%E6%97%A5%E6%9C%AC/adaptive/weights";
+
+    // Unauthorized request gets 401.
+    let unauth = router
+        .clone()
+        .oneshot(
+            Request::patch(url_weights)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"expectedRevision":"x","patches":[{"member":"东京-hy","weight":3}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let get_status = |router: axum::Router, path: &str| {
+        let path = path.to_owned();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::get(&path)
+                        .header("authorization", "Bearer secret-token")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+    let send_patch = |router: axum::Router, path: &str, body: String| {
+        let path = path.to_owned();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::patch(&path)
+                        .header("authorization", "Bearer secret-token")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+
+    let s0 = get_status(router.clone(), url_group).await;
+    let rev0 = s0["weightsRevision"].as_str().unwrap().to_owned();
+    assert_eq!(s0["members"][0]["weight"], 2);
+    assert_eq!(s0["members"][0]["baselineWeight"], 2);
+    assert_eq!(s0["members"][0]["weightSource"], "yaml");
+    assert_eq!(s0["members"][1]["weight"], 1);
+    assert_eq!(s0["members"][1]["baselineWeight"], 1);
+    assert_eq!(s0["members"][1]["weightSource"], "yaml");
+    assert_eq!(s0["members"][2]["weight"], 1);
+    assert_eq!(s0["members"][2]["baselineWeight"], 1);
+    assert_eq!(s0["members"][2]["weightSource"], "yaml");
+    assert_eq!(s0["members"][0]["udpAvailable"], true);
+    assert!((s0["members"][0]["udpShare"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert_eq!(s0["members"][0]["udpFailures"], 0);
+
+    // 1) Single-member update.
+    let (code, body) = send_patch(
+        router.clone(),
+        url_weights,
+        serde_json::json!({
+            "expectedRevision": rev0,
+            "patches": [{ "member": "东京-nb", "weight": 4 }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let r1: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rev1 = r1["weightsRevision"].as_str().unwrap().to_owned();
+    assert_ne!(rev1, rev0);
+    assert_eq!(
+        r1["members"],
+        serde_json::json!([{ "member": "东京-nb", "weight": 4 }])
+    );
+
+    // 2) Multi-member batch mixing explicit overrides and `weight: null` YAML reset; preserves request order.
+    let (code, body) = send_patch(
+        router.clone(),
+        url_weights,
+        serde_json::json!({
+            "expectedRevision": rev1,
+            "patches": [
+                { "member": "东京-trojan", "weight": 3 },
+                { "member": "东京-hy", "weight": 5 },
+                { "member": "东京-nb", "weight": null }
+            ]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let r2: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rev2 = r2["weightsRevision"].as_str().unwrap().to_owned();
+    assert_ne!(rev2, rev1);
+    assert_eq!(
+        r2["members"],
+        serde_json::json!([
+            { "member": "东京-trojan", "weight": 3 },
+            { "member": "东京-hy", "weight": 5 },
+            { "member": "东京-nb", "weight": 1 }
+        ])
+    );
+
+    // GET reflects the exact committed weights, baseline/override flags, revision, and matching TCP/UDP shares (5:3:1).
+    let s2 = get_status(router.clone(), url_group).await;
+    assert_eq!(s2["weightsRevision"], rev2);
+    assert_eq!(s2["members"][0]["weight"], 5);
+    assert_eq!(s2["members"][0]["baselineWeight"], 2);
+    assert_eq!(s2["members"][0]["weightSource"], "runtime");
+    assert_eq!(s2["members"][1]["weight"], 3);
+    assert_eq!(s2["members"][1]["baselineWeight"], 1);
+    assert_eq!(s2["members"][1]["weightSource"], "runtime");
+    assert_eq!(s2["members"][2]["weight"], 1);
+    assert_eq!(s2["members"][2]["baselineWeight"], 1);
+    assert_eq!(s2["members"][2]["weightSource"], "yaml");
+    assert!((s2["members"][0]["share"].as_f64().unwrap() - (5.0 / 9.0)).abs() < 1e-6);
+    assert!((s2["members"][0]["udpShare"].as_f64().unwrap() - (5.0 / 9.0)).abs() < 1e-6);
+    assert!(s2["members"][0]["udpScore"].as_f64().unwrap() > 0.0);
+
+    // 3) No-op batch returns 200 and reuses current revision.
+    let (code, body) = send_patch(
+        router.clone(),
+        url_weights,
+        serde_json::json!({
+            "expectedRevision": rev2,
+            "patches": [{ "member": "东京-hy", "weight": 5 }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let r_noop: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(r_noop["weightsRevision"], rev2);
+
+    // 4) Validation failures (including valid first item + invalid second item -> atomic rollback).
+    let invalid_cases: Vec<(&str, String, StatusCode)> = vec![
+        (
+            "/group/nonexistent/adaptive/weights",
+            serde_json::json!({"expectedRevision": rev2, "patches": [{"member": "东京-hy", "weight": 2}]}).to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/group/plain/adaptive/weights",
+            serde_json::json!({"expectedRevision": rev2, "patches": [{"member": "东京-hy", "weight": 2}]}).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            url_weights,
+            serde_json::json!({"expectedRevision": rev2, "patches": []}).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            url_weights,
+            serde_json::json!({
+                "expectedRevision": rev2,
+                "patches": [
+                    {"member": "东京-hy", "weight": 9},
+                    {"member": "东京-hy", "weight": 2}
+                ]
+            }).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            url_weights,
+            serde_json::json!({
+                "expectedRevision": rev2,
+                "patches": [
+                    {"member": "东京-hy", "weight": 9},
+                    {"member": "missing-node", "weight": 2}
+                ]
+            }).to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            url_weights,
+            serde_json::json!({
+                "expectedRevision": rev2,
+                "patches": [
+                    {"member": "东京-hy", "weight": 9},
+                    {"member": "东京-trojan", "weight": 0}
+                ]
+            }).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            url_weights,
+            serde_json::json!({
+                "expectedRevision": rev2,
+                "patches": [
+                    {"member": "东京-hy", "weight": 9},
+                    {"member": "东京-trojan", "weight": -1}
+                ]
+            }).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            url_weights,
+            serde_json::json!({
+                "expectedRevision": rev2,
+                "patches": [
+                    {"member": "东京-hy", "weight": 9},
+                    {"member": "东京-trojan", "weight": 65536}
+                ]
+            }).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            url_weights,
+            serde_json::json!({"expectedRevision": rev0, "patches": [{"member": "东京-hy", "weight": 9}]}).to_string(),
+            StatusCode::CONFLICT,
+        ),
+        (
+            url_weights,
+            serde_json::json!({"expectedRevision": rev2, "patches": [{"member": "东京-hy"}]}).to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            url_weights,
+            serde_json::json!({"expectedRevision": rev2, "patches": [{"member": "东京-hy", "weight": 1.5}]}).to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            url_weights,
+            serde_json::json!({"expectedRevision": rev2, "patches": [{"member": "东京-hy", "weight": "3"}]}).to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            url_weights,
+            serde_json::json!({"expectedRevision": rev2, "extra": true, "patches": [{"member": "东京-hy", "weight": 2}]}).to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ];
+    for (path, payload, expected) in invalid_cases {
+        let (code, body) = send_patch(router.clone(), path, payload.clone()).await;
+        assert_eq!(code, expected, "payload={payload}, body={body}");
+    }
+
+    // Ambiguous member name shared by two distinct Arcs returns 409.
+    let ambig_status = get_status(router.clone(), "/group/ambig/adaptive").await;
+    let ambig_rev = ambig_status["weightsRevision"].as_str().unwrap().to_owned();
+    let (code, body) = send_patch(
+        router.clone(),
+        "/group/ambig/adaptive/weights",
+        serde_json::json!({
+            "expectedRevision": ambig_rev,
+            "patches": [{ "member": "dup", "weight": 3 }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+
+    // None of the rejected batches mutated weights or advanced revision.
+    let after_rejects = get_status(router.clone(), url_group).await;
+    assert_eq!(after_rejects["weightsRevision"], rev2);
+    assert_eq!(after_rejects["members"][0]["weight"], 5);
+    assert_eq!(after_rejects["members"][1]["weight"], 3);
+    assert_eq!(after_rejects["members"][2]["weight"], 1);
+
+    // 5) Rollback batch restores YAML baseline weights (2, 1, 1).
+    let (code, body) = send_patch(
+        router.clone(),
+        url_weights,
+        serde_json::json!({
+            "expectedRevision": rev2,
+            "patches": [
+                { "member": "东京-hy", "weight": null },
+                { "member": "东京-trojan", "weight": null }
+            ]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let rolled = get_status(router, url_group).await;
+    assert_ne!(rolled["weightsRevision"], rev2);
+    assert_eq!(rolled["members"][0]["weight"], 2);
+    assert_eq!(rolled["members"][0]["baselineWeight"], 2);
+    assert_eq!(rolled["members"][0]["weightSource"], "yaml");
+    assert_eq!(rolled["members"][1]["weight"], 1);
+    assert_eq!(rolled["members"][1]["baselineWeight"], 1);
+    assert_eq!(rolled["members"][1]["weightSource"], "yaml");
+    assert_eq!(rolled["members"][2]["weight"], 1);
+    assert_eq!(rolled["members"][2]["weightSource"], "yaml");
+}
+
+#[cfg(feature = "adaptive")]
+#[tokio::test]
+async fn adaptive_weights_patch_concurrent_conflict_and_cold_reload_invalidation() {
+    let yaml = r#"proxies:
+  - {name: A, type: direct}
+  - {name: B, type: direct}
+proxy-groups:
+  - {name: smart, type: load-balance, strategy: adaptive, proxies: [A, B]}
+"#;
+    let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.yaml").to_str().unwrap().to_string();
+    std::fs::write(&config_path, yaml).unwrap();
+    let state = test_state_with_backing(raw, Some(config_path.clone()));
+    let router = create_router(state);
+
+    let status_resp = router
+        .clone()
+        .oneshot(
+            Request::get("/group/smart/adaptive")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let rev0 = status_json["weightsRevision"].as_str().unwrap().to_owned();
+
+    // Two concurrent valid batches on disjoint members sharing rev0: strictly one wins (200) and one gets 409.
+    let req_a = Request::patch("/group/smart/adaptive/weights")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "expectedRevision": rev0,
+                "patches": [{ "member": "A", "weight": 7 }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let req_b = Request::patch("/group/smart/adaptive/weights")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "expectedRevision": rev0,
+                "patches": [{ "member": "B", "weight": 8 }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (resp_a, resp_b) =
+        tokio::join!(router.clone().oneshot(req_a), router.clone().oneshot(req_b));
+    let mut statuses = [resp_a.unwrap().status(), resp_b.unwrap().status()];
+    statuses.sort_by_key(StatusCode::as_u16);
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+
+    // Capture current revision before full cold PUT /configs reload.
+    let before_reload: serde_json::Value = serde_json::from_slice(
+        &router
+            .clone()
+            .oneshot(
+                Request::get("/group/smart/adaptive")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let old_instance_rev = before_reload["weightsRevision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let put_resp = router
+        .clone()
+        .oneshot(
+            Request::put("/configs?force=true")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "path": config_path }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::NO_CONTENT);
+
+    // Cold reload resets weights to YAML baseline and invalidates the old instance token (409).
+    let stale_resp = router
+        .clone()
+        .oneshot(
+            Request::patch("/group/smart/adaptive/weights")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "expectedRevision": old_instance_rev,
+                        "patches": [{ "member": "A", "weight": 3 }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+
+    let after_reload: serde_json::Value = serde_json::from_slice(
+        &router
+            .oneshot(
+                Request::get("/group/smart/adaptive")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_ne!(after_reload["weightsRevision"], old_instance_rev);
+    assert_eq!(after_reload["members"][0]["weight"], 1);
+    assert_eq!(after_reload["members"][1]["weight"], 1);
+}
+
+#[cfg(feature = "adaptive")]
+#[tokio::test]
+async fn adaptive_weights_patch_succeeds_in_host_managed_mode_while_managed_put_conflicts() {
+    let yaml = r#"dns:
+  enable: true
+  nameserver: ['1.1.1.1']
+proxies:
+  - {name: A, type: direct}
+  - {name: B, type: direct}
+proxy-groups:
+  - {name: smart, type: load-balance, strategy: adaptive, proxies: [A, B]}
+"#;
+    let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+    let mut state = Arc::try_unwrap(test_state_ephemeral(raw)).ok().unwrap();
+    state.managed_effective_config = true;
+    let router = create_router(Arc::new(state));
+
+    let status_json: serde_json::Value = serde_json::from_slice(
+        &router
+            .clone()
+            .oneshot(
+                Request::get("/group/smart/adaptive")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let rev0 = status_json["weightsRevision"].as_str().unwrap().to_owned();
+
+    // In-memory adaptive weight PATCH succeeds in host-managed mode.
+    let patch_resp = router
+        .clone()
+        .oneshot(
+            Request::patch("/group/smart/adaptive/weights")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "expectedRevision": rev0,
+                        "patches": [{ "member": "A", "weight": 4 }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    // Full PUT /configs modifying managed DNS still obeys the existing 409 Conflict contract.
+    let changed_dns_yaml = r#"dns:
+  enable: true
+  nameserver: ['8.8.8.8']
+proxies:
+  - {name: A, type: direct}
+  - {name: B, type: direct}
+proxy-groups:
+  - {name: smart, type: load-balance, strategy: adaptive, proxies: [A, B]}
+"#;
+    let put_resp = router
+        .oneshot(
+            Request::put("/configs?force=true")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "payload": changed_dns_yaml }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::CONFLICT);
 }

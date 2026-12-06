@@ -7,6 +7,7 @@ use axum::{
 };
 use meowz_proxy::group::adaptive::{
     AdaptiveBalancer, AdaptiveMemberSnapshot, AdaptiveNetwork, AdaptiveSnapshot,
+    AdaptiveWeightError, AdaptiveWeightPatch,
 };
 use meowz_proxy::health::bandwidth::{self, Direction};
 use meowz_proxy::LoadBalanceGroup;
@@ -55,6 +56,7 @@ pub(crate) struct NetworkRequest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StatusResponse {
+    weights_revision: String,
     network: &'static str,
     latency_weight: u16,
     bandwidth_weight: u16,
@@ -69,20 +71,29 @@ pub(crate) struct StatusResponse {
 struct MemberStatus {
     name: String,
     weight: u16,
+    baseline_weight: u16,
+    weight_source: &'static str,
     available: bool,
     score: f64,
     share: f64,
     latency_ms: Option<f64>,
     jitter_ms: Option<f64>,
+    latency_age_ms: Option<u64>,
     probe_delay_ms: Option<f64>,
+    probe_delay_age_ms: Option<u64>,
     throughput_mbps: Option<f64>,
+    throughput_age_ms: Option<u64>,
     reliability: f64,
     failures: u8,
     pending: u32,
     active_flows: u32,
     cooldown_remaining_ms: u64,
     udp_available: bool,
+    udp_score: f64,
+    udp_share: f64,
+    udp_latency_ms: Option<f64>,
     udp_reliability: f64,
+    udp_failures: u8,
     udp_cooldown_remaining_ms: u64,
 }
 
@@ -91,20 +102,29 @@ impl From<AdaptiveMemberSnapshot> for MemberStatus {
         Self {
             name: m.name,
             weight: m.weight,
+            baseline_weight: m.baseline_weight,
+            weight_source: m.weight_source.as_str(),
             available: m.available,
             score: m.score,
             share: m.share,
             latency_ms: m.latency_ms,
             jitter_ms: m.jitter_ms,
+            latency_age_ms: m.latency_age_ms,
             probe_delay_ms: m.probe_delay_ms,
+            probe_delay_age_ms: m.probe_delay_age_ms,
             throughput_mbps: m.throughput_mbps,
+            throughput_age_ms: m.throughput_age_ms,
             reliability: m.reliability,
             failures: m.failures,
             pending: m.pending,
             active_flows: m.active_flows,
             cooldown_remaining_ms: m.cooldown_remaining_ms,
             udp_available: m.udp_available,
+            udp_score: m.udp_score,
+            udp_share: m.udp_share,
+            udp_latency_ms: m.udp_latency_ms,
             udp_reliability: m.udp_reliability,
+            udp_failures: m.udp_failures,
             udp_cooldown_remaining_ms: m.udp_cooldown_remaining_ms,
         }
     }
@@ -113,6 +133,7 @@ impl From<AdaptiveMemberSnapshot> for MemberStatus {
 impl From<AdaptiveSnapshot> for StatusResponse {
     fn from(s: AdaptiveSnapshot) -> Self {
         Self {
+            weights_revision: s.weights_revision,
             network: s.network.as_str(),
             latency_weight: s.latency_weight,
             bandwidth_weight: s.bandwidth_weight,
@@ -122,6 +143,132 @@ impl From<AdaptiveSnapshot> for StatusResponse {
             members: s.members.into_iter().map(MemberStatus::from).collect(),
         }
     }
+}
+
+/// Distinguishes explicit `null` (clear runtime override) from a missing field
+/// (rejected by serde) and out-of-range integers (`0`, negatives, `> 65535`,
+/// mapped to HTTP 400 with member/index details) while rejecting floats/strings.
+enum RawPatchWeight {
+    Reset,
+    Set(u16),
+    OutOfRange,
+}
+
+impl<'de> Deserialize<'de> for RawPatchWeight {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct WeightVisitor;
+
+        impl serde::de::Visitor<'_> for WeightVisitor {
+            type Value = RawPatchWeight;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a positive integer between 1 and 65535 or null")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawPatchWeight::Reset)
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                if (1..=u64::from(u16::MAX)).contains(&value) {
+                    Ok(RawPatchWeight::Set(value as u16))
+                } else {
+                    Ok(RawPatchWeight::OutOfRange)
+                }
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                if (1..=i64::from(u16::MAX)).contains(&value) {
+                    Ok(RawPatchWeight::Set(value as u16))
+                } else {
+                    Ok(RawPatchWeight::OutOfRange)
+                }
+            }
+        }
+
+        deserializer.deserialize_any(WeightVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WeightsPatchRequest {
+    expected_revision: String,
+    patches: Vec<WeightPatchItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WeightPatchItem {
+    member: String,
+    weight: RawPatchWeight,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WeightsPatchResponse {
+    weights_revision: String,
+    members: Vec<CommittedMemberWeight>,
+}
+
+#[derive(Serialize)]
+struct CommittedMemberWeight {
+    member: String,
+    weight: u16,
+}
+
+pub(crate) async fn patch_weights(
+    State(state): State<Arc<AppState>>,
+    Path(group): Path<String>,
+    Json(request): Json<WeightsPatchRequest>,
+) -> Result<Json<WeightsPatchResponse>, Error> {
+    // Serialize with full config mutations and warm route rebuilds so we never
+    // apply a patch against a retiring group instance.
+    let _mutation = crate::routes::CONFIG_MUTATION.lock().await;
+    let route = state.tunnel.route_snapshot();
+    let (group, _) = resolve_adaptive_group(&route, &group)?;
+    let mut patches = Vec::with_capacity(request.patches.len());
+    for (index, item) in request.patches.into_iter().enumerate() {
+        let weight = match item.weight {
+            RawPatchWeight::Reset => None,
+            RawPatchWeight::Set(weight) => Some(weight),
+            RawPatchWeight::OutOfRange => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "patches[{index}] ({}): weight must be between 1 and 65535",
+                        item.member
+                    ),
+                ));
+            }
+        };
+        patches.push(AdaptiveWeightPatch {
+            member: item.member,
+            weight,
+        });
+    }
+    let commit = group
+        .adaptive_patch_weights(&request.expected_revision, &patches)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "group is not adaptive".into()))?
+        .map_err(|err| match err {
+            AdaptiveWeightError::Invalid(msg) => (StatusCode::BAD_REQUEST, msg),
+            AdaptiveWeightError::UnknownMember(msg) => (StatusCode::NOT_FOUND, msg),
+            AdaptiveWeightError::Conflict(msg) => (StatusCode::CONFLICT, msg),
+        })?;
+    Ok(Json(WeightsPatchResponse {
+        weights_revision: commit.weights_revision,
+        members: commit
+            .members
+            .into_iter()
+            .map(|m| CommittedMemberWeight {
+                member: m.member,
+                weight: m.weight,
+            })
+            .collect(),
+    }))
 }
 
 pub(crate) async fn get_status(

@@ -677,6 +677,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     let api = api
         .route("/group/{name}/adaptive", get(crate::adaptive::get_status))
         .route(
+            "/group/{name}/adaptive/weights",
+            patch(crate::adaptive::patch_weights),
+        )
+        .route(
             "/group/{name}/adaptive/network",
             put(crate::adaptive::set_network),
         )

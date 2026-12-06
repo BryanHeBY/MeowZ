@@ -124,11 +124,64 @@ attempt.
 
 ### Inspecting adaptive state
 
+> **Experimental API**: The `/group/{name}/adaptive*` controller endpoints and
+> their JSON schemas are experimental and not guaranteed to remain stable
+> across releases.
+
 Send `GET /group/{name}/adaptive` to the authenticated controller to inspect
-the scheduler's live per-member state: configured weight, availability, current
-score and normalized TCP share, smoothed latency and jitter, probe delay,
-passive/manual throughput, recent reliability, recent failures, pending dials,
+the scheduler's live per-member state in a single consistent snapshot: top-level
+`weightsRevision`, network policy, and per-member effective `weight`, YAML
+`baselineWeight`, `weightSource` (`"yaml"` or `"runtime"`), TCP/UDP availability, scores and normalized
+shares (`score`, `share`, `udpScore`, `udpShare`), smoothed latency/jitter and
+sample ages (`latencyMs`, `jitterMs`, `latencyAgeMs`, `probeDelayMs`,
+`probeDelayAgeMs`, `throughputMbps`, `throughputAgeMs`, `udpLatencyMs`),
+recent reliability, recent failures (`failures`, `udpFailures`), pending dials,
 active flows, and remaining cooldown time.
+
+### Hot-updating member weights
+
+> **Experimental API**: This endpoint and its request/response schema are not
+> guaranteed to remain stable across releases.
+
+Send `PATCH /group/{name}/adaptive/weights` to the authenticated controller to
+adjust one or more logical members' weights in the same group as a single
+atomic transaction. First read `weightsRevision` from `GET /group/{name}/adaptive`
+and pass it back as `expectedRevision`:
+
+```json
+{
+  "expectedRevision": "<revision-from-get>",
+  "patches": [
+    { "member": "low-latency", "weight": 3 },
+    { "member": "high-capacity", "weight": 1 },
+    { "member": "reserve", "weight": null }
+  ]
+}
+```
+
+- `patches` must be non-empty, with each `member` appearing at most once. To
+  update a single member, pass a 1-element array.
+- `weight` is required on every entry: pass an integer in `1..=65535` to set a
+  runtime override, or explicit `null` to clear any override and restore the
+  YAML baseline (default `1`). Omitting `weight`, passing floats/strings, or
+  sending unknown fields fails JSON extraction (`422`).
+- Validation is all-or-nothing: any invalid weight (`400`), duplicate member
+  (`400`), missing member (`404`), stale/rebuilt `expectedRevision` (`409`), or
+  ambiguous member name shared by distinct proxies (`409`) rejects the entire
+  batch with zero partial updates.
+- On success (`200 OK`), the response returns the new `weightsRevision` and the
+  effective weights in request order. `weightsRevision` advances once if any
+  effective weight changed, or stays unchanged on a no-op batch.
+- Established TCP connections, UDP sessions, and already-started dials keep
+  their chosen path or initial weight snapshot; new dials started after the
+  commit observe the full new weight snapshot. Cooled members can also be
+  reweighted without clearing their measurements or cooldown state.
+- Runtime overrides live in memory: provider member refreshes retain overrides
+  by logical name, warm routing rebuilds (`Tunnel::update_routing`) carry
+  overrides whose member stays uniquely present with the same YAML baseline,
+  and full cold config reloads (`PUT /configs`) or restarts reset to YAML.
+- To roll back a batch, send another `PATCH` with the latest `weightsRevision`
+  setting each affected member back to its previous weight or `null`.
 
 ### Battery settings for hosts
 
