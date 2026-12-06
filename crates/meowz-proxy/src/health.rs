@@ -1143,29 +1143,17 @@ where
     // Vec so no fixed cap splits the two request shapes — the unified-delay
     // HEAD with `keep-alive` runs 6 bytes longer than the plain GET.
     use std::io::Write as _;
-    let default_port = if parsed.https { 443 } else { 80 };
+    let host = parsed.host_header();
     // `global-ua` when set, else clash.meta/<version> — read per request,
     // so a `PATCH /configs` swap reaches the next probe (issue #974).
     let ua = meowz_common::effective_user_agent();
     let mut buf = Vec::with_capacity(512);
-    if parsed.port == default_port {
-        write!(
-            buf,
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n\
-             User-Agent: {ua}\r\nAccept: */*\r\nConnection: {connection}\r\n\r\n",
-            path = parsed.path,
-            host = parsed.host,
-        )
-    } else {
-        write!(
-            buf,
-            "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n\
-             User-Agent: {ua}\r\nAccept: */*\r\nConnection: {connection}\r\n\r\n",
-            path = parsed.path,
-            host = parsed.host,
-            port = parsed.port,
-        )
-    }
+    write!(
+        buf,
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n\
+         User-Agent: {ua}\r\nAccept: */*\r\nConnection: {connection}\r\n\r\n",
+        path = parsed.path,
+    )
     .expect("writing to a Vec cannot fail");
     stream
         .write_all(&buf)
@@ -1232,6 +1220,23 @@ struct ParsedUrl {
 }
 
 impl ParsedUrl {
+    /// Format the HTTP `Host` header value: bracket IPv6 literals and omit the
+    /// scheme's default port (`80` / `443`) so virtual-hosted origins route cleanly.
+    fn host_header(&self) -> std::borrow::Cow<'_, str> {
+        let default_port = if self.https { 443 } else { 80 };
+        if self.host.contains(':') {
+            if self.port == default_port {
+                std::borrow::Cow::Owned(format!("[{}]", self.host))
+            } else {
+                std::borrow::Cow::Owned(format!("[{}]:{}", self.host, self.port))
+            }
+        } else if self.port == default_port {
+            std::borrow::Cow::Borrowed(self.host.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("{}:{}", self.host, self.port))
+        }
+    }
+
     fn parse(url: &str) -> Option<Self> {
         let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
             (true, r)

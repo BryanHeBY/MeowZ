@@ -1,3 +1,4 @@
+use crate::adaptive_transfer::AdaptiveTransfer;
 use crate::relay::{
     copy_bidirectional_buf_tracked_wg, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
     RELAY_BUF_SIZE,
@@ -595,12 +596,11 @@ async fn route_inbound_tcp_scoped<C>(
                         .as_deref()
                         .or_else(|| guard.counters().proxy_traffic());
                     // Reuse the relay's existing counters, including splice
-                    // traffic. The sample is submitted on close or cancellation.
-                    let _adaptive_transfer = observed.adaptive_flow.map(|path| AdaptiveTransfer {
-                        path,
-                        counters: Arc::clone(guard.counters()),
-                        started: std::time::Instant::now(),
-                    });
+                    // traffic. Active transfer timing, TTFB and post-dial health
+                    // are tracked on the stack in `AdaptiveTransfer`.
+                    let adaptive_transfer = observed
+                        .adaptive_flow
+                        .map(|path| AdaptiveTransfer::new(path, Arc::clone(guard.counters())));
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
                     let up = Arc::clone(guard.counters());
                     let dn = Arc::clone(guard.counters());
@@ -613,6 +613,9 @@ async fn route_inbound_tcp_scoped<C>(
                     // (review M9).
                     if !prefix.is_empty() {
                         if let Err(e) = remote.write_all(prefix).await {
+                            if let Some(transfer) = adaptive_transfer.as_ref() {
+                                transfer.on_relay_error(&e, true);
+                            }
                             warn!(
                                 "{} {} prefix write error: {}",
                                 metadata.conn_type,
@@ -621,6 +624,9 @@ async fn route_inbound_tcp_scoped<C>(
                             );
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
                             return;
+                        }
+                        if let Some(transfer) = adaptive_transfer.as_ref() {
+                            transfer.on_upload();
                         }
                         inner.stats.record_upload_via(
                             &up,
@@ -636,6 +642,9 @@ async fn route_inbound_tcp_scoped<C>(
                         (inbound_tcp_view, proxy_conn_tcp_view),
                         (inbound_write_bytes_view, proxy_conn_write_bytes_view),
                         |n| {
+                            if let Some(transfer) = adaptive_transfer.as_ref() {
+                                transfer.on_upload();
+                            }
                             inner.stats.record_upload_via(
                                 &up,
                                 proxy_counters,
@@ -643,6 +652,9 @@ async fn route_inbound_tcp_scoped<C>(
                             );
                         },
                         |n| {
+                            if let Some(transfer) = adaptive_transfer.as_ref() {
+                                transfer.on_download();
+                            }
                             inner.stats.record_download_via(
                                 &dn,
                                 proxy_counters,
@@ -664,6 +676,9 @@ async fn route_inbound_tcp_scoped<C>(
                             conn_note!(Relay, "Closed: {up} B up, {down} B down");
                         }
                         Err(e) => {
+                            if let Some(transfer) = adaptive_transfer.as_ref() {
+                                transfer.on_relay_error(&e, false);
+                            }
                             debug!(
                                 "{} {} relay error ({:?}): {} (up={} down={})",
                                 metadata.conn_type,
@@ -696,22 +711,6 @@ async fn route_inbound_tcp_scoped<C>(
         .await;
     if outcome.is_none() {
         conn_note!(Connection, "Closed by the API or a config reload");
-    }
-}
-
-struct AdaptiveTransfer {
-    path: meowz_proxy::group::adaptive::AdaptiveFlow,
-    counters: Arc<crate::statistics::ConnCounters>,
-    started: std::time::Instant,
-}
-
-impl Drop for AdaptiveTransfer {
-    fn drop(&mut self) {
-        self.path.record_transfer(
-            u64::try_from(self.counters.upload_bytes()).unwrap_or_default(),
-            u64::try_from(self.counters.download_bytes()).unwrap_or_default(),
-            self.started.elapsed(),
-        );
     }
 }
 

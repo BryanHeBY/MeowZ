@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::adaptive::{AdaptiveBalancer, AdaptiveOptions, AdaptiveProbe};
+use super::adaptive::{AdaptiveBalancer, AdaptiveOptions, AdaptiveProbe, AdaptiveSnapshot};
 use super::{DialFailureTracker, UsageTracker};
 
 #[derive(Debug)]
@@ -89,6 +89,10 @@ impl LoadBalanceGroup {
 
     pub fn adaptive_probe(&self, interval: Duration) -> Option<AdaptiveProbe> {
         self.adaptive()?.probe(self.member_proxies()?, interval)
+    }
+
+    pub fn adaptive_snapshot(&self) -> Option<AdaptiveSnapshot> {
+        Some(self.adaptive()?.snapshot(self.member_proxies()?))
     }
 
     /// Visit every member in canonical order — static `proxies:` entries
@@ -284,25 +288,38 @@ impl LoadBalanceGroup {
                 } else {
                     meowz_common::Network::Tcp
                 };
-                let candidates = state.candidates(
-                    members
-                        .into_iter()
-                        .filter(|p| {
-                            (!udp_only || p.support_udp())
-                                && !blocked.iter().any(|(name, _)| name == p.name())
-                        })
-                        .collect(),
-                );
+                let draw = if advance && !metadata.is_internal() {
+                    rand::random()
+                } else {
+                    0.5
+                };
+                let matching: Vec<_> = members
+                    .into_iter()
+                    .filter(|p| {
+                        (!udp_only || p.support_udp())
+                            && !blocked.iter().any(|(name, _)| name == p.name())
+                    })
+                    .collect();
+                let candidates = state.candidates(matching);
+                // Prefer `alive_for_url` members when any of them is also
+                // available in adaptive state; if all `alive_for_url` members
+                // are in adaptive cooldown, fall back to the full candidate set
+                // so an adaptive-available member is not hidden.
+                if candidates
+                    .iter()
+                    .any(|c| !c.proxy.alive_for_url(&self.test_url))
+                {
+                    let alive: Vec<_> = candidates
+                        .iter()
+                        .filter(|c| c.proxy.alive_for_url(&self.test_url))
+                        .cloned()
+                        .collect();
+                    if let Some(i) = state.pick(&alive, network, draw) {
+                        return Some(Arc::clone(&alive[i].proxy));
+                    }
+                }
                 state
-                    .pick(
-                        &candidates,
-                        network,
-                        if advance && !metadata.is_internal() {
-                            rand::random()
-                        } else {
-                            0.5
-                        },
-                    )
+                    .pick(&candidates, network, draw)
                     .map(|i| Arc::clone(&candidates[i].proxy))
             }
         }
@@ -432,15 +449,18 @@ impl ProxyAdapter for LoadBalanceGroup {
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         self.usage.touch_user_traffic(metadata);
-        if let Some(state) = self.adaptive().filter(|_| {
-            !metadata.is_internal()
-                && super::front_hop_target(&self.chain_health, metadata, false).is_none()
-        }) {
+        if let Some(state) = self
+            .adaptive()
+            .filter(|_| super::front_hop_target(&self.chain_health, metadata, false).is_none())
+        {
             let candidates = state.candidates(self.member_proxies().unwrap_or_default());
             return state
-                .dial(candidates, meowz_common::Network::Tcp, |p| async move {
-                    p.dial_tcp(metadata).await
-                })
+                .dial_for(
+                    candidates,
+                    meowz_common::Network::Tcp,
+                    metadata.is_internal(),
+                    |p| async move { p.dial_tcp(metadata).await },
+                )
                 .await;
         }
         let (proxy, front_hop) = self
@@ -463,7 +483,7 @@ impl ProxyAdapter for LoadBalanceGroup {
         self.usage.touch_user_traffic(metadata);
         if let Some(state) = self
             .adaptive()
-            .filter(|_| !metadata.is_internal() && super::UDP_FRONT_LEASE.try_with(|_| ()).is_err())
+            .filter(|_| super::UDP_FRONT_LEASE.try_with(|_| ()).is_err())
         {
             let members: Vec<_> = self
                 .member_proxies()
@@ -477,10 +497,12 @@ impl ProxyAdapter for LoadBalanceGroup {
                     self.name
                 )));
             }
+            let candidates = state.candidates(members);
             return state
-                .dial(
-                    state.candidates(members),
+                .dial_for(
+                    candidates,
                     meowz_common::Network::Udp,
+                    metadata.is_internal(),
                     |p| async move { p.dial_udp(metadata).await },
                 )
                 .await;
@@ -1642,5 +1664,67 @@ mod tests {
         assert!(!g.alive() && !g.alive_for_url("https://x"));
         g.health().record_delay(50);
         assert!(g.alive());
+    }
+
+    #[tokio::test]
+    async fn adaptive_internal_probe_fails_over_when_one_member_is_dead() {
+        let mut opts = AdaptiveOptions::default();
+        opts.member_weights.insert("dead".into(), 5);
+        opts.member_weights.insert("alive".into(), 1);
+        let dead = MockProxy::new_failing("dead", AdapterType::Trojan, "refused");
+        let alive = super::super::test_support::StreamProxy::new("alive", "127.0.0.1:443");
+        let group = LoadBalanceGroup::new(
+            "smart",
+            vec![dead, alive],
+            LbStrategy::adaptive(opts).unwrap(),
+        );
+        let probe_meta = Metadata {
+            network: meowz_common::Network::Tcp,
+            conn_type: meowz_common::ConnType::Tunnel,
+            dst_port: 443,
+            ..Default::default()
+        };
+        let conn = group
+            .dial_tcp(&probe_meta)
+            .await
+            .expect("internal probe must fail over to the healthy member");
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn adaptive_unwrap_falls_back_when_alive_member_is_in_cooldown() {
+        let a = MockProxy::new_failing("A", AdapterType::Trojan, "refused");
+        let b = MockProxy::new_failing("B", AdapterType::Trojan, "refused");
+        // B was marked dead by another group's health bit, while A is alive_for_url
+        // but enters adaptive cooldown during a failed dial.
+        b.set_alive(false);
+        let group = LoadBalanceGroup::new(
+            "smart",
+            vec![Arc::clone(&a) as Arc<dyn Proxy>, b as Arc<dyn Proxy>],
+            LbStrategy::adaptive(AdaptiveOptions {
+                max_attempts: 1,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        // Put A into adaptive cooldown via its state.
+        let candidates = group
+            .adaptive()
+            .unwrap()
+            .candidates(vec![a as Arc<dyn Proxy>]);
+        let err = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let _ = group
+            .adaptive()
+            .unwrap()
+            .dial_for(candidates, meowz_common::Network::Tcp, false, |_| {
+                let err = std::io::Error::from(err.kind());
+                async move { Err::<(), _>(MeowZError::Io(err)) }
+            })
+            .await;
+
+        let picked = group
+            .unwrap_proxy(&Metadata::default(), false)
+            .expect("unwrap must fall back to B instead of returning None");
+        assert_eq!(picked.name(), "B");
     }
 }

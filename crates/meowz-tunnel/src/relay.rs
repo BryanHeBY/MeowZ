@@ -268,12 +268,65 @@ fn wants_bulk_upgrade(amt: u64, buf_len: usize) -> bool {
     amt >= RELAY_BULK_UPGRADE_BYTES && buf_len < RELAY_BULK_BUF_SIZE
 }
 
+/// Typed marker attached to relay `io::Error`s that originated on the proxy
+/// side (proxy write/read fault or whole-connection idle timeout), preserving
+/// the underlying `ErrorKind` and display message while letting adaptive
+/// telemetry ignore client-side cancels/resets.
+#[derive(Debug)]
+struct ProxyRelayFault(String);
+
+impl std::fmt::Display for ProxyRelayFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProxyRelayFault {}
+
+pub(crate) fn is_proxy_side_relay_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ProxyRelayFault>)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IoSide {
+    Reader,
+    Writer,
+}
+
+#[derive(Debug)]
+struct HalfCopyError {
+    side: IoSide,
+    error: io::Error,
+}
+
+impl HalfCopyError {
+    fn reader(error: io::Error) -> Self {
+        Self {
+            side: IoSide::Reader,
+            error,
+        }
+    }
+
+    fn writer(error: io::Error) -> Self {
+        Self {
+            side: IoSide::Writer,
+            error,
+        }
+    }
+}
+
 // Keep the error kind unchanged so diagnostics never alter relay behavior.
 // Applied once per failure path, by the bidirectional loop, which supplies
 // the direction label; `HalfCopy` below propagates the raw error, so the
 // message composes to `client-to-proxy: connection reset by peer`.
-fn relay_operation_error(operation: &str, error: &io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{operation}: {error}"))
+fn relay_operation_error(operation: &str, error: &io::Error, proxy_side: bool) -> io::Error {
+    let message = format!("{operation}: {error}");
+    if proxy_side {
+        io::Error::new(error.kind(), ProxyRelayFault(message))
+    } else {
+        io::Error::new(error.kind(), message)
+    }
 }
 
 struct HalfCopy<'buf> {
@@ -317,7 +370,7 @@ impl<'buf> HalfCopy<'buf> {
         views: Option<(TcpView<R>, TcpView<W>)>,
         wb_writer: Option<WriteBytesView<W>>,
         on_progress: &mut F,
-    ) -> io::Result<Cycle>
+    ) -> Result<Cycle, HalfCopyError>
     where
         R: AsyncRead + Unpin + ?Sized,
         W: AsyncWrite + Unpin + ?Sized,
@@ -385,14 +438,14 @@ impl<'buf> HalfCopy<'buf> {
                     self.pos = 0;
                     self.cap = filled;
                 }
-                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Err(e)) => return Err(HalfCopyError::reader(e)),
                 Poll::Pending => {
                     // Nothing buffered and the reader is idle: push written
                     // bytes to the peer before parking this direction.
                     if self.need_flush {
                         match Pin::new(&mut *writer).poll_flush(cx) {
                             Poll::Ready(Ok(())) => self.need_flush = false,
-                            Poll::Ready(Err(e)) => return Err(e),
+                            Poll::Ready(Err(e)) => return Err(HalfCopyError::writer(e)),
                             Poll::Pending => return Ok(Cycle::Pending),
                         }
                     }
@@ -438,16 +491,16 @@ impl<'buf> HalfCopy<'buf> {
                     // hard error, never a silent fallback (the `pending`
                     // bytes must not move to a different write path).
                     let Some(view) = wb_writer else {
-                        return Err(io::Error::new(
+                        return Err(HalfCopyError::writer(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "BytesMut scratch without a WriteBytes probe",
-                        ));
+                        )));
                     };
                     let Some(wb) = view(&mut *writer) else {
-                        return Err(io::Error::new(
+                        return Err(HalfCopyError::writer(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "writer lost its WriteBytes path mid-direction",
-                        ));
+                        )));
                     };
                     match Pin::new(wb).poll_write_bytes(cx, pending) {
                         // `Ready` may leave an unaccepted remainder in
@@ -467,10 +520,10 @@ impl<'buf> HalfCopy<'buf> {
             };
             match written {
                 Poll::Ready(Ok(0)) => {
-                    return Err(io::Error::new(
+                    return Err(HalfCopyError::writer(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "write zero bytes to writer",
-                    ));
+                    )));
                 }
                 Poll::Ready(Ok(n)) => {
                     self.pos += n;
@@ -478,7 +531,7 @@ impl<'buf> HalfCopy<'buf> {
                     on_progress(n as u64);
                     self.need_flush = true;
                 }
-                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Err(e)) => return Err(HalfCopyError::writer(e)),
                 // Blocked on the writer — retrying this direction cannot help
                 // until its waker fires, even though bytes may have moved.
                 Poll::Pending => return Ok(Cycle::Pending),
@@ -488,7 +541,7 @@ impl<'buf> HalfCopy<'buf> {
         if self.read_done {
             return match Pin::new(&mut *writer).poll_shutdown(cx) {
                 Poll::Ready(Ok(())) => Ok(Cycle::Done),
-                Poll::Ready(Err(e)) => Err(e),
+                Poll::Ready(Err(e)) => Err(HalfCopyError::writer(e)),
                 Poll::Pending => Ok(Cycle::Pending),
             };
         }
@@ -799,7 +852,11 @@ where
                     }
                     Ok(Cycle::Pending) => a_parked = true,
                     Err(e) => {
-                        return Poll::Ready(Err(relay_operation_error("client-to-proxy", &e)))
+                        return Poll::Ready(Err(relay_operation_error(
+                            "client-to-proxy",
+                            &e.error,
+                            matches!(e.side, IoSide::Writer),
+                        )))
                     }
                 }
             }
@@ -820,7 +877,11 @@ where
                     }
                     Ok(Cycle::Pending) => b_parked = true,
                     Err(e) => {
-                        return Poll::Ready(Err(relay_operation_error("proxy-to-client", &e)))
+                        return Poll::Ready(Err(relay_operation_error(
+                            "proxy-to-client",
+                            &e.error,
+                            matches!(e.side, IoSide::Reader),
+                        )))
                     }
                 }
             }
@@ -885,7 +946,7 @@ where
                 if sleep.poll(cx).is_ready() {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "relay idle timeout",
+                        ProxyRelayFault("relay idle timeout".into()),
                     )));
                 }
             }
@@ -1944,5 +2005,147 @@ mod tests {
         );
         assert_eq!(&second[..7], &[0u8; 7]);
         assert_eq!(&second[7..], &second_fill[..]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_side_relay_error_distinguishes_client_and_proxy_faults() {
+        struct FaultStream {
+            read_err: Option<io::ErrorKind>,
+            write_err: Option<io::ErrorKind>,
+            read_payload: Option<Vec<u8>>,
+        }
+        impl AsyncRead for FaultStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if let Some(payload) = self.read_payload.take() {
+                    buf.put_slice(&payload);
+                    return Poll::Ready(Ok(()));
+                }
+                if let Some(kind) = self.read_err.take() {
+                    return Poll::Ready(Err(io::Error::new(kind, "injected read fault")));
+                }
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for FaultStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if let Some(kind) = self.write_err.take() {
+                    return Poll::Ready(Err(io::Error::new(kind, "injected write fault")));
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let cases = [
+            // 1. Client read reset -> NOT proxy side
+            (
+                FaultStream {
+                    read_err: Some(io::ErrorKind::ConnectionReset),
+                    write_err: None,
+                    read_payload: None,
+                },
+                FaultStream {
+                    read_err: None,
+                    write_err: None,
+                    read_payload: None,
+                },
+                false,
+            ),
+            // 2. Client write broken pipe after proxy answered -> NOT proxy side
+            (
+                FaultStream {
+                    read_err: None,
+                    write_err: Some(io::ErrorKind::BrokenPipe),
+                    read_payload: None,
+                },
+                FaultStream {
+                    read_err: None,
+                    write_err: None,
+                    read_payload: Some(b"reply".to_vec()),
+                },
+                false,
+            ),
+            // 3. Proxy write reset -> IS proxy side
+            (
+                FaultStream {
+                    read_err: None,
+                    write_err: None,
+                    read_payload: Some(b"req".to_vec()),
+                },
+                FaultStream {
+                    read_err: None,
+                    write_err: Some(io::ErrorKind::ConnectionReset),
+                    read_payload: None,
+                },
+                true,
+            ),
+            // 4. Proxy read reset -> IS proxy side
+            (
+                FaultStream {
+                    read_err: None,
+                    write_err: None,
+                    read_payload: None,
+                },
+                FaultStream {
+                    read_err: Some(io::ErrorKind::ConnectionReset),
+                    write_err: None,
+                    read_payload: None,
+                },
+                true,
+            ),
+        ];
+
+        for (idx, (mut client, mut proxy, expected_proxy_side)) in cases.into_iter().enumerate() {
+            let mut buf_a = [0u8; 64];
+            let mut buf_b = [0u8; 64];
+            let err = copy_bidirectional_buf(&mut client, &mut proxy, &mut buf_a, &mut buf_b)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                is_proxy_side_relay_error(&err),
+                expected_proxy_side,
+                "case {idx}: err={err}"
+            );
+        }
+
+        // 5. Whole-connection idle timeout -> IS proxy side
+        let mut client = FaultStream {
+            read_err: None,
+            write_err: None,
+            read_payload: None,
+        };
+        let mut proxy = FaultStream {
+            read_err: None,
+            write_err: None,
+            read_payload: None,
+        };
+        let mut buf_a = [0u8; 64];
+        let mut buf_b = [0u8; 64];
+        let err = copy_bidirectional_buf_tracked_idle(
+            &mut client,
+            &mut proxy,
+            &mut buf_a,
+            &mut buf_b,
+            |_| {},
+            |_| {},
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(is_proxy_side_relay_error(&err));
     }
 }

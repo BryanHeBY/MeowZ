@@ -43,21 +43,20 @@ pub async fn measure(
         .map_err(|_| "speed test setup timed out")??;
     let setup = started.elapsed();
 
-    let host = if url.host.contains(':') {
-        format!("[{}]:{}", url.host, url.port)
-    } else {
-        format!("{}:{}", url.host, url.port)
+    let host = url.host_header();
+    let head = match direction {
+        Direction::Download => format!(
+            "GET {} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\
+             Accept-Encoding: identity\r\n\r\n",
+            url.path
+        ),
+        Direction::Upload => format!(
+            "POST {} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\
+             Accept-Encoding: identity\r\nContent-Type: application/octet-stream\r\n\
+             Content-Length: {bytes}\r\n\r\n",
+            url.path
+        ),
     };
-    let (method, body_bytes) = match direction {
-        Direction::Download => ("GET", 0),
-        Direction::Upload => ("POST", bytes),
-    };
-    let head = format!(
-        "{method} {} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\
-         Accept-Encoding: identity\r\nContent-Type: application/octet-stream\r\n\
-         Content-Length: {body_bytes}\r\n\r\n",
-        url.path
-    );
     timeout_at(deadline, stream.write_all(head.as_bytes()))
         .await
         .map_err(|_| "speed test request timed out")?
@@ -239,6 +238,74 @@ mod tests {
             .await;
             assert_eq!(result.is_ok(), success);
         }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adaptive_download_omits_body_headers_and_host_header_omits_default_ports() {
+        assert_eq!(
+            ParsedUrl::parse("https://speed.example.net/bin")
+                .unwrap()
+                .host_header(),
+            "speed.example.net"
+        );
+        assert_eq!(
+            ParsedUrl::parse("http://speed.example.net:80/bin")
+                .unwrap()
+                .host_header(),
+            "speed.example.net"
+        );
+        assert_eq!(
+            ParsedUrl::parse("https://speed.example.net:8443/bin")
+                .unwrap()
+                .host_header(),
+            "speed.example.net:8443"
+        );
+        assert_eq!(
+            ParsedUrl::parse("https://[::1]/bin").unwrap().host_header(),
+            "[::1]"
+        );
+        assert_eq!(
+            ParsedUrl::parse("http://[::1]:8080/bin")
+                .unwrap()
+                .host_header(),
+            "[::1]:8080"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}/down");
+        let server = tokio::spawn(async move {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            assert!(head.starts_with("GET /down HTTP/1.0\r\n"));
+            assert!(head.contains(&format!("Host: {addr}\r\n")));
+            assert!(!head.to_ascii_lowercase().contains("content-length:"));
+            assert!(!head.to_ascii_lowercase().contains("content-type:"));
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\n0123456789abcdef")
+                .await
+                .unwrap();
+        });
+        let result = measure(
+            &DirectAdapter::new(),
+            &endpoint,
+            Direction::Download,
+            8,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.bytes, 8);
         server.await.unwrap();
     }
 }
