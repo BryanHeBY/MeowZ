@@ -2,6 +2,7 @@ use anyhow::Context;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 
 use crate::socks5_client::socks5_connect;
 
@@ -11,6 +12,12 @@ use crate::socks5_client::socks5_connect;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Per-round-trip bound for the small-message loop.
 const MSG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The single bulk sample shared by the throughput suite's last case and
+/// the server-inbound matrix's W1: 64 MiB uploaded and echoed
+/// concurrently, 134,217,728 total bytes on the wire.
+pub const BULK_LABEL: &str = "64 MB x 1";
+pub const BULK_SIZE: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ThroughputResult {
@@ -30,7 +37,7 @@ async fn exchange_large(
 ) -> anyhow::Result<u64> {
     let (mut rd, mut wr) = tokio::io::split(stream);
     let exchange = async {
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             let chunk = vec![0xABu8; 64 * 1024];
             let mut remaining = size;
@@ -71,6 +78,12 @@ async fn exchange_large(
 }
 
 /// Large transfer: write `size` bytes, read them back, using concurrent read+write.
+///
+/// The two workers are scoped to a `JoinSet` under the transfer deadline:
+/// both are joined on success, an ordinary error in either shuts the set
+/// down, and dropping the set aborts the survivor when the deadline or a
+/// caller-side cancellation hits — no spawned half of the measurement
+/// outlives the function.
 async fn run_large_transfer(
     proxy: SocketAddr,
     echo: SocketAddr,
@@ -115,6 +128,25 @@ async fn run_small_messages(
     Ok((total_bytes, elapsed))
 }
 
+/// The `64 MB x 1` bulk sample as a labeled result — the one large-transfer
+/// measurement the throughput suite's last case and the server-inbound
+/// matrix's W1 share. The timer starts after the SOCKS5 connect, covers
+/// full read and write completion, and the score is bidirectional Gbps.
+pub async fn bench_bulk_sample(
+    proxy: SocketAddr,
+    echo: SocketAddr,
+) -> anyhow::Result<ThroughputResult> {
+    let (total_bytes, elapsed) = run_large_transfer(proxy, echo, BULK_SIZE).await?;
+    let gbps = (total_bytes as f64 * 8.0) / elapsed / 1e9;
+    eprintln!("  throughput {BULK_LABEL}: {gbps:.2} Gbps");
+    Ok(ThroughputResult {
+        label: BULK_LABEL.to_string(),
+        total_bytes,
+        elapsed_secs: elapsed,
+        gbps,
+    })
+}
+
 pub async fn bench_throughput(
     proxy: SocketAddr,
     echo: SocketAddr,
@@ -156,18 +188,7 @@ pub async fn bench_throughput(
     }
 
     // Large single transfer
-    {
-        let label = "64 MB x 1";
-        let (total_bytes, elapsed) = run_large_transfer(proxy, echo, 64 * 1024 * 1024).await?;
-        let gbps = (total_bytes as f64 * 8.0) / elapsed / 1e9;
-        eprintln!("  throughput {label}: {gbps:.2} Gbps");
-        results.push(ThroughputResult {
-            label: label.to_string(),
-            total_bytes,
-            elapsed_secs: elapsed,
-            gbps,
-        });
-    }
+    results.push(bench_bulk_sample(proxy, echo).await?);
 
     // Four simultaneous 16 MiB streams; connection setup is outside the
     // wall-clock interval, as it is for the existing large transfer cases.
@@ -179,7 +200,7 @@ pub async fn bench_throughput(
             streams.push(socks5_connect(proxy, echo).await?);
         }
         let start = Instant::now();
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = JoinSet::new();
         for stream in streams {
             tasks.spawn(exchange_large(stream, SIZE, TRANSFER_TIMEOUT));
         }
@@ -207,7 +228,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn truncated_echo_is_not_a_throughput_result() {
+    async fn half_closed_truncated_echo_fails_fast_without_write_close() {
+        // The peer echoes a prefix, half-closes only its sending side,
+        // then keeps the connection open without reading further. A full
+        // close could make this pass on a write error alone; here the
+        // writer remains viable and eventually blocks on the unread
+        // upload, so only prompt handling of the reader's short EOF can
+        // finish within the test bound.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -223,18 +250,29 @@ mod tests {
                 .unwrap();
             let mut payload = [0; 4096];
             stream.read_exact(&mut payload).await.unwrap();
-            // Accept the entire upload but return only half of its echo.
             stream.write_all(&payload[..2048]).await.unwrap();
+            stream.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(stream);
         });
+        let started = Instant::now();
         let error = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_large_transfer(proxy, "127.0.0.1:9".parse().unwrap(), 4096),
+            Duration::from_secs(2),
+            run_large_transfer(proxy, "127.0.0.1:9".parse().unwrap(), BULK_SIZE),
         )
         .await
-        .expect("truncated echo should finish promptly")
+        .expect("half-closed truncated echo should fail fast")
         .expect_err("an incomplete transfer must not produce a throughput score");
-        assert!(error.to_string().contains("received 2048 of 4096"));
-        server.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the sample must not burn the transfer or pair deadline"
+        );
+        assert!(
+            format!("{error:#}").contains("received 2048 of"),
+            "the short read is reported, got: {error:#}"
+        );
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

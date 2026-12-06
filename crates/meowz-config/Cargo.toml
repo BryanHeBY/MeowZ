@@ -46,6 +46,10 @@ hysteria2 = ["meowz-proxy/hysteria2"]
 # public key; on other build modes that one check is deferred to listener
 # startup (meowz-listener holds meowz-wireguard's x25519).
 wireguard = ["meowz-proxy/wireguard", "dep:x25519-dalek"]
+# Cloudflare WARP MASQUE outbound (issue #1043) — quiche/boring TLS + the
+# shared smoltcp socket table; opt-in, bundled into the app `full`
+# profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).
+masque = ["meowz-proxy/masque"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["meowz-proxy/trusttunnel"]
 # `quic: true` for that outbound; see meowz-proxy's `trusttunnel-h3`.

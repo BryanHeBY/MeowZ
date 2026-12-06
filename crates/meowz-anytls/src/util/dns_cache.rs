@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::lookup_host;
 use tokio::sync::RwLock;
-use tracing::{debug, info, trace};
+use tracing::{debug, info};
 
 /// TTL for cached DNS entries.
 const DEFAULT_TTL: Duration = Duration::from_secs(60);
@@ -46,9 +46,7 @@ impl DnsCache {
             && !entry.addresses.is_empty()
         {
             let index = entry.next_index % entry.addresses.len();
-            let addr = entry.addresses[index];
-            trace!("[DNS] Cache hit for {} -> {}", host, addr);
-            return Some(addr);
+            return Some(entry.addresses[index]);
         }
         None
     }

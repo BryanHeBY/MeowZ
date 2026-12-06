@@ -117,12 +117,40 @@ the canonical, in-repo source a release is cut from.
   once and falls back to Mozilla + native. Hostname and chain verification
   stay on; outbound proxy TLS is unchanged. (#1031)
 
+### Changed
+
+- **Breaking:** omitted `strict` now uses strict admission for operator-authored routing policy. Malformed or unknown `rules:` entries, unresolved `RULE-SET` references (including nested/logic uses), defective dead-domain or accidental match-all domain payloads, strict-checked `sub-rules:` defects, and malformed local `file:`/`inline:` rule-provider entries now fail config validation instead of being silently skipped. Set `strict: false` explicitly to retain the previous lenient rule behavior. This split does not broaden default strictness for proxies, DNS, provider definitions, remote HTTP payloads/caches, subscriptions, or subscription-contributed rules; `strict: true` keeps its existing broader opt-in meaning. `PUT /configs?force=true` may still degrade unrelated defects, but it no longer persists a candidate whose rules violate the policy that candidate declares, and rejected reloads leave the committed document and live routing untouched. Rule diagnostics now name the source, original one-based item number, quoted item, provider/file, and underlying reason. (#1062)
+
 ### Fixed
 
 - Improve reliability during Linux network changes and DNS reloads, and make
   AnyTLS session cleanup more predictable. Refine Shadowsocks and WebSocket I/O.
 - Reject invalid static proxies at config load and validate listener material
   during `meowz -t` so configuration errors surface before deployment.
+
+- Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.
+
+- Use the requested destination port when the vendored `meowz-anytls`
+  server reuses a cached DNS address: entries key on the bare hostname
+  but carry the populating lookup's port, so a same-host request at a
+  different destination port used to dial that first lookup's port.
+  This is the vendored-server path only (embedded test fixtures and
+  downstream `meowz-anytls` crate consumers) — MeowZ's production AnyTLS
+  inbound terminates in the listener and resolves through the tunnel,
+  so its behavior is unchanged. (#1058)
+
+- TUN UDP flows admitted before an outbound reset are cancelled even if their tasks have not started.
+- SOCKS5 UDP replies from the address a fake-IP destination resolved to
+  carry that fake IP as their source again, as in mihomo, so clients with a
+  connected UDP socket accept them.
+- SOCKS5 UDP outbound resets cancel pending DNS, route selection and dials for already admitted destinations.
+- AnyTLS outbound sessions are exclusively checked out per concurrent
+  stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
+  each use their own TLS session; a healthy session still returns to
+  idle for sequential reuse and skips the handshake. Dropping a
+  checkout closes that session; off-runtime Drop and aborted idle
+  cleanup still close the transport; `close().await` returns only
+  after the session is idle again. (#1015)
 
 - `proxy-providers.*.filter` / `exclude-filter` and the group-level fields
   of the same name now compile with `fancy-regex`, which supports the

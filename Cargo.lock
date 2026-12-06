@@ -2618,13 +2618,18 @@ name = "meowz-bench"
 version = "1.3.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "hickory-proto",
  "libc",
+ "rcgen 0.13.2",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -2911,6 +2916,7 @@ dependencies = [
  "tracing-subscriber",
  "x25519-dalek",
  "yamux",
+ "zeroize",
 ]
 
 [[package]]
@@ -2956,6 +2962,7 @@ dependencies = [
  "hmac",
  "http",
  "httparse",
+ "libc",
  "md5",
  "pbkdf2",
  "rand 0.9.5",
@@ -3027,9 +3034,12 @@ dependencies = [
 name = "meowz-wgstack"
 version = "1.3.0"
 dependencies = [
+ "async-trait",
  "bytes",
+ "ipnet",
  "libc",
  "meowz-common",
+ "rand 0.9.5",
  "smoltcp",
  "socket2 0.5.10",
  "tokio",
