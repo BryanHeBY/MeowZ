@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 const SALAMANDER_SALT_LEN: usize = 8;
 const HY2_MIN_HOP_INTERVAL_SECS: u64 = 5;
 const HY2_DEFAULT_HOP_INTERVAL_SECS: u64 = 30;
+const HY2_MIN_RECOVERY_HOP_INTERVAL: Duration = Duration::from_millis(250);
 
 /// First-byte bit of a Gecko fragment frame. It is also the QUIC long-header
 /// bit, so the sender fragments exactly the long-header (handshake) packets.
@@ -346,6 +347,16 @@ pub(crate) struct HopState {
     max: Duration,
     current: u16,
     next: Instant,
+    last_hop: Instant,
+    acknowledged_bytes: u64,
+    stalled_recovery_timeouts: u8,
+    race: Option<PortRace>,
+}
+
+#[derive(Debug)]
+struct PortRace {
+    backup: u16,
+    needs_probe: bool,
 }
 
 impl HopState {
@@ -370,28 +381,35 @@ impl HopState {
         // — issue #648).
         let min_secs = min_secs.min(meowz_common::MAX_DURATION_SECS);
         let max_secs = max_secs.min(meowz_common::MAX_DURATION_SECS);
+        let now = Instant::now();
         let mut state = Self {
             server_addr,
             ports,
             min: Duration::from_secs(min_secs),
             max: Duration::from_secs(max_secs),
             current: 0,
-            next: Instant::now(),
+            next: now,
+            last_hop: now,
+            acknowledged_bytes: 0,
+            stalled_recovery_timeouts: 0,
+            race: None,
         };
-        state.rotate(Instant::now());
+        state.rotate(now);
         Ok(Some(state))
     }
 
-    /// Destination address for an outgoing datagram: the current hop port on
-    /// the server IP.
-    pub(crate) fn outgoing(&mut self) -> SocketAddr {
+    /// Send normally to one port. A recovery race may copy one QUIC packet
+    /// to its backup port before settling on the first usable reply.
+    pub(crate) fn outgoing(&mut self) -> (SocketAddr, Option<SocketAddr>) {
         let now = Instant::now();
         if now >= self.next {
             self.rotate(now);
         }
-        let mut addr = self.server_addr;
-        addr.set_port(self.current);
-        addr
+        let ip = self.server_addr.ip();
+        let backup = self.race.as_mut().and_then(|race| {
+            std::mem::take(&mut race.needs_probe).then(|| SocketAddr::new(ip, race.backup))
+        });
+        (SocketAddr::new(ip, self.current), backup)
     }
 
     /// Normalise an incoming source back to the canonical server address if it
@@ -404,9 +422,57 @@ impl HopState {
         }
     }
 
+    pub(crate) fn can_change_port(&self) -> bool {
+        self.ports.has_alternative()
+    }
+
+    pub(crate) fn is_racing_source(&self, source: SocketAddr) -> bool {
+        self.race.as_ref().is_some_and(|race| {
+            source.ip() == self.server_addr.ip()
+                && (source.port() == self.current || source.port() == race.backup)
+        })
+    }
+
+    pub(crate) fn confirm_race(&mut self, source: SocketAddr, now: Instant, acknowledged: u64) {
+        self.current = source.port();
+        self.acknowledged_bytes = acknowledged;
+        self.set_hop(now);
+    }
+
+    /// Reuse the QUIC recovery flight for reachability recovery. The peer
+    /// can still send packets when the outbound leg is blackholed, so count
+    /// newly acknowledged bytes as progress. Once the peer has acknowledged
+    /// data, tolerate an isolated loss or delayed ACK before moving ports.
+    pub(crate) fn on_recovery_timeout(&mut self, now: Instant, acknowledged: u64, race: bool) {
+        if acknowledged != self.acknowledged_bytes {
+            self.acknowledged_bytes = acknowledged;
+            self.stalled_recovery_timeouts = 0;
+        }
+        self.stalled_recovery_timeouts = self.stalled_recovery_timeouts.saturating_add(1);
+        let threshold = if acknowledged == 0 { 1 } else { 2 };
+        if self.stalled_recovery_timeouts >= threshold
+            && now.duration_since(self.last_hop) >= HY2_MIN_RECOVERY_HOP_INTERVAL
+        {
+            self.rotate(now);
+            if race {
+                self.race = Some(PortRace {
+                    backup: self.ports.random_port_except(self.current),
+                    needs_probe: true,
+                });
+            }
+        }
+    }
+
     fn rotate(&mut self, now: Instant) {
-        self.current = self.ports.random_port();
+        self.current = self.ports.random_port_except(self.current);
+        self.set_hop(now);
+    }
+
+    fn set_hop(&mut self, now: Instant) {
+        self.last_hop = now;
         self.next = now + self.next_interval();
+        self.stalled_recovery_timeouts = 0;
+        self.race = None;
     }
 
     fn next_interval(&self) -> Duration {
@@ -495,10 +561,28 @@ impl HopPorts {
         }
     }
 
-    fn random_port(&self) -> u16 {
+    fn has_alternative(&self) -> bool {
         match self {
-            Self::All => (1 + rand::random::<u16>() % u16::MAX).max(1),
-            Self::List(ports) => ports[rand::random::<u64>() as usize % ports.len()],
+            Self::All => true,
+            Self::List(ports) => ports.len() > 1,
+        }
+    }
+
+    fn random_port_except(&self, current: u16) -> u16 {
+        match self {
+            Self::All if current == 0 => rand::random_range(1..=u16::MAX),
+            Self::All => {
+                let port = rand::random_range(1..u16::MAX);
+                port + u16::from(port >= current)
+            }
+            Self::List(ports) if ports.len() == 1 => ports[0],
+            Self::List(ports) => match ports.binary_search(&current) {
+                Ok(previous) => {
+                    let index = rand::random_range(0..ports.len() - 1);
+                    ports[index + usize::from(index >= previous)]
+                }
+                Err(_) => ports[rand::random_range(0..ports.len())],
+            },
         }
     }
 }
@@ -744,5 +828,66 @@ mod tests {
         assert!(ports.contains(8443));
         assert!(ports.contains(8445));
         assert!(!ports.contains(8446));
+    }
+
+    #[test]
+    fn recovery_hops_require_consecutive_timeouts_without_a_reply() {
+        let mut hop = HopState::new("127.0.0.1:443".parse().unwrap(), "443,8443", 30, 30)
+            .unwrap()
+            .unwrap();
+        let initial = hop.current;
+        let first_timeout = hop.last_hop + Duration::from_secs(1);
+        hop.on_recovery_timeout(first_timeout, 2, false);
+        hop.on_recovery_timeout(first_timeout + Duration::from_secs(1), 3, false);
+        assert_eq!(hop.current, initial);
+
+        let outage = first_timeout + Duration::from_secs(2);
+        hop.on_recovery_timeout(outage, 3, false);
+        let recovered = hop.current;
+        assert_ne!(recovered, initial);
+        assert_eq!(hop.next, outage + Duration::from_secs(30));
+
+        hop.on_recovery_timeout(outage + Duration::from_millis(10), 3, false);
+        hop.on_recovery_timeout(outage + Duration::from_millis(20), 3, false);
+        assert_eq!(hop.current, recovered);
+        hop.on_recovery_timeout(outage + HY2_MIN_RECOVERY_HOP_INTERVAL, 3, false);
+        assert_eq!(hop.current, initial);
+    }
+
+    #[test]
+    fn recovery_race_probes_at_most_one_backup_and_keeps_the_winner() {
+        let mut hop = HopState::new("127.0.0.1:443".parse().unwrap(), "443,8443", 30, 30)
+            .unwrap()
+            .unwrap();
+        let (initial, backup) = hop.outgoing();
+        assert!(backup.is_none());
+
+        let recovery = hop.last_hop + HY2_MIN_RECOVERY_HOP_INTERVAL;
+        hop.on_recovery_timeout(recovery, 0, true);
+        let (primary, backup) = hop.outgoing();
+        assert_ne!(primary, initial);
+        assert_eq!(backup, Some(initial));
+        assert_eq!(hop.outgoing(), (primary, None));
+
+        assert!(hop.is_racing_source(initial));
+        assert!(!hop.is_racing_source("127.0.0.2:443".parse().unwrap()));
+        hop.confirm_race(initial, recovery, 1200);
+        assert_eq!(hop.outgoing(), (initial, None));
+        assert!(!hop.is_racing_source(primary));
+    }
+
+    #[test]
+    fn configured_hops_exclude_the_current_port_when_there_is_an_alternative() {
+        let only = HopPorts::parse("443,443").unwrap().unwrap();
+        assert!(!only.has_alternative());
+        assert_eq!(only.random_port_except(443), 443);
+
+        let both = HopPorts::parse("443,8443").unwrap().unwrap();
+        assert!(both.has_alternative());
+        assert_eq!(both.random_port_except(443), 8443);
+        assert_eq!(both.random_port_except(8443), 443);
+        for previous in [1, 443, u16::MAX] {
+            assert_ne!(HopPorts::All.random_port_except(previous), previous);
+        }
     }
 }

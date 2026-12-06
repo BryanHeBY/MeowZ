@@ -173,6 +173,7 @@ const HYSTERIA2_NODE_KEYS: &[&str] = &[
     "obfs-min-packet-size",
     "obfs-max-packet-size",
     "hop-interval",
+    "hop-race",
     "fingerprint",
     "fast-open",
     "alpn",

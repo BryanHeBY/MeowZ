@@ -9,6 +9,9 @@ pub struct Config {
     pub hop_ports: String,
     pub hop_interval_min_secs: u64,
     pub hop_interval_max_secs: u64,
+    /// Copy one QUIC recovery flight to a second configured port. The
+    /// platform default is enabled on desktop and disabled on mobile.
+    pub hop_race: Option<bool>,
     pub pin_sha256: String,
     /// Return after sending the request instead of waiting for the remote dial response.
     pub fast_open: bool,

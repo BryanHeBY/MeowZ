@@ -2875,18 +2875,27 @@ fn parse_hysteria2(
     }
 
     let mut hop_interval = parse_hy2_hop_interval(name, config.get("hop-interval"))?;
+    let mut hop_race = config
+        .get("hop-race")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| format!("hysteria2[{name}]: 'hop-race' must be a boolean"))
+        })
+        .transpose()?;
     let mut ports = ports;
     // A `dialer-proxy` chain binds the QUIC connection to one front UDP
     // association — a connected endpoint has no second port to hop to.
     // Hopping config is legal beside it, so warn and drop it rather than
     // reject: the driver also skips `HopState` on an injected endpoint.
-    if dialer.is_proxy() && (ports.is_some() || hop_interval.is_some()) {
+    if dialer.is_proxy() && (ports.is_some() || hop_interval.is_some() || hop_race.is_some()) {
         tracing::warn!(
             "hysteria2[{name}]: `ports`/`hop-interval` are ignored with `dialer-proxy` \
-             — a front association is bound to a single peer port and cannot hop"
+             — a front association is bound to a single peer port and cannot hop or race"
         );
         ports = None;
         hop_interval = None;
+        hop_race = None;
     }
     let fingerprint = parse_hy2_fingerprint(name, config.get("fingerprint"))?;
     let fast_open = config
@@ -2930,6 +2939,7 @@ fn parse_hysteria2(
             ports,
             hop_interval: hop_interval
                 .map(|(min_secs, max_secs)| Hy2HopInterval { min_secs, max_secs }),
+            hop_race,
             fingerprint,
             fast_open,
             windows,
@@ -8325,8 +8335,8 @@ tls: true
     }
 
     /// A `dialer-proxy` chain binds the QUIC endpoint to one front UDP
-    /// association, so `ports`/`hop-interval` can never take effect: the
-    /// parser warns once and drops them instead of rejecting a config the
+    /// association, so port rotation and racing cannot take effect. The
+    /// parser warns once and drops those fields instead of rejecting a config the
     /// operator may share with an unchained build.
     #[cfg(feature = "hysteria2")]
     #[test]
@@ -8337,7 +8347,7 @@ tls: true
         let dialer: Arc<dyn meowz_proxy::dialer::TcpDialer> =
             Arc::new(NamedProxyDialer::new(DialerTarget::new("front", &registry)));
         let cfg = hy2_config(
-            "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: '443,8443'\nhop-interval: 10-30\npassword: secret\n",
+            "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: '443,8443'\nhop-interval: 10-30\nhop-race: true\npassword: secret\n",
         );
         let (parsed, logs) = capture_warns(|| super::parse_proxy_with_dialer(&cfg, &dialer, true));
         parsed.expect("hopping fields under dialer-proxy warn, not error");
@@ -8348,13 +8358,25 @@ tls: true
         // Without the chain the same fields stay: direct builds keep the
         // hop behaviour the config asked for.
         let cfg = hy2_config(
-            "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: '443,8443'\nhop-interval: 10-30\npassword: secret\n",
+            "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: '443,8443'\nhop-interval: 10-30\nhop-race: false\npassword: secret\n",
         );
         let (_, logs) = capture_warns(|| parse_proxy(&cfg).unwrap());
         assert!(
             !logs.contains("ports`/`hop-interval"),
             "an unchained node must not warn, got: {logs}"
         );
+    }
+
+    #[cfg(feature = "hysteria2")]
+    #[test]
+    fn hysteria2_hop_race_rejects_non_boolean_values() {
+        let cfg = hy2_config(
+            "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: '443,8443'\nhop-race: 'true'\npassword: secret\n",
+        );
+        assert!(parse_proxy(&cfg)
+            .err()
+            .unwrap()
+            .contains("must be a boolean"));
     }
 
     /// A `ports`-only hysteria2 node (and the `port: 0` spelling of one)

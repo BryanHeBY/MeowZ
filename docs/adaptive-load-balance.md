@@ -86,6 +86,20 @@ bound interfaces. On embedded mobile platforms the host still controls
 which underlying network an outbound socket uses. A route or network
 reset drops measurements for the retired path generation.
 
+For Hysteria2 servers that expose multiple UDP ports on the same backend,
+configure the ports that the server actually forwards in `ports`. The
+outbound can move QUIC recovery packets to another configured port when
+replies stall. This recovery uses the existing socket and runs independently
+of `hop-interval`. Regular rotation also skips the current port when an
+alternative exists. A `dialer-proxy` association is bound to one server port,
+so port hopping is available on direct Hysteria2 outbounds.
+
+`hop-race: true` on a Hysteria2 node allows one recovery packet to use two
+ports on the same server. A QUIC reply that acknowledges new data selects
+the candidate port. Normal rotation, idle connections and single-port nodes
+use just one port. Racing defaults on for desktop and off for Android and
+iOS. Set `hop-race: false` to use a single port per recovery attempt.
+
 ### Battery settings for hosts
 
 An authenticated controller client may send

@@ -53,6 +53,7 @@ async fn pooled_endpoint_resolution_can_reenter_before_connect_lock() {
                 obfs_password: None,
                 ports: None,
                 hop_interval: None,
+                hop_race: None,
                 fingerprint: None,
                 fast_open: false,
                 windows: Default::default(),

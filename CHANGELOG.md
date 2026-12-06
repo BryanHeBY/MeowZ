@@ -9,6 +9,7 @@ the canonical, in-repo source a release is cut from.
 ## [Unreleased]
 
 - Add adaptive load balancing with per-member weights, latency and throughput preferences, bounded connection failover, and on-demand speed tests.
+- Hysteria2 outbounds with multiple ports can switch ports on QUIC recovery timeouts and keep the same connection. A recovery packet can race two ports on the same server.
 
 ## [1.3.0] - 2026-12-03
 

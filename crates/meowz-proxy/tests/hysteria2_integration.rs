@@ -330,6 +330,7 @@ fn adapter(port: u16, obfs: Option<Hy2Obfs>) -> Hy2Adapter {
             obfs_password: obfs.map(|_| OBFS_PASSWORD.into()),
             ports: None,
             hop_interval: None,
+            hop_race: None,
             fingerprint: None,
             fast_open: true,
             windows: Default::default(),

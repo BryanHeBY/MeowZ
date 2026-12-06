@@ -99,6 +99,164 @@ async fn raw_udp_round_trip_without_http3_datagrams() {
     }
 }
 
+#[tokio::test]
+async fn cold_connection_changes_ports_when_the_first_port_blackholes() {
+    cold_connection_recovers(false).await;
+}
+
+#[tokio::test]
+async fn cold_connection_copies_a_recovery_packet_to_its_backup() {
+    cold_connection_recovers(true).await;
+}
+
+async fn cold_connection_recovers(race: bool) {
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let first_addr = first.local_addr().unwrap();
+    let second_addr = second.local_addr().unwrap();
+    let client = Arc::new(ReconnectableClient::new(
+        Config {
+            server_addr: first_addr.to_string(),
+            server_name: "localhost".into(),
+            insecure: true,
+            hop_ports: format!("{},{}", first_addr.port(), second_addr.port()),
+            hop_interval_min_secs: 30,
+            hop_interval_max_secs: 30,
+            hop_race: Some(race),
+            ..Config::default()
+        },
+        1,
+    ));
+    let opening = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.udp().await }
+    });
+    let (mut first_packet, mut second_packet) = ([0u8; 1600], [0u8; 1600]);
+    // Keep the first address the client actually tries bound but silent.
+    // Both ports are eligible for the random start, so the test exercises
+    // the production selector without depending on an RNG seed.
+    let (blackhole, answering) = timeout(TEST_TIMEOUT, async {
+        tokio::select! {
+            result = first.recv_from(&mut first_packet) => {
+                result.unwrap();
+                (first, second)
+            }
+            result = second.recv_from(&mut second_packet) => {
+                result.unwrap();
+                (second, first)
+            }
+        }
+    })
+    .await
+    .unwrap();
+    if race {
+        // The first port can contain several packets from the initial flight.
+        // Match the actual recovery ciphertext instead of counting those.
+        let (length, _) = timeout(TEST_TIMEOUT, answering.peek_from(&mut second_packet))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                let (n, _) = blackhole.recv_from(&mut first_packet).await.unwrap();
+                if first_packet[..n] == second_packet[..length] {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let peer = peer_on(answering, true, Some(0), 16, 30_000);
+    let mut udp = timeout(TEST_TIMEOUT, opening)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    udp.send(b"recovered", TARGET).unwrap();
+    let (received, _) = timeout(TEST_TIMEOUT, udp.recv()).await.unwrap().unwrap();
+    assert_eq!(received, b"recovered");
+    drop((blackhole, peer));
+}
+
+#[tokio::test]
+async fn established_connection_keeps_its_stream_when_one_hop_port_stops_replying() {
+    let peer = peer(true, Some(0), 16).await;
+    let ports = [
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    ];
+    let [first, second] = ports.each_ref().map(|socket| socket.local_addr().unwrap());
+    let forward = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    forward.connect(peer.addr).await.unwrap();
+    let blackhole = Arc::new(AtomicBool::new(false));
+    let relay = DriverTask::detached(tokio::spawn({
+        let blackhole = Arc::clone(&blackhole);
+        async move {
+            let (mut a, mut b, mut reply) = ([0u8; 2048], [0u8; 2048], [0u8; 2048]);
+            let mut initial_port = None;
+            let mut last_route: Option<(usize, SocketAddr)> = None;
+            loop {
+                let (port, bytes, client) = tokio::select! {
+                    read = ports[0].recv_from(&mut a) => {
+                        let (n, client) = read.unwrap();
+                        (0, &a[..n], client)
+                    }
+                    read = ports[1].recv_from(&mut b) => {
+                        let (n, client) = read.unwrap();
+                        (1, &b[..n], client)
+                    }
+                    read = forward.recv(&mut reply) => {
+                        let n = read.unwrap();
+                        if let Some((port, client)) = last_route {
+                            ports[port].send_to(&reply[..n], client).await.unwrap();
+                        }
+                        continue;
+                    }
+                };
+                let original = *initial_port.get_or_insert(port);
+                if port == original && blackhole.load(Ordering::Relaxed) {
+                    continue;
+                }
+                // Forward both public ports through the same association.
+                // The server sees one peer and keeps its existing connection.
+                last_route = Some((port, client));
+                forward.send(bytes).await.unwrap();
+            }
+        }
+    }));
+    let client = ReconnectableClient::new(
+        Config {
+            server_addr: first.to_string(),
+            server_name: "localhost".into(),
+            insecure: true,
+            hop_ports: format!("{},{}", first.port(), second.port()),
+            hop_interval_min_secs: 30,
+            hop_interval_max_secs: 30,
+            hop_race: Some(true),
+            ..Config::default()
+        },
+        1,
+    );
+    let mut stream = timeout(TEST_TIMEOUT, client.tcp_connect(TARGET))
+        .await
+        .unwrap()
+        .unwrap();
+    for payload in [b"before", b"resume"] {
+        let mut reply = [0; 6];
+        timeout(TEST_TIMEOUT, async {
+            stream.write_all(payload).await.unwrap();
+            stream.flush().await.unwrap();
+            stream.read_exact(&mut reply).await.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out echoing {payload:?}"));
+        assert_eq!(&reply, payload);
+        blackhole.store(true, Ordering::Relaxed);
+    }
+    drop(relay);
+}
+
 async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Connection) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let local = socket.local_addr().unwrap();
@@ -119,6 +277,7 @@ async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Co
             local,
             obfs: None,
             hop: None,
+            hop_race: false,
             cmd_tx: cmd_tx.downgrade(),
             cmd_rx,
             read_notify: Arc::new(Notify::new()),

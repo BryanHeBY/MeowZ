@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
@@ -443,6 +443,15 @@ impl DriverSocket {
             }
         }
     }
+
+    fn try_send_backup(&self, buf: &[u8], dest: SocketAddr) {
+        // The primary send owns the QUIC packet and its write permits. A
+        // speculative copy must never wait for socket capacity or settle a
+        // permit a second time.
+        if let Self::Raw(socket) = self {
+            let _ = socket.try_send_to(buf, dest);
+        }
+    }
 }
 
 // Bound the work between polls of the other driver events. One quantum
@@ -486,6 +495,7 @@ struct State {
     local: SocketAddr,
     obfs: Option<Obfs>,
     hop: Option<HopState>,
+    hop_race: bool,
     cmd_tx: mpsc::WeakSender<Cmd>,
     cmd_rx: mpsc::Receiver<Cmd>,
     read_notify: Arc<Notify>,
@@ -550,6 +560,9 @@ pub(crate) async fn spawn(
         local,
         obfs,
         hop,
+        hop_race: cfg
+            .hop_race
+            .unwrap_or(!cfg!(any(target_os = "android", target_os = "ios"))),
         cmd_tx: cmd_tx.downgrade(),
         cmd_rx,
         read_notify,
@@ -683,7 +696,8 @@ async fn run(
             }
             () = &mut timer, if armed.is_some() => {
                 armed = None;
-                conn.on_timeout();
+                let in_use = !auth_done || !st.streams.is_empty() || !st.udp_sessions.is_empty();
+                on_quic_timeout(&mut conn, st.hop.as_mut(), st.hop_race && in_use);
             }
             () = &mut ack_timer, if ack_since.is_some() => {}
             _ = st.read_notify.notified() => { woke_on_notify = true; }
@@ -813,6 +827,28 @@ async fn run(
     st.queued_udp_writes.clear();
     st.udp_lifecycle.terminate();
     st.closed.store(true, Ordering::Relaxed);
+}
+
+fn on_quic_timeout(conn: &mut quiche::Connection, hop: Option<&mut HopState>, race: bool) {
+    let Some(hop) = hop.filter(|hop| hop.can_change_port()) else {
+        conn.on_timeout();
+        return;
+    };
+    let before = conn.path_stats().find(|path| path.active);
+    conn.on_timeout();
+    let Some(before) = before.filter(|_| !conn.is_closed() && !conn.is_draining()) else {
+        return;
+    };
+    // Idle and key-update timers also call on_timeout. Count only loss
+    // recovery events on the same active QUIC path.
+    if conn.path_stats().any(|path| {
+        path.active
+            && path.local_addr == before.local_addr
+            && path.peer_addr == before.peer_addr
+            && path.total_pto_count > before.total_pto_count
+    }) {
+        hop.on_recovery_timeout(Instant::now(), conn.stats().acked_bytes, race);
+    }
 }
 
 fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
@@ -1344,9 +1380,9 @@ async fn flush_send(
         };
         let emitted = queued_before.saturating_sub(conn.dgram_send_queue_byte_size());
         let writes = take_emitted_udp_writes(st, emitted);
-        let dest = match st.hop.as_mut() {
+        let (dest, backup) = match st.hop.as_mut() {
             Some(hop) => hop.outgoing(),
-            None => info.to,
+            None => (info.to, None),
         };
         tracing::trace!(
             bytes = write,
@@ -1364,12 +1400,18 @@ async fn flush_send(
                         .send_to_tracked(datagram, dest, &mut branch)
                         .await?;
                     drop(branch);
+                    if let Some(backup) = backup {
+                        st.socket.try_send_backup(datagram, backup);
+                    }
                 }
             }
             None => {
                 let mut writes = Some(writes);
                 st.socket.send_to_tracked(packet, dest, &mut writes).await?;
                 drop(writes);
+                if let Some(backup) = backup {
+                    st.socket.try_send_backup(packet, backup);
+                }
             }
         }
     }
@@ -1399,8 +1441,19 @@ fn recv_batch(
 /// Feed one received datagram to quiche, undoing obfs and port-hopping.
 /// Returns 1 when quiche accepted it (counts toward ACK coalescing), 0 when
 /// the datagram was rejected.
-fn accept(st: &mut State, conn: &mut quiche::Connection, pkt: &mut [u8], from: SocketAddr) -> u32 {
-    let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
+fn accept(
+    st: &mut State,
+    conn: &mut quiche::Connection,
+    pkt: &mut [u8],
+    source: SocketAddr,
+) -> u32 {
+    let hop = st.hop.as_mut();
+    let from = hop
+        .as_ref()
+        .map_or(source, |hop| hop.normalize_source(source));
+    let race = hop
+        .filter(|hop| hop.is_racing_source(source))
+        .map(|hop| (hop, conn.stats().acked_bytes));
     let info = quiche::RecvInfo { from, to: st.local };
     let accepted = match st.obfs.as_mut() {
         Some(obfs) => match obfs.decode(pkt, from) {
@@ -1410,7 +1463,18 @@ fn accept(st: &mut State, conn: &mut quiche::Connection, pkt: &mut [u8], from: S
         None => conn.recv(pkt, info),
     };
     match accepted {
-        Ok(_) => 1,
+        Ok(_) => {
+            if let Some((hop, acknowledged)) = race {
+                // A new ACK proves the outgoing leg is making progress.
+                // Packets such as an unrelated peer PING can arrive even
+                // while our sends to that port are being dropped.
+                let progress = conn.stats().acked_bytes;
+                if progress > acknowledged {
+                    hop.confirm_race(source, Instant::now(), progress);
+                }
+            }
+            1
+        }
         Err(e) => {
             tracing::debug!("hysteria2 could not receive QUIC packet: {e}");
             0
