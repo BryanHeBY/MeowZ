@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "adaptive")]
 use super::adaptive::{AdaptiveBalancer, AdaptiveOptions, AdaptiveProbe, AdaptiveSnapshot};
 use super::{DialFailureTracker, UsageTracker};
 
@@ -16,9 +17,11 @@ use super::{DialFailureTracker, UsageTracker};
 pub enum LbStrategy {
     RoundRobin,
     ConsistentHashing,
+    #[cfg(feature = "adaptive")]
     Adaptive(Box<AdaptiveBalancer>),
 }
 
+#[cfg(feature = "adaptive")]
 impl LbStrategy {
     pub fn adaptive(options: AdaptiveOptions) -> std::result::Result<Self, &'static str> {
         AdaptiveBalancer::new(options).map(|state| Self::Adaptive(Box::new(state)))
@@ -80,6 +83,7 @@ impl LoadBalanceGroup {
         }
     }
 
+    #[cfg(feature = "adaptive")]
     pub fn adaptive(&self) -> Option<&AdaptiveBalancer> {
         match &self.strategy {
             LbStrategy::Adaptive(state) => Some(state),
@@ -87,10 +91,12 @@ impl LoadBalanceGroup {
         }
     }
 
+    #[cfg(feature = "adaptive")]
     pub fn adaptive_probe(&self, interval: Duration) -> Option<AdaptiveProbe> {
         self.adaptive()?.probe(self.member_proxies()?, interval)
     }
 
+    #[cfg(feature = "adaptive")]
     pub fn adaptive_snapshot(&self) -> Option<AdaptiveSnapshot> {
         Some(self.adaptive()?.snapshot(self.member_proxies()?))
     }
@@ -282,6 +288,7 @@ impl LoadBalanceGroup {
                 }
                 members.iter().find(|p| usable(p)).map(Arc::clone)
             }
+            #[cfg(feature = "adaptive")]
             LbStrategy::Adaptive(state) => {
                 let network = if udp_only {
                     meowz_common::Network::Udp
@@ -437,6 +444,7 @@ impl ProxyAdapter for LoadBalanceGroup {
         // either — otherwise an empty `select_udp` would surface as
         // NoProxyAvailable (a real failure) instead of the capability
         // refusal it is.
+        #[cfg(feature = "adaptive")]
         if self.adaptive().is_some() {
             return self.any_member(|p| p.support_udp());
         }
@@ -444,11 +452,19 @@ impl ProxyAdapter for LoadBalanceGroup {
     }
 
     fn balances_adaptively(&self) -> bool {
-        self.adaptive().is_some()
+        #[cfg(feature = "adaptive")]
+        {
+            self.adaptive().is_some()
+        }
+        #[cfg(not(feature = "adaptive"))]
+        {
+            false
+        }
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         self.usage.touch_user_traffic(metadata);
+        #[cfg(feature = "adaptive")]
         if let Some(state) = self
             .adaptive()
             .filter(|_| super::front_hop_target(&self.chain_health, metadata, false).is_none())
@@ -481,6 +497,7 @@ impl ProxyAdapter for LoadBalanceGroup {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         self.usage.touch_user_traffic(metadata);
+        #[cfg(feature = "adaptive")]
         if let Some(state) = self
             .adaptive()
             .filter(|_| super::UDP_FRONT_LEASE.try_with(|_| ()).is_err())
@@ -544,6 +561,7 @@ impl ProxyAdapter for LoadBalanceGroup {
     }
 
     fn reset_sessions(&self) {
+        #[cfg(feature = "adaptive")]
         if let Some(state) = self.adaptive() {
             state.reset();
         }
@@ -1666,6 +1684,7 @@ mod tests {
         assert!(g.alive());
     }
 
+    #[cfg(feature = "adaptive")]
     #[tokio::test]
     async fn adaptive_internal_probe_fails_over_when_one_member_is_dead() {
         let mut opts = AdaptiveOptions::default();
@@ -1691,6 +1710,7 @@ mod tests {
         drop(conn);
     }
 
+    #[cfg(feature = "adaptive")]
     #[tokio::test]
     async fn adaptive_unwrap_falls_back_when_alive_member_is_in_cooldown() {
         let a = MockProxy::new_failing("A", AdapterType::Trojan, "refused");

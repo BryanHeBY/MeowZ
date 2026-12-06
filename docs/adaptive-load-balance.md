@@ -1,10 +1,12 @@
 # Adaptive load balancing
 
 Use `type: load-balance` with `strategy: adaptive` to distribute new TCP
-connections and UDP sessions across proxy members. The selected path carries
-the whole connection or session. Several parallel connections can use
-separate paths and share their aggregate capacity. A single connection
-uses the bandwidth of its selected path.
+connections and UDP sessions across proxy members. The `adaptive` Cargo
+feature is enabled by default and included in all `full`/release builds
+(excluded only from `minimal` or `--no-default-features` builds). The selected
+path carries the whole connection or session. Several parallel connections can
+use separate paths and share their aggregate capacity. A single connection uses
+the bandwidth of its selected path.
 
 ```yaml
 proxy-groups:

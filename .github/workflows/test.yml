@@ -681,6 +681,16 @@ jobs:
       - name: meowz-config ss-only unit tests
         run: cargo nextest run -p meowz-config --no-default-features --features ss --lib --retries 2 --no-fail-fast
 
+      # Lightweight feature-off coverage for `adaptive` (default-on in all
+      # full/release builds, compiled out of `minimal`): clippy all four
+      # crates with `--no-default-features` and run the load-balance +
+      # feature-hint contract tests.
+      - name: Adaptive load balancing disabled (lint & contract tests)
+        run: |
+          cargo clippy --locked -p meowz-proxy -p meowz-config -p meowz-tunnel -p meowz-api --no-default-features --all-targets -- -D warnings
+          cargo nextest run -p meowz-proxy --no-default-features --lib group::load_balance --retries 2 --no-fail-fast
+          cargo nextest run -p meowz-config --no-default-features --test config_test adaptive_disabled --retries 2 --no-fail-fast
+
       - name: Feature powerset (depth 2) — meowz-listener
         run: cargo hack check -p meowz-listener --feature-powerset --depth 2 --no-dev-deps
 

@@ -283,6 +283,7 @@ impl std::fmt::Display for ProxyRelayFault {
 
 impl std::error::Error for ProxyRelayFault {}
 
+#[cfg(any(feature = "adaptive", test))]
 pub(crate) fn is_proxy_side_relay_error(err: &io::Error) -> bool {
     err.get_ref()
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ProxyRelayFault>)

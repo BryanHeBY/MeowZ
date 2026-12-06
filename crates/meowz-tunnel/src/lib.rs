@@ -3,6 +3,7 @@
 //! TCP/UDP relay, rule-matching dispatch, and connection statistics.
 //! [`Tunnel`] is the shared engine listeners hand connections to.
 
+#[cfg(feature = "adaptive")]
 mod adaptive_transfer;
 mod app_lookup;
 pub mod health_check;

@@ -1,3 +1,4 @@
+#[cfg(feature = "adaptive")]
 use crate::adaptive_transfer::AdaptiveTransfer;
 use crate::relay::{
     copy_bidirectional_buf_tracked_wg, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
@@ -224,6 +225,7 @@ impl<'a> ConnectionGuard<'a> {
         }
     }
 
+    #[cfg(feature = "adaptive")]
     fn confirm_adaptive_member(
         &self,
         member: &dyn Proxy,
@@ -587,17 +589,23 @@ async fn route_inbound_tcp_scoped<C>(
             drop(route.take());
             match dial {
                 Ok(mut remote) => {
+                    #[cfg(feature = "adaptive")]
                     let actual_proxy = observed
                         .adaptive_flow
                         .as_ref()
                         .and(observed.member.as_deref())
                         .and_then(|member| guard.confirm_adaptive_member(member));
+                    #[cfg(not(feature = "adaptive"))]
+                    let actual_proxy: Option<
+                        Arc<crate::statistics::ProxyTraffic>,
+                    > = None;
                     let proxy_counters = actual_proxy
                         .as_deref()
                         .or_else(|| guard.counters().proxy_traffic());
                     // Reuse the relay's existing counters, including splice
                     // traffic. Active transfer timing, TTFB and post-dial health
                     // are tracked on the stack in `AdaptiveTransfer`.
+                    #[cfg(feature = "adaptive")]
                     let adaptive_transfer = observed
                         .adaptive_flow
                         .map(|path| AdaptiveTransfer::new(path, Arc::clone(guard.counters())));
@@ -613,6 +621,7 @@ async fn route_inbound_tcp_scoped<C>(
                     // (review M9).
                     if !prefix.is_empty() {
                         if let Err(e) = remote.write_all(prefix).await {
+                            #[cfg(feature = "adaptive")]
                             if let Some(transfer) = adaptive_transfer.as_ref() {
                                 transfer.on_relay_error(&e, true);
                             }
@@ -625,6 +634,7 @@ async fn route_inbound_tcp_scoped<C>(
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
                             return;
                         }
+                        #[cfg(feature = "adaptive")]
                         if let Some(transfer) = adaptive_transfer.as_ref() {
                             transfer.on_upload();
                         }
@@ -642,6 +652,7 @@ async fn route_inbound_tcp_scoped<C>(
                         (inbound_tcp_view, proxy_conn_tcp_view),
                         (inbound_write_bytes_view, proxy_conn_write_bytes_view),
                         |n| {
+                            #[cfg(feature = "adaptive")]
                             if let Some(transfer) = adaptive_transfer.as_ref() {
                                 transfer.on_upload();
                             }
@@ -652,6 +663,7 @@ async fn route_inbound_tcp_scoped<C>(
                             );
                         },
                         |n| {
+                            #[cfg(feature = "adaptive")]
                             if let Some(transfer) = adaptive_transfer.as_ref() {
                                 transfer.on_download();
                             }
@@ -676,6 +688,7 @@ async fn route_inbound_tcp_scoped<C>(
                             conn_note!(Relay, "Closed: {up} B up, {down} B down");
                         }
                         Err(e) => {
+                            #[cfg(feature = "adaptive")]
                             if let Some(transfer) = adaptive_transfer.as_ref() {
                                 transfer.on_relay_error(&e, false);
                             }
@@ -1746,20 +1759,32 @@ proxy-groups:
             .collect()
     }
 
+    #[cfg(feature = "adaptive")]
     #[tokio::test]
     async fn adaptive_relay_keeps_one_connection_and_attributes_the_winning_member() {
+        use meowz_proxy::group::{
+            adaptive::AdaptiveOptions,
+            load_balance::{LbStrategy, LoadBalanceGroup},
+        };
         use tokio::io::AsyncReadExt;
+
         let raw: meowz_config::raw::RawConfig = serde_saphyr::from_str(
-            "proxies:\n  - {name: A, type: direct}\n  - {name: B, type: direct}\n\
-             proxy-groups:\n  - {name: Smart, type: load-balance, strategy: adaptive, proxies: [A, B]}\n\
-             rules: ['MATCH,Smart']\n",
-        ).unwrap();
-        let built = meowz_config::rebuild_from_raw(&raw).unwrap();
+            "proxies:\n  - {name: A, type: direct}\n  - {name: B, type: direct}\n",
+        )
+        .unwrap();
+        let mut proxies = meowz_config::rebuild_from_raw(&raw).unwrap().proxies;
+        let smart: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+            "Smart",
+            vec![Arc::clone(&proxies["A"]), Arc::clone(&proxies["B"])],
+            LbStrategy::adaptive(AdaptiveOptions::default()).unwrap(),
+        ));
+        proxies.insert(SmolStr::new_static("Smart"), smart);
+
         let tunnel = test_tunnel();
         tunnel.update_routing(
-            built.proxies,
-            built.rules,
-            built.sub_rules,
+            proxies,
+            vec![Box::new(meowz_rules::final_rule::FinalRule::new("Smart"))],
+            Default::default(),
             Default::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

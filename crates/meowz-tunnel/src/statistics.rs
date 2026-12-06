@@ -609,6 +609,7 @@ impl Statistics {
 
     /// Attach the member committed by the scheduler before forwarding any
     /// payload. The pre-dial chain stops at the adaptive group.
+    #[cfg(feature = "adaptive")]
     pub(crate) fn prepend_connection_member(&self, id: Uuid, name: &str) {
         if let Some(mut info) = self.connections.get_mut(&id) {
             info.chains.insert(0, Arc::from(name));

@@ -8,7 +8,7 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
-- Add adaptive load balancing (`strategy: adaptive`) with per-member weights, group-relative latency/jitter and active-window throughput scoring, time-decayed stability with slow-start recovery, post-dial zero-reply fault feedback, outer-group probe failover, bounded connection failover, `GET /group/{name}/adaptive` status inspection, and on-demand speed tests.
+- Add adaptive load balancing (`strategy: adaptive`, gated by the default-on `adaptive` Cargo feature and excluded from `minimal`) with per-member weights, group-relative latency/jitter and active-window throughput scoring, time-decayed stability with slow-start recovery, post-dial zero-reply fault feedback, outer-group probe failover, bounded connection failover, `GET /group/{name}/adaptive` status inspection, and on-demand speed tests.
 - Hysteria2 outbounds with multiple ports can switch ports on QUIC recovery timeouts and keep the same connection, accelerate consecutive recovery hops until new ACK progress arrives, briefly quarantine stalled ports, and race two candidate ports on the same server.
 
 ## [1.3.0] - 2026-12-03

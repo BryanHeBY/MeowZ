@@ -118,6 +118,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             continue;
         }
+        #[cfg(feature = "adaptive")]
         if let Some(adaptive) = group
             .as_any()
             .and_then(|adapter| adapter.downcast_ref::<meowz_proxy::LoadBalanceGroup>())

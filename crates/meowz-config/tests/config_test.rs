@@ -6740,6 +6740,7 @@ rules:
     }
 }
 
+#[cfg(feature = "adaptive")]
 #[tokio::test]
 async fn adaptive_group_defaults_and_provider_members() {
     let cfg = load_config_from_str(
@@ -6771,6 +6772,7 @@ rules: ["MATCH,smart"]
     assert!(!specs.iter().any(|spec| spec.group_name == "passive"));
 }
 
+#[cfg(feature = "adaptive")]
 #[tokio::test]
 async fn invalid_adaptive_settings_error_in_normal_configuration() {
     for invalid in [
@@ -6805,4 +6807,20 @@ async fn invalid_adaptive_settings_error_in_normal_configuration() {
         );
         assert!(load_config_from_str(&yaml).await.is_err(), "{extra}");
     }
+}
+
+#[cfg(not(feature = "adaptive"))]
+#[tokio::test]
+async fn adaptive_disabled_rejects_adaptive_strategy_with_feature_hint() {
+    let err = load_config_from_str(
+        "proxy-groups:\n  - {name: smart, type: load-balance, strategy: adaptive, proxies: [DIRECT]}\n",
+    )
+    .await
+    .err()
+    .expect("adaptive strategy must error when the adaptive feature is compiled out");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("not compiled") && msg.contains("adaptive"),
+        "expected feature-hint error, got: {msg}"
+    );
 }

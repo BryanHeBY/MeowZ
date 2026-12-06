@@ -364,7 +364,7 @@ meowz-rules = { path = "crates/meowz-rules", version = "1.3.0" }
 # (meowz-dns wants only `tls`; meowz-listener only `simple-obfs`).
 meowz-transport = { path = "crates/meowz-transport", version = "1.3.0", default-features = false }
 meowz-proxy = { path = "crates/meowz-proxy", version = "1.3.0", default-features = false }
-meowz-tunnel = { path = "crates/meowz-tunnel", version = "1.3.0" }
+meowz-tunnel = { path = "crates/meowz-tunnel", version = "1.3.0", default-features = false }
 meowz-listener = { path = "crates/meowz-listener", version = "1.3.0", default-features = false }
 # default-features = false so `api-tls` is opt-in through each consumer's
 # feature graph — meowz `minimal` must not inherit the endpoint's

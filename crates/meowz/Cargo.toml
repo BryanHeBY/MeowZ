@@ -70,6 +70,15 @@ mux = ["meowz-config/mux", "meowz-proxy/mux"]
 # Public-suffix-list eTLD+1 keys for load-balance `consistent-hashing`
 # (~500 KB); `minimal` keys on the last two labels instead (ADR-0007).
 public-suffix = ["meowz-proxy/public-suffix"]
+# Connection-level adaptive load balancing (`strategy: adaptive`) and its
+# `/group/{name}/adaptive*` controller endpoints. In `full`/`default`;
+# excluded from `minimal` (ADR-0007).
+adaptive = [
+    "meowz-proxy/adaptive",
+    "meowz-config/adaptive",
+    "meowz-tunnel/adaptive",
+    "meowz-api/adaptive",
+]
 # In-process kcptun SS-plugin client (issue #533) — in `full`; excluded
 # from `minimal` alongside `mux` (ADR-0007 binary-size caps).
 kcptun = ["meowz-config/kcptun", "meowz-proxy/kcptun"]
@@ -154,6 +163,7 @@ full = [
     "logbook",
     "traffic-ledger",
     "public-suffix",
+    "adaptive",
 ]
 
 [[bin]]
@@ -170,7 +180,7 @@ ignored = ["meowz-proxy"]
 meowz-common = { workspace = true }
 meowz-config = { workspace = true, default-features = false }
 meowz-rules = { workspace = true }
-meowz-tunnel = { workspace = true }
+meowz-tunnel = { workspace = true, default-features = false }
 meowz-listener = { workspace = true, default-features = false }
 meowz-dns = { workspace = true, default-features = false }
 # default-features = false: meowz-api defaults its `api-tls` endpoint on,

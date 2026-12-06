@@ -10,7 +10,10 @@ homepage.workspace = true
 readme = "README.md"
 
 [features]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"]
+default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "adaptive"]
+# Connection-level adaptive load balancing (`type: load-balance`, `strategy: adaptive`).
+# Default-on and in the app `full` bundle; excluded from `minimal`.
+adaptive = ["meowz-proxy/adaptive"]
 ss = ["meowz-proxy/ss"]
 # Built-in SIP003 plugin transports on the `ss` outbound — opt-in, each
 # implies `ss`; plain `ss` carries none of them. The app `minimal`

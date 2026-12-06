@@ -565,15 +565,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/group", get(get_groups))
         .route("/group/{name}", get(get_group))
         .route("/group/{name}/delay", get(get_group_delay))
-        .route("/group/{name}/adaptive", get(crate::adaptive::get_status))
-        .route(
-            "/group/{name}/adaptive/network",
-            put(crate::adaptive::set_network),
-        )
-        .route(
-            "/group/{name}/adaptive/speed-test",
-            post(crate::adaptive::speed_test).delete(crate::adaptive::cancel_speed_test),
-        )
         .route(
             "/rules",
             get(get_rules).post(replace_rules).put(update_rule_at_index),
@@ -682,6 +673,17 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         // Listeners (read-only list)
         .route("/listeners", get(get_listeners));
+    #[cfg(feature = "adaptive")]
+    let api = api
+        .route("/group/{name}/adaptive", get(crate::adaptive::get_status))
+        .route(
+            "/group/{name}/adaptive/network",
+            put(crate::adaptive::set_network),
+        )
+        .route(
+            "/group/{name}/adaptive/speed-test",
+            post(crate::adaptive::speed_test).delete(crate::adaptive::cancel_speed_test),
+        );
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(

@@ -1,3 +1,4 @@
+#[cfg(feature = "adaptive")]
 pub mod bandwidth;
 
 use async_trait::async_trait;
@@ -80,6 +81,7 @@ pub async fn url_test(
     url_test_with(adapter, url, expected, timeout, unified_delay()).await
 }
 
+#[cfg(feature = "adaptive")]
 pub fn validate_light_probe_url(url: &str) -> Result<(), String> {
     ParsedUrl::parse(url)
         .filter(|url| !url.host.is_empty() && !url.host.contains('@') && url.port != 0)
@@ -89,6 +91,7 @@ pub fn validate_light_probe_url(url: &str) -> Result<(), String> {
 
 /// A single HEAD for adaptive groups. Bound the status line too, since an
 /// unresponsive or misconfigured target may stream bytes without a newline.
+#[cfg(feature = "adaptive")]
 pub async fn light_url_test(
     adapter: &dyn ProxyAdapter,
     url: &str,
@@ -112,6 +115,7 @@ pub async fn light_url_test(
     Ok(started.elapsed().as_millis().clamp(1, u128::from(u16::MAX)) as u16)
 }
 
+#[cfg(feature = "adaptive")]
 async fn connect_probe(
     proxy: &dyn ProxyAdapter,
     url: &ParsedUrl,

@@ -10,7 +10,9 @@ homepage.workspace = true
 readme = "README.md"
 
 [features]
-default = ["api-tls"]
+default = ["api-tls", "adaptive"]
+# Adaptive load-balance controller endpoints (`/group/{name}/adaptive*`).
+adaptive = ["meowz-proxy/adaptive", "meowz-config/adaptive", "meowz-tunnel/adaptive"]
 # The `external-controller-tls` HTTPS endpoint: BoringSSL acceptor +
 # handshake driver plus axum's `http2` so ALPN-negotiated `h2` actually
 # serves (issue #974). Default-on; meowz's `minimal` bundle leaves it

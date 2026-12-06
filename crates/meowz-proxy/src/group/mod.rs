@@ -1,3 +1,4 @@
+#[cfg(feature = "adaptive")]
 pub mod adaptive;
 
 use meowz_common::atomic::AtomicU;
@@ -612,6 +613,7 @@ struct DialPick {
 #[derive(Default)]
 pub struct DialObservation {
     pub member: Option<Arc<dyn Proxy>>,
+    #[cfg(feature = "adaptive")]
     pub adaptive_flow: Option<adaptive::AdaptiveFlow>,
 }
 
@@ -655,6 +657,7 @@ fn note_dial_pick(member: &Arc<dyn Proxy>) {
     });
 }
 
+#[cfg(feature = "adaptive")]
 fn commit_adaptive_pick(
     member: Arc<dyn Proxy>,
     observed: DialObservation,

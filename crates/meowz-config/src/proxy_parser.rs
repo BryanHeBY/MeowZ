@@ -3706,6 +3706,7 @@ fn parse_wg_reserved(
 /// Hard error on unknown values (Class A per ADR-0002): unknown strategy means
 /// the user may get different distribution behaviour than intended.
 /// Upstream also rejects (`errStrategy` in adapter/outboundgroup/loadbalance.go).
+#[cfg(feature = "adaptive")]
 pub(crate) fn adaptive_options(
     group: &crate::raw::RawProxyGroup,
 ) -> std::result::Result<Option<meowz_proxy::group::adaptive::AdaptiveOptions>, String> {
@@ -3733,6 +3734,23 @@ pub(crate) fn adaptive_options(
     }
     options.validate().map_err(str::to_owned)?;
     Ok(Some(options))
+}
+
+#[cfg(not(feature = "adaptive"))]
+pub(crate) fn adaptive_options(
+    group: &crate::raw::RawProxyGroup,
+) -> std::result::Result<Option<()>, String> {
+    if group.is_adaptive() {
+        return Err(
+            "load-balance strategy 'adaptive' is not compiled into this build \
+             (enable the 'adaptive' feature)"
+                .into(),
+        );
+    }
+    if group.adaptive.is_some() {
+        return Err("adaptive settings require type: load-balance and strategy: adaptive".into());
+    }
+    Ok(None)
 }
 
 pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<LbStrategy, String> {
@@ -6027,21 +6045,30 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "load-balance" => {
-            let adaptive = adaptive_options(config)?;
-            if adaptive.is_some() {
-                for member in &proxies {
-                    if !meowz_proxy::group::adaptive::is_transport_path(member.as_ref()) {
-                        return Err(format!(
-                            "adaptive member '{}' must resolve to transport outbounds",
-                            member.name()
-                        ));
+            #[cfg(feature = "adaptive")]
+            let (strategy, default_status) = {
+                let adaptive = adaptive_options(config)?;
+                if adaptive.is_some() {
+                    for member in &proxies {
+                        if !meowz_proxy::group::adaptive::is_transport_path(member.as_ref()) {
+                            return Err(format!(
+                                "adaptive member '{}' must resolve to transport outbounds",
+                                member.name()
+                            ));
+                        }
                     }
                 }
-            }
-            let default_status = if adaptive.is_some() { "204" } else { "" };
-            let strategy = match adaptive {
-                Some(options) => LbStrategy::adaptive(options).map_err(str::to_owned)?,
-                None => parse_lb_strategy(config.strategy.as_deref())?,
+                let default_status = if adaptive.is_some() { "204" } else { "" };
+                let strategy = match adaptive {
+                    Some(options) => LbStrategy::adaptive(options).map_err(str::to_owned)?,
+                    None => parse_lb_strategy(config.strategy.as_deref())?,
+                };
+                (strategy, default_status)
+            };
+            #[cfg(not(feature = "adaptive"))]
+            let (strategy, default_status) = {
+                adaptive_options(config)?;
+                (parse_lb_strategy(config.strategy.as_deref())?, "")
             };
             Ok(Arc::new(
                 LoadBalanceGroup::new_with_providers(&config.name, proxies, strategy, slots)

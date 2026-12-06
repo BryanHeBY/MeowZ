@@ -14332,6 +14332,7 @@ async fn rematch_member_group_delay_reports_failed_probe() {
     assert_eq!(history[0].delay, 0, "recorded as down");
 }
 
+#[cfg(feature = "adaptive")]
 #[tokio::test]
 async fn adaptive_speed_test_uses_member_and_honors_payload_cap() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};

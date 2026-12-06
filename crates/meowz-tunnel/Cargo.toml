@@ -9,6 +9,11 @@ repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
 
+[features]
+default = ["adaptive"]
+# Adaptive load-balance relay telemetry (`AdaptiveTransfer`) and light probes.
+adaptive = ["meowz-proxy/adaptive"]
+
 [dependencies]
 meowz-common = { workspace = true }
 meowz-dns = { workspace = true, default-features = false }
