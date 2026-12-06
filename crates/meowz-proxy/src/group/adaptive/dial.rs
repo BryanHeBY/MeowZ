@@ -306,8 +306,7 @@ impl AdaptiveBalancer {
         let factors: Vec<_> = candidates
             .iter()
             .map(|c| {
-                let weight = self.member_weight(c.proxy.name());
-                let factor = c.score_factors(weight, network, now);
+                let factor = c.score_factors(network, now);
                 let cooldown_ms = if factor.available {
                     0
                 } else {

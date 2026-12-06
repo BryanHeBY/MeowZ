@@ -298,6 +298,11 @@ impl Sample {
         (now.saturating_duration_since(self.at) <= SAMPLE_TTL).then_some(self.value)
     }
 
+    pub(super) fn fresh_with_age_ms(self, now: Instant) -> Option<(f64, u64)> {
+        let age = now.saturating_duration_since(self.at);
+        (age <= SAMPLE_TTL).then_some((self.value, age.as_millis() as u64))
+    }
+
     pub(super) fn update(slot: &mut Option<Self>, value: f64, now: Instant, gain: f64) {
         let value = slot
             .and_then(|s| s.fresh(now))
@@ -384,20 +389,19 @@ pub(super) fn score_all(inputs: &[ScoreFactors], alpha: f64) -> Vec<f64> {
 pub(in crate::group) struct Candidate {
     pub(in crate::group) proxy: Arc<dyn Proxy>,
     pub(super) path: Arc<PathEntry>,
+    /// Effective member weight captured atomically with the candidate snapshot
+    /// under `AdaptiveBalancer::runtime` so a dial (and its retries/hedges) or
+    /// status read sees one consistent weight vector.
+    pub(super) weight: u16,
 }
 
 impl Candidate {
-    pub(super) fn score_factors(
-        &self,
-        weight: u16,
-        network: Network,
-        now: Instant,
-    ) -> ScoreFactors {
+    pub(super) fn score_factors(&self, network: Network, now: Instant) -> ScoreFactors {
         let active_flows = self.path.active_flows();
         let path = self.path.lock();
         let state = path.transport(network);
         ScoreFactors {
-            weight,
+            weight: self.weight,
             available: state.available(now),
             effective_latency_ms: state.effective_latency_ms(path.probe_delay, now),
             throughput_mbps: path.throughput.and_then(|s| s.fresh(now)),

@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "adaptive")]
-use super::adaptive::{AdaptiveBalancer, AdaptiveOptions, AdaptiveProbe, AdaptiveSnapshot};
+use super::adaptive::{
+    AdaptiveBalancer, AdaptiveOptions, AdaptiveProbe, AdaptiveSnapshot, AdaptiveWeightError,
+    AdaptiveWeightPatch, AdaptiveWeightsCommit,
+};
 use super::{DialFailureTracker, UsageTracker};
 
 #[derive(Debug)]
@@ -99,6 +102,26 @@ impl LoadBalanceGroup {
     #[cfg(feature = "adaptive")]
     pub fn adaptive_snapshot(&self) -> Option<AdaptiveSnapshot> {
         Some(self.adaptive()?.snapshot(self.member_proxies()?))
+    }
+
+    #[cfg(feature = "adaptive")]
+    pub fn adaptive_patch_weights(
+        &self,
+        expected_revision: &str,
+        patches: &[AdaptiveWeightPatch],
+    ) -> Option<std::result::Result<AdaptiveWeightsCommit, AdaptiveWeightError>> {
+        let adaptive = self.adaptive()?;
+        let members = self.member_proxies()?;
+        Some(adaptive.apply_weight_patches(&members, expected_revision, patches))
+    }
+
+    #[cfg(feature = "adaptive")]
+    pub fn inherit_adaptive_weights_from(&self, old: &Self) {
+        let (Some(new_adaptive), Some(old_adaptive)) = (self.adaptive(), old.adaptive()) else {
+            return;
+        };
+        let members = self.member_proxies().unwrap_or_default();
+        new_adaptive.inherit_weight_overrides(old_adaptive, &members);
     }
 
     /// Visit every member in canonical order — static `proxies:` entries

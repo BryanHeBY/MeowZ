@@ -530,3 +530,399 @@ async fn speed_test_cancels_and_releases_its_slot() {
     assert!(!balance.cancel_speed_test());
     assert!(balance.begin_speed_test().is_some());
 }
+
+#[test]
+fn weight_patches_transactional_commit_noop_rollback_and_telemetry_preservation() {
+    let mut options = AdaptiveOptions::default();
+    options.member_weights.insert("Tokyo-HY".into(), 2);
+    options.member_weights.insert("Tokyo-Trojan".into(), 1);
+    let balance = AdaptiveBalancer::new(options).unwrap();
+    let hy = leaf("Tokyo-HY");
+    let trojan = leaf("Tokyo-Trojan");
+    let members = vec![Arc::clone(&hy), Arc::clone(&trojan)];
+
+    // Seed latency, throughput, active flow, and cooldown telemetry before patching.
+    let routes = balance.candidates(members.clone());
+    let now = Instant::now();
+    {
+        let mut path = routes[0].path.lock();
+        path.tcp.success(now, Duration::from_millis(80), true);
+        path.throughput = Some(Sample {
+            value: 120.0,
+            at: now,
+        });
+    }
+    routes[1].path.lock().tcp.failure(now, true); // enters cooldown
+    let trial = routes[0].claim(Network::Tcp).unwrap();
+    trial.success(true);
+    let active_flow = trial.flow(true);
+
+    let snap0 = balance.snapshot(members.clone());
+    let rev0 = snap0.weights_revision.clone();
+    assert_eq!(snap0.members[0].weight, 2);
+    assert_eq!(snap0.members[0].baseline_weight, 2);
+    assert_eq!(snap0.members[0].weight_source, AdaptiveWeightSource::Yaml);
+    assert_eq!(snap0.members[1].weight, 1);
+    assert_eq!(snap0.members[1].baseline_weight, 1);
+    assert_eq!(snap0.members[1].weight_source, AdaptiveWeightSource::Yaml);
+    assert!(!snap0.members[1].available);
+    assert_eq!(snap0.members[0].active_flows, 1);
+    assert!(snap0.members[0].latency_age_ms.is_some());
+    assert!(snap0.members[0].throughput_age_ms.is_some());
+    assert!(snap0.members[0].probe_delay_age_ms.is_none());
+
+    // Multi-member batch (including a cooled member): advances revision once.
+    let commit1 = balance
+        .apply_weight_patches(
+            &members,
+            &rev0,
+            &[
+                AdaptiveWeightPatch {
+                    member: "Tokyo-Trojan".into(),
+                    weight: Some(4),
+                },
+                AdaptiveWeightPatch {
+                    member: "Tokyo-HY".into(),
+                    weight: Some(6),
+                },
+            ],
+        )
+        .unwrap();
+    assert_ne!(commit1.weights_revision, rev0);
+    assert_eq!(
+        commit1.members,
+        vec![
+            AdaptiveMemberWeight {
+                member: "Tokyo-Trojan".into(),
+                weight: 4,
+            },
+            AdaptiveMemberWeight {
+                member: "Tokyo-HY".into(),
+                weight: 6,
+            },
+        ]
+    );
+
+    // Telemetry, cooldown, and active flow counts are preserved intact.
+    let snap1 = balance.snapshot(members.clone());
+    assert_eq!(snap1.weights_revision, commit1.weights_revision);
+    assert_eq!(snap1.members[0].weight, 6);
+    assert_eq!(snap1.members[0].baseline_weight, 2);
+    assert_eq!(
+        snap1.members[0].weight_source,
+        AdaptiveWeightSource::Runtime
+    );
+    assert_eq!(snap1.members[1].weight, 4);
+    assert_eq!(snap1.members[1].baseline_weight, 1);
+    assert_eq!(
+        snap1.members[1].weight_source,
+        AdaptiveWeightSource::Runtime
+    );
+    assert!(snap1.members[0].latency_ms.is_some());
+    assert!(snap1.members[0].latency_age_ms.is_some());
+    assert!(snap1.members[0].throughput_mbps.is_some());
+    assert!(snap1.members[0].throughput_age_ms.is_some());
+    assert_eq!(snap1.members[0].active_flows, 1);
+    assert!(!snap1.members[1].available);
+    assert!(snap1.members[1].cooldown_remaining_ms > 0);
+
+    // No-op batch succeeds and reuses the current revision without incrementing.
+    let noop = balance
+        .apply_weight_patches(
+            &members,
+            &commit1.weights_revision,
+            &[AdaptiveWeightPatch {
+                member: "Tokyo-HY".into(),
+                weight: Some(6),
+            }],
+        )
+        .unwrap();
+    assert_eq!(noop.weights_revision, commit1.weights_revision);
+
+    // Invalid second item rolls back the entire batch; weights and revision stay untouched.
+    assert!(matches!(
+        balance.apply_weight_patches(
+            &members,
+            &commit1.weights_revision,
+            &[
+                AdaptiveWeightPatch {
+                    member: "Tokyo-HY".into(),
+                    weight: Some(9),
+                },
+                AdaptiveWeightPatch {
+                    member: "Missing".into(),
+                    weight: Some(2),
+                },
+            ],
+        ),
+        Err(AdaptiveWeightError::UnknownMember(_))
+    ));
+    assert_eq!(balance.weights_revision(), commit1.weights_revision);
+    assert_eq!(balance.snapshot(members.clone()).members[0].weight, 6);
+
+    // Same Arc appearing twice deduplicates cleanly; distinct Arcs with same name conflict.
+    let dedup_members = vec![Arc::clone(&hy), Arc::clone(&hy), Arc::clone(&trojan)];
+    let commit2 = balance
+        .apply_weight_patches(
+            &dedup_members,
+            &commit1.weights_revision,
+            &[
+                AdaptiveWeightPatch {
+                    member: "Tokyo-HY".into(),
+                    weight: None, // restores YAML baseline 2
+                },
+                AdaptiveWeightPatch {
+                    member: "Tokyo-Trojan".into(),
+                    weight: None, // restores YAML baseline 1
+                },
+            ],
+        )
+        .unwrap();
+    assert_ne!(commit2.weights_revision, commit1.weights_revision);
+    assert_eq!(commit2.members[0].weight, 2);
+    assert_eq!(commit2.members[1].weight, 1);
+
+    let ambiguous_members = vec![Arc::clone(&hy), leaf("Tokyo-HY"), Arc::clone(&trojan)];
+    assert!(matches!(
+        balance.apply_weight_patches(
+            &ambiguous_members,
+            &commit2.weights_revision,
+            &[AdaptiveWeightPatch {
+                member: "Tokyo-HY".into(),
+                weight: Some(5),
+            }],
+        ),
+        Err(AdaptiveWeightError::Conflict(_))
+    ));
+    assert_eq!(balance.weights_revision(), commit2.weights_revision);
+
+    drop(active_flow);
+}
+
+#[tokio::test]
+async fn in_flight_dial_keeps_initial_weight_snapshot_while_new_dial_sees_commit() {
+    let mut options = AdaptiveOptions {
+        max_attempts: 3,
+        ..Default::default()
+    };
+    options.member_weights.insert("A".into(), 100);
+    options.member_weights.insert("B".into(), 10);
+    options.member_weights.insert("C".into(), 1);
+    let balance = Arc::new(AdaptiveBalancer::new(options).unwrap());
+    let members = vec![leaf("A"), leaf("B"), leaf("C")];
+
+    // Deterministic pick check on old vs new candidate snapshots.
+    let old_candidates = balance.candidates(members.clone());
+    let rev0 = balance.weights_revision();
+    let gate_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_release = Arc::new(tokio::sync::Notify::new());
+
+    // Pause a probe dial on candidate A (highest initial score = 100).
+    let balance_for_dial = Arc::clone(&balance);
+    let entered = Arc::clone(&gate_entered);
+    let release = Arc::clone(&gate_release);
+    let old_dial = tokio::spawn(async move {
+        balance_for_dial
+            .dial_probe(old_candidates, Network::Tcp, |member| {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                async move {
+                    if member.name() == "A" {
+                        entered.notify_one();
+                        release.notified().await;
+                        return Err(MeowZError::Io(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "stalled",
+                        )));
+                    }
+                    Ok(member.name().to_owned())
+                }
+            })
+            .await
+    });
+
+    gate_entered.notified().await;
+
+    // While old_dial is paused between attempt 1 and failover, flip B and C weights.
+    balance
+        .apply_weight_patches(
+            &members,
+            &rev0,
+            &[
+                AdaptiveWeightPatch {
+                    member: "B".into(),
+                    weight: Some(1),
+                },
+                AdaptiveWeightPatch {
+                    member: "C".into(),
+                    weight: Some(50),
+                },
+            ],
+        )
+        .unwrap();
+
+    // A brand-new candidate snapshot sees the updated weights immediately (C > B).
+    let new_candidates = balance.candidates(members.clone());
+    assert_eq!(new_candidates[1].weight, 1);
+    assert_eq!(new_candidates[2].weight, 50);
+    // Deterministic draw at 0.5 on [B=1, C=50] picks C.
+    assert_eq!(
+        balance.pick(&new_candidates[1..], Network::Tcp, 0.5),
+        Some(1)
+    );
+
+    // Release the paused dial: its failover uses its original snapshot (B=10 > C=1), so B wins.
+    gate_release.notify_one();
+    assert_eq!(old_dial.await.unwrap().unwrap(), "B");
+}
+
+#[test]
+fn concurrent_status_snapshot_never_observes_torn_weight_batch() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut options = AdaptiveOptions::default();
+    options.member_weights.insert("A".into(), 1);
+    options.member_weights.insert("B".into(), 9);
+    let balance = Arc::new(AdaptiveBalancer::new(options).unwrap());
+    let members = vec![leaf("A"), leaf("B")];
+    let done = Arc::new(AtomicBool::new(false));
+
+    let writer_balance = Arc::clone(&balance);
+    let writer_members = members.clone();
+    let writer_done = Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+        let mut rev = writer_balance.weights_revision();
+        for i in 0..400 {
+            let (wa, wb) = if i % 2 == 0 { (9, 1) } else { (1, 9) };
+            let commit = writer_balance
+                .apply_weight_patches(
+                    &writer_members,
+                    &rev,
+                    &[
+                        AdaptiveWeightPatch {
+                            member: "A".into(),
+                            weight: Some(wa),
+                        },
+                        AdaptiveWeightPatch {
+                            member: "B".into(),
+                            weight: Some(wb),
+                        },
+                    ],
+                )
+                .unwrap();
+            rev = commit.weights_revision;
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut reads = 0usize;
+    while !done.load(Ordering::Acquire) || reads < 50 {
+        let snap = balance.snapshot(members.clone());
+        let wa = snap.members[0].weight;
+        let wb = snap.members[1].weight;
+        assert!(
+            (wa, wb) == (1, 9) || (wa, wb) == (9, 1),
+            "observed torn batch weights ({wa}, {wb})"
+        );
+        let expected_share_a = f64::from(wa) / f64::from(wa + wb);
+        assert!(
+            (snap.members[0].share - expected_share_a).abs() < 1e-9,
+            "snapshot share {} did not match weights ({wa}, {wb})",
+            snap.members[0].share
+        );
+        reads += 1;
+    }
+    writer.join().unwrap();
+}
+
+#[test]
+fn provider_refresh_and_warm_rebuild_weight_inheritance() {
+    use crate::group::load_balance::{LbStrategy, LoadBalanceGroup};
+    use meowz_common::ProviderSlot;
+
+    let slot: ProviderSlot = Arc::new(parking_lot::RwLock::new(vec![
+        leaf("Tokyo-HY"),
+        leaf("Tokyo-Trojan"),
+    ]));
+    let mut old_opts = AdaptiveOptions::default();
+    old_opts.member_weights.insert("Tokyo-HY".into(), 1);
+    old_opts.member_weights.insert("Tokyo-Trojan".into(), 2);
+    let old_group = LoadBalanceGroup::new_with_providers(
+        "Japan",
+        vec![],
+        LbStrategy::adaptive(old_opts).unwrap(),
+        vec![Arc::clone(&slot)],
+    );
+
+    let rev0 = old_group.adaptive_snapshot().unwrap().weights_revision;
+    let commit = old_group
+        .adaptive_patch_weights(
+            &rev0,
+            &[
+                AdaptiveWeightPatch {
+                    member: "Tokyo-HY".into(),
+                    weight: Some(5),
+                },
+                AdaptiveWeightPatch {
+                    member: "Tokyo-Trojan".into(),
+                    weight: Some(4),
+                },
+            ],
+        )
+        .unwrap()
+        .unwrap();
+
+    // Provider refreshes with brand-new adapter instances: overrides follow logical names.
+    *slot.write() = vec![leaf("Tokyo-HY"), leaf("Tokyo-Trojan")];
+    let after_refresh = old_group.adaptive_snapshot().unwrap();
+    assert_eq!(after_refresh.members[0].weight, 5);
+    assert_eq!(after_refresh.members[1].weight, 4);
+
+    // Member disappears from provider: patching it returns 404 UnknownMember.
+    *slot.write() = vec![leaf("Tokyo-Trojan")];
+    assert!(matches!(
+        old_group
+            .adaptive_patch_weights(
+                &commit.weights_revision,
+                &[AdaptiveWeightPatch {
+                    member: "Tokyo-HY".into(),
+                    weight: Some(6),
+                }],
+            )
+            .unwrap(),
+        Err(AdaptiveWeightError::UnknownMember(_))
+    ));
+
+    // When the same member returns on the same group instance, its override still applies.
+    *slot.write() = vec![leaf("Tokyo-HY"), leaf("Tokyo-Trojan")];
+    assert_eq!(old_group.adaptive_snapshot().unwrap().members[0].weight, 5);
+
+    // Warm rebuild: Tokyo-HY keeps baseline 1 (inherits 5), Tokyo-Trojan changes YAML
+    // baseline 2 -> 3 (uses new YAML 3), and new group mints a fresh instance revision.
+    let mut new_opts = AdaptiveOptions::default();
+    new_opts.member_weights.insert("Tokyo-HY".into(), 1);
+    new_opts.member_weights.insert("Tokyo-Trojan".into(), 3);
+    let new_group = LoadBalanceGroup::new_with_providers(
+        "Japan",
+        vec![],
+        LbStrategy::adaptive(new_opts).unwrap(),
+        vec![Arc::clone(&slot)],
+    );
+    new_group.inherit_adaptive_weights_from(&old_group);
+    let new_snap = new_group.adaptive_snapshot().unwrap();
+    assert_eq!(new_snap.members[0].weight, 5);
+    assert_eq!(new_snap.members[1].weight, 3);
+    assert_ne!(new_snap.weights_revision, commit.weights_revision);
+    assert!(matches!(
+        new_group
+            .adaptive_patch_weights(
+                &commit.weights_revision,
+                &[AdaptiveWeightPatch {
+                    member: "Tokyo-HY".into(),
+                    weight: Some(2),
+                }],
+            )
+            .unwrap(),
+        Err(AdaptiveWeightError::Conflict(_))
+    ));
+}
