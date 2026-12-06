@@ -100,8 +100,6 @@ async fn fixture_at(sub_addr: std::net::SocketAddr) -> Fixture {
     // the config file.
     let provider_path = dir.path().join("provider_prov.yaml");
     let mut provider_file = std::fs::File::create(&provider_path).unwrap();
-    // `type: http` keeps its configured name — a `direct` node's `name()`
-    // is hardcoded "DIRECT" and would mask the membership assertion.
     write!(
         provider_file,
         "proxies:\n\

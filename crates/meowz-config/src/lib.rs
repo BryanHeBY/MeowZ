@@ -4184,13 +4184,9 @@ fn parse_dialered_leaf(
     }
 }
 
-/// Parse every `proxies:` leaf entry into `proxies`, keyed by its YAML `name:`
-/// (`proxy.name()` only as fallback — `DirectAdapter::name()` is hardcoded to
-/// "DIRECT" and would overwrite the built-in, hiding a user-named direct proxy
-/// from groups). `static_proxy_names` collects the same keys so the caller can
-/// distinguish static leaves from group/provider members when modelling
-/// `include-all-proxies` and membership cycles. Factored out of
-/// `build_proxy_layer` so the key derivation lives in exactly one place.
+/// Parse every `proxies:` leaf into the registry under its configured name.
+/// `static_proxy_names` records the same keys for `include-all-proxies`
+/// expansion and membership cycle checks.
 ///
 /// `dialer_edges` maps each block index [`collect_dialer_edges`] assigned a
 /// `dialer-proxy` edge to the dialer name; those blocks go through
@@ -4304,11 +4300,6 @@ fn insert_parsed_leaves(
                 }
             }
         };
-        // Prefer the YAML `name:` as the registry key. `proxy.name()`
-        // is fine for SS/Trojan/VLESS (their parsers thread the name
-        // into the adapter) but `DirectAdapter::name()` is hardcoded
-        // to "DIRECT" and would overwrite the built-in, hiding any
-        // user-named direct proxy (e.g. `name: "直连"`) from groups.
         let key: SmolStr = leaf_name.into();
         if BUILTIN_ADAPTER_NAMES.contains(&key.as_str()) {
             if strict {

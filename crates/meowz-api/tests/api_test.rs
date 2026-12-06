@@ -1044,7 +1044,6 @@ async fn state_with_file_providers(config: &str, providers: &[(&str, &str)]) -> 
 }
 
 /// A provider file of SOCKS5 nodes named `names`, all pointing at `server`.
-/// (`type: direct` would not do: a direct node always calls itself `DIRECT`.)
 fn socks5_nodes(names: &[&str], server: std::net::SocketAddr) -> String {
     use std::fmt::Write as _;
     let mut yaml = String::from("proxies:\n");
@@ -4659,8 +4658,6 @@ async fn add_subscription_merges_with_local_config() {
     // The issue's hand-written config: a local helper proxy plus a rule
     // table referencing it.
     let mut raw = test_raw_config();
-    // `http` keeps its configured name — a `direct` node's `name()` is
-    // hardcoded "DIRECT" and would collide with the builtin.
     let mut selfhop = std::collections::HashMap::new();
     selfhop.insert(
         "name".to_string(),
