@@ -1127,7 +1127,7 @@ fn purge_udp_session(st: &mut State, conn: &mut quiche::Connection, session_id: 
     let mut kept = VecDeque::with_capacity(st.queued_udp_writes.len());
     while let Some(item) = st.queued_udp_writes.pop_front() {
         if item.session_id == session_id {
-            purged.push(item.encoded.clone());
+            purged.push(item.encoded);
         } else {
             kept.push_back(item);
         }
