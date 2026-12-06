@@ -47,7 +47,7 @@ Mihomo-style configurations continue to work. Starting in 1.0.1, fresh installat
 - **Selector** -- Manual proxy selection via REST API or web UI
 - **URLTest** -- Automatic selection based on latency with tolerance threshold
 - **Fallback** -- Automatic failover to first alive proxy
-- **LoadBalance** -- Round-robin or consistent-hashing distribution
+- **LoadBalance** -- Round-robin, consistent hashing, or [adaptive connection scheduling](docs/adaptive-load-balance.md)
 - **Relay** -- Chained proxy tunneling through multiple hops
 
 ### Dialer-Proxy Chains

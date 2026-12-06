@@ -182,7 +182,19 @@ proxies:
 # Group names must be unique (no collision with a built-in, a proxies:
 # entry, or another group) and the group-membership graph must be
 # acyclic — both are hard config errors, checked before construction.
+
 proxy-groups:
+# Adaptive load balancing (replace the member names with your nodes).
+# See docs/adaptive-load-balance.md for the field defaults and controller API.
+#   - name: Smart
+#     type: load-balance
+#     strategy: adaptive
+#     proxies: [low-latency, high-capacity]
+#     adaptive:
+#       member-weights: {low-latency: 2}
+#       latency-weight: 70
+#       bandwidth-weight: 30
+
   - name: "Proxy"
     type: select
     proxies:

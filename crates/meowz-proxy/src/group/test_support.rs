@@ -139,6 +139,10 @@ impl ProxyAdapter for MockProxy {
     fn addr(&self) -> &str {
         ""
     }
+    fn uses_default_outbound_path(&self) -> bool {
+        self.adapter_type == AdapterType::Shadowsocks
+    }
+
     fn support_udp(&self) -> bool {
         self.udp
     }

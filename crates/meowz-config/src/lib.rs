@@ -4661,6 +4661,8 @@ fn build_proxy_layer(
     // [`check_declared_group_name_conflicts`].
     ensure_group_names_unique(|name| proxies.contains_key(name), raw_groups)?;
     for group in raw_groups {
+        proxy_parser::adaptive_options(group)
+            .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
         // `interval` (seconds) reaches `tokio::time::interval` in the
         // health-check supervisor — an absurd u64 overflows
         // `Instant + Duration` and, with `panic = "abort"`, kills the
@@ -4907,6 +4909,9 @@ fn build_proxy_layer(
                     }
                     // Unreachable under `strict` — a stalled strict pass
                     // already returned above — so no strict arm here.
+                    Err(e) if raw_group.is_adaptive() => {
+                        anyhow::bail!("proxy group '{}': {e}", raw_group.name);
+                    }
                     Err(e) => warn!("Failed to parse proxy group '{}': {}", raw_group.name, e),
                 }
             }
@@ -17203,6 +17208,7 @@ pub fn extract_health_check_specs(
             )
         })
         .filter_map(|g| {
+            let adaptive = g.is_adaptive();
             // Upstream `HealthCheck.auto()` is `interval != 0`: an explicit
             // `interval: 0` DISABLES periodic checks (manual/on-demand
             // probes still work). Emitting no spec here also makes
@@ -17210,6 +17216,7 @@ pub fn extract_health_check_specs(
             let interval_secs = match g.interval {
                 Some(0) => return None,
                 Some(i) => i,
+                None if adaptive => 600,
                 None => DEFAULT_INTERVAL_SECS,
             };
             Some(meowz_common::HealthCheckSpec {
@@ -17222,7 +17229,7 @@ pub fn extract_health_check_specs(
                 // probing matches this port's historical behaviour and
                 // flipping it silently would change idle traffic for
                 // every existing config (Class B, ADR-0002; #555).
-                lazy: g.lazy.unwrap_or(false),
+                lazy: g.lazy.unwrap_or(adaptive),
             })
         })
         .collect()

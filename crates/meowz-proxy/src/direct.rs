@@ -4,12 +4,14 @@ use meowz_common::{
     ProxyPacketConn, Result,
 };
 use meowz_dns::Resolver;
+use smol_str::SmolStr;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 
 pub struct DirectAdapter {
+    name: SmolStr,
     /// `Direct` normally; `Compatible` for the built-in `COMPATIBLE`
     /// adapter (upstream `outbound.NewCompatible()` — a `*Direct` with the
     /// `C.Compatible` type tag, used as GLOBAL's default member).
@@ -44,11 +46,20 @@ pub struct DirectAdapter {
 impl DirectAdapter {
     pub fn new() -> Self {
         Self {
+            name: "DIRECT".into(),
             adapter_type: AdapterType::Direct,
             resolver: None,
             direct_slot: None,
             connect_timeout: None,
             health: ProxyHealth::new(),
+        }
+    }
+
+    /// The configured name distinguishes direct nodes bound to different paths.
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::new()
         }
     }
 
@@ -58,6 +69,7 @@ impl DirectAdapter {
     /// builders.
     pub fn compatible() -> Self {
         Self {
+            name: "COMPATIBLE".into(),
             adapter_type: AdapterType::Compatible,
             ..Self::new()
         }
@@ -441,10 +453,7 @@ where
 #[async_trait]
 impl ProxyAdapter for DirectAdapter {
     fn name(&self) -> &str {
-        match self.adapter_type {
-            AdapterType::Compatible => "COMPATIBLE",
-            _ => "DIRECT",
-        }
+        self.name.as_str()
     }
 
     fn adapter_type(&self) -> AdapterType {

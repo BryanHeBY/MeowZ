@@ -1756,6 +1756,24 @@ pub struct RawFallbackFilter {
     pub extra: BTreeMap<String, UnknownYamlValue>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RawAdaptive {
+    pub member_weights: Option<BTreeMap<String, u16>>,
+    pub latency_weight: Option<u16>,
+    pub bandwidth_weight: Option<u16>,
+    pub max_attempts: Option<u8>,
+    pub hedge: Option<AdaptiveHedge>,
+    pub metered_probes: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdaptiveHedge {
+    Auto,
+    Off,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawProxyGroup {
@@ -1773,6 +1791,8 @@ pub struct RawProxyGroup {
     )]
     pub expected_status: Option<String>,
     pub strategy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<RawAdaptive>,
     pub lazy: Option<bool>,
     #[serde(rename = "use")]
     pub use_providers: Option<Vec<String>>,
@@ -1802,6 +1822,12 @@ pub struct RawProxyGroup {
     /// (e.g. `test-timeout`, which mihomo spells `timeout`; issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
+}
+
+impl RawProxyGroup {
+    pub(crate) fn is_adaptive(&self) -> bool {
+        self.group_type == "load-balance" && self.strategy.as_deref() == Some("adaptive")
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

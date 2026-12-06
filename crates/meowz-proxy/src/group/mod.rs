@@ -1,3 +1,5 @@
+pub mod adaptive;
+
 use meowz_common::atomic::AtomicU;
 use meowz_common::logbook::{self, Level};
 use meowz_common::{
@@ -604,7 +606,13 @@ struct DialPick {
     /// deeper are on a front hop's path, not the connection's.
     depth: usize,
     /// The member the last group dialled on the connection's path took.
-    pick: RefCell<Option<Arc<dyn Proxy>>>,
+    result: RefCell<DialObservation>,
+}
+
+#[derive(Default)]
+pub struct DialObservation {
+    pub member: Option<Arc<dyn Proxy>>,
+    pub adaptive_flow: Option<adaptive::AdaptiveFlow>,
 }
 
 /// Run `dial`, a connection's dial through its rule's outbound, and name the
@@ -621,24 +629,44 @@ struct DialPick {
 /// would change whom a top-level chained outbound's failed front hop is
 /// put down to.
 pub async fn watch_dial_pick<T>(dial: impl Future<Output = T>) -> (T, Option<Arc<dyn Proxy>>) {
+    let (outcome, observation) = observe_connection_dial(dial).await;
+    (outcome, observation.member)
+}
+
+/// Like `watch_dial_pick`, with telemetry for the adaptive path that won.
+pub async fn observe_connection_dial<T>(dial: impl Future<Output = T>) -> (T, DialObservation) {
     let watch = DialPick {
         depth: crate::dialer::chain_depth(),
-        pick: RefCell::new(None),
+        result: RefCell::default(),
     };
     DIAL_PICK
         .scope(watch, async {
             let output = dial.await;
-            (output, DIAL_PICK.with(|watch| watch.pick.take()))
+            (output, DIAL_PICK.with(|watch| watch.result.take()))
         })
         .await
 }
 
-/// A group on the watched connection's path took `member`
-/// ([`watch_dial_pick`]).
 fn note_dial_pick(member: &Arc<dyn Proxy>) {
     let _ = DIAL_PICK.try_with(|watch| {
         if watch.depth == crate::dialer::chain_depth() {
-            watch.pick.replace(Some(Arc::clone(member)));
+            watch.result.borrow_mut().member = Some(Arc::clone(member));
+        }
+    });
+}
+
+fn commit_adaptive_pick(
+    member: Arc<dyn Proxy>,
+    observed: DialObservation,
+    flow: Option<adaptive::AdaptiveFlow>,
+) {
+    let _ = MEMBER_DIAL.try_with(|outer| outer.pick.replace(Some(Arc::clone(&member))));
+    let _ = DIAL_PICK.try_with(|watch| {
+        if watch.depth == crate::dialer::chain_depth() {
+            *watch.result.borrow_mut() = DialObservation {
+                member: observed.member.or(Some(member)),
+                adaptive_flow: flow.or(observed.adaptive_flow),
+            };
         }
     });
 }

@@ -9,12 +9,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::adaptive::{AdaptiveBalancer, AdaptiveOptions, AdaptiveProbe};
 use super::{DialFailureTracker, UsageTracker};
 
 #[derive(Debug)]
 pub enum LbStrategy {
     RoundRobin,
     ConsistentHashing,
+    Adaptive(Box<AdaptiveBalancer>),
+}
+
+impl LbStrategy {
+    pub fn adaptive(options: AdaptiveOptions) -> std::result::Result<Self, &'static str> {
+        AdaptiveBalancer::new(options).map(|state| Self::Adaptive(Box::new(state)))
+    }
 }
 
 pub struct LoadBalanceGroup {
@@ -70,6 +78,17 @@ impl LoadBalanceGroup {
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::default(),
         }
+    }
+
+    pub fn adaptive(&self) -> Option<&AdaptiveBalancer> {
+        match &self.strategy {
+            LbStrategy::Adaptive(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn adaptive_probe(&self, interval: Duration) -> Option<AdaptiveProbe> {
+        self.adaptive()?.probe(self.member_proxies()?, interval)
     }
 
     /// Visit every member in canonical order — static `proxies:` entries
@@ -219,7 +238,7 @@ impl LoadBalanceGroup {
             self.eligible(p, udp_only) && !blocked.iter().any(|(name, _)| name == p.name())
         };
         let members = self.member_proxies().unwrap_or_default();
-        match self.strategy {
+        match &self.strategy {
             LbStrategy::RoundRobin => {
                 // Evaluate eligibility once: a health flag can flip between
                 // a count pass and a pick pass, which would shrink the set
@@ -258,6 +277,33 @@ impl LoadBalanceGroup {
                     key = key.wrapping_add(1);
                 }
                 members.iter().find(|p| usable(p)).map(Arc::clone)
+            }
+            LbStrategy::Adaptive(state) => {
+                let network = if udp_only {
+                    meowz_common::Network::Udp
+                } else {
+                    meowz_common::Network::Tcp
+                };
+                let candidates = state.candidates(
+                    members
+                        .into_iter()
+                        .filter(|p| {
+                            (!udp_only || p.support_udp())
+                                && !blocked.iter().any(|(name, _)| name == p.name())
+                        })
+                        .collect(),
+                );
+                state
+                    .pick(
+                        &candidates,
+                        network,
+                        if advance && !metadata.is_internal() {
+                            rand::random()
+                        } else {
+                            0.5
+                        },
+                    )
+                    .map(|i| Arc::clone(&candidates[i].proxy))
             }
         }
     }
@@ -374,11 +420,29 @@ impl ProxyAdapter for LoadBalanceGroup {
         // either — otherwise an empty `select_udp` would surface as
         // NoProxyAvailable (a real failure) instead of the capability
         // refusal it is.
+        if self.adaptive().is_some() {
+            return self.any_member(|p| p.support_udp());
+        }
         self.any_member(|p| self.eligible(p, true))
+    }
+
+    fn balances_adaptively(&self) -> bool {
+        self.adaptive().is_some()
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         self.usage.touch_user_traffic(metadata);
+        if let Some(state) = self.adaptive().filter(|_| {
+            !metadata.is_internal()
+                && super::front_hop_target(&self.chain_health, metadata, false).is_none()
+        }) {
+            let candidates = state.candidates(self.member_proxies().unwrap_or_default());
+            return state
+                .dial(candidates, meowz_common::Network::Tcp, |p| async move {
+                    p.dial_tcp(metadata).await
+                })
+                .await;
+        }
         let (proxy, front_hop) = self
             .pick_for(metadata, true)
             .ok_or(MeowZError::NoProxyAvailable)?;
@@ -397,6 +461,30 @@ impl ProxyAdapter for LoadBalanceGroup {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         self.usage.touch_user_traffic(metadata);
+        if let Some(state) = self
+            .adaptive()
+            .filter(|_| !metadata.is_internal() && super::UDP_FRONT_LEASE.try_with(|_| ()).is_err())
+        {
+            let members: Vec<_> = self
+                .member_proxies()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.support_udp())
+                .collect();
+            if members.is_empty() && self.any_member(|_| true) {
+                return Err(MeowZError::NotSupported(format!(
+                    "load-balance {}: no member can carry UDP",
+                    self.name
+                )));
+            }
+            return state
+                .dial(
+                    state.candidates(members),
+                    meowz_common::Network::Udp,
+                    |p| async move { p.dial_udp(metadata).await },
+                )
+                .await;
+        }
         // An empty UDP pick with alive members is a capability refusal
         // (nothing alive can carry UDP), not an availability failure —
         // keep the class exempt from dead-marking like a leaf's refusal.
@@ -433,12 +521,22 @@ impl ProxyAdapter for LoadBalanceGroup {
         self.pick_for(metadata, touch).map(|(pick, _)| pick)
     }
 
+    fn reset_sessions(&self) {
+        if let Some(state) = self.adaptive() {
+            state.reset();
+        }
+    }
+
     fn health(&self) -> &ProxyHealth {
         &self.health
     }
 }
 
 impl Proxy for LoadBalanceGroup {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn alive(&self) -> bool {
         // Own `health` bit AND delegated member liveness — see
         // `FallbackGroup::alive` (issue #681).

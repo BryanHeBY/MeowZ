@@ -1,3 +1,5 @@
+pub mod bandwidth;
+
 use async_trait::async_trait;
 use futures::{future::BoxFuture, FutureExt, Stream, StreamExt, TryStreamExt};
 use meowz_common::logbook::{self, Level};
@@ -76,6 +78,59 @@ pub async fn url_test(
     timeout: Duration,
 ) -> Result<u16, UrlTestError> {
     url_test_with(adapter, url, expected, timeout, unified_delay()).await
+}
+
+pub fn validate_light_probe_url(url: &str) -> Result<(), String> {
+    ParsedUrl::parse(url)
+        .filter(|url| !url.host.is_empty() && !url.host.contains('@') && url.port != 0)
+        .map(|_| ())
+        .ok_or_else(|| "invalid HTTP(S) probe URL".into())
+}
+
+/// A single HEAD for adaptive groups. Bound the status line too, since an
+/// unresponsive or misconfigured target may stream bytes without a newline.
+pub async fn light_url_test(
+    adapter: &dyn ProxyAdapter,
+    url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+) -> Result<u16, UrlTestError> {
+    let parsed = ParsedUrl::parse(url)
+        .ok_or_else(|| UrlTestError::Transport("invalid HTTP(S) probe URL".into()))?;
+    let ranges = parse_expected(expected).map_err(UrlTestError::Transport)?;
+    let started = Instant::now();
+    let probe = async {
+        let mut conn = connect_probe(adapter, &parsed).await?;
+        send_request(&mut conn, &parsed, "HEAD", "close").await?;
+        let status = read_status_line(&mut conn.take(4096)).await?;
+        check_status(status, &ranges)
+    };
+    tokio::time::timeout(timeout, probe)
+        .await
+        .map_err(|_| UrlTestError::Timeout)?
+        .map_err(UrlTestError::Transport)?;
+    Ok(started.elapsed().as_millis().clamp(1, u128::from(u16::MAX)) as u16)
+}
+
+async fn connect_probe(
+    proxy: &dyn ProxyAdapter,
+    url: &ParsedUrl,
+) -> Result<Box<dyn meowz_transport::Stream>, String> {
+    let metadata = Metadata {
+        conn_type: meowz_common::ConnType::Tunnel,
+        host: url.host.clone(),
+        dst_port: url.port,
+        ..Default::default()
+    };
+    let connection = proxy.dial_tcp(&metadata).await.map_err(|e| e.to_string())?;
+    let stream: Box<dyn meowz_transport::Stream> = Box::new(connection);
+    if url.https {
+        let tls =
+            TlsLayer::new(&TlsConfig::new(url.host.to_string())).map_err(|e| e.to_string())?;
+        tls.connect(stream).await.map_err(|e| e.to_string())
+    } else {
+        Ok(stream)
+    }
 }
 
 /// [`url_test`] under the caller's `unified-delay` mode, so a probe batch

@@ -3,6 +3,7 @@
 //! Runtime control of proxies, rules, connections, config, traffic, and DNS,
 //! plus the built-in web dashboard.
 
+mod adaptive;
 pub mod cors;
 pub mod endpoint;
 pub mod log_stream;

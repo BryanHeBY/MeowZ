@@ -1,0 +1,131 @@
+# Adaptive load balancing
+
+Use `type: load-balance` with `strategy: adaptive` to distribute new TCP
+connections and UDP sessions across proxy members. The selected path carries
+the whole connection or session. Several parallel connections can use
+separate paths and share their aggregate capacity. A single connection
+uses the bandwidth of its selected path.
+
+```yaml
+proxy-groups:
+  - name: Smart
+    type: load-balance
+    strategy: adaptive
+    proxies: [low-latency, high-capacity, reserve]
+    url: https://www.gstatic.com/generate_204
+    expected-status: 204
+    interval: 600
+    lazy: true
+    adaptive:
+      member-weights:
+        low-latency: 2
+        high-capacity: 1
+      latency-weight: 70
+      bandwidth-weight: 30
+      max-attempts: 2
+      hedge: auto
+      metered-probes: false
+
+rules:
+  - MATCH,Smart
+```
+
+Replace the member names with configured outbounds, or use `use:` to
+include proxy-provider members. Use transport outbounds as members. Keep
+control actions such as REJECT and REMATCH in the routing rules. Define providers' own `health-check`
+settings separately. Turn those checks off if this group should own
+automatic probing for the same nodes.
+
+When `strategy` is omitted, `load-balance` selects `round-robin`.
+`consistent-hashing` is available for traffic that needs a stable exit
+for a destination. All settings below apply to `strategy: adaptive`.
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| `url` | `https://www.gstatic.com/generate_204` | Light HTTP HEAD health probe target. |
+| `expected-status` | `204` | Accepted response code or code ranges. |
+| `interval` | `600` | Minimum interval in seconds for periodic sampling. `0` turns periodic probing off. |
+| `lazy` | `true` | Skip idle rounds until the group receives a new user dial. |
+| `adaptive.member-weights` | `1` per member | Positive integer multipliers keyed by final member name. Omitted members keep weight `1`. |
+| `adaptive.latency-weight` | `60` | Relative preference for low setup latency. |
+| `adaptive.bandwidth-weight` | `40` | Relative preference for observed application throughput. Either preference can be zero. Their sum must be positive. |
+| `adaptive.max-attempts` | `2` | Total number of distinct member attempts per connection or session. Range `1`–`4`. All attempts share the outbound's five-second dial deadline. |
+| `adaptive.hedge` | `auto` | On a host-reported unmetered network, a slow TCP dial on the default outbound path can start one backup dial on the same network. `off` always dials serially. |
+| `adaptive.metered-probes` | `false` | Host-reported metered networks skip automatic HTTP probes by default. |
+
+### Selection and recovery
+
+Let `α = latency-weight / (latency-weight + bandwidth-weight)`.
+The scheduler draws from the candidates in proportion to their scores.
+
+```text
+score = member weight × health factor × load factor
+      × delay factor^α × throughput factor^(1−α)
+```
+
+Delay and throughput factors are relative to 100 ms and 100 Mbps and
+are limited to the range 0.25–4. Missing or expired measurements have a
+neutral factor of 1. The load penalty counts pending dials. A failed
+outbound attempt moves the same new connection on to a different member
+if the deadline allows it. Definite proxy transport failures enter
+cooldown immediately. Repeated timeouts also enter cooldown. After
+cooldown a single recovery attempt is admitted per transport.
+
+The scheduler uses successful real dials for latency and the TCP relay's
+existing byte counters for passive throughput. Short flows are skipped.
+Live connections and per-proxy byte totals use the winning member. The
+traffic ledger groups the TCP flow under its adaptive policy.
+Observed throughput is sensitive to application demand and remote server
+limits. An established connection or UDP flow keeps its chosen path.
+UDP protocols that return a local association before the peer responds
+can only report reachability failures they detect during setup.
+
+Each named member has its own measurements. Where supported, define
+separate members with `interface-name` to schedule across separately
+bound interfaces. On embedded mobile platforms the host still controls
+which underlying network an outbound socket uses. A route or network
+reset drops measurements for the retired path generation.
+
+### Battery settings for hosts
+
+An authenticated controller client may send
+`PUT /group/{name}/adaptive/network` with one of the following states.
+
+| State | Behavior |
+| --- | --- |
+| `unknown` | Default. Serial failover. Embedded Android and iOS skip automatic light probes until the host reports a network state. |
+| `unmetered` | Permit light probes and the configured same-network TCP hedge. |
+| `metered` | Use serial failover and honor `metered-probes`. |
+| `suspended` | Pause automatic probes and speculative dials. Real traffic still uses the scheduler. |
+
+Send a JSON body such as `{"network":"metered"}`. Report the state again
+after replacing the group's configuration. The scheduler probes at most
+one member per round, and concurrent adaptive groups share one probe
+slot. Probes read a bounded status line and do not run bandwidth
+tests.
+
+### On-demand speed tests
+
+Send `POST /group/{name}/adaptive/speed-test` to the authenticated
+controller. Pick a member and measurement endpoint explicitly.
+
+```json
+{
+  "member": "high-capacity",
+  "direction": "download",
+  "url": "https://speed.example.net/test.bin",
+  "max_bytes": 1048576,
+  "timeout_ms": 5000,
+  "apply": false
+}
+```
+
+Downloads expect a successful unencoded HTTP response. For `upload`, the
+endpoint accepts an HTTP POST and returns 2xx after consuming the entire
+body. The default limits are 1 MiB of application payload and five seconds,
+with ceilings of 32 MiB and 20 seconds. DNS, TCP, TLS and HTTP framing use
+additional bytes. The response reports payload bytes, setup time,
+transfer time, the estimated Mbps, and whether the sample was applied.
+Set `apply: true` to let a sufficiently long sample influence future
+connections. Use `DELETE /group/{name}/adaptive/speed-test` to cancel an
+active test. Manual tests share a single controller slot.

@@ -34,6 +34,7 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 tokio::task_local! {
     static DIAL_DEADLINE: Instant;
+    static FRESH_SOCKET: std::cell::Cell<bool>;
 }
 
 /// Live `tcp-concurrent` policy (mihomo compat, issue #974 batch): `true`
@@ -75,6 +76,21 @@ pub fn tcp_concurrent_serial() -> &'static tokio::sync::Mutex<()> {
 /// The scope follows the dial future; newly spawned tasks do not inherit it.
 pub fn dial_deadline() -> Option<Instant> {
     DIAL_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+/// Observe whether this dial opened a physical socket through MeowZ's
+/// socket helpers. A response from a warm transport pool has no such event.
+pub async fn observe_fresh_socket<T>(dial: impl Future<Output = T>) -> (T, bool) {
+    FRESH_SOCKET
+        .scope(std::cell::Cell::new(false), async {
+            let result = dial.await;
+            (result, FRESH_SOCKET.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+pub(crate) fn note_fresh_socket() {
+    let _ = FRESH_SOCKET.try_with(|opened| opened.set(true));
 }
 
 /// Run a `dial_tcp`/`dial_udp` future under [`DIAL_TIMEOUT`].

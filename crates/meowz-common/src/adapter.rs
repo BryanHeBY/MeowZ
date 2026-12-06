@@ -173,6 +173,16 @@ pub trait ProxyAdapter: Send + Sync {
     fn adapter_type(&self) -> AdapterType;
     fn addr(&self) -> &str;
     fn support_udp(&self) -> bool;
+    /// Whether this outbound uses the current default network rather than a
+    /// separately bound interface or an injected front hop.
+    fn uses_default_outbound_path(&self) -> bool {
+        false
+    }
+    /// The final member is committed inside the dial and can differ from
+    /// a routing peek, including when the first candidate fails.
+    fn balances_adaptively(&self) -> bool {
+        false
+    }
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>>;
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>>;
     /// Run this adapter's complete post-connect pipeline over `stream`.

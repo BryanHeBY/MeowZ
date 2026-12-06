@@ -118,6 +118,42 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             continue;
         }
+        if let Some(adaptive) = group
+            .as_any()
+            .and_then(|adapter| adapter.downcast_ref::<meowz_proxy::LoadBalanceGroup>())
+            .filter(|adapter| adapter.adaptive().is_some())
+        {
+            // Stagger groups sharing an interval so one group cannot take
+            // the shared slot on every round after startup or resume.
+            let window_ms = interval_secs.saturating_mul(100).clamp(1, 5_000);
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut phase = DefaultHasher::new();
+            spec.group_name.hash(&mut phase);
+            tokio::time::sleep(Duration::from_millis(phase.finish() % window_ms)).await;
+            if !Arc::ptr_eq(&route, &inner.route()) {
+                continue;
+            }
+            // One global light probe at a time. A resume or reload can
+            // wake many groups together, so skip a busy slot instead of
+            // queuing a second burst on the radio.
+            static LIGHT_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let Ok(_permit) = LIGHT_PROBES.try_acquire() else {
+                continue;
+            };
+            let Some(probe) = adaptive.adaptive_probe(Duration::from_secs(interval_secs)) else {
+                continue;
+            };
+            let delay = meowz_proxy::health::light_url_test(
+                probe.member.as_ref(),
+                &spec.url,
+                group.expected_status().filter(|status| !status.is_empty()),
+                PROBE_TIMEOUT,
+            )
+            .await;
+            (probe.complete)(delay.ok());
+            last_probed_generation = generation;
+            continue;
+        }
         // Resolve through the group, not the route table: `use:` /
         // `include-all` provider members are not registry keys, so a
         // name lookup found zero of them and a `use:`-only group woke

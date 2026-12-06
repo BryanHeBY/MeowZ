@@ -566,6 +566,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/group/{name}", get(get_group))
         .route("/group/{name}/delay", get(get_group_delay))
         .route(
+            "/group/{name}/adaptive/network",
+            put(crate::adaptive::set_network),
+        )
+        .route(
+            "/group/{name}/adaptive/speed-test",
+            post(crate::adaptive::speed_test).delete(crate::adaptive::cancel_speed_test),
+        )
+        .route(
             "/rules",
             get(get_rules).post(replace_rules).put(update_rule_at_index),
         )

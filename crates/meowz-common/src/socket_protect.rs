@@ -1035,6 +1035,7 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
     // never re-apply it; reused connections keep what they dialled with.
     let keepalive = crate::tcp_opts::outbound_tcp_keepalive();
     let stream = connect_tcp_dial(addr).await?;
+    crate::dial::note_fresh_socket();
     keepalive.apply(&stream);
     // Inside a brutal mux session dial the physical socket is collected
     // for the post-exchange rate cap — the `dup`'d fd (tokio's TcpStream
@@ -1816,7 +1817,9 @@ pub async fn resolve_host_all_system(host: &str, port: u16) -> io::Result<Vec<So
 /// address is left unbound, so a wildcard bind is always bound. Sockets that
 /// know their peer should use [`bind_udp_for_peer`] instead.
 pub async fn bind_udp<A: ToSocketAddrs>(local: A) -> io::Result<UdpSocket> {
-    bind_udp_with_peer(local, None).await
+    let socket = bind_udp_with_peer(local, None).await?;
+    crate::dial::note_fresh_socket();
+    Ok(socket)
 }
 
 /// Bind an outbound wildcard UDP socket for traffic to `peer`. Like
@@ -1833,7 +1836,9 @@ pub async fn bind_udp_for_peer(peer: IpAddr) -> io::Result<UdpSocket> {
         IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
         IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
     };
-    bind_udp_with_peer(SocketAddr::new(local, 0), Some(peer)).await
+    let socket = bind_udp_with_peer(SocketAddr::new(local, 0), Some(peer)).await?;
+    crate::dial::note_fresh_socket();
+    Ok(socket)
 }
 
 /// `addr` with an IPv4-mapped IPv6 address (`[::ffff:a.b.c.d]:p`) turned

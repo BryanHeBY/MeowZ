@@ -378,6 +378,10 @@ impl ConnCounters {
         self.download.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn proxy_traffic(&self) -> Option<&ProxyTraffic> {
+        self.proxy.as_deref()
+    }
+
     pub fn notes(&self) -> Option<&ConnNotes> {
         self.notes.as_ref()
     }
@@ -575,14 +579,40 @@ impl Statistics {
     /// Callers obtain the `ConnCounters` once at connection setup via
     /// [`Self::connection_counters`] (or `ConnectionGuard::counters`).
     pub fn record_upload(&self, counters: &ConnCounters, n: Int) {
+        self.record_upload_via(counters, counters.proxy_traffic(), n);
+    }
+
+    pub(crate) fn record_upload_via(
+        &self,
+        counters: &ConnCounters,
+        proxy: Option<&ProxyTraffic>,
+        n: Int,
+    ) {
         counters.upload.fetch_add(n, Ordering::Relaxed);
-        self.record_packet_upload(counters.proxy.as_deref(), n);
+        self.record_packet_upload(proxy, n);
     }
 
     /// See [`Self::record_upload`].
     pub fn record_download(&self, counters: &ConnCounters, n: Int) {
+        self.record_download_via(counters, counters.proxy_traffic(), n);
+    }
+
+    pub(crate) fn record_download_via(
+        &self,
+        counters: &ConnCounters,
+        proxy: Option<&ProxyTraffic>,
+        n: Int,
+    ) {
         counters.download.fetch_add(n, Ordering::Relaxed);
-        self.record_packet_download(counters.proxy.as_deref(), n);
+        self.record_packet_download(proxy, n);
+    }
+
+    /// Attach the member committed by the scheduler before forwarding any
+    /// payload. The pre-dial chain stops at the adaptive group.
+    pub(crate) fn prepend_connection_member(&self, id: Uuid, name: &str) {
+        if let Some(mut info) = self.connections.get_mut(&id) {
+            info.chains.insert(0, Arc::from(name));
+        }
     }
 
     /// Count `n` bytes sent through `proxy` by a flow without connection

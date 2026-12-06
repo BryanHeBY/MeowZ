@@ -14334,3 +14334,68 @@ async fn rematch_member_group_delay_reports_failed_probe() {
     assert_eq!(history.len(), 1, "the failed probe is still recorded");
     assert_eq!(history[0].delay, 0, "recorded as down");
 }
+
+#[tokio::test]
+async fn adaptive_speed_test_uses_member_and_honors_payload_cap() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut io = tokio::io::BufReader::new(socket);
+        let mut line = String::new();
+        io.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET /sample HTTP/1.0\r\n");
+        loop {
+            line.clear();
+            assert_ne!(io.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        io.get_mut()
+            .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 16\r\n\r\n0123456789abcdef")
+            .await
+            .unwrap();
+    });
+    let state = test_state_ephemeral(RawConfig {
+        proxy_groups: Some(vec![RawProxyGroup {
+            name: "smart".into(),
+            group_type: "load-balance".into(),
+            strategy: Some("adaptive".into()),
+            proxies: Some(vec!["DIRECT".into()]),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    });
+    let router = create_router(state);
+    let request = Request::post("/group/smart/adaptive/speed-test")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "member": "DIRECT",
+                "url": format!("http://{addr}/sample"),
+                "direction": "download",
+                "max_bytes": 8,
+                "apply": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["bytes"], 8);
+    assert_eq!(result["applied"], false);
+    server.await.unwrap();
+
+    let request = Request::put("/group/smart/adaptive/network")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"network":"metered"}"#))
+        .unwrap();
+    assert_eq!(
+        router.oneshot(request).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+}

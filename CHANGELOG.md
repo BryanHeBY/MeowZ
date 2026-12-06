@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+- Add adaptive load balancing with per-member weights, latency and throughput preferences, bounded connection failover, and on-demand speed tests.
+
 ## [1.3.0] - 2026-12-03
 
 - Embedded hosts can opt into strict GeoIP fallback checks, reuse verified Country MMDB snapshots across restarts, and read redacted DNS candidate and effective upstream details. The app can validate its primary upstreams separately from the profile's inherited policy. Controller rule edits retain the active DNS checks and reader while the host owns the DNS listener.

@@ -173,6 +173,11 @@ impl ProxyAdapter for WrappedProxy {
     fn addr(&self) -> &str {
         self.adapter.addr()
     }
+    fn uses_default_outbound_path(&self) -> bool {
+        let opts = self.effective_dialer_opts();
+        self.hop.is_none() && opts.interface_name.is_none() && opts.routing_mark.is_none()
+    }
+
     fn support_udp(&self) -> bool {
         self.adapter.support_udp()
     }
@@ -2362,7 +2367,7 @@ fn parse_direct(
     use meowz_trie::DomainTrie;
     use std::net::{IpAddr, SocketAddr};
 
-    let mut adapter = DirectAdapter::new();
+    let mut adapter = DirectAdapter::named(name);
 
     // Optional `connect-timeout:` (seconds) — per-proxy counterpart of the
     // global `tcp-connect-timeout:` that covers the built-in DIRECT. Hard
@@ -3691,6 +3696,35 @@ fn parse_wg_reserved(
 /// Hard error on unknown values (Class A per ADR-0002): unknown strategy means
 /// the user may get different distribution behaviour than intended.
 /// Upstream also rejects (`errStrategy` in adapter/outboundgroup/loadbalance.go).
+pub(crate) fn adaptive_options(
+    group: &crate::raw::RawProxyGroup,
+) -> std::result::Result<Option<meowz_proxy::group::adaptive::AdaptiveOptions>, String> {
+    if !group.is_adaptive() {
+        return if group.adaptive.is_some() {
+            Err("adaptive settings require type: load-balance and strategy: adaptive".into())
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(url) = &group.url {
+        meowz_proxy::health::validate_light_probe_url(url)?;
+    }
+    if let Some(status) = &group.expected_status {
+        meowz_proxy::health::validate_expected_status(status)?;
+    }
+    let mut options = meowz_proxy::group::adaptive::AdaptiveOptions::default();
+    if let Some(raw) = &group.adaptive {
+        options.member_weights = raw.member_weights.clone().unwrap_or_default();
+        options.latency_weight = raw.latency_weight.unwrap_or(options.latency_weight);
+        options.bandwidth_weight = raw.bandwidth_weight.unwrap_or(options.bandwidth_weight);
+        options.max_attempts = raw.max_attempts.unwrap_or(options.max_attempts);
+        options.hedge = raw.hedge != Some(crate::raw::AdaptiveHedge::Off);
+        options.metered_probes = raw.metered_probes.unwrap_or(options.metered_probes);
+    }
+    options.validate().map_err(str::to_owned)?;
+    Ok(Some(options))
+}
+
 pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<LbStrategy, String> {
     match strategy.unwrap_or("round-robin") {
         "round-robin" => Ok(LbStrategy::RoundRobin),
@@ -3702,7 +3736,7 @@ pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<L
         "" | "consistent-hashing" => Ok(LbStrategy::ConsistentHashing),
         other => Err(format!(
             "load-balance: unknown strategy '{other}'; valid values: \
-             'round-robin' (default), 'consistent-hashing'. \
+             'round-robin' (default), 'consistent-hashing', 'adaptive'. \
              (upstream also rejects via errStrategy — Class A ADR-0002)"
         )),
     }
@@ -5983,7 +6017,22 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "load-balance" => {
-            let strategy = parse_lb_strategy(config.strategy.as_deref())?;
+            let adaptive = adaptive_options(config)?;
+            if adaptive.is_some() {
+                for member in &proxies {
+                    if !meowz_proxy::group::adaptive::is_transport_path(member.as_ref()) {
+                        return Err(format!(
+                            "adaptive member '{}' must resolve to transport outbounds",
+                            member.name()
+                        ));
+                    }
+                }
+            }
+            let default_status = if adaptive.is_some() { "204" } else { "" };
+            let strategy = match adaptive {
+                Some(options) => LbStrategy::adaptive(options).map_err(str::to_owned)?,
+                None => parse_lb_strategy(config.strategy.as_deref())?,
+            };
             Ok(Arc::new(
                 LoadBalanceGroup::new_with_providers(&config.name, proxies, strategy, slots)
                     .with_test_url(
@@ -5992,7 +6041,12 @@ fn parse_proxy_group_inner(
                             .clone()
                             .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
                     )
-                    .with_expected_status(config.expected_status.clone().unwrap_or_default())
+                    .with_expected_status(
+                        config
+                            .expected_status
+                            .clone()
+                            .unwrap_or_else(|| default_status.to_owned()),
+                    )
                     .with_display(group_display(config)),
             ))
         }

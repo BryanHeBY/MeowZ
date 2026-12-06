@@ -6739,3 +6739,70 @@ rules:
         assert_invalid(&yaml, &["trojan-ws", "ws-opts.path"]).await;
     }
 }
+
+#[tokio::test]
+async fn adaptive_group_defaults_and_provider_members() {
+    let cfg = load_config_from_str(
+        r#"
+proxy-providers:
+  fixture:
+    type: inline
+    payload:
+      - {name: local, type: socks5, server: 127.0.0.1, port: 1234, udp: true}
+proxy-groups:
+  - {name: smart, type: load-balance, strategy: adaptive, use: [fixture]}
+  - {name: legacy, type: load-balance, proxies: [DIRECT]}
+  - {name: passive, type: load-balance, strategy: adaptive, proxies: [DIRECT], interval: 0}
+rules: ["MATCH,smart"]
+"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cfg.proxies["smart"].members().unwrap(), ["local"]);
+    assert_eq!(cfg.proxies["smart"].expected_status(), Some("204"));
+    assert_eq!(cfg.proxies["legacy"].expected_status(), Some(""));
+    let specs = meowz_config::extract_health_check_specs(cfg.raw.proxy_groups.as_deref().unwrap());
+    assert!(specs
+        .iter()
+        .any(|spec| spec.group_name == "smart" && spec.interval_secs == 600 && spec.lazy));
+    assert!(specs
+        .iter()
+        .any(|spec| spec.group_name == "legacy" && spec.interval_secs == 300 && !spec.lazy));
+    assert!(!specs.iter().any(|spec| spec.group_name == "passive"));
+}
+
+#[tokio::test]
+async fn invalid_adaptive_settings_error_in_normal_configuration() {
+    for invalid in [
+        "latency-weight: 0, bandwidth-weight: 0",
+        "member-weights: {DIRECT: 0}",
+        "max-attempts: 0",
+        "max-attempts: 5",
+        "hedge: random",
+        "unknown-field: true",
+    ] {
+        let yaml = format!(
+            "proxy-groups:\n  - name: smart\n    type: load-balance\n    strategy: adaptive\n    proxies: [DIRECT]\n    adaptive: {{{invalid}}}\n"
+        );
+        assert!(load_config_from_str(&yaml).await.is_err(), "{invalid}");
+    }
+    let non_adaptive =
+        "proxy-groups:\n  - {name: legacy, type: load-balance, proxies: [DIRECT], adaptive: {}}\n";
+    assert!(load_config_from_str(non_adaptive).await.is_err());
+    for extra in [
+        "url: file:///tmp/test",
+        "expected-status: 'bad'",
+        "proxies: [REJECT]",
+        "proxies: [missing]",
+    ] {
+        let members = if extra.starts_with("proxies:") {
+            ""
+        } else {
+            "\n    proxies: [DIRECT]"
+        };
+        let yaml = format!(
+            "proxy-groups:\n  - name: smart\n    type: load-balance\n    strategy: adaptive{members}\n    {extra}\n"
+        );
+        assert!(load_config_from_str(&yaml).await.is_err(), "{extra}");
+    }
+}

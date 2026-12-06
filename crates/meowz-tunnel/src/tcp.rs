@@ -61,7 +61,11 @@ pub(crate) const MAX_CHAIN_HOPS: usize = 16;
 /// between) without advancing counters or recording group use.
 fn connection_chain(adapter: &dyn ProxyAdapter, metadata: &Metadata) -> SmallVec<[Arc<str>; 1]> {
     let mut chain: SmallVec<[Arc<str>; 1]> = smallvec![Arc::from(adapter.name())];
-    let mut next = adapter.unwrap_proxy(metadata, false);
+    let mut next = if adapter.balances_adaptively() {
+        None
+    } else {
+        adapter.unwrap_proxy(metadata, false)
+    };
     while let Some(hop) = next {
         if chain.len() > MAX_CHAIN_HOPS {
             debug!(
@@ -71,6 +75,9 @@ fn connection_chain(adapter: &dyn ProxyAdapter, metadata: &Metadata) -> SmallVec
             break;
         }
         chain.push(Arc::from(hop.name()));
+        if hop.balances_adaptively() {
+            break;
+        }
         next = hop.unwrap_proxy(metadata, false);
     }
     chain.reverse();
@@ -172,11 +179,22 @@ impl<'a> ConnectionGuard<'a> {
         adapter: &dyn ProxyAdapter,
     ) -> Self {
         let route = || {
-            let leaf = leaf_proxy(adapter, metadata);
-            let leaf: &dyn ProxyAdapter = match &leaf {
-                Some(leaf) => leaf.as_ref(),
-                None => adapter,
+            let mut last = None;
+            let mut next = if adapter.balances_adaptively() {
+                None
+            } else {
+                adapter.unwrap_proxy(metadata, false)
             };
+            for _ in 0..MAX_CHAIN_HOPS {
+                let Some(hop) = next else { break };
+                next = if hop.balances_adaptively() {
+                    None
+                } else {
+                    hop.unwrap_proxy(metadata, false)
+                };
+                last = Some(hop);
+            }
+            let leaf: &dyn ProxyAdapter = last.as_deref().map_or(adapter, |leaf| leaf);
             Some(stats.route(stats.proxy_name(leaf.name()), leaf.dialer_hop(metadata)))
         };
         if let Some(counters) = stats.begin_headless_connection(metadata, route) {
@@ -203,6 +221,16 @@ impl<'a> ConnectionGuard<'a> {
             key: ConnectionKey::Api(id),
             counters,
         }
+    }
+
+    fn confirm_adaptive_member(
+        &self,
+        member: &dyn Proxy,
+    ) -> Option<Arc<crate::statistics::ProxyTraffic>> {
+        if let ConnectionKey::Api(id) = self.key {
+            self.stats.prepend_connection_member(id, member.name());
+        }
+        self.stats.proxy_counters(member.name())
     }
 
     /// Register a connection for cancellation and, when enabled, API details.
@@ -548,7 +576,7 @@ async fn route_inbound_tcp_scoped<C>(
                 proxy.adapter_type()
             );
             let started = std::time::Instant::now();
-            let (dial, pick) = meowz_proxy::group::watch_dial_pick(with_dial_timeout(
+            let (dial, observed) = meowz_proxy::group::observe_connection_dial(with_dial_timeout(
                 proxy.name(),
                 proxy.dial_tcp(&metadata),
             ))
@@ -558,6 +586,21 @@ async fn route_inbound_tcp_scoped<C>(
             drop(route.take());
             match dial {
                 Ok(mut remote) => {
+                    let actual_proxy = observed
+                        .adaptive_flow
+                        .as_ref()
+                        .and(observed.member.as_deref())
+                        .and_then(|member| guard.confirm_adaptive_member(member));
+                    let proxy_counters = actual_proxy
+                        .as_deref()
+                        .or_else(|| guard.counters().proxy_traffic());
+                    // Reuse the relay's existing counters, including splice
+                    // traffic. The sample is submitted on close or cancellation.
+                    let _adaptive_transfer = observed.adaptive_flow.map(|path| AdaptiveTransfer {
+                        path,
+                        counters: Arc::clone(guard.counters()),
+                        started: std::time::Instant::now(),
+                    });
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
                     let up = Arc::clone(guard.counters());
                     let dn = Arc::clone(guard.counters());
@@ -579,9 +622,11 @@ async fn route_inbound_tcp_scoped<C>(
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
                             return;
                         }
-                        inner
-                            .stats
-                            .record_upload(&up, prefix.len() as meowz_common::atomic::Int);
+                        inner.stats.record_upload_via(
+                            &up,
+                            proxy_counters,
+                            prefix.len() as meowz_common::atomic::Int,
+                        );
                     }
                     match copy_bidirectional_buf_tracked_wg(
                         conn,
@@ -591,14 +636,18 @@ async fn route_inbound_tcp_scoped<C>(
                         (inbound_tcp_view, proxy_conn_tcp_view),
                         (inbound_write_bytes_view, proxy_conn_write_bytes_view),
                         |n| {
-                            inner
-                                .stats
-                                .record_upload(&up, n as meowz_common::atomic::Int);
+                            inner.stats.record_upload_via(
+                                &up,
+                                proxy_counters,
+                                n as meowz_common::atomic::Int,
+                            );
                         },
                         |n| {
-                            inner
-                                .stats
-                                .record_download(&dn, n as meowz_common::atomic::Int);
+                            inner.stats.record_download_via(
+                                &dn,
+                                proxy_counters,
+                                n as meowz_common::atomic::Int,
+                            );
                         },
                         inner.tcp_idle_timeout(),
                     )
@@ -633,7 +682,7 @@ async fn route_inbound_tcp_scoped<C>(
                         "{} {} dial error using {}: {}",
                         metadata.conn_type,
                         metadata.remote_address(),
-                        DialVia::new(proxy.as_ref(), pick, &metadata),
+                        DialVia::new(proxy.as_ref(), observed.member, &metadata),
                         e
                     );
                     conn_note!(
@@ -647,6 +696,22 @@ async fn route_inbound_tcp_scoped<C>(
         .await;
     if outcome.is_none() {
         conn_note!(Connection, "Closed by the API or a config reload");
+    }
+}
+
+struct AdaptiveTransfer {
+    path: meowz_proxy::group::adaptive::AdaptiveFlow,
+    counters: Arc<crate::statistics::ConnCounters>,
+    started: std::time::Instant,
+}
+
+impl Drop for AdaptiveTransfer {
+    fn drop(&mut self) {
+        self.path.record_transfer(
+            u64::try_from(self.counters.upload_bytes()).unwrap_or_default(),
+            u64::try_from(self.counters.download_bytes()).unwrap_or_default(),
+            self.started.elapsed(),
+        );
     }
 }
 
@@ -1680,6 +1745,71 @@ proxy-groups:
             .iter()
             .map(ToString::to_string)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn adaptive_relay_keeps_one_connection_and_attributes_the_winning_member() {
+        use tokio::io::AsyncReadExt;
+        let raw: meowz_config::raw::RawConfig = serde_saphyr::from_str(
+            "proxies:\n  - {name: A, type: direct}\n  - {name: B, type: direct}\n\
+             proxy-groups:\n  - {name: Smart, type: load-balance, strategy: adaptive, proxies: [A, B]}\n\
+             rules: ['MATCH,Smart']\n",
+        ).unwrap();
+        let built = meowz_config::rebuild_from_raw(&raw).unwrap();
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            built.proxies,
+            built.rules,
+            built.sub_rules,
+            Default::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let echo = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                let mut data = [0; 4];
+                peer.read_exact(&mut data).await.unwrap();
+                peer.write_all(&data).await.unwrap();
+            }
+        };
+        let meta = Metadata {
+            host: SmolStr::default(),
+            dst_ip: Some(dst.ip()),
+            dst_port: dst.port(),
+            ..metadata()
+        };
+        let (mut client, mut inbound) = tokio::io::duplex(1024);
+        let client_io = async {
+            client.write_all(b"ping").await.unwrap();
+            let mut reply = [0; 4];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ping");
+            let active = tunnel.statistics().active_connections();
+            assert_eq!(active.len(), 1);
+            let chains = &active[0].chains;
+            assert_eq!(chains.len(), 2);
+            assert_eq!(chains[1].as_ref(), "Smart");
+            let leaf = Arc::clone(&chains[0]);
+            assert!(matches!(leaf.as_ref(), "A" | "B"));
+            client.write_all(b"next").await.unwrap();
+            client.shutdown().await.unwrap();
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"next");
+            leaf
+        };
+        let ((), (), leaf) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                route_inbound_tcp(tunnel.inner(), &mut inbound, meta, &[]),
+                echo,
+                client_io
+            )
+        })
+        .await
+        .unwrap();
+        let traffic = tunnel.statistics().proxy_traffic();
+        assert_eq!(traffic.get(leaf.as_ref()), Some(&(8, 8)));
+        assert_ne!(traffic.get("Smart"), Some(&(8, 8)));
     }
 
     /// `/connections` `chains` names the member every group on the path
