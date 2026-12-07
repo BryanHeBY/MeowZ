@@ -349,6 +349,33 @@ pub(crate) async fn parse_dns_with_fallback_geoip(
     prior: Option<&Resolver>,
     prepared: Option<&PreparedFallbackGeoIp>,
 ) -> Result<DnsConfig, anyhow::Error> {
+    // Heap-allocate the large DNS builder future so callers (including
+    // `build_config_inner` and 2 MiB default worker/test stacks) do not carry
+    // tens of KiB of debug-mode state-machine frames inline.
+    Box::pin(parse_dns_with_fallback_geoip_inner(
+        raw,
+        mmdb_path,
+        cache_dir,
+        proxy_registry,
+        geosite,
+        rule_providers,
+        prior,
+        prepared,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn parse_dns_with_fallback_geoip_inner(
+    raw: &RawConfig,
+    mmdb_path: Option<&std::path::Path>,
+    cache_dir: Option<&std::path::Path>,
+    proxy_registry: &HashMap<smol_str::SmolStr, Arc<dyn meowz_common::Proxy>>,
+    geosite: Option<Arc<meowz_rules::geosite::GeositeDB>>,
+    rule_providers: &HashMap<String, Arc<RuleProvider>>,
+    prior: Option<&Resolver>,
+    prepared: Option<&PreparedFallbackGeoIp>,
+) -> Result<DnsConfig, anyhow::Error> {
     if let Some(prepared) = prepared {
         prepared.check_config(raw)?;
     }

@@ -2191,7 +2191,7 @@ pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error
 
 pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error> {
     let raw: raw::RawConfig = parse_raw_yaml(content)?;
-    build_config(raw, None).await
+    Box::pin(build_config(raw, None)).await
 }
 
 /// Validate against the host's local resources without fetching remote
@@ -10571,7 +10571,7 @@ async fn build_config_with_optional_fallback_geoip(
     dns_parser::validate_node_policy_sources(&raw)?;
     let user_agent = validate_global_ua(raw.global_ua.as_deref())?;
     if is_offline_validate() {
-        return build_config_inner(raw, cache_dir, prepared).await;
+        return Box::pin(build_config_inner(raw, cache_dir, prepared)).await;
     }
     // `global-ua` (issue #974): validate, then install the process-global
     // *before* any provider/subscription/geodata/ECH fetch below emits a
@@ -10588,7 +10588,10 @@ async fn build_config_with_optional_fallback_geoip(
     // live (issue #974 review).
     let previous_ua = meowz_common::global_ua();
     meowz_common::set_global_ua(user_agent);
-    let built = build_config_inner(raw, cache_dir, prepared).await;
+    // Box the large config-builder future so outer async callers (such as
+    // HTTP reload handlers and multi-load tests on 2 MiB default stacks) keep
+    // a small inline future footprint.
+    let built = Box::pin(build_config_inner(raw, cache_dir, prepared)).await;
     if built.is_err() {
         meowz_common::set_global_ua(previous_ua.as_deref());
     }
@@ -14650,6 +14653,27 @@ mod async_guard_tests {
     // F1: compile-time guard — load_config_from_str must remain async.
     // This test body pins the future; if load_config_from_str is ever de-async-ified
     // the `Box::pin(...)` line below will fail to compile with a type error.
+    #[test]
+    fn load_config_from_str_future_stays_bounded_for_small_stacks() {
+        let f_load = super::load_config_from_str("");
+        let load_size = std::mem::size_of_val(&f_load);
+        assert!(
+            load_size < 8192,
+            "load_config_from_str future grew to {load_size} bytes; keep large builder futures boxed"
+        );
+        let raw = super::raw::RawConfig::default();
+        let map = std::collections::HashMap::new();
+        let rp = std::collections::HashMap::new();
+        let f_dns = super::dns_parser::parse_dns_with_fallback_geoip(
+            &raw, None, None, &map, None, &rp, None, None,
+        );
+        let dns_size = std::mem::size_of_val(&f_dns);
+        assert!(
+            dns_size < 4096,
+            "parse_dns_with_fallback_geoip future grew to {dns_size} bytes; keep inner DNS builder boxed"
+        );
+    }
+
     #[allow(dead_code)] // intentional: compile-time guard, never called at runtime
     fn load_config_from_str_is_async_compile_check() {
         use std::future::Future;
