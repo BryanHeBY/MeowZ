@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-07
+
 ### Added
 
 - Add adaptive load balancing (`strategy: adaptive`, gated by the default-on `adaptive` Cargo feature and excluded from `minimal`) with per-member weights, transactional runtime weight hot-updates (`PATCH /group/{name}/adaptive/weights` with `weightsRevision` optimistic concurrency), group-relative latency/jitter and active-window throughput scoring, time-decayed stability with slow-start recovery, post-dial zero-reply fault feedback, outer-group probe failover, bounded connection failover, `GET /group/{name}/adaptive` status & telemetry inspection, and on-demand speed tests.
