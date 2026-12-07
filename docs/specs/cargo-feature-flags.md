@@ -39,6 +39,7 @@ exist yet.
 | `load-balance` | `meowz-proxy` | Load-balance group |
 | `relay` | `meowz-proxy` | Relay group |
 | `public-suffix` | `meowz-proxy` | Public-suffix list (`psl`, ~500 KB) for load-balance `consistent-hashing` eTLD+1 keys; in `full`, not `minimal`, which keys on the last two labels |
+| `adaptive` | `meowz-proxy` / `meowz-config` / `meowz-tunnel` / `meowz-api` | Connection-level adaptive load balancing (`type: load-balance`, `strategy: adaptive`), relay telemetry, light probes, and `/group/{name}/adaptive*` controller endpoints; in `default`/`full`, excluded from `minimal` |
 | `wireguard` | `meowz-proxy` | WireGuard outbound (issue #899): vendored boringtun Noise (`meowz-wireguard`) + smoltcp userspace stack (`meowz-wgstack`) behind a pump-thread actor; implies `meowz-wireguard/wireguard-boring`; in `full`, not `minimal` |
 | `masque` | `meowz-proxy` | Cloudflare WARP MASQUE outbound (`type: masque`, issue #1043): quiche HTTP/3 `cf-connect-ip` plus QUIC DATAGRAM over the shared `meowz-wgstack` smoltcp table; pulls quiche/BoringSSL and the custom-client-DCID wire-contract feature; in `full`, not `minimal` |
 | `wireguard-boring` | `meowz-wireguard` | Session data-path AEAD on BoringSSL `AeadCtx` (key schedule once per session, platform assembly) instead of a per-packet RustCrypto cipher — the handshake stays on RustCrypto and wire bytes are identical. Implied by `wireguard` and `listener-wireguard`; a standalone `meowz-wireguard` build without it keeps the pure-RustCrypto session path |
