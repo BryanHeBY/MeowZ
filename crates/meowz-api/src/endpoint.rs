@@ -39,6 +39,11 @@ mod tls {
         Single(SocketAddr),
     }
 
+    fn preferred_hostname_addr(addrs: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
+        // Prefer IPv4 while preserving resolver order within each family.
+        addrs.min_by_key(SocketAddr::is_ipv6)
+    }
+
     async fn resolve_listen_target(addr: &str) -> Result<ListenTarget> {
         if let Some(port) = addr
             .strip_prefix(':')
@@ -68,17 +73,12 @@ mod tls {
             }
             return Ok(ListenTarget::Wildcard(addrs));
         }
-        let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr)
+        let addrs = tokio::net::lookup_host(addr)
             .await
-            .with_context(|| format!("cannot resolve controller address '{addr}'"))?
-            .collect();
-        if addrs.is_empty() {
-            anyhow::bail!("controller address '{addr}' resolved to nothing");
-        }
-        // Go's resolver order prefers v4 — stable-sort the family so
-        // each family keeps its resolver order, then take the first.
-        addrs.sort_by_key(SocketAddr::is_ipv6);
-        Ok(ListenTarget::Single(addrs[0]))
+            .with_context(|| format!("cannot resolve controller address '{addr}'"))?;
+        preferred_hostname_addr(addrs)
+            .map(ListenTarget::Single)
+            .with_context(|| format!("controller address '{addr}' resolved to nothing"))
     }
 
     /// Bind the resolved target — the wildcard list's first candidate
@@ -472,23 +472,25 @@ mod tls {
             );
         }
 
-        #[tokio::test]
-        async fn resolve_picks_hostname_v4_answer_once() {
-            // localhost answers both families in every stock hosts file;
-            // the single pick must be the first v4 one (issue #974).
-            let all: Vec<SocketAddr> = tokio::net::lookup_host("localhost:0")
-                .await
-                .unwrap()
-                .collect();
-            assert!(
-                all.len() >= 2,
-                "localhost unexpectedly single-stack: {all:?}"
+        #[test]
+        fn hostname_prefers_first_ipv4_answer_then_first_ipv6() {
+            let v4 = "127.0.0.2:9090".parse().unwrap();
+            let other_v4 = "127.0.0.1:9090".parse().unwrap();
+            let v6 = "[::2]:9090".parse().unwrap();
+            let other_v6 = "[::1]:9090".parse().unwrap();
+            assert_eq!(
+                preferred_hostname_addr([v6, v4, other_v4, other_v6].into_iter()),
+                Some(v4)
             );
-            let ListenTarget::Single(addr) = resolve_listen_target("localhost:0").await.unwrap()
-            else {
-                panic!("hostname must resolve to a single bind target");
-            };
-            assert!(addr.is_ipv4(), "v4 answer must be the pick: {addr}");
+            assert_eq!(
+                preferred_hostname_addr([v4, other_v4].into_iter()),
+                Some(v4)
+            );
+            assert_eq!(
+                preferred_hostname_addr([v6, other_v6].into_iter()),
+                Some(v6)
+            );
+            assert_eq!(preferred_hostname_addr(std::iter::empty()), None);
         }
 
         #[tokio::test]

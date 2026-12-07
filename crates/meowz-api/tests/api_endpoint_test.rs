@@ -926,13 +926,22 @@ mod tls {
     }
 
     #[tokio::test]
-    async fn tls_endpoint_localhost_binds_v4() {
-        // Hostname listen addresses resolve v4-first (issue #974): the
-        // bound endpoint lands on 127.0.0.1, not ::1.
+    async fn tls_endpoint_localhost_binds_preferred_resolved_address() {
+        // localhost can resolve to only one family. Exercise the real
+        // bind against the system's available answers.
+        let addrs: Vec<_> = tokio::net::lookup_host("localhost:0")
+            .await
+            .unwrap()
+            .collect();
+        let expected = addrs
+            .iter()
+            .find(|addr| addr.is_ipv4())
+            .or_else(|| addrs.first())
+            .expect("localhost should resolve to a loopback address");
         let endpoint = meowz_api::endpoint::bind_tls("localhost:0", None, None)
             .await
             .unwrap();
-        assert!(endpoint.addr().is_ipv4(), "{}", endpoint.addr());
+        assert_eq!(endpoint.addr().ip(), expected.ip());
     }
 
     #[tokio::test]
