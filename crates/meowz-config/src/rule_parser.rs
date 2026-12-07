@@ -113,7 +113,7 @@ pub fn parse_rules_full(
     sub_rules: &SubRuleBlocks,
     strict: bool,
 ) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
-    parse_rules_full_with_lenient_items(raw_rules, providers, ctx, sub_rules, strict, None)
+    parse_rules_full_with_lenient_items(raw_rules, providers, ctx, sub_rules, strict, None, None)
 }
 
 /// [`parse_rules_full`] with per-item leniency for third-party subscription
@@ -131,6 +131,7 @@ pub(crate) fn parse_rules_full_with_lenient_items(
     sub_rules: &SubRuleBlocks,
     strict: bool,
     lenient_items: Option<&HashSet<usize>>,
+    target_exists: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
     let mut rules: Vec<Box<dyn Rule>> = Vec::new();
     for (index, raw_line) in raw_rules.iter().enumerate() {
@@ -141,6 +142,10 @@ pub(crate) fn parse_rules_full_with_lenient_items(
         let item_strict = strict && !lenient_items.is_some_and(|items| items.contains(&index));
         match parse_one_rule_or_subrule(line, providers, ctx, sub_rules) {
             Ok(rule) => {
+                if let Some(exists) = target_exists.filter(|_| item_strict) {
+                    validate_rule_target(rule.as_ref(), line, exists)
+                        .map_err(|e| anyhow::anyhow!(rule_item_error("rules", index, line, &e)))?;
+                }
                 // A domain rule payload that can never equal/match the
                 // normalized `Metadata::rule_host()` it is compared
                 // against is dead config — the same dead-key concept the
@@ -184,6 +189,27 @@ pub(crate) fn parse_rules_full_with_lenient_items(
         }
     }
     Ok(rules)
+}
+
+pub(crate) fn validate_rule_target(
+    rule: &dyn Rule,
+    line: &str,
+    target_exists: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    // A SUB-RULE's own adapter is a block name. Only its optional
+    // exhaustion fallback refers to a proxy in the routing table.
+    let reference = crate::sub_rules_parser::parse_sub_rule_reference(line)?;
+    let target = match &reference {
+        Some(reference) => reference.fallback.as_deref(),
+        None => Some(rule.adapter()),
+    };
+    if let Some(target) = target.filter(|target| !target_exists(target)) {
+        return Err(format!(
+            "unknown proxy or group '{}'",
+            input_excerpt(target)
+        ));
+    }
+    Ok(())
 }
 
 /// Classify the domain-payload defect a parsed rule carries, if any —

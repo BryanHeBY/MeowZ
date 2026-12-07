@@ -2011,17 +2011,6 @@ fn reject_unthreaded_dialer(
 /// of the running binary. The generic "unsupported proxy type" message made
 /// users think the protocol was missing entirely, when the actual fix is to
 /// use a full-featured build (issue #390).
-#[cfg(not(all(
-    feature = "ss",
-    feature = "trojan",
-    feature = "vless",
-    feature = "anytls",
-    feature = "hysteria2",
-    feature = "vmess",
-    feature = "snell",
-    feature = "trusttunnel",
-    feature = "wireguard"
-)))]
 fn feature_gated_proxy_type(proxy_type: &str) -> String {
     if proxy_type == "trusttunnel" {
         return "proxy type 'trusttunnel' is not compiled into this build; rebuild with `--features trusttunnel` (the protocol is opt-in and excluded from full)".into();
@@ -2031,6 +2020,26 @@ fn feature_gated_proxy_type(proxy_type: &str) -> String {
          use an official release binary or rebuild with `--features full` \
          (or `--features {proxy_type}`)"
     )
+}
+
+/// Check the protocol before parsing fields or resolving a dialer front.
+/// Admission and its force-reload preflight use the same build capabilities.
+pub(crate) fn unsupported_outbound_protocol(kind: &str) -> Option<String> {
+    let available = match kind {
+        "http" | "socks5" | "direct" | "dns" | "rematch" => true,
+        "ss" => cfg!(feature = "ss"),
+        "trojan" => cfg!(feature = "trojan"),
+        "vless" => cfg!(feature = "vless"),
+        "anytls" => cfg!(feature = "anytls"),
+        "hysteria2" => cfg!(feature = "hysteria2"),
+        "vmess" => cfg!(feature = "vmess"),
+        "snell" => cfg!(feature = "snell"),
+        "trusttunnel" => cfg!(feature = "trusttunnel"),
+        "wireguard" | "WireGuard" => cfg!(feature = "wireguard"),
+        "masque" => cfg!(feature = "masque"),
+        _ => return Some(format!("unsupported proxy type: {kind}")),
+    };
+    (!available).then(|| feature_gated_proxy_type(kind))
 }
 
 /// Parse a `type: snell` proxy block.

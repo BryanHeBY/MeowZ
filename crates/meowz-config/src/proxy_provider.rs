@@ -1099,10 +1099,9 @@ impl ProxyProvider {
         matches!(self.vehicle, Vehicle::File(_) | Vehicle::Inline(_))
     }
 
-    /// The startup fetch for a provider without a usable cache. `Err` only
-    /// for a strict-mode rejection of a *local* (`file:`) payload, which
-    /// fails the config load; `Ok(false)` when nothing could be acquired
-    /// (already logged).
+    /// The startup fetch for a provider without a usable cache. An unsupported
+    /// protocol or a strict-mode parse failure in a local payload fails the
+    /// config load. `Ok(false)` means nothing usable was acquired.
     ///
     /// Strict gates the *parse*, and its consequence is gated by the
     /// payload's origin: a `file:` payload is operator-authored local
@@ -1117,9 +1116,8 @@ impl ProxyProvider {
     ///
     /// A transient download/read failure is likewise not a payload defect:
     /// the provider starts empty until a background retry, a scheduled
-    /// tick or a manual refresh succeeds. Lenient keeps the payload's
-    /// usable nodes and binds the rest to unavailable placeholders, so
-    /// only a defect that stops the *whole* payload from parsing fails it.
+    /// tick or a manual refresh succeeds. Lenient mode can bind unusable
+    /// nodes of supported protocols to unavailable placeholders.
     async fn initial_load(&self, strict: bool) -> anyhow::Result<bool> {
         self.initial_load_impl(strict, true, EchResolution::Resolve)
             .await
@@ -1160,10 +1158,13 @@ impl ProxyProvider {
                 if record {
                     self.logbook_failed(&e.to_string());
                 }
-                // `file:` payloads are operator-authored: strict stays
-                // fail-closed on them. Remote bytes degrade to the
-                // acquisition shape — the feed's owner cannot veto this
-                // daemon's config by serving malformed content.
+                // The operator controls local bytes. Remote payloads can
+                // fail independently of the daemon's configuration.
+                if self.is_local_vehicle() && e.is::<UnsupportedProxyProtocol>() {
+                    return Err(crate::rule_admission_err(
+                        &e.context(format!("proxy-provider '{}'", self.name)),
+                    ));
+                }
                 if strict && self.is_local_vehicle() {
                     return Err(anyhow::anyhow!("proxy-provider '{}': {e}", self.name));
                 }
@@ -1428,6 +1429,17 @@ impl ProxyProvider {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             let node_map = &raw_map;
+            if let Some(error) = node_map
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .and_then(proxy_parser::unsupported_outbound_protocol)
+            {
+                return Err(UnsupportedProxyProtocol(format!(
+                    "node '{node_name}': {}",
+                    crate::redact_sensitive_values(&error, node_map),
+                ))
+                .into());
+            }
             match self.parse_node(node_map, node_name, &mut declared) {
                 Ok(proxy) => result.push(proxy),
                 Err(e) if strict => {
@@ -1441,11 +1453,9 @@ impl ProxyProvider {
                 // dial rather than shifting the traffic to a sibling member
                 // or DIRECT (liveness-checked groups skip it like any
                 // unavailable member). Scoped to the node on purpose: this
-                // payload is third-party and refetched on a timer, so
-                // rejecting the whole feed would let its operator empty the
-                // registry on every refresh — and, for a protocol or
-                // built-in plugin transport missing from this build, stop
-                // the daemon from starting at all.
+                // protocol has already passed admission. Keep this
+                // per-node fallback for malformed options and unavailable
+                // transports or plugins within that protocol.
                 Err(e) => {
                     if let Some(declared) = proxy_parser::placeholder_adapter_type(node_map) {
                         let label = if node_name.is_empty() {
@@ -1819,6 +1829,17 @@ impl ProxyProvider {
         self.updated_at.load(Ordering::Relaxed).into()
     }
 }
+
+#[derive(Debug)]
+struct UnsupportedProxyProtocol(String);
+
+impl std::fmt::Display for UnsupportedProxyProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedProxyProtocol {}
 
 /// Validate every proxy-provider's on-disk path up front, so a path escaping
 /// the provider cache directory fails the whole (re)build loudly — matching
@@ -2351,6 +2372,59 @@ mod tests {
             dialer_proxy: None,
             extra: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn unsupported_protocol_rejects_payload_without_replacing_active_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.yaml");
+        std::fs::write(&path, "proxies: [{name: previous, type: direct}]\n").unwrap();
+        let mut raw = raw_file_provider("nodes.yaml");
+        let provider = ProxyProvider::new(
+            "nodes",
+            &raw,
+            Some(dir.path()),
+            false,
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        provider.acquire_initial().await.unwrap();
+        let previous = provider.proxies();
+        let updated = provider.updated_at_secs();
+
+        std::fs::write(
+            &path,
+            "proxies: [{name: replacement, type: direct}, {name: invalid, type: unsupported-fixture}]\n",
+        )
+        .unwrap();
+        let error = provider.refresh().await.unwrap_err();
+        assert!(
+            error.contains("unsupported proxy type: unsupported-fixture"),
+            "{error}"
+        );
+        let current = provider.proxies();
+        assert_eq!(current.len(), 1);
+        assert!(Arc::ptr_eq(&previous[0], &current[0]));
+        assert_eq!(provider.updated_at_secs(), updated);
+
+        let error = provider.initial_load(false).await.unwrap_err();
+        assert!(error.is::<crate::RuleAdmissionRejection>(), "{error:#}");
+
+        raw.exclude_type = Some(vec!["unsupported-fixture".into()]);
+        let filtered = ProxyProvider::new(
+            "filtered",
+            &raw,
+            Some(dir.path()),
+            false,
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        filtered.acquire_initial().await.unwrap();
+        let nodes = filtered.proxies();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name(), "replacement");
     }
 
     #[test]
@@ -4732,16 +4806,12 @@ header:
         registry
     }
 
-    /// A node this build cannot parse costs exactly that node: the rest of
-    /// the payload still loads, and the bad entry stays in the slot as a
-    /// dead placeholder so a `use:` group can neither quietly shrink nor,
-    /// once it is the only member left, degrade to a direct dial. Rejecting
-    /// the payload instead would let the feed's operator empty the registry
-    /// on every refresh tick.
+    /// Malformed options for a supported protocol keep a dead slot so a
+    /// `use:` group cannot quietly shrink or degrade to a direct dial.
+    #[cfg(feature = "trusttunnel")]
     #[tokio::test]
     async fn unparseable_node_becomes_a_dead_placeholder_not_a_payload_rejection() {
-        // `bad` lacks `username`, so every feature set rejects it (a
-        // `quic: true` node alone would parse under `trusttunnel-h3`).
+        // `bad` lacks `username`, including when `trusttunnel-h3` is on.
         let url = spawn_payload_server(
             "proxies:\n  - {name: good, type: direct}\n  - {name: bad, type: trusttunnel, server: vpn.example.test, port: 443, password: test-only}\n",
         )

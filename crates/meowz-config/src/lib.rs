@@ -337,7 +337,7 @@ fn download_proxy_declared_resolvable(
     }
 }
 
-/// Validate only the operator-authored rule admission policy for a forced
+/// Validate the operator-authored routing admission policy for a forced
 /// API candidate. The normal rebuild can stop before rule parsing when an
 /// unrelated section is defective; the force fallback uses this independent
 /// check so it cannot persist malformed `rules:`/`sub-rules:` or a malformed
@@ -350,6 +350,15 @@ pub fn validate_rule_admission_candidate(
     cache_dir: Option<&Path>,
 ) -> Result<(), anyhow::Error> {
     let rule_strict = effective_rule_strict(raw.strict);
+    validate_static_protocols(raw)?;
+    let targets = std::cell::OnceCell::new();
+    let target_exists = |name: &str| {
+        name == "GLOBAL" || BUILTIN_ADAPTER_NAMES.contains(&name) || {
+            targets
+                .get_or_init(|| declared_routing_bindings(raw, cache_dir).0)
+                .contains(name)
+        }
+    };
     let ctx = meowz_rules::ParserContext {
         geoip: Some(Arc::new(meowz_rules::country_index::CountryIndex::default())),
         asn: Some(Arc::new(meowz_rules::asn_index::AsnIndex::default())),
@@ -445,9 +454,13 @@ pub fn validate_rule_admission_candidate(
     }
 
     let sub_rules = match raw.sub_rules.as_ref() {
-        Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &rulesets, &ctx, rule_strict)?
-        }
+        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_targets(
+            map,
+            &rulesets,
+            &ctx,
+            rule_strict,
+            Some(&target_exists),
+        )?,
         _ => HashMap::new(),
     };
     if let Some(raw_rules) = raw.rules.as_deref() {
@@ -459,6 +472,7 @@ pub fn validate_rule_admission_candidate(
             &sub_rules,
             rule_strict,
             Some(&lenient_items),
+            Some(&target_exists),
         )?;
         for (index, line) in raw_rules.iter().enumerate() {
             if let Ok(Some(reference)) = sub_rules_parser::parse_sub_rule_reference(line) {
@@ -474,6 +488,25 @@ pub fn validate_rule_admission_candidate(
                     ));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_static_protocols(raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
+    if !effective_rule_strict(raw.strict) {
+        return Ok(());
+    }
+    for (index, proxy) in raw.proxies.as_deref().unwrap_or(&[]).iter().enumerate() {
+        if let Some(error) = proxy
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .and_then(proxy_parser::unsupported_outbound_protocol)
+        {
+            return Err(rule_admission_err(&anyhow::anyhow!(
+                "proxies[{index}].type: {}",
+                redact_sensitive_values(&error, proxy),
+            )));
         }
     }
     Ok(())
@@ -4514,6 +4547,7 @@ fn build_proxy_layer(
     dns_cell: &meowz_dns::DnsOutboundCell,
     strict: bool,
 ) -> Result<BuiltProxyLayer, anyhow::Error> {
+    validate_static_protocols(raw)?;
     let ipv6 = effective_ipv6(raw.ipv6);
     let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
     let mut static_proxy_names = std::collections::HashSet::new();
@@ -5234,9 +5268,8 @@ fn rebuild_from_raw_impl(
     // build, so a remote feed cannot veto the daemon (Option C origin
     // split).
     let strict = raw.strict.unwrap_or(false);
-    // Issue #1062: omission is strict only for operator-authored routing
-    // policy. Keep the broad lenient default above for proxies, DNS,
-    // provider definitions, and third-party feeds.
+    // Operator-authored rules are strict by default. The broader switch
+    // above still controls option and provider-definition validation.
     let rule_strict =
         rule_admission_override.map_or_else(|| effective_rule_strict(raw.strict), |o| o.strict);
 
@@ -5427,11 +5460,16 @@ fn rebuild_from_raw_impl(
 
     // Parse sub-rules before top-level rules so that SUB-RULE entries in
     // `rules:` can resolve against already-built blocks.
+    let target_exists = |name: &str| proxies.contains_key(name);
     let sub_rules = match raw.sub_rules.as_ref() {
-        Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &ruleset_map, ctx, rule_strict)
-                .map_err(|e| rule_admission_err(&e))?
-        }
+        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_targets(
+            map,
+            &ruleset_map,
+            ctx,
+            rule_strict,
+            Some(&target_exists),
+        )
+        .map_err(|e| rule_admission_err(&e))?,
         _ => HashMap::new(),
     };
 
@@ -5445,6 +5483,7 @@ fn rebuild_from_raw_impl(
         &sub_rules,
         rule_strict,
         Some(&subscription_lenient_items),
+        Some(&target_exists),
     )
     .map_err(|e| rule_admission_err(&e))?;
 
@@ -9230,14 +9269,9 @@ impl std::fmt::Display for NtpDialerTargetRejection {
 
 impl std::error::Error for NtpDialerTargetRejection {}
 
-/// Typed wrapper for a rule-admission rejection — a failure of the
-/// candidate's `rules:`/`sub-rules:` under the policy the document will
-/// persist (issue #1062 review). The forced API fallback downcasts it:
-/// when even the lenient retry fails with this verdict, the document's
-/// routing policy is authoritatively invalid — not an environment or
-/// unrelated-section defect — so the commit must be rejected rather than
-/// persisted verbatim (a verbatim commit the next boot would reject
-/// identically, since rule admission has no force leniency).
+/// Rejection under the candidate's routing admission policy. The forced
+/// API fallback uses this verdict to reject the candidate when its retry
+/// still encounters an invalid rule or outbound protocol.
 #[derive(Debug)]
 pub struct RuleAdmissionRejection(String);
 
@@ -9537,9 +9571,19 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
 /// that constructor's canonicalize touches the filesystem — keep this
 /// off the raw write guard and off the async lane.
 fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Path>) -> bool {
-    let Some(groups) = raw.proxy_groups.as_ref() else {
-        return false;
-    };
+    raw.proxy_groups.as_ref().is_some_and(|groups| {
+        groups.iter().any(|g| g.name == name)
+            && declared_routing_bindings(raw, cache_dir).1.contains(name)
+    })
+}
+
+/// Resolve every declared binding once so forced rule admission can check
+/// large rule lists without re-parsing the proxy and group definitions.
+fn declared_routing_bindings<'a>(
+    raw: &'a raw::RawConfig,
+    cache_dir: Option<&Path>,
+) -> (HashSet<&'a str>, HashSet<&'a str>) {
+    let groups = raw.proxy_groups.as_deref().unwrap_or_default();
     let strict = raw.strict.unwrap_or(false);
     let mut resolvable: std::collections::HashSet<&str> =
         BUILTIN_ADAPTER_NAMES.iter().copied().collect();
@@ -9629,7 +9673,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
         }
         remaining = still;
     }
-    landed.contains(name)
+    (resolvable, landed)
 }
 
 /// Whether the declared `proxy-providers:` def would construct — the
@@ -15046,10 +15090,10 @@ rules:
     }
 
     #[test]
-    fn omitted_strict_does_not_broaden_non_rule_strictness() {
+    fn omitted_strict_keeps_leniency_for_options_of_supported_protocols() {
         let body = r#"
 proxies:
-  - { name: broken, type: nosuchtype }
+  - { name: broken, type: http }
 rules:
   - MATCH,DIRECT
 "#;
@@ -15062,6 +15106,59 @@ rules:
             rebuild_from_raw(&strict).is_err(),
             "explicit strict true keeps its broader proxy admission"
         );
+    }
+
+    #[test]
+    fn rule_targets_must_exist_in_the_candidate_proxy_map() {
+        let config = "proxy-groups:\n  - {name: active, type: select, proxies: [DIRECT]}\n";
+        for rules in [
+            "rules: ['MATCH,missing']\n",
+            "sub-rules: {child: ['DOMAIN,example.com,missing']}\nrules: ['SUB-RULE,child']\n",
+            "sub-rules: {child: ['MATCH,active']}\nrules: ['SUB-RULE,(DOMAIN,example.com),child,missing']\n",
+        ] {
+            let yaml = format!("{config}{rules}");
+            let raw = raw_config(&yaml);
+            for error in [
+                rebuild_from_raw(&raw).err().expect("reject missing target"),
+                validate_rule_admission_candidate(&raw, None).unwrap_err(),
+            ] {
+                assert!(
+                    format!("{error:#}").contains("unknown proxy or group 'missing'"),
+                    "{error:#}"
+                );
+            }
+            rebuild_from_raw(&raw_config(&with_strict(Some(false), &yaml)))
+                .expect("explicit leniency keeps historical rule handling");
+        }
+
+        let valid = raw_config(&format!("{config}rules: ['MATCH,active']\n"));
+        rebuild_from_raw(&valid).expect("declared proxy group is a valid rule target");
+        validate_rule_admission_candidate(&valid, None).unwrap();
+    }
+
+    #[test]
+    fn unsupported_protocols_reject_static_config_by_default() {
+        let cases = [("fixture-unknown", "unsupported proxy type")];
+        #[cfg(not(feature = "trusttunnel"))]
+        let cases = [cases[0], ("trusttunnel", "not compiled into this build")];
+        for (protocol, reason) in cases {
+            let yaml = format!("proxies: [{{name: bad, type: {protocol}}}]\n");
+            let raw = raw_config(&yaml);
+            for error in [
+                rebuild_from_raw(&raw)
+                    .err()
+                    .expect("reject unsupported protocol"),
+                validate_rule_admission_candidate(&raw, None).unwrap_err(),
+            ] {
+                assert!(error.is::<RuleAdmissionRejection>(), "{error:#}");
+                let message = format!("{error:#}");
+                assert!(message.contains("proxies[0].type"), "{message}");
+                assert!(message.contains(reason), "{message}");
+            }
+            let raw = raw_config(&with_strict(Some(false), &yaml));
+            let config = rebuild_from_raw(&raw).expect("explicit leniency keeps dead slots");
+            assert!(!config.proxies["bad"].alive());
+        }
     }
 
     #[test]
@@ -15630,6 +15727,7 @@ rules:
     #[test]
     fn strict_rejects_unparseable_proxy_entry() {
         let yaml = BASE
+            .replace("type: nosuchtype", "type: http")
             .replace(
                 "  - { name: g-broken, type: nosuchgrouptype, proxies: [ok] }\n",
                 "",
@@ -16112,7 +16210,7 @@ proxy-providers:
             dir.path().join("nodes.yaml"),
             r#"proxies:
   - { name: ok, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-128-gcm, password: x }
-  - { name: broken, type: nosuchtype }
+  - { name: broken }
 "#,
         )
         .unwrap();
@@ -16155,7 +16253,7 @@ proxy-providers:
         assert_eq!(proxies[0].name(), "ok");
     }
 
-    /// Same payload as the `file:` case above, served over HTTP: remote
+    /// A rejected payload served over HTTP: remote
     /// bytes are third-party content the operator cannot fix by editing the
     /// config, so strict registers the provider empty and owes a background
     /// retry instead of aborting the load (origin split — the `file:` twin
@@ -16789,7 +16887,7 @@ rule-providers:
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("nodes.yaml"),
-            "proxies:\n  - { name: ok, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-128-gcm, password: x }\n  - { name: broken, type: nosuchtype }\n",
+            "proxies:\n  - { name: ok, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-128-gcm, password: x }\n  - { name: broken }\n",
         )
         .unwrap();
         let def: raw::RawProxyProvider = serde_saphyr::from_str(&format!(

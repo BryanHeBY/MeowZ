@@ -23,7 +23,7 @@ use tracing::warn;
 
 use crate::rule_parser::{
     diagnostic_source_component, domain_payload_defect, input_excerpt, parse_one_rule_or_subrule,
-    rule_item_error,
+    rule_item_error, validate_rule_target,
 };
 
 /// Resolved sub-rule blocks keyed by name.
@@ -50,8 +50,19 @@ pub fn parse_sub_rules(
     ctx: &ParserContext,
     strict: bool,
 ) -> Result<SubRuleBlocks, anyhow::Error> {
+    parse_sub_rules_with_targets(raw, providers, ctx, strict, None)
+}
+
+pub(crate) fn parse_sub_rules_with_targets(
+    raw: &HashMap<String, Vec<String>>,
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    strict: bool,
+    target_exists: Option<&dyn Fn(&str) -> bool>,
+) -> Result<SubRuleBlocks, anyhow::Error> {
     let references = build_reference_graph(raw)?;
     let order = topo_order_with_cycle_check(raw, &references)?;
+    let target_exists = target_exists.filter(|_| strict);
 
     let mut resolved: SubRuleBlocks = HashMap::new();
     for block_name in order {
@@ -72,6 +83,10 @@ pub fn parse_sub_rules(
             }
             let rule = parse_one_rule_or_subrule(line, providers, ctx, &resolved)
                 .map_err(|e| anyhow!(rule_item_error(&source, index, line, e.as_str())))?;
+            if let Some(exists) = target_exists {
+                validate_rule_target(rule.as_ref(), line, exists)
+                    .map_err(|e| anyhow!(rule_item_error(&source, index, line, &e)))?;
+            }
             if let Some(reason) = domain_payload_defect(rule.as_ref()) {
                 let message = rule_item_error(&source, index, line, reason);
                 if strict {

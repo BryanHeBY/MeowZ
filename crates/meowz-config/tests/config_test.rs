@@ -1625,7 +1625,7 @@ proxies:
 }
 
 #[tokio::test]
-async fn test_unsupported_proxy_type_skipped() {
+async fn unsupported_proxy_type_rejects_default_config() {
     let yaml = r#"
 proxies:
   - name: "tuic-server"
@@ -1633,7 +1633,14 @@ proxies:
     server: "1.2.3.4"
     port: 443
 "#;
-    let config = load_config_from_str(yaml).await.unwrap();
+    let error = load_config_from_str(yaml)
+        .await
+        .err()
+        .expect("unsupported protocol must reject config");
+    assert!(error.to_string().contains("unsupported proxy type: tuic"));
+    let config = load_config_from_str(&format!("strict: false\n{yaml}"))
+        .await
+        .unwrap();
     assert_dead_placeholder(
         &config,
         "tuic-server",
@@ -2314,6 +2321,8 @@ async fn sub_rule_block_match_returns_inner_target() {
     use meowz_common::{Metadata, RuleMatchHelper};
     let yaml = r#"
 mixed-port: 7890
+proxy-groups:
+  - {name: Stream, type: select, proxies: [DIRECT]}
 sub-rules:
   STREAMING:
     - DOMAIN-SUFFIX,netflix.com,Stream
@@ -2338,6 +2347,8 @@ async fn sub_rule_block_exhaustion_falls_through() {
     use meowz_common::{Metadata, RuleMatchHelper};
     let yaml = r#"
 mixed-port: 7890
+proxy-groups:
+  - {name: Stream, type: select, proxies: [DIRECT]}
 sub-rules:
   STREAMING:
     - DOMAIN-SUFFIX,netflix.com,Stream
@@ -5245,7 +5256,7 @@ mod ntp_resolution {
     /// around dead members the same way they route around down nodes.
     #[test]
     fn ntp_dialer_target_rejects_placeholder_leaves_not_groups() {
-        let node = "proxies:\n  - name: front\n    type: trusttunnel\n    server: s\n    port: 1\n    username: u\n    password: p\n";
+        let node = "strict: false\nproxies:\n  - name: front\n    type: trusttunnel\n    server: s\n    port: 1\n    username: u\n    password: p\n";
 
         // `front` parses to a dead placeholder when trusttunnel is
         // compiled out of this build; with the feature it is a live leaf.
@@ -5711,6 +5722,7 @@ rules:
 #[tokio::test]
 async fn failed_static_leaf_neutral_types_are_not_transparent() {
     let yaml = r#"
+strict: false
 proxies:
   - name: unknown-type
     type: not-a-real-transport
@@ -5757,7 +5769,7 @@ async fn failed_duplicate_never_overwrites_live_and_live_replaces_placeholder() 
         (format!("{good}{bad}"), true),
         (format!("{bad}{bad}"), false),
     ] {
-        let yaml = format!("proxies:\n{blocks}");
+        let yaml = format!("strict: false\nproxies:\n{blocks}");
         let config = load_config_from_str(&yaml).await.unwrap();
         let proxy = config.proxies.get("dup").expect("dup must bind");
         assert_eq!(proxy.alive(), live, "{yaml}");
@@ -6195,7 +6207,7 @@ mod sip003_v2ray_header_hygiene {
 #[cfg(not(feature = "trusttunnel"))]
 #[tokio::test]
 async fn shared_field_failure_outranks_compiled_out_type_in_placeholder_class() {
-    let yaml = "proxies:\n  - name: tt\n    type: trusttunnel\n    server: tt.example\n    port: 443\n    routing-mark: nope\nrules: ['MATCH,tt']\n";
+    let yaml = "strict: false\nproxies:\n  - name: tt\n    type: trusttunnel\n    server: tt.example\n    port: 443\n    routing-mark: nope\nrules: ['MATCH,tt']\n";
     let config = load_config_from_str(yaml).await.unwrap();
     let proxy = config.proxies.get("tt").expect("tt must stay bound dead");
     let err = proxy

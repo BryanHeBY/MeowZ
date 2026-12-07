@@ -3056,7 +3056,7 @@ async fn put_configs_force_rejects_leaf_group_name_conflict() {
         let state = test_state(test_raw_config());
         let yaml = format!(
             "strict: {strict}\nmode: rule\n\
-            proxies:\n  - {{name: dup, type: not-a-real-transport, server: 127.0.0.1, port: 1}}\n\
+            proxies:\n  - {{name: dup, type: http}}\n\
             proxy-groups:\n  - {{name: dup, type: select, proxies: [DIRECT]}}\n\
             rules: ['MATCH,DIRECT']\n"
         );
@@ -3097,7 +3097,7 @@ async fn put_configs_force_rejects_global_placeholder_ntp_target() {
     .unwrap();
     let state = test_state(live);
     let yaml = "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\n\
-        proxies:\n  - {name: GLOBAL, type: not-a-real-transport, server: 127.0.0.1, port: 1}\n\
+        proxies:\n  - {name: GLOBAL, type: http}\n\
         rules: ['MATCH,DIRECT']\n";
 
     let status = put_config_yaml(&state, yaml, false).await;
@@ -9076,13 +9076,11 @@ async fn put_configs_rebuilds_resolver_when_dns_uses_runtime_refs() {
     );
 }
 
-/// A provider payload entry this build cannot parse must not reject the
-/// candidate. The node binds a dead placeholder instead — which is what
-/// closes the fall-through-to-DIRECT hole — so one unsupported entry in a
-/// third-party feed, refetched on a timer, is not a daemon-wide kill switch
-/// in that feed operator's hands. Credentials never reach a response.
+/// A local provider rejects unavailable protocols. Once the protocol is
+/// supported, malformed options in lenient mode still bind a dead slot.
+/// Credentials never reach a response.
 #[tokio::test]
-async fn put_configs_trusttunnel_provider_binds_a_placeholder_instead_of_rejecting() {
+async fn put_configs_trusttunnel_provider_checks_build_availability() {
     let _globals_lane = process_globals_lane().await;
     use base64::Engine as _;
     let state = test_state(test_raw_config());
@@ -9115,8 +9113,23 @@ async fn put_configs_trusttunnel_provider_binds_a_placeholder_instead_of_rejecti
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let body = String::from_utf8_lossy(&body);
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(!body.contains("test-only"), "{body}");
+    let protocol = std::collections::HashMap::from([
+        ("name".into(), serde_json::json!("probe")),
+        ("type".into(), serde_json::json!("trusttunnel")),
+        ("server".into(), serde_json::json!("vpn.example.test")),
+        ("port".into(), serde_json::json!(443)),
+    ]);
+    let unavailable = meowz_config::proxy_parser::parse_proxy(&protocol, false)
+        .err()
+        .is_some_and(|error| error.contains("not compiled into this build"));
+    if unavailable {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("not compiled into this build"), "{body}");
+        assert!(state.tunnel.proxy("PROXY").is_none());
+        return;
+    }
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(state.tunnel.proxy("PROXY").is_some());
 
     // The first acquisition is detached (an awaited download would stall the
@@ -9182,8 +9195,9 @@ async fn unavailable_trusttunnel_node_fails_udp_closed_through_rule_resolution()
             "G",
         ),
     ] {
-        let yaml =
-            format!("mode: rule\nproxies:\n  - {node}\n{groups}rules:\n  - MATCH,{target}\n");
+        let yaml = format!(
+            "strict: false\nmode: rule\nproxies:\n  - {node}\n{groups}rules:\n  - MATCH,{target}\n"
+        );
         let state = test_state(meowz_config::parse_raw_yaml(&yaml).unwrap());
         let metadata = meowz_common::Metadata {
             host: "example.test".into(),
@@ -12249,6 +12263,29 @@ async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> Stat
     put_config_yaml_response(state, yaml, force).await.status()
 }
 
+#[tokio::test]
+async fn put_configs_rejects_missing_rule_targets_and_unsupported_protocols_under_force() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let raw_before = state.raw_config.read().rules.clone();
+    let rules_before = body_json(api_call(&state, "GET", "/rules").await).await;
+    for force in [false, true] {
+        for (yaml, error) in [
+            ("rules: ['MATCH,missing-group']\n", "unknown proxy or group 'missing-group'"),
+            ("proxies: [{name: bad, type: missing-protocol}]\n", "unsupported proxy type: missing-protocol"),
+            ("proxy-providers:\n  local:\n    type: inline\n    payload: [{name: bad, type: missing-protocol}]\n", "unsupported proxy type: missing-protocol"),
+        ] {
+            let response = put_config_yaml_response(&state, yaml, force).await;
+            let status = response.status();
+            let body = body_string(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains(error), "{body}");
+            assert_eq!(state.raw_config.read().rules, raw_before);
+            assert_eq!(body_json(api_call(&state, "GET", "/rules").await).await, rules_before);
+        }
+    }
+}
+
 /// Issue #1062: rule admission is strict when `strict` is omitted, including
 /// on the forced fallback lane. Explicit `strict: false` is the only spelling
 /// that may persist ordinary malformed rule entries leniently.
@@ -12679,11 +12716,7 @@ async fn put_configs_strict_rejects_malformed_file_provider_payload() {
     let _globals_lane = process_globals_lane().await;
     let state = test_state(test_raw_config());
     let dir = backing_dir(&state);
-    std::fs::write(
-        dir.join("bad.yaml"),
-        "proxies:\n  - {name: bad, type: nosuchtype}\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("bad.yaml"), "proxies:\n  - {name: bad}\n").unwrap();
     let yaml = "strict: true\nmode: rule\nproxy-providers:\n  local:\n    type: file\n    path: bad.yaml\nproxy-groups:\n  - {name: G, type: select, use: [local]}\nrules: ['MATCH,G']\n";
 
     let status = put_config_yaml(&state, yaml, false).await;
@@ -12734,11 +12767,7 @@ async fn put_configs_lenient_commits_malformed_file_provider() {
     let _globals_lane = process_globals_lane().await;
     let state = test_state(test_raw_config());
     let dir = backing_dir(&state);
-    std::fs::write(
-        dir.join("bad.yaml"),
-        "proxies:\n  - {name: bad, type: nosuchtype}\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("bad.yaml"), "proxies:\n  - {name: bad}\n").unwrap();
     let yaml = "mode: rule\nproxy-providers:\n  local:\n    type: file\n    path: bad.yaml\nproxy-groups:\n  - {name: G, type: select, use: [local]}\nrules: ['MATCH,G']\n";
 
     let status = put_config_yaml(&state, yaml, false).await;

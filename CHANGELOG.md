@@ -19,7 +19,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Changed
 
-- **Breaking:** omitted `strict` now uses strict admission for operator-authored routing policy. Malformed or unknown `rules:` entries, unresolved `RULE-SET` references (including nested/logic uses), defective dead-domain or accidental match-all domain payloads, strict-checked `sub-rules:` defects, and malformed local `file:`/`inline:` rule-provider entries now fail config validation instead of being silently skipped. Set `strict: false` explicitly to retain the previous lenient rule behavior. This split does not broaden default strictness for proxies, DNS, provider definitions, remote HTTP payloads/caches, subscriptions, or subscription-contributed rules; `strict: true` keeps its existing broader opt-in meaning. `PUT /configs?force=true` no longer persists a candidate whose rules violate its declared policy, and rejected reloads leave the committed document and live routing untouched.
+- **Breaking:** config validation rejects malformed operator-authored rules, missing proxy or group targets, unresolved `RULE-SET` references, dead or accidental match-all domain payloads, invalid sub-rules, and malformed local rule-provider payloads by default. A conditional `SUB-RULE` fallback must also name a valid target. `strict: false` preserves historical rule leniency. Forced reloads enforce the candidate's admission policy and rejected reloads keep the committed document and live routing.
+- **Breaking:** standalone proxy entries using unknown or compiled-out protocols fail config validation by default. `strict: false` keeps the legacy static-node behavior. Proxy providers reject the entire payload when a retained node uses an unsupported protocol. A rejected refresh preserves the last accepted nodes.
 
 ### Fixed
 

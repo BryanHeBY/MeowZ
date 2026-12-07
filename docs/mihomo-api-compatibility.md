@@ -48,11 +48,11 @@ on restart. A `type: anytls`/`type: vless` entry this build cannot serve
 under `?force=true`, so a persisted config can never strand the next boot.
 The same rule applies to routing admission after issue #1062: force may
 degrade unrelated semantic defects, but it never commits a document whose
-`rules:`/`sub-rules:` or local `file:`/`inline:` rule-provider payload
-violates the strictness policy that document itself declares. Ordinary
-rule leniency therefore requires an explicit `strict: false` in the
-candidate, and a rejected candidate leaves the committed document and live
-routing untouched.
+`rules:`/`sub-rules:`, local provider payloads, or outbound protocol types
+violate their admission policy. Rules that point to missing proxies or
+groups and static proxies with unsupported protocols are rejected by default.
+The candidate can opt into the historical behavior with `strict: false`.
+A rejected candidate leaves the committed document and live routing untouched.
 
 ## Panel runtime API
 

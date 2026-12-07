@@ -169,6 +169,7 @@ fn optional_null_and_empty_policy_fields_use_defaults() {
         .expect("optional nulls and inert declarations must not reject generated subscriptions");
 }
 
+#[cfg(feature = "trusttunnel")]
 #[tokio::test]
 async fn initial_acquisition_binds_an_unavailable_node_instead_of_rejecting_the_feed() {
     use meowz_config::proxy_provider::ProxyProvider;
@@ -220,6 +221,7 @@ async fn whitespace_type_still_lands_on_the_fail_closed_path() {
     config.insert("type".into(), "trusttunnel ".into());
     let raw = meowz_config::raw::RawConfig {
         proxies: Some(vec![config]),
+        strict: Some(false),
         ..Default::default()
     };
     // A padded type name is treated as TT by the gate, so it must get the
@@ -228,6 +230,7 @@ async fn whitespace_type_still_lands_on_the_fail_closed_path() {
     assert_unavailable(&rebuilt.proxies["fixture"]).await;
 }
 
+#[cfg(feature = "trusttunnel")]
 fn provider_document() -> String {
     let sibling: serde_json::Value =
         serde_saphyr::from_str("name: sibling\ntype: http\nserver: 127.0.0.1\nport: 8080\n")
@@ -251,14 +254,11 @@ fn file_provider(path: &std::path::Path) -> meowz_config::raw::RawProxyProvider 
 #[tokio::test]
 async fn unsupported_node_stays_bound_so_its_group_cannot_select_direct() {
     let document = format!(
-        "{}proxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [fixture, DIRECT]\nrules: ['MATCH,PROXY']\n",
+        "strict: false\n{}proxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [fixture, DIRECT]\nrules: ['MATCH,PROXY']\n",
         to_yaml(&HashMap::from([("proxies", vec![unsupported_node()])]))
     );
     // The hole this closes is the group falling back to DIRECT — which
     // needs the name bound to a dead node, not the whole file rejected.
-    // Rejecting the file would make an official build that ships without
-    // `--features trusttunnel` refuse to start on a config its operator
-    // cannot repair by editing anything.
     let config = meowz_config::load_config_from_str(&document)
         .await
         .expect("one unusable node must not reject the config");
@@ -270,6 +270,7 @@ async fn unsupported_node_stays_bound_so_its_group_cannot_select_direct() {
     assert_unavailable(&rebuilt.proxies["fixture"]).await;
 }
 
+#[cfg(feature = "trusttunnel")]
 #[tokio::test]
 async fn unsupported_provider_node_refreshes_into_a_dead_placeholder() {
     use meowz_config::proxy_provider::ProxyProvider;
@@ -316,6 +317,7 @@ async fn unsupported_provider_node_refreshes_into_a_dead_placeholder() {
     assert_unavailable(bad).await;
 }
 
+#[cfg(feature = "trusttunnel")]
 #[tokio::test]
 async fn unsupported_provider_node_does_not_block_the_initial_config_load() {
     let directory = tempfile::tempdir().unwrap();
