@@ -2738,6 +2738,7 @@ dependencies = [
  "hickory-proto",
  "http",
  "ipnet",
+ "libc",
  "lru 0.18.5",
  "maxminddb",
  "meowz-common",

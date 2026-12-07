@@ -696,9 +696,9 @@ pub(crate) async fn parse_dns_with_fallback_geoip(
                 "dns.proxy-server-nameserver '{nameserver}' references proxy '{proxy}', but \
                  '{proxy}' is itself reached by hostname — resolving that hostname is what \
                  this nameserver exists to do, so the lookup re-enters the resolver, is \
-                 fenced to hosts: + cache, and falls through to the system resolver on a \
-                 miss. Pin the node's server in hosts:, give it an IP-literal server:, or \
-                 drop the proxy tag."
+                 fenced to unproxied bootstrap upstreams, and falls through to the system \
+                 resolver on a miss. Pin the node's server in hosts:, give it an IP-literal \
+                 server:, or drop the proxy tag."
             );
         }
         let proxy_policy = if let Some(map) = &effective_proxy_policy {
@@ -1122,8 +1122,8 @@ fn same_store(existing: Option<&std::path::Path>, wanted: Option<&std::path::Pat
 /// `meowz_common::resolve_addrs` short-circuits literals, so the hook is never
 /// re-entered and the nameserver is genuinely reached through the proxy. It is
 /// circular when the node is reached by hostname: resolving *that* hostname
-/// routes back into this resolver, trips the re-entrancy fence, and degrades to
-/// `resolve_ips_local` (hosts: + warm cache) with a silent system-resolver
+/// routes back into this resolver, trips the re-entrancy fence, and uses only
+/// the bootstrap-safe unproxied tier pass before a silent system-resolver
 /// fallback on a miss. Groups report an empty `addr()` because the member is
 /// only chosen at dial time, so they count as circular too.
 ///
@@ -1937,7 +1937,7 @@ async fn build_policy_resolvers(
                     // Fail closed: an unproxied client here would silently
                     // dial a `respect-rules` upstream direct, which is the
                     // one thing the flag must never do.
-                    None if respect_rules => {
+                    None if respect_rules && entry.url != NameServerUrl::System => {
                         rule_routed = true;
                         Some(
                             proxy_registry
@@ -2017,9 +2017,14 @@ fn apply_respect_rules(entries: Vec<NameServerEntry>) -> Vec<NameServerEntry> {
     entries
         .into_iter()
         .map(|mut entry| {
-            // An explicit tag is the operator's own route decision; `rcode://`
-            // entries never dial at all.
-            if entry.proxy.is_none() && !matches!(entry.url, NameServerUrl::RCode { .. }) {
+            // Explicit tags choose their route. System upstreams use the
+            // system network, and `rcode://` entries never dial.
+            if entry.proxy.is_none()
+                && !matches!(
+                    entry.url,
+                    NameServerUrl::System | NameServerUrl::RCode { .. }
+                )
+            {
                 entry.proxy = Some(meowz_dns::RESPECT_RULES_PROXY.to_string());
             }
             entry
@@ -2867,6 +2872,42 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn system_nameserver_in_main_direct_and_policy() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  proxy-server-nameserver: [127.0.0.1]\n\
+             \x20 nameserver: [system]\n  direct-nameserver: ['system://']\n\
+             \x20 nameserver-policy: {'+.lan': 'dhcp://system'}\n",
+        )
+        .unwrap();
+        let config = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let resolver = config.resolver;
+        let direct = resolver.direct_resolver().unwrap();
+        let policy = resolver
+            .nameserver_policy()
+            .unwrap()
+            .lookup("service.lan")
+            .unwrap();
+        for upstream in [
+            &resolver.main_nameservers()[0],
+            &direct.main_nameservers()[0],
+            &policy.nameservers[0],
+        ] {
+            assert_eq!(upstream.upstream_label(), "system");
+            assert!(!upstream.is_proxied());
         }
     }
 

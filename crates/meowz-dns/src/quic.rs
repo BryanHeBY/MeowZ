@@ -94,11 +94,83 @@ enum Cmd {
     Query {
         wire: Vec<u8>,
         reply: ReplySender,
+        // Task-locals do not cross the driver task's spawn. Carry the
+        // earliest query/dial deadline with the command so only the
+        // connection generation this query starts restores it for bootstrap
+        // resolution.
+        establishment_deadline: Option<tokio::time::Instant>,
+        // The resolver re-entry fences are task-locals too. Carry them with
+        // the command so a spawned driver does not re-enter the lookup whose
+        // proxy dial it is establishing.
+        resolver_fence: meowz_common::socket_protect::ResolutionFence,
+        // Family constraints are resolution metadata rather than socket
+        // options. They are task-local too, so carry the explicit hook scope
+        // across the same spawn; adapters can still apply their own node
+        // dialer options inside the dial itself.
+        resolution_family: Option<meowz_common::IpVersion>,
     },
     /// Close the live connection; the next query re-dials.
-    Reset {
-        ack: oneshot::Sender<()>,
-    },
+    Reset { ack: oneshot::Sender<()> },
+}
+
+impl Cmd {
+    fn query(wire: Vec<u8>, reply: ReplySender) -> Self {
+        Self::Query {
+            wire,
+            reply,
+            establishment_deadline: current_establishment_deadline(),
+            resolver_fence: meowz_common::socket_protect::resolution_fence(),
+            resolution_family: meowz_common::socket_protect::resolution_family(),
+        }
+    }
+
+    fn establishment_deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Cmd::Query {
+                establishment_deadline,
+                ..
+            } => *establishment_deadline,
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn resolver_fence(&self) -> Option<meowz_common::socket_protect::ResolutionFence> {
+        match self {
+            Cmd::Query { resolver_fence, .. } => Some(*resolver_fence),
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn resolution_family(&self) -> Option<meowz_common::IpVersion> {
+        match self {
+            Cmd::Query {
+                resolution_family, ..
+            } => *resolution_family,
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn is_closed_query(&self) -> bool {
+        match self {
+            Cmd::Query { reply, .. } => reply.is_closed(),
+            Cmd::Reset { .. } => false,
+        }
+    }
+}
+
+fn current_establishment_deadline() -> Option<tokio::time::Instant> {
+    [
+        crate::client::active_query_deadline(),
+        meowz_common::dial::dial_deadline(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+/// Drop queued queries whose caller has already gone away.
+fn prune_closed_commands(backlog: &mut VecDeque<Cmd>) {
+    backlog.retain(|cmd| !cmd.is_closed_query());
 }
 
 /// The channel a dispatched query answers on.
@@ -577,13 +649,7 @@ impl QuicUpstream {
                 handshake,
             } = checkout().await?;
             let (reply, rx) = oneshot::channel();
-            if tx
-                .send(Cmd::Query {
-                    wire: wire.to_vec(),
-                    reply,
-                })
-                .is_err()
-            {
+            if tx.send(Cmd::query(wire.to_vec(), reply)).is_err() {
                 self.drop_driver(&tx).await;
                 if attempt == 1 {
                     // A later admission did not happen. Do not reassign
@@ -879,18 +945,21 @@ impl DriverTask {
         // connection failure can never remove a newer socket on that channel.
         let mut backlog: VecDeque<Cmd> = VecDeque::new();
         let mut pending: HashMap<u64, Pending> = HashMap::new();
-        let result = match rx.recv().await {
-            Some(Cmd::Reset { ack }) => {
-                let _ = ack.send(());
-                Ok(ConnectionEnd::Closed)
+        let result = loop {
+            match rx.recv().await {
+                Some(Cmd::Reset { ack }) => {
+                    let _ = ack.send(());
+                    break Ok(ConnectionEnd::Closed);
+                }
+                Some(first) if first.is_closed_query() => continue,
+                Some(first) => {
+                    // Own the first reply before any fallible socket or TLS
+                    // initialization so it sees the same verdict as siblings.
+                    backlog.push_back(first);
+                    break self.serve_conn(&mut rx, &mut backlog, &mut pending).await;
+                }
+                None => break Ok(ConnectionEnd::Closed),
             }
-            Some(first) => {
-                // Own the first reply before any fallible socket or TLS
-                // initialization so it sees the same verdict as siblings.
-                backlog.push_back(first);
-                self.serve_conn(&mut rx, &mut backlog, &mut pending).await
-            }
-            None => Ok(ConnectionEnd::Closed),
         };
         if let Some(handshake) = &self.handshake {
             handshake.retire();
@@ -926,7 +995,26 @@ impl DriverTask {
         backlog: &mut VecDeque<Cmd>,
         pending: &mut HashMap<u64, Pending>,
     ) -> Result<ConnectionEnd, ClientError> {
-        let io = self.open_socket().await?;
+        prune_closed_commands(backlog);
+        if backlog.is_empty() {
+            return Ok(ConnectionEnd::Closed);
+        }
+        let establishment_deadline = backlog.iter().filter_map(Cmd::establishment_deadline).min();
+        let resolver_fence = backlog.iter().filter_map(Cmd::resolver_fence).fold(
+            meowz_common::socket_protect::ResolutionFence::default(),
+            meowz_common::socket_protect::ResolutionFence::union,
+        );
+        // Unlike deadlines, family constraints cannot be unioned: an ipv4
+        // and an ipv6 requirement admit disjoint bootstrap answers. Use the
+        // first live query's captured context — the query that owns this
+        // connection generation — rather than inventing a combined one.
+        let resolution_family = backlog
+            .iter()
+            .find(|cmd| matches!(cmd, Cmd::Query { .. }) && !cmd.is_closed_query())
+            .and_then(Cmd::resolution_family);
+        let io = self
+            .open_socket_for_generation(establishment_deadline, resolver_fence, resolution_family)
+            .await?;
         let local = io.local_addr();
         let mut config = build_config(&self.mode, &self.extra_roots)?;
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
@@ -982,7 +1070,7 @@ impl DriverTask {
                         let _ = flush(&mut conn, &io, &mut out, None).await;
                         return Ok(ConnectionEnd::Closed);
                     }
-                    Cmd::Query { wire, reply } => {
+                    Cmd::Query { wire, reply, .. } => {
                         if reply.is_closed() {
                             continue;
                         }
@@ -1126,6 +1214,36 @@ impl DriverTask {
                 _ = tokio::task::yield_now(), if send_again || dispatched == DRIVER_BATCH => {}
             }
         }
+    }
+
+    /// Open the socket for a new connection generation. Only this bounded
+    /// establishment step runs under the earliest deadline carried by the
+    /// live queries waiting on the generation; the long-lived driver task
+    /// itself never inherits a query task-local.
+    async fn open_socket_for_generation(
+        &self,
+        establishment_deadline: Option<tokio::time::Instant>,
+        resolver_fence: meowz_common::socket_protect::ResolutionFence,
+        resolution_family: Option<meowz_common::IpVersion>,
+    ) -> Result<Io, ClientError> {
+        let open_socket = self.open_socket();
+        let open_socket = async move {
+            match establishment_deadline {
+                Some(deadline) => {
+                    crate::client::query_deadline_at_scope(deadline, open_socket).await
+                }
+                None => open_socket.await,
+            }
+        };
+        let open_socket = async move {
+            match resolution_family {
+                Some(family) => {
+                    meowz_common::socket_protect::resolution_family_scope(family, open_socket).await
+                }
+                None => open_socket.await,
+            }
+        };
+        meowz_common::socket_protect::resolution_fence_scope(resolver_fence, open_socket).await
     }
 
     /// Open the datagram socket: direct (socket family and outbound-interface
@@ -1731,6 +1849,9 @@ fn same_error(err: &ClientError) -> ClientError {
         ClientError::Timeout(d) => ClientError::Timeout(*d),
         ClientError::Protocol(m) => ClientError::Protocol(m),
         ClientError::Tls(m) => ClientError::Tls(m.clone()),
+        ClientError::UpstreamErrorResponse(message) => {
+            ClientError::UpstreamErrorResponse(Arc::clone(message))
+        }
         other => ClientError::Protocol(match other {
             ClientError::Rcode(_) => "upstream rcode",
             ClientError::Proto(_) => "dns proto error",

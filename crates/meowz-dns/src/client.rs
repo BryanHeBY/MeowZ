@@ -31,6 +31,75 @@ use meowz_transport::tls::{TlsConfig, TlsLayer};
 /// Default per-query timeout (matches the hickory-resolver value previously
 /// used in `Resolver::build_*`).
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    /// The earliest active DNS query deadline enclosing this task.
+    static QUERY_DEADLINE: tokio::time::Instant;
+}
+
+/// The deadline of the DNS query this task is answering, if one is active.
+/// Nested lookups take the earliest enclosing deadline rather than extending
+/// the caller's budget.
+pub(crate) fn active_query_deadline() -> Option<tokio::time::Instant> {
+    QUERY_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+/// Run `fut` with this query's deadline visible to nested bootstrap lookups.
+/// The timeout future itself still enforces the budget; the task-local only
+/// propagates it across adapter boundaries the timeout cannot name.
+pub(crate) async fn query_deadline_scope<F: Future>(timeout: Duration, fut: F) -> F::Output {
+    // tokio::time::timeout treats an overflowing deadline as "no timer".
+    // Not installing a new scope preserves the same meaning here — and keeps
+    // any earlier enclosing deadline visible instead of extending it.
+    let Some(own) = tokio::time::Instant::now().checked_add(timeout) else {
+        return fut.await;
+    };
+    query_deadline_at_scope(
+        active_query_deadline().map_or(own, |outer| outer.min(own)),
+        fut,
+    )
+    .await
+}
+
+/// Run `fut` under a query timeout whose timer and task-local deadline are
+/// the same instant. Sharing the first computed instant means the race's
+/// deadline is never later than the cancellation timer; `Timeout` polls the
+/// inner future first, so a system race can return a retained upstream error
+/// reply instead of having the timer drop the exchange.
+pub(crate) async fn query_timeout_scope<F: Future>(
+    timeout: Duration,
+    fut: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    let own = tokio::time::Instant::now().checked_add(timeout);
+    let timer = match own {
+        Some(deadline) => tokio::time::timeout_at(deadline, fut),
+        None => tokio::time::timeout(timeout, fut),
+    };
+    let Some(own) = own else {
+        return timer.await;
+    };
+    query_deadline_at_scope(
+        active_query_deadline().map_or(own, |outer| outer.min(own)),
+        timer,
+    )
+    .await
+}
+
+/// Run `fut` under an already-computed query deadline. QUIC driver tasks use
+/// this to restore the deadline carried by the query that started a new
+/// connection generation; the long-lived task itself must not inherit it.
+///
+/// This stays a plain future adapter rather than an `async fn`: the extra
+/// state-machine layer is pure overhead at every call site, and debug builds
+/// materialize that nesting as native stack while the config parser polls
+/// its startup future chain.
+pub(crate) fn query_deadline_at_scope<F: Future>(
+    deadline: tokio::time::Instant,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    QUERY_DEADLINE.scope(deadline, fut)
+}
+
 /// Maximum number of *idle* pooled `tcp://` streams per [`DnsClient`].
 ///
 /// This bounds only the keep-alive pool: a stream is pushed on return
@@ -234,9 +303,23 @@ pub enum ClientError {
     Tls(String),
     #[error("upstream returned rcode {0:?}")]
     Rcode(hickory_proto::op::ResponseCode),
+    /// A validated upstream response carrying an error rcode. Unlike a
+    /// transport failure, this is DNS wire evidence the server can relay:
+    /// its sections travel with the error instead of being replaced by a
+    /// locally synthesized empty SERVFAIL.
+    #[error("upstream returned rcode {:?}", .0.metadata.response_code)]
+    UpstreamErrorResponse(Arc<Message>),
 }
 
 impl ClientError {
+    /// The validated upstream error response, when this failure is one.
+    pub(crate) fn upstream_error_message(&self) -> Option<&Arc<Message>> {
+        match self {
+            Self::UpstreamErrorResponse(message) => Some(message),
+            _ => None,
+        }
+    }
+
     /// True when this failure carries a concrete OS errno (e.g. `EMFILE`
     /// opening the upstream socket). That errno is the signal
     /// `is_local_resource_error` uses to keep local resource exhaustion
@@ -270,17 +353,27 @@ impl ClientError {
 /// Multi-candidate error accumulator, mirroring
 /// `MeowZError::prefer_errno`: an errno-backed failure outranks a
 /// context-only one, because it is the concrete local cause the caller's
-/// error classifier must see (#682).
+/// error classifier must see (#682). A validated upstream error response
+/// outranks timeouts and other context-only transport failures — it is DNS
+/// wire evidence the server can relay — but still yields to an errno.
 pub(crate) fn prefer_errno(
     prev: Option<ClientError>,
     next: Option<ClientError>,
 ) -> Option<ClientError> {
     let Some(next) = next else { return prev };
-    if prev.as_ref().is_some_and(ClientError::is_errno_backed) && !next.is_errno_backed() {
-        prev
-    } else {
-        Some(next)
+    let Some(prev_err) = prev else {
+        return Some(next);
+    };
+    if prev_err.is_errno_backed() && !next.is_errno_backed() {
+        return Some(prev_err);
     }
+    if prev_err.upstream_error_message().is_some()
+        && next.upstream_error_message().is_none()
+        && !next.is_errno_backed()
+    {
+        return Some(prev_err);
+    }
+    Some(next)
 }
 
 /// Optional proxy adapter for routing DNS queries through. When set, the
@@ -696,6 +789,7 @@ pub(crate) struct FamilySet {
 }
 
 enum Transport {
+    System,
     Udp {
         addr: SocketAddr,
     },
@@ -744,12 +838,23 @@ impl Transport {
             Self::Dot { addr, .. } | Self::Doh { addr, .. } => *addr,
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
-            Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
+            Self::System | Self::RCode { .. } => {
+                unreachable!("transport has no dial address")
+            }
         }
     }
 }
 
 impl DnsClient {
+    /// DNS over the recursive servers supplied by the platform or host.
+    pub(crate) fn system() -> Self {
+        // System exchanges share the UDP wire path, with no persistent
+        // connection of their own.
+        let mut client = Self::udp(SocketAddr::from(([0, 0, 0, 0], 0)));
+        client.transport = Transport::System;
+        client
+    }
+
     /// Plain DNS over UDP.
     pub fn udp(addr: SocketAddr) -> Self {
         Self {
@@ -1188,6 +1293,7 @@ impl DnsClient {
                     }
                     None => socket_label(*addr, 53),
                 },
+                Transport::System => "system".to_owned(),
                 Transport::RCode { code } => format!("rcode:{code:?}"),
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { addr, sni, .. } => {
@@ -1252,7 +1358,7 @@ impl DnsClient {
         name: &Name,
         record_type: RecordType,
     ) -> Result<Message, ClientError> {
-        tokio::time::timeout(
+        query_timeout_scope(
             self.timeout,
             self.query_parsed(Query::query(name.clone(), record_type)),
         )
@@ -1303,12 +1409,17 @@ impl DnsClient {
         name: &str,
         ipv6_enabled: bool,
     ) -> Result<IpLookupResult, ClientError> {
-        tokio::time::timeout(
-            self.timeout,
-            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled),
-        )
+        query_deadline_scope(self.timeout, async {
+            // The scope above has folded any enclosing tier/query deadline
+            // into the task-local. The family collector must finish at that
+            // earliest deadline itself: an outer tier boundary can then
+            // harvest a completed positive family instead of dropping the
+            // whole joined lookup while the other family is silent.
+            let deadline = active_query_deadline();
+            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled, self.timeout, deadline)
+                .await
+        })
         .await
-        .map_err(|_| ClientError::Timeout(self.timeout))?
     }
 
     pub(crate) async fn lookup_family(
@@ -1334,7 +1445,9 @@ impl DnsClient {
                 let ttl = negative_ttl(&message);
                 return Ok(FamilyLookupResult::NxDomain(ttl));
             }
-            code => return Err(ClientError::Rcode(code)),
+            _ => {
+                return Err(ClientError::UpstreamErrorResponse(Arc::new(message)));
+            }
         }
         let (ips, answer_ttl) = relevant_ip_answers(&message);
         let ttl = if ips.is_empty() {
@@ -1394,10 +1507,9 @@ impl DnsClient {
                 }
             }
             Ok(FamilyLookupResult::NxDomain(ttl)) => FamilyAnswer::NxDomain(ttl),
-            // A transport failure must propagate: folding it into
-            // `FamilyAnswer::Failed` erases the errno before the
-            // resolver's error bookkeeping sees it (#682). `Failed`
-            // remains for *response* verdicts (SERVFAIL rcode etc.).
+            // A failure must propagate: folding it into `FamilyAnswer::Failed`
+            // would erase either the transport errno (#682) or the validated
+            // upstream error message the DNS server can relay.
             Err(e) => return Err(e),
         };
         let (v4, v6) = if family == QueryFamilies::IPV4 {
@@ -1412,6 +1524,8 @@ impl DnsClient {
         &self,
         name: &str,
         ipv6_enabled: bool,
+        timeout: Duration,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<IpLookupResult, ClientError> {
         // Query A and AAAA in parallel when IPv6 is enabled so callers
         // (notably `resolve_ips` → `DirectAdapter::dial_tcp`) receive *both*
@@ -1425,9 +1539,15 @@ impl DnsClient {
         // written to the shared cache.
         if !ipv6_enabled {
             // IPv4-only path: a single A query, no AAAA.
-            let answer = match self.query_inner(name, RecordType::A).await {
-                Ok(message) => classify_family_message(&message),
-                Err(error) => return Err(error),
+            let query = self.query_inner(name, RecordType::A);
+            let answer = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, query).await,
+                None => tokio::time::timeout(timeout, query).await,
+            };
+            let answer = match answer {
+                Ok(Ok(message)) => classify_family_message(&message),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(ClientError::Timeout(timeout)),
             };
             let (ips, ttl) = match &answer {
                 FamilyAnswer::Answer { ips, ttl } => (ips.clone(), *ttl),
@@ -1444,11 +1564,33 @@ impl DnsClient {
             });
         }
 
-        // Dual-stack path: race A and AAAA concurrently.
-        let (v4_result, v6_result) = tokio::join!(
-            self.query_inner(name, RecordType::A),
-            self.query_inner(name, RecordType::AAAA)
-        );
+        // Dual-stack path: race A and AAAA concurrently. Keep any positive
+        // family answer that arrived before the shared deadline even when the
+        // other family never answers; cancelling the whole joined future
+        // would discard that usable partial answer.
+        let v4_query = self.query_inner(name, RecordType::A);
+        let v6_query = self.query_inner(name, RecordType::AAAA);
+        tokio::pin!(v4_query);
+        tokio::pin!(v6_query);
+        let timer = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, std::future::pending::<()>()),
+            None => tokio::time::timeout(timeout, std::future::pending::<()>()),
+        };
+        tokio::pin!(timer);
+        let mut v4_result = None;
+        let mut v6_result = None;
+        loop {
+            if v4_result.is_some() && v6_result.is_some() {
+                break;
+            }
+            tokio::select! {
+                result = &mut v4_query, if v4_result.is_none() => v4_result = Some(result),
+                result = &mut v6_query, if v6_result.is_none() => v6_result = Some(result),
+                _ = &mut timer => break,
+            }
+        }
+        let v4_result = v4_result.unwrap_or(Err(ClientError::Timeout(timeout)));
+        let v6_result = v6_result.unwrap_or(Err(ClientError::Timeout(timeout)));
         merge_family_results(v4_result, v6_result)
     }
 
@@ -1540,10 +1682,8 @@ impl DnsClient {
     /// [`meowz_common::socket_protect::IN_DNS_VIA_PROXY_DIAL`]: a
     /// resolver-injected adapter (`DirectAdapter` with `resolve_ips`) that
     /// resolves its own dial target inside this dial re-enters
-    /// `Resolver::resolve_ips`, and the fence makes that re-entry answer
-    /// locally/system-side instead of re-running the upstream pipeline
-    /// that issued this query in the first place (self-deadlock
-    /// otherwise — see socket_protect.rs).
+    /// `Resolver::resolve_ips`. The fence lets that lookup use hosts,
+    /// cache and unproxied nameservers without waiting on the outer query.
     async fn proxy_dial(
         &self,
         proxy: &DnsProxy,
@@ -2107,6 +2247,17 @@ impl DnsClient {
         wire: &[u8],
         expected: &ExpectedResponse,
     ) -> Result<Message, ClientError> {
+        if matches!(self.transport, Transport::System) {
+            if self.proxy.is_some() {
+                return Err(ClientError::Protocol(
+                    "system nameservers use the system network and cannot be proxied",
+                ));
+            }
+            let servers = crate::system::nameservers().await;
+            let deadline = active_query_deadline()
+                .or_else(|| tokio::time::Instant::now().checked_add(self.timeout));
+            return exchange_system(&servers, wire, expected, deadline, self.timeout).await;
+        }
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
                 // The UDP-associate path is only safe for a hostname upstream
@@ -2128,9 +2279,9 @@ impl DnsClient {
                     let response = self.proxy_tcp_exchange(proxy, wire).await?;
                     return decode_validated_response(&response, expected);
                 }
-                Transport::RCode { .. } => {
+                Transport::System | Transport::RCode { .. } => {
                     return Err(ClientError::Protocol(
-                        "rcode transport should not perform network exchange",
+                        "unexpected transport in proxied exchange",
                     ));
                 }
                 #[cfg(feature = "encrypted")]
@@ -2148,8 +2299,8 @@ impl DnsClient {
         match &self.transport {
             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
-            Transport::RCode { .. } => Err(ClientError::Protocol(
-                "rcode transport should not perform network exchange",
+            Transport::System | Transport::RCode { .. } => Err(ClientError::Protocol(
+                "unexpected transport in single-server exchange",
             )),
             #[cfg(feature = "encrypted")]
             Transport::Dot { .. } | Transport::Doh { .. } => {
@@ -2247,7 +2398,7 @@ async fn try_preferred_h3<T, F>(
 where
     F: Future<Output = Result<T, ClientError>>,
 {
-    let failure = match tokio::time::timeout(budget, h3).await {
+    let failure = match tokio::time::timeout(budget, query_deadline_scope(budget, h3)).await {
         Ok(Ok(response)) => {
             upstream.publish_h3_verdict(epoch, probe, false);
             return decode(response);
@@ -2349,10 +2500,27 @@ fn doh_label(addr: &SocketAddr, sni: &str, path: &str) -> String {
 }
 
 fn socket_label(addr: SocketAddr, default_port: u16) -> String {
-    if addr.port() == default_port {
-        addr.ip().to_string()
-    } else {
-        addr.to_string()
+    let default = addr.port() == default_port;
+    match addr {
+        SocketAddr::V4(addr) => {
+            if default {
+                addr.ip().to_string()
+            } else {
+                addr.to_string()
+            }
+        }
+        SocketAddr::V6(addr) => {
+            let ip = if addr.scope_id() == 0 {
+                addr.ip().to_string()
+            } else {
+                format!("{}%{}", addr.ip(), addr.scope_id())
+            };
+            if default {
+                ip
+            } else {
+                format!("[{ip}]:{}", addr.port())
+            }
+        }
     }
 }
 
@@ -2749,6 +2917,83 @@ async fn udp_exchange(
         }
         return Ok(response);
     }
+}
+
+fn no_system_dns_servers() -> ClientError {
+    ClientError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no system DNS servers available",
+    ))
+}
+
+async fn exchange_system(
+    servers: &[SocketAddr],
+    wire: &[u8],
+    expected: &ExpectedResponse,
+    deadline: Option<tokio::time::Instant>,
+    timeout: Duration,
+) -> Result<Message, ClientError> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    match servers {
+        [] => return Err(no_system_dns_servers()),
+        [addr] => return udp_exchange(*addr, wire, expected).await,
+        _ => {}
+    }
+
+    let mut pending: FuturesUnordered<_> = servers
+        .iter()
+        .map(|&addr| udp_exchange(addr, wire, expected))
+        .collect();
+    let expiry = match deadline {
+        Some(deadline) => futures::future::Either::Left(tokio::time::sleep_until(deadline)),
+        None => futures::future::Either::Right(std::future::pending::<()>()),
+    };
+    tokio::pin!(expiry);
+    let mut last_error = None;
+    let mut error_reply = None;
+    loop {
+        tokio::select! {
+            result = pending.next() => {
+                let Some(result) = result else {
+                    break;
+                };
+                match result {
+                    Ok(reply)
+                        if matches!(
+                            reply.metadata.response_code,
+                            ResponseCode::ServFail | ResponseCode::Refused
+                        ) =>
+                    {
+                        // A validated error reply is still a DNS answer. Keep
+                        // the first one while the other servers race; a
+                        // successful or name-authoritative reply still wins
+                        // immediately, but if none arrives the listener must
+                        // relay this reply's rcode and sections rather than
+                        // synthesize a local failure.
+                        if error_reply.is_none() {
+                            error_reply = Some(reply);
+                        }
+                    }
+                    Ok(reply) => return Ok(reply),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            _ = &mut expiry => {
+                // The caller's timeout would otherwise cancel the whole race
+                // here and discard `error_reply` while a blackholed sibling is
+                // still parked in `recv`.
+                if let Some(reply) = error_reply {
+                    return Ok(reply);
+                }
+                return Err(ClientError::Timeout(timeout));
+            }
+        }
+    }
+    if let Some(reply) = error_reply {
+        return Ok(reply);
+    }
+    Err(last_error.unwrap_or_else(no_system_dns_servers))
 }
 
 async fn write_lp<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {
@@ -4051,6 +4296,115 @@ mod tests {
     }
 
     #[test]
+    fn socket_label_preserves_ipv6_scope_ids() {
+        let ip: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        let scoped = |port| SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 4));
+        assert_eq!(socket_label(scoped(53), 53), "fe80::1%4");
+        assert_eq!(socket_label(scoped(5353), 53), "[fe80::1%4]:5353");
+
+        let unscoped = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 53, 0, 0));
+        assert_eq!(socket_label(unscoped, 53), "fe80::1");
+        assert_eq!(
+            socket_label(SocketAddr::from(([192, 0, 2, 53], 53)), 53),
+            "192.0.2.53"
+        );
+    }
+
+    async fn spawn_error_response_server(code: ResponseCode) -> SocketAddr {
+        use hickory_proto::rr::rdata::TXT;
+
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let mut response = response_for(&request, request.metadata.id);
+            response.metadata.response_code = code;
+            response.add_additional(Record::from_rdata(
+                "marker.example".parse().unwrap(),
+                60,
+                RData::TXT(TXT::try_new([b"upstream-marker".to_vec()].into_iter()).unwrap()),
+            ));
+            server
+                .send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn system_race_returns_error_reply_when_no_better_reply_arrives() {
+        let servers = [
+            spawn_error_response_server(ResponseCode::Refused).await,
+            spawn_error_response_server(ResponseCode::ServFail).await,
+        ];
+        let id = 0x5154;
+        let query = Query::query("system-race.test".parse().unwrap(), RecordType::TXT);
+        let mut request = Message::new(id, MessageType::Query, OpCode::Query);
+        request.metadata.recursion_desired = true;
+        request.add_query(query.clone());
+        let wire = request.to_bytes().unwrap();
+        let expected = ExpectedResponse { id, query };
+
+        let reply = exchange_system(&servers, &wire, &expected, None, Duration::from_secs(5))
+            .await
+            .expect("an upstream error reply remains a valid DNS response");
+        assert!(matches!(
+            reply.metadata.response_code,
+            ResponseCode::Refused | ResponseCode::ServFail
+        ));
+        assert_eq!(
+            reply.additionals.len(),
+            1,
+            "the retained error reply must keep the upstream sections"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nested_query_deadline_scopes_keep_the_earliest_deadline() {
+        let start = tokio::time::Instant::now();
+        query_deadline_scope(Duration::from_secs(10), async {
+            assert_eq!(
+                active_query_deadline(),
+                Some(start + Duration::from_secs(10))
+            );
+            query_deadline_scope(Duration::from_secs(5), async {
+                assert_eq!(
+                    active_query_deadline(),
+                    Some(start + Duration::from_secs(5))
+                );
+                // An overflowing nested timeout installs no new deadline; the
+                // enclosing one remains visible instead of being extended.
+                query_deadline_scope(Duration::MAX, async {
+                    assert_eq!(
+                        active_query_deadline(),
+                        Some(start + Duration::from_secs(5))
+                    );
+                })
+                .await;
+            })
+            .await;
+            query_deadline_scope(Duration::from_secs(20), async {
+                assert_eq!(
+                    active_query_deadline(),
+                    Some(start + Duration::from_secs(10))
+                );
+            })
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn huge_query_timeout_does_not_panic_installing_the_deadline() {
+        let client = DnsClient::rcode(ResponseCode::NoError).with_timeout(Duration::MAX);
+        let response = client.query("example.test", RecordType::A).await.unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    }
+
+    #[test]
     fn response_validation_rejects_mismatched_metadata_and_question() {
         let expected = expected("victim.example", RecordType::A, 0x1234);
         let mut response = Message::new(0x1234, MessageType::Response, OpCode::Query);
@@ -4516,28 +4870,31 @@ mod tests {
         let server_requests = Arc::clone(&requests);
         tokio::spawn(async move {
             // A and AAAA ride separate connections (no pooling here), so the
-            // server accepts twice. The point under test is that the *client*
-            // covers both queries — issued concurrently, each on its own
-            // socket — with one overall timeout, not that they share a
-            // socket.
-            for expected in [RecordType::A, RecordType::AAAA] {
+            // server accepts twice. Handle them independently: dial order is
+            // unspecified, and serially sleeping on a first AAAA connection
+            // would prevent the concurrent A dial from ever being accepted.
+            // The point under test is that the *client* covers both queries
+            // with one overall timeout, not that they share a socket.
+            for _ in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let request = read_lp(&mut stream).await.unwrap();
-                let request = Message::from_bytes(&request).unwrap();
-                assert_eq!(request.queries[0].query_type, expected);
-                server_requests.fetch_add(1, Ordering::SeqCst);
-                if expected == RecordType::A {
-                    // Empty NOERROR (no address records) after 250 ms, so the
-                    // prefer-IPv4 path falls back to AAAA.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let response = response_for(&request, request.metadata.id);
-                    write_lp(&mut stream, &response.to_bytes().unwrap())
-                        .await
-                        .unwrap();
-                } else {
-                    // AAAA never answers within the client budget.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                let server_requests = Arc::clone(&server_requests);
+                tokio::spawn(async move {
+                    let request = read_lp(&mut stream).await.unwrap();
+                    let request = Message::from_bytes(&request).unwrap();
+                    server_requests.fetch_add(1, Ordering::SeqCst);
+                    if request.queries[0].query_type == RecordType::A {
+                        // Empty NOERROR (no address records) after 250 ms, so the
+                        // prefer-IPv4 path falls back to AAAA.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let response = response_for(&request, request.metadata.id);
+                        write_lp(&mut stream, &response.to_bytes().unwrap())
+                            .await
+                            .unwrap();
+                    } else {
+                        // AAAA never answers within the client budget.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
             }
         });
 
@@ -5349,6 +5706,32 @@ mod tests {
             .is_errno_backed());
         assert!(prefer_errno(None, Some(plain())).is_some());
         assert!(prefer_errno(Some(errno()), None).unwrap().is_errno_backed());
+
+        let upstream = || {
+            let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+            message.metadata.response_code = ResponseCode::Refused;
+            ClientError::UpstreamErrorResponse(Arc::new(message))
+        };
+        for (prev, next) in [
+            (upstream(), ClientError::Timeout(Duration::from_secs(5))),
+            (ClientError::Timeout(Duration::from_secs(5)), upstream()),
+        ] {
+            assert!(
+                prefer_errno(Some(prev), Some(next))
+                    .unwrap()
+                    .upstream_error_message()
+                    .is_some(),
+                "a validated upstream error response outranks a timeout"
+            );
+        }
+        for (prev, next) in [(upstream(), errno()), (errno(), upstream())] {
+            assert!(
+                prefer_errno(Some(prev), Some(next))
+                    .unwrap()
+                    .is_errno_backed(),
+                "an errno-backed local failure still outranks the relayable reply"
+            );
+        }
     }
 
     /// #682 dual-stack merge precedence: a positive Answer on one family
@@ -5425,6 +5808,35 @@ mod tests {
         )
         .unwrap();
         assert!(r.ips.is_empty());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn dual_lookup_keeps_a_positive_family_when_the_other_times_out() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                if request.queries[0].query_type != RecordType::A {
+                    continue; // AAAA stays silent.
+                }
+                let mut response = response_for(&request, request.metadata.id);
+                response.add_answer(a_record("example.test", 60, [192, 0, 2, 7]));
+                server
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let result = DnsClient::udp(addr)
+            .with_timeout(Duration::from_millis(500))
+            .lookup_ip_with_ipv6("example.test", true)
+            .await
+            .expect("the completed A answer must survive the silent AAAA leg");
+        assert_eq!(result.ips, vec![IpAddr::from([192, 0, 2, 7])]);
+        assert!(result.v6.is_none(), "the timed-out family stays unknown");
     }
 }
 
