@@ -109,7 +109,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = "1.0.157"
 # serde-saphyr is the YAML backend: a pure-Rust (`#![forbid(unsafe_code)]`)
 # serde implementation over the `granit-parser` event parser. It replaces
 # `serde_norway`/`unsafe-libyaml-norway` (themselves a fork arrangement for

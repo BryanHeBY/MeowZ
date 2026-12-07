@@ -29,6 +29,7 @@ the canonical, in-repo source a release is cut from.
 - Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.
 - Use the requested destination port when the vendored `meowz-anytls` server reuses a cached DNS address.
 - Cancel admitted TUN UDP flows and pending SOCKS5 UDP DNS/route/dial establishments on outbound resets, and restore the admitted FakeIP source address on SOCKS5 UDP replies.
+- Update `serde_json` to `1.0.157` to address `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`.
 
 ## [1.3.0] - 2026-12-03
 
