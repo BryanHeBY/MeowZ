@@ -14363,8 +14363,8 @@ async fn rematch_member_group_delay_reports_failed_probe() {
 
 #[cfg(feature = "adaptive")]
 #[tokio::test]
-async fn adaptive_speed_test_uses_member_and_honors_payload_cap() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+async fn adaptive_speed_test_honors_cap_and_applies_eligible_samples_by_default() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -14423,6 +14423,75 @@ async fn adaptive_speed_test_uses_member_and_honors_payload_cap() {
     let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(result["bytes"], 8);
     assert_eq!(result["applied"], false);
+    server.await.unwrap();
+
+    const SAMPLE_BYTES: usize = 256 * 1024;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut io = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /sample HTTP/1.0\r\n");
+            loop {
+                line.clear();
+                assert_ne!(io.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut payload = vec![0; SAMPLE_BYTES];
+            io.read_exact(&mut payload).await.unwrap();
+            // The speed test waits for the server acknowledgement. Delay
+            // it beyond the minimum sample duration on fast loopback.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            io.get_mut()
+                .write_all(b"HTTP/1.0 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    for (apply, applied) in [(Some(false), false), (None, true)] {
+        let mut request = serde_json::json!({
+            "member": "DIRECT",
+            "url": format!("http://{addr}/sample"),
+            "direction": "upload",
+            "max_bytes": SAMPLE_BYTES,
+        });
+        if let Some(apply) = apply {
+            request["apply"] = apply.into();
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/group/smart/adaptive/speed-test")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result = body_json(response).await;
+        assert_eq!(result["bytes"], SAMPLE_BYTES);
+        assert_eq!(result["applied"], applied);
+        let snapshot = router
+            .clone()
+            .oneshot(
+                Request::get("/group/smart/adaptive")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let snapshot = body_json(snapshot).await;
+        assert_eq!(
+            snapshot["members"][0]["throughputMbps"].as_f64().is_some(),
+            applied
+        );
+    }
     server.await.unwrap();
 
     let request = Request::put("/group/smart/adaptive/network")

@@ -212,8 +212,7 @@ controller. Pick a member and measurement endpoint explicitly.
   "direction": "download",
   "url": "https://speed.example.net/test.bin",
   "max_bytes": 1048576,
-  "timeout_ms": 5000,
-  "apply": false
+  "timeout_ms": 5000
 }
 ```
 
@@ -223,6 +222,10 @@ body. The default limits are 1 MiB of application payload and five seconds,
 with ceilings of 32 MiB and 20 seconds. DNS, TCP, TLS and HTTP framing use
 additional bytes. The response reports payload bytes, setup time,
 transfer time, the estimated Mbps, and whether the sample was applied.
-Set `apply: true` to let a sufficiently long sample influence future
-connections. Use `DELETE /group/{name}/adaptive/speed-test` to cancel an
-active test. Manual tests share a single controller slot.
+By default, `apply` is `true`. Samples of at least 256 KiB over at least
+200 ms update the member's throughput estimate for future connections.
+Set `apply: false` to see the measurement without updating that estimate.
+Use `DELETE /group/{name}/adaptive/speed-test` to cancel an active test.
+Manual tests share a single controller slot. To measure multiple members,
+clients can read `members` from the adaptive status and call the speed
+test endpoint once per member in sequence.

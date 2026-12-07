@@ -314,8 +314,12 @@ pub(crate) struct SpeedRequest {
     direction: SpeedDirection,
     max_bytes: Option<usize>,
     timeout_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default = "speed_test_apply_default")]
     apply: bool,
+}
+
+const fn speed_test_apply_default() -> bool {
+    true
 }
 
 pub(crate) async fn speed_test(

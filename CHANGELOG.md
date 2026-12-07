@@ -21,6 +21,7 @@ the canonical, in-repo source a release is cut from.
 
 - **Breaking:** config validation rejects malformed operator-authored rules, missing proxy or group targets, unresolved `RULE-SET` references, dead or accidental match-all domain payloads, invalid sub-rules, and malformed local rule-provider payloads by default. A conditional `SUB-RULE` fallback must also name a valid target. `strict: false` preserves historical rule leniency. Forced reloads enforce the candidate's admission policy and rejected reloads keep the committed document and live routing.
 - **Breaking:** standalone proxy entries using unknown or compiled-out protocols fail config validation by default. `strict: false` keeps the legacy static-node behavior. Proxy providers reject the entire payload when a retained node uses an unsupported protocol. A rejected refresh preserves the last accepted nodes.
+- Manual adaptive speed tests now apply qualifying samples to the member's throughput estimate by default. Set `apply: false` to measure without updating the estimate.
 
 ### Fixed
 
