@@ -558,7 +558,7 @@ rules:
 }
 
 #[test]
-fn rebuild_from_raw_binds_invalid_proxy_dead() {
+fn rebuild_from_raw_rejects_unknown_protocol_unless_explicitly_lenient() {
     let mut raw = minimal_raw_config();
     let mut bad_proxy = HashMap::new();
     bad_proxy.insert("name".to_string(), serde_json::Value::String("bad".into()));
@@ -567,6 +567,14 @@ fn rebuild_from_raw_binds_invalid_proxy_dead() {
         serde_json::Value::String("unknown_protocol".into()),
     );
     raw.proxies = Some(vec![bad_proxy]);
+    let error = rebuild_from_raw(&raw)
+        .err()
+        .expect("protocol is unsupported");
+    assert!(error
+        .to_string()
+        .contains("unsupported proxy type: unknown_protocol"));
+
+    raw.strict = Some(false);
     let proxies = rebuild_from_raw(&raw).unwrap().proxies;
     let bad = proxies
         .get("bad")

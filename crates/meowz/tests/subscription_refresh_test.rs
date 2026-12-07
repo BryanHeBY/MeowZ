@@ -769,17 +769,14 @@ async fn refresh_without_backing_file_applies_in_memory_only() {
     );
 }
 
-/// A refreshed declaration whose payload this build cannot fully parse must
-/// still commit. The unparseable node keeps its slot as a dead placeholder,
-/// which is what closes the fall-through-to-DIRECT hole; freezing the whole
-/// configuration instead would let the payload's operator stop every future
-/// refresh — groups, rules, DNS and all — by serving one unsupported entry
-/// on a timer.
+/// A new HTTP provider's payload can fail independently of subscription
+/// routing. Its download proxy must resolve once that routing is published.
 #[tokio::test]
-async fn refreshed_trusttunnel_provider_commits_with_a_dead_placeholder() {
-    // `invalid` lacks `username`, so every feature set rejects it: a
-    // `quic: true` node alone parses under `trusttunnel-h3`.
-    let provider_address = spawn_origin("proxies:\n  - {name: invalid, type: trusttunnel, server: vpn.example.test, port: 443, password: test-only}\n").await;
+async fn refreshed_routing_commits_and_rejects_unsupported_http_provider_payload() {
+    let payload = Arc::new(std::sync::Mutex::new(
+        "proxies: [{name: invalid, type: unsupported-fixture}]\n",
+    ));
+    let provider_address = spawn_switchable_origin(Arc::clone(&payload)).await;
     let fx = fixture("proxies: []\nproxy-groups:\n  - {name: front, type: select, proxies: [DIRECT]}\n  - {name: new-group, type: select, use: [prov]}\nrules: ['MATCH,new-group']\n").await;
     let original = Arc::clone(fx.proxy_providers.get("prov").unwrap().value());
     let live: HashMap<_, _> = fx
@@ -828,24 +825,17 @@ async fn refreshed_trusttunnel_provider_commits_with_a_dead_placeholder() {
     // a fresh provider whose first acquisition is detached.
     let provider = Arc::clone(fx.proxy_providers.get("prov").unwrap().value());
     assert!(!Arc::ptr_eq(&provider, &original));
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while provider.proxies().is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the detached acquisition must publish the fetched payload");
+    let error = provider.acquire_initial().await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("unsupported proxy type: unsupported-fixture"));
+    assert!(provider.proxies().is_empty());
+
+    *payload.lock().unwrap() = "proxies: [{name: recovered, type: direct}]\n";
+    provider.refresh().await.unwrap();
     let nodes = provider.proxies();
-    assert_eq!(nodes.len(), 1, "the unparseable node keeps its slot");
-    assert_eq!(nodes[0].name(), "invalid");
-    assert!(!nodes[0].alive(), "a placeholder must never look usable");
-    assert!(
-        nodes[0]
-            .dial_tcp(&meowz_common::Metadata::default())
-            .await
-            .is_err(),
-        "a placeholder must fail the dial instead of leaking it direct"
-    );
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].name(), "recovered");
 }
 
 /// Same wire shape as [`spawn_origin`], but the response body is read from
