@@ -21,6 +21,8 @@ mod diagnostics;
 mod dns;
 mod engine;
 mod history;
+#[cfg(any(target_os = "android", test))]
+mod mixed;
 #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
 mod overlay;
 mod owner;
@@ -233,6 +235,12 @@ pub extern "C" fn meowz_capabilities() -> u64 {
 #[no_mangle]
 pub extern "C" fn meowz_native_version() -> *const c_char {
     VERSION.as_ptr().cast()
+}
+
+/// Version of the profile-owned mixed listener in the Android TUN attachment.
+#[no_mangle]
+pub extern "C" fn meowz_android_profile_mixed_version() -> u32 {
+    u32::from(cfg!(target_os = "android"))
 }
 
 /// # Safety

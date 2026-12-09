@@ -228,6 +228,21 @@ pub(crate) async fn forward(
     device: impl PacketDevice,
     stop: &tokio_util::sync::CancellationToken,
 ) -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    let mixed = {
+        // The OS TUN already exists. An exact TUN address need not have
+        // been present while the embedded engine was being started.
+        let plan = owner
+            .state
+            .lock()
+            .ready
+            .as_ref()
+            .and_then(|ready| ready.profile_mixed.clone());
+        match plan {
+            Some(plan) => Some(plan.bind(tunnel.clone()).await?),
+            None => None,
+        }
+    };
     let (signal, readiness) = tokio::sync::oneshot::channel();
     let forwarding = meowz_listener::tun::embedded::run(
         tunnel,
@@ -245,6 +260,17 @@ pub(crate) async fn forward(
         stop.cancelled(),
         signal,
     );
+    #[cfg(target_os = "android")]
+    let forwarding = async {
+        if let Some(mixed) = mixed {
+            tokio::select! {
+                result = forwarding => result,
+                result = mixed.run() => result,
+            }
+        } else {
+            forwarding.await
+        }
+    };
     let (_, result) = tokio::join!(
         async {
             if readiness.await.is_ok() {

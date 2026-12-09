@@ -45,6 +45,8 @@ pub(crate) type ProxyProviders =
 pub(crate) struct Ready {
     pub tunnel: Tunnel,
     pub runtime: Handle,
+    #[cfg(target_os = "android")]
+    pub profile_mixed: Option<crate::mixed::MixedPlan>,
     pub port: u16,
     pub dashboard_port: u16,
     pub resources: PathBuf,
@@ -357,6 +359,8 @@ async fn run(
         }
         () = engine.stop.cancelled() => return Ok(()),
     };
+    #[cfg(target_os = "android")]
+    let profile_mixed = crate::mixed::MixedPlan::from_config(&config)?;
     let mut tunnel =
         Tunnel::new_with_connection_owner(Arc::clone(&config.dns.resolver_slot), owner_lookup);
     tunnel.set_dns_proxy_checks(options.dns_checks.proxy);
@@ -449,6 +453,8 @@ async fn run(
         state.ready = Some(Ready {
             tunnel: tunnel.clone(),
             runtime: Handle::current(),
+            #[cfg(target_os = "android")]
+            profile_mixed,
             port: controller_ports[0],
             dashboard_port: controller_ports[1],
             resources: home,
