@@ -517,7 +517,40 @@ impl PacketAddresses {
     }
 }
 
+/// An admitted local packet and its backend authorization guard. Hold this
+/// value through the nonblocking TUN write so credential revocation cannot
+/// race admission. Acquire it *after* each wait/queue, not before.
+pub struct LocalDelivery<'a, Guard> {
+    packet: &'a [u8],
+    _guard: Guard,
+}
+
+impl<Guard> LocalDelivery<'_, Guard> {
+    pub fn packet(&self) -> &[u8] {
+        self.packet
+    }
+}
+
 impl Router {
+    /// Production ingress seam. The adapter must check packet-bound authenticated
+    /// identity and ownership; a route snapshot, source address, or MAC is not proof.
+    /// The caller holds the current Router/session read guard through the TUN write.
+    pub fn admit_local_packet<'a, Guard>(
+        &self,
+        link: LinkEpoch,
+        packet: &'a [u8],
+        acquire: impl FnOnce(PacketAddresses, &'a [u8]) -> Option<Guard>,
+    ) -> Option<LocalDelivery<'a, Guard>> {
+        let addresses = PacketAddresses::parse(packet).ok()?;
+        if self.inbound(link, addresses.source, addresses.destination) != Inbound::AndroidLocal {
+            return None;
+        }
+        Some(LocalDelivery {
+            packet,
+            _guard: acquire(addresses, packet)?,
+        })
+    }
+
     pub fn route_outbound_packet(&self, packet: &[u8], policy: Policy) -> Outbound {
         PacketAddresses::parse(packet).map_or(Outbound::Drop, |addresses| {
             self.outbound(addresses.destination, policy)
@@ -771,6 +804,51 @@ mod tests {
         assert_eq!(
             router.route_outbound_packet(&packet, Policy::Route),
             Outbound::Drop
+        );
+    }
+
+    #[test]
+    fn local_delivery_requires_packet_bound_evidence_until_writer_returns() {
+        use std::cell::Cell;
+        struct Guard<'a>(&'a Cell<bool>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        let live = Cell::new(false);
+        let mut router = router();
+        let link = router.add(spec()).unwrap();
+        let mut packet = [0; 20];
+        packet[0] = 0x45;
+        packet[3] = 20;
+        packet[12..16].copy_from_slice(&[100, 88, 1, 9]);
+        packet[16..20].copy_from_slice(&[172, 19, 0, 1]);
+        assert!(
+            router
+                .admit_local_packet(link, &packet, |_, _| None::<()>)
+                .is_none()
+        );
+        {
+            let delivery = router
+                .admit_local_packet(link, &packet, |addresses, payload| {
+                    assert_eq!(addresses.source, ip("100.88.1.9"));
+                    assert_eq!(addresses.destination, host());
+                    assert!(std::ptr::eq(payload, packet.as_slice()));
+                    live.set(true);
+                    Some(Guard(&live))
+                })
+                .unwrap();
+            assert_eq!(delivery.packet(), &packet);
+            assert!(live.get());
+        }
+        assert!(!live.get());
+        router.suspend(link).unwrap();
+        assert!(
+            router
+                .admit_local_packet::<()>(link, &packet, |_, _| panic!("stale link cannot acquire"))
+                .is_none()
         );
     }
 
