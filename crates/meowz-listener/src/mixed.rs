@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 /// Default cap on in-flight inbound connections per listener.
@@ -140,6 +141,23 @@ impl MixedListener {
         &self,
         listener: TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.serve(listener, None).await
+    }
+
+    /// Serve an attachment-owned socket. Dropping the serve future closes
+    /// the listener and cancels all connections accepted by that attachment.
+    pub async fn run_on_scoped(
+        &self,
+        listener: TcpListener,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.serve(listener, Some(JoinSet::new())).await
+    }
+
+    async fn serve(
+        &self,
+        listener: TcpListener,
+        mut connections: Option<JoinSet<()>>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound_addr = listener.local_addr().unwrap_or(self.listen_addr);
         if self.max_connections == 0 {
             info!(
@@ -167,6 +185,16 @@ impl MixedListener {
         let mut accept_backoff = meowz_common::ErrorBackoff::new();
 
         loop {
+            if let Some(connections) = connections.as_mut() {
+                while let Some(result) = connections.try_join_next() {
+                    if let Err(error) = result {
+                        warn!(
+                            "Mixed listener '{}' connection task ended: {error}",
+                            self.name
+                        );
+                    }
+                }
+            }
             // Acquire a slot before accepting — back-pressures the TCP listen
             // queue when the cap is reached rather than spawning unbounded
             // tasks and bloating RSS.
@@ -244,7 +272,7 @@ impl MixedListener {
             let auth = self.auth.clone();
             let route_override = self.route_override.clone();
             let routing_mark = self.routing_mark;
-            tokio::spawn(async move {
+            let connection = async move {
                 handle_connection(
                     tunnel,
                     stream,
@@ -258,7 +286,12 @@ impl MixedListener {
                 )
                 .await;
                 drop(permit);
-            });
+            };
+            if let Some(connections) = connections.as_mut() {
+                connections.spawn(connection);
+            } else {
+                tokio::spawn(connection);
+            }
         }
     }
 }
