@@ -78,6 +78,15 @@ impl BoundMixed {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpSocket, TcpStream};
+
+    async fn from_auth_required_source(local: SocketAddr) -> TcpStream {
+        let client = TcpSocket::new_v4().unwrap();
+        // The kernel core exempts 127.0.0.1 and ::1. In this local-only
+        // fixture use a different loopback IP to exercise guarded auth.
+        client.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        client.connect(local).await.unwrap()
+    }
 
     async fn snapshot(yaml: &str) -> Option<MixedPlan> {
         let config = meowz_config::load_config_from_str(yaml).await.unwrap();
@@ -135,9 +144,25 @@ mod tests {
         let local = bound.socket.local_addr().unwrap();
         assert!(local.ip().is_loopback());
         let task = tokio::spawn(bound.run());
-        let mut peer = tokio::net::TcpStream::connect(local).await.unwrap();
+        let mut peer = TcpStream::connect(local).await.unwrap();
         peer.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut method = [0; 2];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer.read_exact(&mut method),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            method,
+            [0x05, 0x00],
+            "preserve core's default local profile policy"
+        );
+        drop(peer);
+
+        let mut peer = from_auth_required_source(local).await;
+        peer.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             peer.read_exact(&mut method),
@@ -155,7 +180,7 @@ mod tests {
         // Keep a second connection open halfway through configured auth.
         // Dropping the VPN attachment must reclaim accepted sockets as
         // well as its listener; the prior profile must not survive it.
-        let mut in_flight = tokio::net::TcpStream::connect(local).await.unwrap();
+        let mut in_flight = from_auth_required_source(local).await;
         in_flight.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
