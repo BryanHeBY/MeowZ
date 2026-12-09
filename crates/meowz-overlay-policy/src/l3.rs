@@ -165,7 +165,7 @@ impl Router {
             meowz_claims: Vec::new(),
             links: BTreeMap::new(),
             retired: BTreeSet::new(),
-            next_id: 0,
+            next_id: 1,
         })
     }
 
@@ -202,14 +202,14 @@ impl Router {
         self.links.insert(
             interface,
             Link {
-                generation: 0,
+                generation: 1,
                 active: true,
                 spec,
             },
         );
         Ok(LinkEpoch {
             interface,
-            epoch: 0,
+            epoch: 1,
         })
     }
 
@@ -661,6 +661,7 @@ mod tests {
         let mut router = router();
         let a = router.add(spec()).unwrap();
         let peer = ip("100.88.1.9");
+        assert_eq!(a.adapter_tags(), (1, 1));
         assert!(router.permits_scoped_egress(a, peer));
         assert!(!router.permits_scoped_egress(a, ip("198.51.100.8")));
         let offline = router.suspend(a).unwrap();
