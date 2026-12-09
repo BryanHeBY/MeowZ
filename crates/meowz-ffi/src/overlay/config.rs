@@ -1,5 +1,6 @@
 //! The VPN takes an immutable validated configuration snapshot on start.
 use super::DnsHijackPolicy;
+use crate::tun_address_plan::{RawTunAddressPlan, TunAddressPlan};
 use meowz_overlay_policy::{
     apps::AppFilter,
     membership::{MoonOrbit, MoonWorldId, NetworkId, NodeAddress, OrbitSource},
@@ -43,6 +44,7 @@ struct RawMoon {
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
     enabled: bool,
+    tun_address_plan: Option<RawTunAddressPlan>,
     meow_forwarding: Option<bool>,
     dns_hijacking: DnsHijackPolicy,
     network: String,
@@ -64,6 +66,7 @@ struct RawConfig {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct Config {
     pub network: NetworkId,
+    pub(crate) tun_address_plan: Option<TunAddressPlan>,
     pub policy: OverlayPolicy,
     pub use_managed: bool,
     pub allow_default: bool,
@@ -77,6 +80,10 @@ pub(crate) struct Config {
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl Config {
+    pub(crate) fn tun_addresses(&self) -> TunAddressPlan {
+        self.tun_address_plan.unwrap_or_else(TunAddressPlan::legacy)
+    }
+
     /// Controller-assigned on-link prefix and non-default advertised routes.
     /// Conflicting/reserved routes are skipped individually; the network can
     /// still be joined and its eligible routes continue to work.
@@ -95,12 +102,15 @@ impl Config {
     }
 }
 
-pub(super) fn conflict_prefixes(local: &[String]) -> Result<Vec<Prefix>, &'static str> {
+pub(super) fn conflict_prefixes(
+    local: &[String],
+    tun: TunAddressPlan,
+) -> Result<Vec<Prefix>, &'static str> {
     if local.len() > MAX_ROUTES {
         return Err("too many local routes");
     }
     let mut conflicts = vec![
-        Prefix::new(Ipv4Addr::new(172, 19, 0, 0), 30).expect("valid TUN prefix"),
+        Prefix::new(tun.ipv4.network(), tun.ipv4.prefix_len()).expect("valid TUN prefix"),
         Prefix::new(Ipv4Addr::new(28, 0, 0, 0), 8).expect("valid fake-IP prefix"),
     ];
     for route in local {
@@ -148,7 +158,12 @@ pub(crate) fn parse_session(
     parse_overlay(raw).map(|overlay| (overlay, meow, dns))
 }
 
-fn parse_overlay(raw: RawConfig) -> Result<Option<Config>, &'static str> {
+fn parse_overlay(mut raw: RawConfig) -> Result<Option<Config>, &'static str> {
+    let tun_address_plan = raw
+        .tun_address_plan
+        .take()
+        .map(TryInto::try_into)
+        .transpose()?;
     if !raw.enabled {
         return Ok(None);
     }
@@ -167,7 +182,10 @@ fn parse_overlay(raw: RawConfig) -> Result<Option<Config>, &'static str> {
         .iter()
         .map(|s| prefix(s))
         .collect::<Result<_, _>>()?;
-    let conflicts = conflict_prefixes(&raw.local_cidrs)?;
+    let conflicts = conflict_prefixes(
+        &raw.local_cidrs,
+        tun_address_plan.unwrap_or_else(TunAddressPlan::legacy),
+    )?;
     let use_managed = raw.routes.is_empty();
     let policy = if use_managed {
         OverlayPolicy::membership_only()
@@ -213,6 +231,7 @@ fn parse_overlay(raw: RawConfig) -> Result<Option<Config>, &'static str> {
     }
     Ok(Some(Config {
         network,
+        tun_address_plan,
         policy,
         use_managed,
         allow_default: raw.allow_default,
@@ -264,6 +283,27 @@ mod tests {
     use super::*;
     use meowz_overlay_policy::Destination;
     use serde_json::json;
+
+    #[test]
+    fn address_plan_reserves_the_selected_subnet_not_the_old_default() {
+        let plan = json!({
+            "version": 1, "ipv4_address": "10.100.8.1", "ipv4_prefix": 24,
+            "ipv4_dns": "10.100.8.2", "ipv6_address": "fd42::1", "ipv6_prefix": 126
+        });
+        let mut proposed = settings(&["172.19.0.0/30"], &[]);
+        assert!(parse(&serde_json::to_vec(&proposed).unwrap()).is_err());
+        proposed["tun_address_plan"] = plan;
+        let accepted = parse(&serde_json::to_vec(&proposed).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.tun_addresses().ipv4.to_string(), "10.100.8.1/24");
+        assert_eq!(accepted.tun_addresses().ipv4_dns.to_string(), "10.100.8.2");
+        proposed["routes"] = json!(["10.100.8.128/25"]);
+        assert!(parse(&serde_json::to_vec(&proposed).unwrap()).is_err());
+        proposed["enabled"] = json!(false);
+        proposed["tun_address_plan"]["version"] = json!(2);
+        assert!(parse(&serde_json::to_vec(&proposed).unwrap()).is_err());
+    }
 
     fn settings(routes: &[&str], local: &[&str]) -> serde_json::Value {
         json!({ "enabled": true, "network": "f123456789abcdef", "routes": routes,

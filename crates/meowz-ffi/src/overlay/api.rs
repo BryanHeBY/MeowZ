@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -350,10 +350,18 @@ unsafe extern "C" fn attach_fd(
         Ok(settings) => settings,
         Err(status) => return status,
     };
-    let dns_stub = Ipv4Addr::new(172, 19, 0, 2).into();
-    if settings.tun.inet4_address.addr() != Ipv4Addr::new(172, 19, 0, 1)
-        || settings.tun.inet4_address.prefix_len() != 30
-        || settings.stub.is_some_and(|host_stub| host_stub != dns_stub)
+    let cfg = node.worker.config();
+    let addresses = cfg.tun_addresses();
+    let dns_stub = addresses.ipv4_dns.into();
+    let explicit = cfg.tun_address_plan.is_some();
+    let dns_mismatches = if explicit {
+        settings.stub != Some(dns_stub)
+    } else {
+        settings.stub.is_some_and(|host_stub| host_stub != dns_stub)
+    };
+    if settings.tun.inet4_address != addresses.ipv4
+        || (explicit && settings.tun.inet6_address != addresses.ipv6)
+        || dns_mismatches
     {
         return Status::Invalid;
     }
@@ -505,7 +513,8 @@ unsafe extern "C" fn network_changed_with_routes(
     let Ok(routes) = serde_json::from_str::<Vec<String>>(&json) else {
         return Status::Invalid;
     };
-    let Ok(conflicts) = config::conflict_prefixes(&routes) else {
+    let Ok(conflicts) = config::conflict_prefixes(&routes, node.worker.config().tun_addresses())
+    else {
         return Status::Invalid;
     };
     let status = node

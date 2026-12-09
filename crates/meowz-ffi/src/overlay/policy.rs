@@ -455,8 +455,11 @@ mod tests {
         assert!(!policy.proxy_enabled);
         assert!(policy.direct_enabled);
         assert!(!policy.proxy_filter.permits_owner(&["app.local"]));
-        let conflicts =
-            super::super::config::conflict_prefixes(&["10.20.1.0/24".to_owned()]).unwrap();
+        let conflicts = super::super::config::conflict_prefixes(
+            &["10.20.1.0/24".to_owned()],
+            crate::tun_address_plan::TunAddressPlan::legacy(),
+        )
+        .unwrap();
         assert_eq!(policy.network_changed(1, Some(conflicts)), Status::Ok);
         policy.applied_network_generation = 1;
         assert_eq!(
@@ -464,7 +467,11 @@ mod tests {
             Destination::DropOverlayUnavailable
         );
         assert_eq!(policy.network_changed(0, None), Status::Expired);
-        let base = super::super::config::conflict_prefixes(&[]).unwrap();
+        let base = super::super::config::conflict_prefixes(
+            &[],
+            crate::tun_address_plan::TunAddressPlan::legacy(),
+        )
+        .unwrap();
         assert_eq!(policy.network_changed(2, Some(base)), Status::Ok);
         assert!(!policy.can_forward(policy.epoch));
         policy.applied_network_generation = 2;

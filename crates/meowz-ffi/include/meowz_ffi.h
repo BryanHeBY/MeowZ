@@ -146,6 +146,8 @@ typedef struct {
  * a MeowZ handle. Keep context valid until wait_stopped returns a terminal
  * result. Callers must serialize destroy with calls on the same handle. */
 
+/* Optional Android TUN address-plan contract; zero means unavailable. */
+uint32_t meowz_tun_address_plan_version(void);
 uint32_t meowz_abi_version(void); /* Major in high 16 bits, minor in low 16. */
 uint64_t meowz_capabilities(void);
 const char *meowz_native_version(void); /* Library-owned and NUL-terminated. */

@@ -27,6 +27,8 @@ mod owner;
 mod packets;
 mod probe;
 mod runtime;
+#[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
+mod tun_address_plan;
 #[cfg(unix)]
 mod tun_fd;
 
@@ -534,4 +536,17 @@ pub unsafe extern "C" fn meowz_attachment_destroy(handle: *mut AttachmentHandle)
     }
     drop(unsafe { Box::from_raw(handle) });
     Status::Ok
+}
+
+/// Zero means this library does not support the versioned Android address envelope.
+#[no_mangle]
+pub extern "C" fn meowz_tun_address_plan_version() -> u32 {
+    #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
+    {
+        tun_address_plan::VERSION
+    }
+    #[cfg(not(all(feature = "zerotier", any(target_os = "android", test))))]
+    {
+        0
+    }
 }

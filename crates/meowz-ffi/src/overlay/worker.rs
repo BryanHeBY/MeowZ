@@ -27,9 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DNS_STUB: Ipv4Addr = Ipv4Addr::new(172, 19, 0, 2);
 const MAX_DNS_FLOWS: usize = 128;
-const TUN_IP: Ipv4Addr = Ipv4Addr::new(172, 19, 0, 1);
 // ZT_VirtualNetworkStatus::ZT_NETWORK_STATUS_OK in the pinned SDK.
 const NETWORK_STATUS_OK: i32 = 1;
 const MAINTENANCE: Duration = Duration::from_secs(1);
@@ -194,7 +192,8 @@ impl Worker {
     }
 
     pub fn wants_dns(&self, packet: &[u8]) -> bool {
-        self.config().dns_mode != DnsMode::Off && system_dns(packet).is_some()
+        self.config().dns_mode != DnsMode::Off
+            && system_dns(packet, self.config().tun_addresses().ipv4_dns).is_some()
     }
 
     pub fn transmit(&self, epoch: u64, packet: Vec<u8>) {
@@ -215,9 +214,9 @@ impl Drop for Worker {
     }
 }
 
-fn system_dns(packet: &[u8]) -> Option<wire::Flow> {
+fn system_dns(packet: &[u8], dns_stub: Ipv4Addr) -> Option<wire::Flow> {
     let f = wire::flow(packet).ok()?;
-    (f.dst == DNS_STUB
+    (f.dst == dns_stub
         && f.dst_port == 53
         && matches!(f.protocol, wire::Transport::Tcp | wire::Transport::Udp))
     .then_some(f)
@@ -250,7 +249,7 @@ fn route_dns(
         NextHop::OnLink => None,
         NextHop::Gateway(ip) => Some(ip),
     };
-    wire::translate(&mut packet, false, DNS_STUB, server).ok()?;
+    wire::translate(&mut packet, false, query.dst, server).ok()?;
     flows.insert(key(server), now + Duration::from_secs(60));
     Some((packet, gateway))
 }
@@ -489,7 +488,7 @@ fn run(
                         {
                             return None;
                         }
-                        Bridge::new(TUN_IP, ip, mac, mtu)
+                        Bridge::new(config.tun_addresses().ipv4.addr(), ip, mac, mtu)
                     });
                     while client.receive().is_ok() {}
                     let effective = if state.use_managed {
@@ -592,7 +591,13 @@ fn run(
                     if let Some(mut pkt) = incoming.tun {
                         if wire::flow(&pkt).is_ok_and(|flow| {
                             dns_flows.get(&flow).is_some_and(|expiry| *expiry > now)
-                                && wire::translate(&mut pkt, true, flow.src, DNS_STUB).is_err()
+                                && wire::translate(
+                                    &mut pkt,
+                                    true,
+                                    flow.src,
+                                    config.tun_addresses().ipv4_dns,
+                                )
+                                .is_err()
                         }) {
                             continue;
                         }
@@ -640,8 +645,8 @@ fn run(
                     let next_hop = |ip| {
                         next_hop_with_default(local, subnet, &routes, ip, config.allow_default)
                     };
-                    if let Some(query) =
-                        system_dns(&packet).filter(|_| config.dns_mode != DnsMode::Off)
+                    if let Some(query) = system_dns(&packet, config.tun_addresses().ipv4_dns)
+                        .filter(|_| config.dns_mode != DnsMode::Off)
                     {
                         let now = Instant::now();
                         if let Some(frame) =
