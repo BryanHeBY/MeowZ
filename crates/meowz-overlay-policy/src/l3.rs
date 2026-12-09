@@ -64,6 +64,14 @@ pub struct LinkEpoch {
     epoch: u64,
 }
 
+impl LinkEpoch {
+    /// Opaque tags carried by the adapter ABI, never supplied by a remote peer.
+    /// The host compares them with the current typed epoch before doing I/O.
+    pub fn adapter_tags(self) -> (u64, u64) {
+        (self.interface.0, self.epoch)
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LinkSpec {
     /// Addresses assigned to this node by the provider (e.g. an overlay /32 or /128).
@@ -82,6 +90,7 @@ pub enum PlanError {
     CounterExhausted,
     TooManyRetiredPrefixes,
     UnsupportedDefaultRoute,
+    LinksAlreadyRegistered,
     AddressConflict,
     UnassignedHostAddress,
     InvalidAddress,
@@ -126,6 +135,7 @@ struct Link {
 pub struct Router {
     host_addresses: BTreeSet<IpAddr>,
     reserved: Vec<Prefix>,
+    meowz_claims: Vec<Prefix>,
     links: BTreeMap<InterfaceId, Link>,
     retired: BTreeSet<Prefix>,
     next_id: u64,
@@ -152,10 +162,34 @@ impl Router {
         Ok(Self {
             host_addresses,
             reserved,
+            meowz_claims: Vec::new(),
             links: BTreeMap::new(),
             retired: BTreeSet::new(),
             next_id: 0,
         })
+    }
+
+    /// Reserve synthetic, non-host addresses owned by the MeowZ data plane,
+    /// e.g. a DNS stub within the OS TUN subnet or a fake-IP pool on its own prefix.
+    /// Freeze the address envelope once providers register.
+    pub fn reserve_for_meowz(&mut self, prefix: Prefix) -> Result<(), PlanError> {
+        if !self.links.is_empty() {
+            return Err(PlanError::LinksAlreadyRegistered);
+        }
+        if prefix.is_default() {
+            return Err(PlanError::UnsupportedDefaultRoute);
+        }
+        if self
+            .host_addresses
+            .iter()
+            .any(|&address| prefix.contains(address))
+        {
+            return Err(PlanError::AddressConflict);
+        }
+        if !self.meowz_claims.contains(&prefix) {
+            self.meowz_claims.push(prefix);
+        }
+        Ok(())
     }
 
     pub fn add(&mut self, spec: LinkSpec) -> Result<LinkEpoch, PlanError> {
@@ -247,6 +281,10 @@ impl Router {
             .filter(|link| link.generation == handle.epoch)
     }
 
+    fn non_provider_prefixes(&self) -> impl Iterator<Item = &Prefix> {
+        self.reserved.iter().chain(&self.meowz_claims)
+    }
+
     fn validate(&self, own: Option<InterfaceId>, spec: &LinkSpec) -> Result<(), PlanError> {
         if !spec
             .reachable_host_addresses
@@ -274,11 +312,14 @@ impl Router {
             .routes
             .iter()
             .chain(&spec.ingress_sources)
-            .any(|&route| self.reserved.iter().any(|&prefix| route.overlaps(prefix)))
-            || spec
-                .local_addresses
-                .iter()
-                .any(|&address| self.reserved.iter().any(|&prefix| prefix.contains(address)))
+            .any(|&route| {
+                self.non_provider_prefixes()
+                    .any(|&prefix| route.overlaps(prefix))
+            })
+            || spec.local_addresses.iter().any(|&address| {
+                self.non_provider_prefixes()
+                    .any(|&prefix| prefix.contains(address))
+            })
         {
             return Err(PlanError::AddressConflict);
         }
@@ -318,6 +359,13 @@ impl Router {
         }
         if self.host_addresses.contains(&destination) {
             return Outbound::AndroidLocal;
+        }
+        if self
+            .meowz_claims
+            .iter()
+            .any(|&prefix| prefix.contains(destination))
+        {
+            return Outbound::MeowZProxy { scope: None };
         }
         if self
             .reserved
@@ -369,6 +417,21 @@ impl Router {
         }
     }
 
+    /// An adapter/worker must revalidate a MeowZ-scoped direct handoff under
+    /// the I/O generation guard: a decision can be stale by the time it queues.
+    pub fn permits_scoped_egress(&self, handle: LinkEpoch, destination: IpAddr) -> bool {
+        usable_address(destination)
+            && self.get(handle).is_some_and(|link| {
+                link.active
+                    && !link.spec.local_addresses.contains(&destination)
+                    && link
+                        .spec
+                        .routes
+                        .iter()
+                        .any(|&prefix| prefix.contains(destination))
+            })
+    }
+
     /// Apply after ingress authentication. This delivers to IP, never scans a listening port,
     /// terminates a transport connection, or bypasses Android's socket binding rules.
     pub fn inbound(&self, handle: LinkEpoch, source: IpAddr, destination: IpAddr) -> Inbound {
@@ -401,6 +464,70 @@ impl Router {
         } else {
             Inbound::Drop
         }
+    }
+}
+
+/// A raw packet's routing inputs. Intentionally no TCP/UDP parsing: fragments and
+/// non-transport protocols are still routed identically at L3.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketAddresses {
+    pub source: IpAddr,
+    pub destination: IpAddr,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketError {
+    UnsupportedVersion,
+    InvalidLength,
+}
+
+impl PacketAddresses {
+    /// Accept exactly one IPv4/IPv6 packet from a packet device, with no L2 header.
+    pub fn parse(packet: &[u8]) -> Result<Self, PacketError> {
+        match packet.first().map(|byte| byte >> 4) {
+            Some(4) => {
+                let header = packet.get(..20).ok_or(PacketError::InvalidLength)?;
+                let header_len = usize::from(header[0] & 15) * 4;
+                let total = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                if header_len < 20 || total < header_len || packet.len() != total {
+                    return Err(PacketError::InvalidLength);
+                }
+                Ok(Self {
+                    source: IpAddr::from([header[12], header[13], header[14], header[15]]),
+                    destination: IpAddr::from([header[16], header[17], header[18], header[19]]),
+                })
+            }
+            Some(6) => {
+                let header = packet.get(..40).ok_or(PacketError::InvalidLength)?;
+                let payload = usize::from(u16::from_be_bytes([header[4], header[5]]));
+                if packet.len() != 40 + payload || packet.len() > usize::from(u16::MAX) {
+                    // Jumbograms are not supported by the one-TUN attachment.
+                    return Err(PacketError::InvalidLength);
+                }
+                let source: [u8; 16] = header[8..24].try_into().expect("checked IPv6 header");
+                let destination: [u8; 16] = header[24..40].try_into().expect("checked IPv6 header");
+                Ok(Self {
+                    source: IpAddr::from(source),
+                    destination: IpAddr::from(destination),
+                })
+            }
+            Some(_) => Err(PacketError::UnsupportedVersion),
+            None => Err(PacketError::InvalidLength),
+        }
+    }
+}
+
+impl Router {
+    pub fn route_outbound_packet(&self, packet: &[u8], policy: Policy) -> Outbound {
+        PacketAddresses::parse(packet).map_or(Outbound::Drop, |addresses| {
+            self.outbound(addresses.destination, policy)
+        })
+    }
+
+    pub fn route_inbound_packet(&self, link: LinkEpoch, packet: &[u8]) -> Inbound {
+        PacketAddresses::parse(packet).map_or(Inbound::Drop, |addresses| {
+            self.inbound(link, addresses.source, addresses.destination)
+        })
     }
 }
 
@@ -484,6 +611,26 @@ mod tests {
     }
 
     #[test]
+    fn meowz_virtual_addresses_are_not_public_or_provider_routes() {
+        let mut router = router();
+        let dns = ip("172.19.0.2");
+        router.reserve_for_meowz(net("172.19.0.2", 32)).unwrap();
+        router.reserve_for_meowz(net("28.0.0.0", 8)).unwrap();
+        assert_eq!(
+            router.outbound(dns, Policy::Route),
+            Outbound::MeowZProxy { scope: None }
+        );
+        assert_eq!(
+            router.outbound(ip("28.0.0.2"), Policy::Route),
+            Outbound::MeowZProxy { scope: None }
+        );
+        assert_eq!(router.outbound(dns, Policy::Reject), Outbound::Drop);
+        let mut spec = spec();
+        spec.routes.push(net("28.2.0.0", 16));
+        assert_eq!(router.add(spec), Err(PlanError::AddressConflict));
+    }
+
+    #[test]
     fn ingress_does_not_grant_transit_or_reinterpret_loopback() {
         let mut router = router();
         let a = router.add(spec()).unwrap();
@@ -514,7 +661,11 @@ mod tests {
         let mut router = router();
         let a = router.add(spec()).unwrap();
         let peer = ip("100.88.1.9");
+        assert!(router.permits_scoped_egress(a, peer));
+        assert!(!router.permits_scoped_egress(a, ip("198.51.100.8")));
         let offline = router.suspend(a).unwrap();
+        assert!(!router.permits_scoped_egress(a, peer));
+        assert!(!router.permits_scoped_egress(offline, peer));
         assert_eq!(router.outbound(peer, Policy::Proxy), Outbound::Drop);
         assert_eq!(router.outbound(peer, Policy::Route), Outbound::Drop);
         assert_eq!(router.inbound(a, peer, host()), Inbound::Drop);
@@ -583,6 +734,64 @@ mod tests {
                 ..LinkSpec::default()
             }),
             Err(PlanError::UnassignedHostAddress)
+        );
+    }
+
+    #[test]
+    fn adapter_routing_is_a_raw_l3_round_trip_including_fragments() {
+        let mut router = router();
+        let link = router.add(spec()).unwrap();
+        let mut packet = [0u8; 24];
+        packet[0] = 0x45;
+        packet[3] = 24;
+        packet[7] = 1; // non-initial fragment; no TCP or UDP header to inspect
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[172, 19, 0, 1]);
+        packet[16..20].copy_from_slice(&[100, 88, 1, 9]);
+        assert_eq!(
+            router.route_outbound_packet(&packet, Policy::Route),
+            Outbound::Link(link)
+        );
+        packet[12..16].copy_from_slice(&[100, 88, 1, 9]);
+        packet[16..20].copy_from_slice(&[172, 19, 0, 1]);
+        assert_eq!(
+            router.route_inbound_packet(link, &packet),
+            Inbound::AndroidLocal
+        );
+        assert_eq!(
+            router.route_inbound_packet(link, &packet[..23]),
+            Inbound::Drop
+        );
+        assert_eq!(
+            router.route_outbound_packet(&packet[..21], Policy::Route),
+            Outbound::Drop
+        );
+        packet[0] = 0x47;
+        assert_eq!(
+            router.route_outbound_packet(&packet, Policy::Route),
+            Outbound::Drop
+        );
+    }
+
+    #[test]
+    fn ipv6_extension_headers_do_not_require_transport_parser() {
+        let mut router = router();
+        let link = router.add(spec()).unwrap();
+        let source: std::net::Ipv6Addr = "fd7a::9".parse().unwrap();
+        let destination: std::net::Ipv6Addr = "fd7a::8".parse().unwrap();
+        let mut packet = [0u8; 48];
+        packet[0] = 0x60;
+        packet[5] = 8;
+        packet[6] = 44; // fragment header; the next-header fields are opaque at L3
+        packet[8..24].copy_from_slice(&source.octets());
+        packet[24..40].copy_from_slice(&destination.octets());
+        assert_eq!(
+            router.route_inbound_packet(link, &packet),
+            Inbound::AndroidLocal
+        );
+        assert_eq!(
+            router.route_inbound_packet(link, &packet[..40]),
+            Inbound::Drop
         );
     }
 
