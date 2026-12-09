@@ -40,5 +40,13 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# The profile listener is part of the Android attachment even in a
+# non-full FFI build. Keep the ordinary desktop FFI dependency unchanged.
+[target.'cfg(target_os = "android")'.dependencies]
+meowz-listener = { workspace = true, features = ["listener-mixed"] }
+
+[dev-dependencies]
+meowz-listener = { workspace = true, features = ["listener-mixed"] }
+
 [lints]
 workspace = true
