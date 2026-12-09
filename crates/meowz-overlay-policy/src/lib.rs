@@ -5,6 +5,7 @@
 
 pub mod apps;
 pub mod bridge;
+pub mod l3;
 pub mod membership;
 mod packet;
 pub mod routes;
