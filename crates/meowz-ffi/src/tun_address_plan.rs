@@ -99,7 +99,7 @@ mod tests {
     }
 
     fn parse(value: Value) -> Result<TunAddressPlan, &'static str> {
-        let raw = serde_json::from_value(value).map_err(|_| "malformed JSON")?;
+        let raw: RawTunAddressPlan = serde_json::from_value(value).map_err(|_| "malformed JSON")?;
         TunAddressPlan::try_from(raw)
     }
 
