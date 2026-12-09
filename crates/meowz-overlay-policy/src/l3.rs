@@ -2,6 +2,7 @@
 //! A link's route advertisements do not authorize source addresses or grant transit.
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Prefix {
@@ -57,6 +58,8 @@ fn network_bits(bits: u128, width: u8, length: u8) -> u128 {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct InterfaceId(u64);
+
+static NEXT_INTERFACE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkEpoch {
@@ -138,7 +141,6 @@ pub struct Router {
     meowz_claims: Vec<Prefix>,
     links: BTreeMap<InterfaceId, Link>,
     retired: BTreeSet<Prefix>,
-    next_id: u64,
 }
 
 impl Router {
@@ -165,7 +167,6 @@ impl Router {
             meowz_claims: Vec::new(),
             links: BTreeMap::new(),
             retired: BTreeSet::new(),
-            next_id: 1,
         })
     }
 
@@ -194,11 +195,22 @@ impl Router {
 
     pub fn add(&mut self, spec: LinkSpec) -> Result<LinkEpoch, PlanError> {
         self.validate(None, &spec)?;
-        let interface = InterfaceId(self.next_id);
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or(PlanError::CounterExhausted)?;
+        // A new VpnService/TUN must never renew an old adapter's owner tag.
+        let mut candidate = NEXT_INTERFACE_ID.load(Ordering::Relaxed);
+        let interface = loop {
+            let next = candidate
+                .checked_add(1)
+                .ok_or(PlanError::CounterExhausted)?;
+            match NEXT_INTERFACE_ID.compare_exchange_weak(
+                candidate,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(owner) => break InterfaceId(owner),
+                Err(actual) => candidate = actual,
+            }
+        };
         self.links.insert(
             interface,
             Link {
@@ -536,7 +548,7 @@ impl Router {
     /// identity and ownership; a route snapshot, source address, or MAC is not proof.
     /// The caller holds the current Router/session read guard through the TUN write.
     pub fn admit_local_packet<'a, Guard>(
-        &self,
+        &'a self,
         link: LinkEpoch,
         packet: &'a [u8],
         acquire: impl FnOnce(PacketAddresses, &'a [u8]) -> Option<Guard>,
@@ -694,7 +706,8 @@ mod tests {
         let mut router = router();
         let a = router.add(spec()).unwrap();
         let peer = ip("100.88.1.9");
-        assert_eq!(a.adapter_tags(), (1, 1));
+        assert_ne!(a.adapter_tags().0, 0);
+        assert_eq!(a.adapter_tags().1, 1);
         assert!(router.permits_scoped_egress(a, peer));
         assert!(!router.permits_scoped_egress(a, ip("198.51.100.8")));
         let offline = router.suspend(a).unwrap();
@@ -711,6 +724,17 @@ mod tests {
         let live = router.replace(offline, spec()).unwrap();
         assert_eq!(router.outbound(peer, Policy::Route), Outbound::Link(live));
         assert_eq!(router.inbound(live, peer, host()), Inbound::AndroidLocal);
+    }
+
+    #[test]
+    fn restarting_the_tun_does_not_reuse_owner_tags() {
+        let mut first = router();
+        let old = first.add(spec()).unwrap();
+        let mut second = router();
+        let fresh = second.add(spec()).unwrap();
+        assert_ne!(old.adapter_tags().0, fresh.adapter_tags().0);
+        assert!(!second.permits_scoped_egress(old, ip("100.88.1.9")));
+        assert_eq!(second.inbound(old, ip("100.88.1.9"), host()), Inbound::Drop);
     }
 
     #[test]
