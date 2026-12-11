@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-11
+
 ### Android Full
 
 - Provide a versioned host interface for scoped DNS on the embedded TUN. Explicit local DNS policy still takes priority. The ordinary resolver runs only after the configured authority confirms a name is unowned.
