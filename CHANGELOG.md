@@ -8,6 +8,11 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Android Full
+
+- Provide a versioned host interface for scoped DNS on the embedded TUN. Explicit local DNS policy still takes priority. The ordinary resolver runs only after the configured authority confirms a name is unowned.
+- Keep ordinary DNS available to existing Android hosts. Configured scoped DNS fails closed on unavailable ownership, incomplete replies, and retired routes or networks.
+
 ## [1.4.1] - 2026-12-11
 
 ### Android Full

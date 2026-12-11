@@ -2,7 +2,7 @@
 
 This opt-in MeowZ kernel interface is for a host adapter running alongside
 the Android VPN. Build `meowz-ffi` with `scoped-dns-ffi` to include it.
-The feature is off in the existing release build. The legacy ABI version,
+Android Full includes the interface. An app opts in at runtime. The legacy ABI version,
 capability bits, C headers and raw DNS override keep their existing contract.
 The SDK and the Android app own the private transport, route authorization
 and adapter. MeowZ owns the DNS policy order, DNS wire validation, request
@@ -71,7 +71,10 @@ and releases a token even if its completion returns `MEOWZ_EXPIRED`.
 For each query, the adapter binds the SDK decision to the exact name,
 authorized runtime, scope generation and active protected route. For a
 private reply it verifies the authorized resolver and response source,
-and supplies the original DNS wire bytes. An error, an empty reply or
+and supplies the original DNS reply. If the private transport assigns a
+different transaction ID, the adapter restores the caller's original ID
+in its copy after verifying the transport reply. It preserves the rest
+of the message. An error, an empty reply or
 redacted reply data is insufficient to grant either `UNOWNED` or
 `REPLY`. This MeowZ ABI does not define the SDK ABI.
 

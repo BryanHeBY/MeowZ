@@ -59,6 +59,9 @@ def main():
         'meowz_engine_record_network_change',
         'meowz_history_read_traffic', 'meowz_history_read_events', 'meowz_history_clear_traffic',
         'meowz_attachment_get_policy_revision', 'meowz_attachment_apply_policy',
+        'meowz_scoped_dns_abi_version', 'meowz_engine_set_scoped_dns_v1',
+        'meowz_engine_scoped_dns_set_epoch_v1', 'meowz_scoped_dns_complete_v1',
+        'meowz_scoped_dns_request_release_v1',
     }
     if missing := expected - symbols:
         raise SystemExit(f'{library}: missing C ABI symbols: {sorted(missing)}')
