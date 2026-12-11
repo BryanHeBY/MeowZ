@@ -31,6 +31,8 @@ def main():
     symbols = set(re.findall(r'\bGLOBAL\s+DEFAULT\s+\d+\s+(\w+)', read('--dyn-syms', '-W')))
     expected = {
         'meowz_abi_version', 'meowz_native_version', 'meowz_capabilities', 'meowz_zerotier_api_v1',
+        # The Full Android package advertises the tested address and listener contracts.
+        'meowz_tun_address_plan_version', 'meowz_android_profile_mixed_version',
         'meowz_engine_create', 'meowz_engine_start', 'meowz_engine_wait_ready',
         'meowz_engine_set_connection_owner_lookup',
         'meowz_engine_get_controller_port', 'meowz_engine_request_stop',

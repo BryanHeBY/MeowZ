@@ -8,6 +8,13 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Android Full
+
+- Expose versioned native capability queries for the shared TUN address plan and the profile mixed listener without changing the existing C ABI table.
+- Apply one address plan to the supported Android TUN attachment and its DNS stub. Reject mismatched attachment addresses.
+- Honor the effective profile mixed port and bind policy for the embedded listener. Keep authentication and existing LAN access checks, and retire listeners with their owning session.
+- Require both capability exports when verifying Full Android release libraries.
+
 ## [1.4.0] - 2026-12-07
 
 ### Added
