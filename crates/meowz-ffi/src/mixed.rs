@@ -78,15 +78,7 @@ impl BoundMixed {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpSocket, TcpStream};
-
-    async fn from_auth_required_source(local: SocketAddr) -> TcpStream {
-        let client = TcpSocket::new_v4().unwrap();
-        // The kernel core exempts 127.0.0.1 and ::1. In this local-only
-        // fixture use a different loopback IP to exercise guarded auth.
-        client.bind("127.0.0.2:0".parse().unwrap()).unwrap();
-        client.connect(local).await.unwrap()
-    }
+    use tokio::net::TcpStream;
 
     async fn snapshot(yaml: &str) -> Option<MixedPlan> {
         let config = meowz_config::load_config_from_str(yaml).await.unwrap();
@@ -140,7 +132,7 @@ mod tests {
             false,
             true,
         )));
-        let bound = plan.bind(tunnel).await.unwrap();
+        let bound = plan.clone().bind(tunnel.clone()).await.unwrap();
         let local = bound.socket.local_addr().unwrap();
         assert!(local.ip().is_loopback());
         let task = tokio::spawn(bound.run());
@@ -160,8 +152,19 @@ mod tests {
             "preserve core's default local profile policy"
         );
         drop(peer);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
 
-        let mut peer = from_auth_required_source(local).await;
+        // Require authentication on the test socket without needing an
+        // additional loopback address. Keep the profile's credential store.
+        plan.auth = Arc::new(AuthConfig::new(
+            Arc::clone(&plan.auth.credentials),
+            Vec::new(),
+        ));
+        let bound = plan.bind(tunnel).await.unwrap();
+        let local = bound.socket.local_addr().unwrap();
+        let task = tokio::spawn(bound.run());
+        let mut peer = TcpStream::connect(local).await.unwrap();
         peer.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -180,7 +183,7 @@ mod tests {
         // Keep a second connection open halfway through configured auth.
         // Dropping the VPN attachment must reclaim accepted sockets as
         // well as its listener; the prior profile must not survive it.
-        let mut in_flight = from_auth_required_source(local).await;
+        let mut in_flight = TcpStream::connect(local).await.unwrap();
         in_flight.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
