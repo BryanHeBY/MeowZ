@@ -65,10 +65,11 @@ armeabi-v7a, x86_64 and x86 using the pinned Rust toolchain and NDK r28c.
 It validates ELF architecture, shared library dependencies, C exports and
 16 KiB load alignment on both 64-bit targets before staging
 `meowz-android-ffi-v<version>-full.zip` and its checksum. The archive's
-`manifest.json` records the kernel commit, adapter source, the two native
-interface versions and per-ABI hashes. The Full `libmeowz_ffi.so` ships the
-generic C ABI and the separately versioned ZeroTier adapter. Host
-applications choose whether to use the adapter.
+`manifest.json` records the kernel commit, adapter source, native interface
+versions and per-ABI hashes. The Full `libmeowz_ffi.so` ships the generic C ABI,
+the ZeroTier adapter and the scoped DNS host interface. Host applications
+choose whether to use the optional interfaces. The archive includes their C
+headers.
 
 [Native host guide](../crates/meowz-ffi/README.md)
 

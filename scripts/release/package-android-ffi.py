@@ -28,10 +28,11 @@ def main():
         'zerotier_source': f'https://github.com/zerotier/ZeroTierOne/tree/{pinned[1]}',
         'c_abi': '1.0',
         'zerotier_adapter_abi': '1.0',
+        'scoped_dns_abi': '1.0',
         'variant': 'full',
         'minimum_android_api': 24,
         'abis': abis,
-        'features': ['zerotier'],
+        'features': ['zerotier', 'scoped-dns-ffi'],
         'libraries': {},
     }
     stamp = f'meowz v{version}+{sha[:7]}\0'.encode()
@@ -47,7 +48,7 @@ def main():
     with ZipFile(asset, 'w', ZIP_DEFLATED, compresslevel=6) as archive:
         for abi, path in libraries.items():
             archive.write(sources[abi], path)
-        for header in ('meowz_ffi.h', 'meowz_zerotier.h'):
+        for header in ('meowz_ffi.h', 'meowz_zerotier.h', 'meowz_scoped_dns_ffi.h'):
             archive.write(package / 'include' / header, 'include/' + header)
         archive.write(root / 'LICENSE', 'licenses/MeowZ.txt')
         archive.write(package / 'LICENSE.android', 'licenses/Android-adapter.txt')
