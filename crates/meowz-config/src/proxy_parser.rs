@@ -2299,6 +2299,7 @@ fn parse_http(
 ///
 /// # Hard errors (Class A per ADR-0002)
 ///
+/// - `server` is blank or contains a URL scheme separator.
 /// - `username` set without `password` (or vice versa) — orphaned credential.
 ///
 /// `udp: true` enables SOCKS5 UDP ASSOCIATE (HTTP/3 / QUIC relay).
@@ -2314,6 +2315,12 @@ fn parse_socks5(
         .and_then(|v| v.as_str())
         .ok_or("socks5: missing server")?;
     let port = required_port(config, "socks5")?;
+    if server.trim().is_empty() {
+        return Err("socks5: server must not be empty".into());
+    }
+    if server.contains("://") {
+        return Err("socks5: server must be a host or IP address without a URL scheme".into());
+    }
     let tls = config
         .get("tls")
         .and_then(serde_json::Value::as_bool)
