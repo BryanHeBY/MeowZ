@@ -120,7 +120,7 @@ serde_json = "1.0.157"
 # field orders to capture per-node tags and source locations. Those
 # internals are not a stability surface — even a 2.0.x patch could move
 # them — so the bump is always deliberate.
-serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
+serde-saphyr = { version = "=3.0.0", default-features = false, features = ["serialize", "deserialize"] }
 # Order-preserving map for `dns.nameserver-policy` — the YAML document
 # order IS the lookup priority (mihomo `parseNameServerPolicy` parity), so
 # a plain `HashMap` cannot carry it. `serde` deserializes in document order.
