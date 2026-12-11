@@ -105,6 +105,10 @@ impl ResolverHostHook {
 
 #[async_trait]
 impl HostResolver for ResolverHostHook {
+    fn permits_system_bootstrap(&self) -> bool {
+        !(self.resolver.has_scoped_dns() || self.active().has_scoped_dns())
+    }
+
     async fn resolve(&self, host: &str) -> io::Result<IpAddr> {
         // `Err` propagates verbatim — it carries the upstream failure's
         // `raw_os_error` (e.g. EMFILE opening the resolver socket), which

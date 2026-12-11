@@ -429,6 +429,22 @@ impl DnsServer {
             return Ok(Self::build_noerror_empty(id, data, flags, question_len));
         }
 
+        // Local rules and terminal hosts mappings have already answered.
+        // On an alias, resolve its target under the same authority and
+        // synthesize an address reply to the original question below.
+        let scoped_alias = resolver.scoped_alias(&domain).is_some();
+        if resolver.has_scoped_dns() && !scoped_alias {
+            let req = match Self::parse_request(data, question_len) {
+                Ok(req) => req,
+                Err(response) => return Ok(response),
+            };
+            match resolver.scoped_query_wire(&domain, &req, data).await {
+                Ok(Some(reply)) => return Ok(reply.wire),
+                Ok(None) => {}
+                Err(_) => return Ok(Self::build_servfail(id, data, flags, question_len)),
+            }
+        }
+
         // Resolve using our resolver (cache + upstream + fake-IP synthesis).
         // The resolver reports the TTL each answer should carry: the short
         // fake-IP TTL for synthesised addresses (clients must re-query after
@@ -436,10 +452,16 @@ impl DnsServer {
         // in cache — for everything else, so redir-host / normal-mode clients
         // expire their own caches on the upstream's schedule instead of a
         // synthetic constant.
-        let lookup = if qtype == 1 {
-            resolver.lookup_ipv4_result(&domain).await
-        } else {
-            resolver.lookup_dns_ipv6_result(&domain).await
+        let lookup = match (qtype, scoped_alias) {
+            (1, true) => resolver.lookup_ipv4_result(&domain).await,
+            (28, true) => resolver.lookup_dns_ipv6_result(&domain).await,
+            (1, false) => resolver.lookup_ipv4_ordinary(&domain).await,
+            (_, false) => {
+                resolver
+                    .lookup_ipv6_ordinary(&domain, resolver.dns_ipv6_enabled())
+                    .await
+            }
+            _ => unreachable!("non-address types took the generic path"),
         };
 
         Ok(match lookup {
@@ -629,6 +651,10 @@ impl DnsServer {
                     flags,
                     question_len,
                 )))
+            } else if resolver.has_scoped_dns() {
+                // Neither a warm ordinary cache hit nor default Fake-IP
+                // synthesis proves ownership for this request.
+                LocalAnswer::Upstream
             } else {
                 // lookup_*_local covers the remaining local decisions:
                 // hosts alias → upstream, fake-IP synthesis, and fresh
@@ -739,9 +765,15 @@ impl DnsServer {
         let Some(query_name) = req.queries.first().map(|q| q.name.clone()) else {
             return Ok(Self::build_formerr(id, flags, req.edns.is_some()));
         };
-        let lookup = resolver
-            .forward_generic(domain, &query_name, record_type)
-            .await;
+        let lookup = match resolver.scoped_query_wire(domain, &req, query).await {
+            Ok(Some(reply)) => return Ok(reply.wire),
+            Ok(None) => {
+                resolver
+                    .forward_generic_ordinary(domain, &query_name, record_type)
+                    .await
+            }
+            Err(_) => None,
+        };
 
         let resp = match lookup {
             Some(l) => Self::relay_upstream_response(l, &req, resolver),

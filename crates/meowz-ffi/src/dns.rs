@@ -15,24 +15,25 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Bytes, Endpoint, EngineHandle, Host, Status};
 
-pub(crate) type Start<T = IpAddr> =
+pub(crate) type Start<T = Vec<IpAddr>> =
     unsafe extern "C" fn(*mut c_void, u64, u64, Bytes, *mut Arc<Request<T>>) -> i32;
 pub(crate) type Cancel = unsafe extern "C" fn(*mut c_void, u64, u64);
-pub type RequestHandle = Arc<Request<IpAddr>>;
-pub type WireRequestHandle = Arc<Request<u8>>;
-type Outcome<T = IpAddr> = io::Result<Vec<T>>;
+pub type RequestHandle = Arc<Request<Vec<IpAddr>>>;
+pub type WireRequestHandle = Arc<Request<Vec<u8>>>;
+type Outcome<T = Vec<IpAddr>> = io::Result<T>;
+type WireCallbacks = (Start<Vec<u8>>, Option<Cancel>);
 
 pub struct Request<T> {
-    id: u64,
-    generation: u64,
-    stale: CancellationToken,
-    sender: Mutex<Option<oneshot::Sender<Outcome<T>>>>,
+    pub(crate) id: u64,
+    pub(crate) generation: u64,
+    pub(crate) stale: CancellationToken,
+    pub(crate) sender: Mutex<Option<oneshot::Sender<Outcome<T>>>>,
 }
 
 pub(crate) struct Bridge {
     start: Option<Start>,
     cancel: Option<Cancel>,
-    raw: Mutex<Option<(Start<u8>, Option<Cancel>)>>,
+    raw: Mutex<Option<WireCallbacks>>,
     sequence: AtomicU64,
     epoch: Mutex<(u64, CancellationToken)>,
 }
@@ -52,12 +53,17 @@ impl Bridge {
         self.start.is_some()
     }
 
-    pub(crate) fn set_raw(&self, start: Option<Start<u8>>, cancel: Option<Cancel>) {
+    pub(crate) fn set_raw(&self, start: Option<Start<Vec<u8>>>, cancel: Option<Cancel>) {
         *self.raw.lock() = start.map(|start| (start, cancel));
     }
 
     pub(crate) fn raw_enabled(&self) -> bool {
         self.raw.lock().is_some()
+    }
+
+    #[cfg(feature = "scoped-dns-ffi")]
+    pub(crate) fn generation(&self) -> u64 {
+        self.epoch.lock().0
     }
 
     pub(crate) fn retire_queries(&self) {
@@ -130,7 +136,7 @@ impl meowz_dns::server::WireResolver for Host {
     fn resolve_wire<'a>(
         &'a self,
         query: &'a [u8],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome<u8>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome<Vec<u8>>> + Send + 'a>> {
         Box::pin(async move {
             let (start, cancel) = self.dns.raw.lock().ok_or_else(no_answer)?;
             self.resolve_request(query, start, cancel).await
@@ -145,7 +151,17 @@ impl Host {
         start: Start<T>,
         cancel: Option<Cancel>,
     ) -> Outcome<T> {
-        let (generation, stale) = self.dns.epoch.lock().clone();
+        let epoch = self.dns.epoch.lock().clone();
+        self.start_dns_request(query, start, cancel, epoch).await
+    }
+
+    pub(crate) async fn start_dns_request<T>(
+        &self,
+        query: &[u8],
+        start: Start<T>,
+        cancel: Option<Cancel>,
+        (generation, stale): (u64, CancellationToken),
+    ) -> Outcome<T> {
         if stale.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -198,7 +214,7 @@ impl Host {
 #[no_mangle]
 pub unsafe extern "C" fn meowz_engine_set_raw_dns(
     engine: *const EngineHandle,
-    start: Option<Start<u8>>,
+    start: Option<Start<Vec<u8>>>,
     cancel: Option<Cancel>,
 ) -> Status {
     let Some(engine) = (unsafe { engine.as_ref() }) else {
@@ -269,7 +285,14 @@ pub unsafe extern "C" fn meowz_engine_set_network_generation(
         return Status::Invalid;
     };
     let _guard = engine.state.lock();
-    engine.host.dns.advance(generation)
+    #[cfg(feature = "scoped-dns-ffi")]
+    let previous = engine.host.dns.generation();
+    let status = engine.host.dns.advance(generation);
+    #[cfg(feature = "scoped-dns-ffi")]
+    if status == Status::Ok && previous != generation {
+        engine.invalidate_scoped_dns(&_guard);
+    }
+    status
 }
 
 /// # Safety

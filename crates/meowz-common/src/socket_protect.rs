@@ -66,6 +66,12 @@ pub trait HostResolver: Send + Sync {
     /// Resolve `host` to one `IpAddr`. Returning `Err` aborts the dial.
     async fn resolve(&self, host: &str) -> io::Result<IpAddr>;
 
+    /// An ownership-aware hook must not let a failed bootstrap attempt
+    /// escape via a different resolver that has not checked ownership.
+    fn permits_system_bootstrap(&self) -> bool {
+        true
+    }
+
     /// Resolve `host` to all candidate addresses, in resolver order.
     ///
     /// Implementations that only support single-address lookup may rely on
@@ -1457,6 +1463,9 @@ async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, port))
                     .collect(),
+                None if !r.permits_system_bootstrap() => {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
                 None => {
                     tracing::debug!(
                         host,
@@ -1585,6 +1594,9 @@ pub async fn resolve_host_all_via(
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect(),
+            None if !r.permits_system_bootstrap() => {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             None => {
                 tracing::debug!(
                     host,

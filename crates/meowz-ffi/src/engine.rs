@@ -143,7 +143,7 @@ impl Engine {
 
     pub(crate) fn set_raw_dns(
         &self,
-        start: Option<crate::dns::Start<u8>>,
+        start: Option<crate::dns::Start<Vec<u8>>>,
         cancel: Option<crate::dns::Cancel>,
     ) -> Status {
         let options = self.options.lock();
@@ -153,8 +153,33 @@ impl Engine {
         if options.is_none() {
             return Status::Busy;
         }
+        #[cfg(feature = "scoped-dns-ffi")]
+        if start.is_some() && self.host.scoped_dns.required() {
+            return Status::Unsupported;
+        }
         self.host.dns.set_raw(start, cancel);
         Status::Ok
+    }
+
+    #[cfg(feature = "scoped-dns-ffi")]
+    pub(crate) fn set_scoped_dns(&self, configure: impl FnOnce(&Host) -> Status) -> Status {
+        let options = self.options.lock();
+        if self.stop.is_cancelled() {
+            return Status::Closed;
+        }
+        if options.is_none() {
+            return Status::Busy;
+        }
+        configure(&self.host)
+    }
+
+    #[cfg(feature = "scoped-dns-ffi")]
+    pub(crate) fn invalidate_scoped_dns(&self, state: &State) {
+        self.host.scoped_dns.revoke(|| {
+            if let Some(ready) = &state.ready {
+                ready.tunnel.resolver().clear_cache();
+            }
+        });
     }
 
     pub(crate) fn set_traffic_context(
@@ -186,6 +211,15 @@ impl Engine {
         let mut options = self.options.lock();
         if self.stop.is_cancelled() || options.is_none() {
             return Status::Busy;
+        }
+        #[cfg(feature = "scoped-dns-ffi")]
+        if self.host.scoped_dns.required() {
+            let mut state = self.state.lock();
+            if !self.host.scoped_dns.available() {
+                state.error = Some("required scoped DNS host is unavailable".into());
+                return Status::Unsupported;
+            }
+            state.error = None;
         }
         if ACTIVE.swap(true, Ordering::AcqRel) {
             return Status::Busy;
@@ -225,6 +259,12 @@ impl Engine {
     pub(crate) fn request_stop(&self) {
         {
             let _guard = self.state.lock();
+            #[cfg(feature = "scoped-dns-ffi")]
+            self.host.scoped_dns.revoke(|| {
+                if let Some(ready) = &_guard.ready {
+                    ready.tunnel.resolver().retire_reply_epoch();
+                }
+            });
             self.stop.cancel();
         }
         self.host.dns.expire();
@@ -308,6 +348,10 @@ async fn run(
     raw: meowz_config::raw::RawConfig,
     logs: broadcast::Sender<meowz_api::log_stream::LogMessage>,
 ) -> anyhow::Result<()> {
+    #[cfg(feature = "scoped-dns-ffi")]
+    if options.host.scoped_dns.required() {
+        crate::scoped_dns::validate_startup(&options, &raw)?;
+    }
     let home = options
         .home
         .canonicalize()
@@ -359,6 +403,14 @@ async fn run(
         }
         () = engine.stop.cancelled() => return Ok(()),
     };
+    #[cfg(feature = "scoped-dns-ffi")]
+    if options.host.scoped_dns.required() {
+        config
+            .dns
+            .resolver
+            .set_scoped_dns(Arc::clone(&options.host) as Arc<dyn meowz_dns::ScopedDns>)
+            .map_err(anyhow::Error::msg)?;
+    }
     #[cfg(target_os = "android")]
     let profile_mixed = crate::mixed::MixedPlan::from_config(&config)?;
     let mut tunnel =

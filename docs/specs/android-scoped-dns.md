@@ -1,0 +1,93 @@
+# Android scoped DNS host bridge, version 1
+
+This opt-in MeowZ kernel interface is for a host adapter running alongside
+the Android VPN. Build `meowz-ffi` with `scoped-dns-ffi` to include it.
+The feature is off in the existing release build. The legacy ABI version,
+capability bits, C headers and raw DNS override keep their existing contract.
+The SDK and the Android app own the private transport, route authorization
+and adapter. MeowZ owns the DNS policy order, DNS wire validation, request
+lifetime and prevention of ordinary resolver fallback.
+
+## Resolution order
+
+1. MeowZ's explicit wire response rules and terminal hosts mappings take
+   priority. For address queries a hosts alias redirects the lookup to its
+   target, and the address reply uses the original question name. An
+   explicit MeowZ nameserver policy is a terminal route for its matched
+   name, including on timeout and negative answers.
+2. Other captured IN queries ask the host for the current RTO ownership
+   decision before looking at the ordinary cache, default Fake-IP or
+   ordinary upstreams. MeowZ's internal address lookups also check scope
+   before querying an ordinary upstream. If both address families are
+   queried, both must report `UNOWNED` to use the ordinary path.
+3. Only a successful and current `UNOWNED` decision permits the existing
+   ordinary resolver, including its cache, Fake-IP and fallback settings.
+   A verified private reply carries the exact DNS message, including valid
+   NXDOMAIN and NODATA. MeowZ checks the response flag, opcode, ID and
+   question. Private replies do not populate the ordinary cache.
+4. Timeout, invalid or missing wire, mismatched origin, unavailable scope,
+   admission limits and other authority errors are terminal. A current
+   failed captured query receives SERVFAIL. A query from a retired route
+   or network generation is discarded. Internal address lookups also
+   fail if they cannot use the returned message, including truncated
+   responses. The host can resolve a private transport's truncation using
+   that same private transport.
+
+An explicit MeowZ nameserver route is a user-authored exception to
+ownership checking. Use such a route only for the domains it should own.
+The interface governs DNS captured by MeowZ and its own resolver. App
+traffic using its own encrypted DNS or a resolver outside the VPN needs
+its own policy.
+
+## Host integration
+
+The ABI is defined in `crates/meowz-ffi/include/meowz_scoped_dns_ffi.h`.
+An unconfigured app uses its normal start path and does not call the
+scoped setter. For a profile requiring the capability, dynamically
+resolve all five symbols and require version 1. If the symbols or an
+authorized SDK scope are absent, report scoped DNS unavailable. With
+the extension present, calling the scoped setter without both callbacks
+latches the requirement and causes startup to return `MEOWZ_UNSUPPORTED`.
+Startup also returns that status while no authorized epoch is active.
+
+Use the existing engine context and physical network generation. Before
+starting, register both callbacks and publish a live scope generation.
+The app serializes grant, revocation, attachment and network changes on
+the existing runtime/route owner. Each scope update strictly increases the
+scope generation, even if the physical network has not changed. Revoke the
+current scope when its authorization is lost. On network change, advance
+the MeowZ network generation before installing any new scope. A new scope
+can be published only after the new route and ownership are verified.
+Shutdown and termination of the TUN attachment also retire pending work.
+
+The start callback copies the borrowed DNS query and promptly queues the
+work or rejects it. MeowZ admits up to 16 in-flight host requests per
+engine with the existing three-second DNS callback timeout. Cancel tells
+the adapter to stop SDK work by request ID and scope generation. Complete
+an accepted query at most once and release the token once after
+completion or cancellation. The host serializes completion and release,
+and releases a token even if its completion returns `MEOWZ_EXPIRED`.
+
+For each query, the adapter binds the SDK decision to the exact name,
+authorized runtime, scope generation and active protected route. For a
+private reply it verifies the authorized resolver and response source,
+and supplies the original DNS wire bytes. An error, an empty reply or
+redacted reply data is insufficient to grant either `UNOWNED` or
+`REPLY`. This MeowZ ABI does not define the SDK ABI.
+
+## Isolated profile
+
+Use the enabled built-in DNS resolver and a DNS stub on the embedded TUN
+attachment with `MEOWZ_ATTACHMENT_DNS_HIJACK`. The ordinary pool and
+explicit named routes use literal, untagged endpoints. This version admits
+no separate DNS listener, raw DNS override, alternate direct/proxy
+resolver, or configuration with controller, proxy, provider or rule
+bootstrap that could issue lookups before scope is installed. Restart the
+engine for DNS configuration changes. These restrictions apply only when
+the host requires scoped DNS.
+
+Kernel tests use synthetic authority outcomes and loopback ordinary DNS.
+The C fixture drives the actual host ABI through the embedded TUN handler
+using a Unix datagram pair. Android ELF checks establish build and ABI
+properties. Same-VpnService behavior and real RTO protected DNS transport
+require the SDK's callable ownership and wire-response contract.

@@ -148,6 +148,15 @@ pub unsafe extern "C" fn meowz_attachment_apply_policy(
     if attachment.policy.envelope != ForwardingPolicy::envelope(&settings.tun, settings.stub) {
         return Status::RequiresReattach;
     }
+    #[cfg(feature = "scoped-dns-ffi")]
+    if settings.flags & DNS_HIJACK == 0
+        && attachment
+            .engine
+            .upgrade()
+            .is_some_and(|engine| engine.host.scoped_dns.required())
+    {
+        return Status::Unsupported;
+    }
     attachment.policy.flags.store(
         settings.flags & attachment.policy.allowed,
         std::sync::atomic::Ordering::Release,
@@ -182,6 +191,13 @@ where
     let Some(ready) = &state.ready else {
         return Status::Closed;
     };
+    #[cfg(feature = "scoped-dns-ffi")]
+    if engine.host.scoped_dns.required()
+        && (policy.envelope.3.is_none()
+            || policy.flags.load(std::sync::atomic::Ordering::Acquire) & DNS_HIJACK == 0)
+    {
+        return Status::Unsupported;
+    }
     let attachment = Arc::new(Attachment {
         engine: Arc::downgrade(engine),
         stop: engine.stop.child_token(),
@@ -195,6 +211,8 @@ where
     let tunnel = ready.tunnel.clone();
     ready.runtime.spawn(async move {
         let outcome = run(Arc::clone(&worker), Arc::clone(&owner), tunnel).await;
+        #[cfg(feature = "scoped-dns-ffi")]
+        owner.invalidate_scoped_dns(&owner.state.lock());
         let status = if let Err(error) = outcome {
             tracing::warn!(%error, "embedded TUN stopped with an error");
             *worker.error.lock() = Some(format!("TUN forwarding: {error}"));

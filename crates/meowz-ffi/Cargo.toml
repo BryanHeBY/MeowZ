@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 full = ["dep:meowz", "meowz/full"]
 zerotier = ["dep:meowz-overlay-policy"]
+scoped-dns-ffi = []
 
 [dependencies]
 anyhow.workspace = true

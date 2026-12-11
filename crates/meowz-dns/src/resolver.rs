@@ -1,10 +1,11 @@
 use crate::cache::{DnsCache, DnsCacheSnapshotEntry, FamilyCacheHit, FamilyNeg, QueryFamilies};
 use crate::client::{
-    active_query_deadline, prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet,
-    DEFAULT_QUERY_TIMEOUT,
+    active_query_deadline, classify_family_message, prefer_errno, ClientError, DnsClient,
+    FamilyAnswer, FamilySet, DEFAULT_QUERY_TIMEOUT,
 };
 use crate::fakeip::{Pool, Skipper};
 use crate::response_policy::{ResponseAction, ResponseRule};
+use crate::scoped_dns::{self, ScopedDns, ScopedReply};
 use crate::upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
 use dashmap::DashMap;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -25,6 +26,13 @@ use std::time::Duration;
 use tracing::debug;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+fn scoped_family(message: &Message) -> FamilyAnswer {
+    if message.metadata.truncation {
+        return FamilyAnswer::Failed;
+    }
+    classify_family_message(message)
+}
 
 /// A mihomo-compatible `hosts:` value.
 ///
@@ -348,6 +356,7 @@ pub struct Resolver {
     use_hosts: bool,
     policy: Option<NameserverPolicy>,
     response_rules: Vec<ResponseRule>,
+    scoped_dns: OnceLock<Arc<dyn ScopedDns>>,
     fallback_filter: Option<FallbackFilter>,
     /// IPv4 fake-IP pool (None when fake-ip mode is disabled or only v6 is configured).
     fakeip_v4: Option<Arc<Pool>>,
@@ -386,6 +395,144 @@ impl Resolver {
 
     pub(crate) fn pin_upstream_generation(&self) -> Option<Arc<dyn Send + Sync>> {
         self.upstream_generation.get().and_then(Weak::upgrade)
+    }
+
+    /// Install before publishing the resolver to its query slot.
+    pub fn set_scoped_dns(&self, scope: Arc<dyn ScopedDns>) -> Result<(), &'static str> {
+        self.scoped_dns
+            .set(scope)
+            .map_err(|_| "scoped DNS is already installed")
+    }
+
+    pub fn has_scoped_dns(&self) -> bool {
+        self.scoped_dns.get().is_some()
+    }
+
+    fn scope_for(&self, host: &str) -> Option<&dyn ScopedDns> {
+        let scope = self.scoped_dns.get()?;
+        // A named MeowZ upstream is an explicit route. In scoped mode its
+        // result is terminal so a policy miss never escalates to public DNS.
+        self.policy_match(host).is_none().then_some(scope.as_ref())
+    }
+
+    pub(crate) fn scoped_alias<'a>(&'a self, host: &str) -> Option<&'a str> {
+        if !self.has_scoped_dns() || !self.use_hosts {
+            return None;
+        }
+        match self.lookup_hosts_entry(host) {
+            Some(HostsLookup::Alias(alias)) => Some(alias),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn scoped_query_wire(
+        &self,
+        host: &str,
+        request: &Message,
+        wire: &[u8],
+    ) -> io::Result<Option<ScopedReply>> {
+        let Some(scope) = self.scope_for(host) else {
+            return Ok(None);
+        };
+        let epoch = self.reply_epoch();
+        let result = scoped_dns::query(scope, request, wire).await;
+        if !epoch.is_current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        result
+    }
+
+    async fn scoped_query_type(
+        &self,
+        host: &str,
+        name: Name,
+        ty: RecordType,
+    ) -> io::Result<Option<ScopedReply>> {
+        let Some(scope) = self.scope_for(host) else {
+            return Ok(None);
+        };
+        let epoch = self.reply_epoch();
+        let result = scoped_dns::query_type(scope, name, ty).await;
+        if !epoch.is_current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        result
+    }
+
+    async fn scoped_address_result(
+        &self,
+        host: &str,
+        ty: RecordType,
+    ) -> Option<AddressLookupResult> {
+        if !self.has_scoped_dns() || self.lookup_hosts_all(host).is_some() {
+            return None;
+        }
+        let host = self.scoped_alias(host).unwrap_or(host);
+        let scope = self.scope_for(host)?;
+        let epoch = self.reply_epoch();
+        let Ok(name) = Name::from_ascii(host) else {
+            return Some(AddressLookupResult::Failed);
+        };
+        let result = scoped_dns::query_type(scope, name, ty).await;
+        if !epoch.is_current() {
+            return Some(AddressLookupResult::Failed);
+        }
+        match result {
+            Ok(None) => None,
+            Ok(Some(reply)) => Some(match scoped_family(&reply.message) {
+                FamilyAnswer::Answer { ips, ttl } => ips
+                    .into_iter()
+                    .find(|&ip| !self.in_fake_ip_range(ip))
+                    .map_or(AddressLookupResult::NoData, |ip| {
+                        AddressLookupResult::Answer(ip, ttl)
+                    }),
+                FamilyAnswer::NoData(_) => AddressLookupResult::NoData,
+                FamilyAnswer::NxDomain(_) => AddressLookupResult::NxDomain,
+                FamilyAnswer::Failed => AddressLookupResult::Failed,
+            }),
+            Err(_) => Some(AddressLookupResult::Failed),
+        }
+    }
+
+    async fn resolve_scoped_ips(
+        &self,
+        host: &str,
+        families: QueryFamilies,
+    ) -> io::Result<Option<Vec<IpAddr>>> {
+        let Some(scope) = self.scope_for(host) else {
+            return Ok(None);
+        };
+        let epoch = self.reply_epoch();
+        let name = Name::from_ascii(host).map_err(io::Error::other)?;
+        let addresses = |reply: ScopedReply| match scoped_family(&reply.message) {
+            FamilyAnswer::Answer { ips, .. } => Ok(ips),
+            FamilyAnswer::NoData(_) | FamilyAnswer::NxDomain(_) => Ok(Vec::new()),
+            FamilyAnswer::Failed => Err(io::Error::other("scoped DNS address lookup failed")),
+        };
+        let result = if families.contains(QueryFamilies::IPV6) {
+            let (v4, v6) = tokio::try_join!(
+                scoped_dns::query_type(scope, name.clone(), RecordType::A),
+                scoped_dns::query_type(scope, name, RecordType::AAAA),
+            )?;
+            match (v4, v6) {
+                (None, None) => None,
+                (Some(v4), Some(v6)) => {
+                    let mut ips = addresses(v4)?;
+                    ips.extend(addresses(v6)?);
+                    Some(ips)
+                }
+                _ => return Err(io::Error::other("inconsistent scoped DNS ownership")),
+            }
+        } else {
+            scoped_dns::query_type(scope, name, RecordType::A)
+                .await?
+                .map(addresses)
+                .transpose()?
+        };
+        if !epoch.is_current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(result)
     }
 
     /// Install wire-response rules after configuring the fake-IP pools.
@@ -1019,6 +1166,7 @@ impl Resolver {
             use_hosts,
             policy: None,
             response_rules: Vec::new(),
+            scoped_dns: OnceLock::new(),
             fallback_filter: None,
             fakeip_v4: None,
             fakeip_v6: None,
@@ -1323,6 +1471,7 @@ impl Resolver {
             use_hosts,
             policy,
             response_rules: Vec::new(),
+            scoped_dns: OnceLock::new(),
             fallback_filter,
             fakeip_v4: None,
             fakeip_v6: None,
@@ -1545,6 +1694,11 @@ impl Resolver {
         if let Some(ips) = self.resolve_ips_local(host) {
             return filter_bootstrap_ip_version(ips, ip_version);
         }
+        // This re-entrant path must not delegate an unchecked name to the
+        // ordinary bootstrap tiers or wait on the host transport itself.
+        if self.has_scoped_dns() {
+            return None;
+        }
         let lookup_host = match self
             .use_hosts
             .then(|| self.lookup_hosts_entry(host))
@@ -1614,6 +1768,9 @@ impl Resolver {
             {
                 return Ok(Some(ips));
             }
+            if self.has_scoped_dns() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             let mut ips: Vec<IpAddr> = tokio::net::lookup_host((host, 0u16))
                 .await?
                 .map(|addr| addr.ip())
@@ -1657,6 +1814,9 @@ impl Resolver {
         } else {
             QueryFamilies::IPV4
         };
+        if let Some(ips) = self.resolve_scoped_ips(lookup_host, required).await? {
+            return Ok(self.filter_enabled_ips(&ips));
+        }
         // Only query the families the cache cannot already answer. Fresh
         // families (Answer or NoData) are dropped from the query set so a
         // short-TTL AAAA re-query doesn't redundantly re-fetch a still-fresh A.
@@ -1771,6 +1931,10 @@ impl Resolver {
         } else {
             host
         };
+        if self.has_scoped_dns() {
+            // A warm ordinary answer cannot prove private ownership.
+            return None;
+        }
         if let Some(cached) = self.answer_generation().cache.get_lookup(lookup_host) {
             return self.filter_enabled_ips(&cached.ips);
         }
@@ -1874,6 +2038,9 @@ impl Resolver {
                 None => {}
             }
         }
+        if self.has_scoped_dns() && self.policy_match(host).is_some() {
+            return LocalLookup::Upstream(host);
+        }
         // Fake-IP mode: synthesise from the v4 pool unless the skipper says
         // bypass. The hosts trie above still wins — explicit user mappings
         // never get rewritten to a fake address.
@@ -1894,6 +2061,13 @@ impl Resolver {
     }
 
     pub(crate) async fn lookup_ipv4_result(&self, host: &str) -> AddressLookupResult {
+        if let Some(result) = self.scoped_address_result(host, RecordType::A).await {
+            return result;
+        }
+        self.lookup_ipv4_ordinary(host).await
+    }
+
+    pub(crate) async fn lookup_ipv4_ordinary(&self, host: &str) -> AddressLookupResult {
         let target = match self.lookup_ipv4_local(host) {
             LocalLookup::Decided(r) => return r,
             LocalLookup::Upstream(name) => name,
@@ -1945,6 +2119,9 @@ impl Resolver {
                 None => {}
             }
         }
+        if self.has_scoped_dns() && self.policy_match(host).is_some() {
+            return LocalLookup::Upstream(host);
+        }
         // Fake-IP mode for AAAA: synthesise from the v6 pool if configured.
         // If only a v4 pool is configured (the common case — upstream
         // default is `198.18.0.1/16` only), report NODATA so the server emits
@@ -1978,6 +2155,19 @@ impl Resolver {
     }
 
     async fn lookup_ipv6_result_for(&self, host: &str, enabled: bool) -> AddressLookupResult {
+        if enabled {
+            if let Some(result) = self.scoped_address_result(host, RecordType::AAAA).await {
+                return result;
+            }
+        }
+        self.lookup_ipv6_ordinary(host, enabled).await
+    }
+
+    pub(crate) async fn lookup_ipv6_ordinary(
+        &self,
+        host: &str,
+        enabled: bool,
+    ) -> AddressLookupResult {
         let target = match self.lookup_ipv6_local_for(host, enabled) {
             LocalLookup::Decided(r) => return r,
             LocalLookup::Upstream(name) => name,
@@ -2258,9 +2448,10 @@ impl Resolver {
     /// generation rather than mutating one — and the entry is `Sync`,
     /// which `Arc<Resolver>` sharing across tasks already requires.
     fn policy_match(&self, host: &str) -> Option<(&PolicyEntry, bool)> {
-        self.policy
-            .as_ref()
-            .and_then(|p| p.lookup(host).map(|entry| (entry, p.exclusive)))
+        self.policy.as_ref().and_then(|p| {
+            p.lookup(host)
+                .map(|entry| (entry, p.exclusive || self.has_scoped_dns()))
+        })
     }
 
     /// Number of serial bootstrap tiers that may run for `host`. Only tiers
@@ -2535,6 +2726,24 @@ impl Resolver {
     /// Skips the `ip_gated` fallback hop — the fallback-filter's IP-CIDR /
     /// GeoIP gates only apply to address records.
     pub async fn forward_generic(
+        &self,
+        domain: &str,
+        query_name: &Name,
+        record_type: RecordType,
+    ) -> Option<Message> {
+        match self
+            .scoped_query_type(domain, query_name.clone(), record_type)
+            .await
+        {
+            Ok(Some(reply)) => return Some(reply.message),
+            Err(_) => return None,
+            Ok(None) => {}
+        }
+        self.forward_generic_ordinary(domain, query_name, record_type)
+            .await
+    }
+
+    pub(crate) async fn forward_generic_ordinary(
         &self,
         domain: &str,
         query_name: &Name,

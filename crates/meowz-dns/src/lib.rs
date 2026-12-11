@@ -11,6 +11,7 @@ pub mod host_resolver_hook;
 pub mod resolver;
 pub mod respect_rules;
 pub mod response_policy;
+mod scoped_dns;
 pub mod server;
 mod system;
 pub mod upstream;
@@ -30,6 +31,7 @@ pub use resolver::{
 pub use respect_rules::{
     new_respect_rules_cell, RespectRulesCell, RespectRulesProxy, RESPECT_RULES_PROXY,
 };
+pub use scoped_dns::{ScopedDns, ScopedDnsAnswer};
 pub use server::{
     new_dns_outbound_cell, new_resolver_slot, new_resolver_slot_state, BoundDnsServer,
     DnsOutboundCell, DnsServer, LocalAnswer, QueryResolver, ResolverGen, ResolverSlot,

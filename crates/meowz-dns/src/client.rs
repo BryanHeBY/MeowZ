@@ -2684,7 +2684,7 @@ fn negative_ttl(message: &Message) -> Duration {
     Duration::from_secs(u64::from(best.unwrap_or(0)))
 }
 
-fn classify_family_message(message: &Message) -> FamilyAnswer {
+pub(crate) fn classify_family_message(message: &Message) -> FamilyAnswer {
     match message.metadata.response_code {
         ResponseCode::NoError => {
             let (ips, ttl) = relevant_ip_answers(message);

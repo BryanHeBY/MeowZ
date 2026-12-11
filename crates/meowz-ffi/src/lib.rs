@@ -29,6 +29,8 @@ mod owner;
 mod packets;
 mod probe;
 mod runtime;
+#[cfg(feature = "scoped-dns-ffi")]
+mod scoped_dns;
 #[cfg(all(feature = "zerotier", any(target_os = "android", test)))]
 mod tun_address_plan;
 #[cfg(unix)]
@@ -150,11 +152,15 @@ pub(crate) struct Host {
     active: Mutex<(bool, usize)>,
     finished: Condvar,
     dns: dns::Bridge,
+    #[cfg(feature = "scoped-dns-ffi")]
+    scoped_dns: scoped_dns::Bridge,
 }
 
 impl Host {
     fn retire(&self) {
         self.dns.expire();
+        #[cfg(feature = "scoped-dns-ffi")]
+        self.scoped_dns.revoke(|| {});
         let mut active = self.active.lock();
         active.0 = false;
         while active.1 > 0 {
@@ -294,6 +300,8 @@ pub unsafe extern "C" fn meowz_engine_create(
         active: Mutex::new((true, 0)),
         finished: Condvar::new(),
         dns: dns::Bridge::new(config.dns_start, config.dns_cancel),
+        #[cfg(feature = "scoped-dns-ffi")]
+        scoped_dns: scoped_dns::Bridge::default(),
     });
     *out = Box::into_raw(Box::new(Engine::new(Options {
         yaml,
@@ -471,6 +479,17 @@ pub unsafe extern "C" fn meowz_attachment_request_stop(handle: *const Attachment
     let Some(attachment) = (unsafe { handle.as_ref() }) else {
         return Status::Invalid;
     };
+    #[cfg(feature = "scoped-dns-ffi")]
+    if let Some(engine) = attachment.engine.upgrade() {
+        let state = engine.state.lock();
+        if state
+            .attachment
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, attachment))
+        {
+            engine.invalidate_scoped_dns(&state);
+        }
+    }
     attachment.stop.cancel();
     Status::Ok
 }

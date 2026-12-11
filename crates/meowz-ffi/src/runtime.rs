@@ -43,6 +43,11 @@ pub unsafe extern "C" fn meowz_engine_network_changed(
     if result != Status::Ok || generation == state.network_generation {
         return result;
     }
+    #[cfg(feature = "scoped-dns-ffi")]
+    engine
+        .host
+        .scoped_dns
+        .revoke(|| ready.tunnel.resolver().retire_reply_epoch());
     let provider_members: Vec<_> = ready
         .proxies
         .iter()
@@ -459,6 +464,13 @@ async fn build_candidate(
     raw: RawDns,
     proxy_checks: meowz_config::DnsProxyChecks,
 ) -> Result<DnsCandidate, (Status, String)> {
+    #[cfg(feature = "scoped-dns-ffi")]
+    if engine.host.scoped_dns.required() {
+        return Err((
+            Status::Unsupported,
+            "restart the engine to change an active scoped DNS configuration".into(),
+        ));
+    }
     let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
     let (network_generation, attached) = {
         let state = engine.state.lock();
