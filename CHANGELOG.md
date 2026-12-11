@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-11
+
 ### Android Full
 
 - Expose versioned native capability queries for the shared TUN address plan and the profile mixed listener without changing the existing C ABI table.
