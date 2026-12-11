@@ -2372,10 +2372,12 @@ pub(crate) fn yaml_within_depth(doc: &str) -> bool {
 /// (`parse_raw_yaml`, subscription/proxy-provider/rule-set payloads). Each
 /// field pins the semantics the previous backend (serde_norway) provided:
 ///
-/// - `strict_booleans`: inference uses the YAML 1.2 core spellings
-///   (`true`/`True`/`TRUE` and their `false` counterparts). YAML 1.1
-///   spellings such as `yes`/`off` and mixed-case `TrUe` stay strings
-///   in untyped values, as with serde_norway and mihomo's yaml.v3.
+/// - `strict_booleans`: only `true`/`false` spellings resolve as booleans —
+///   saphyr's default would additionally read `yes/no/on/off/y/n` (YAML 1.1)
+///   as bools, where norway kept them strings. Residual: saphyr still
+///   case-folds `TrUe`/`nUll` — a divergence from *both* serde_norway
+///   and mihomo's yaml.v3, whose resolve tables only accept the fixed
+///   `true`/`True`/`TRUE`-style spellings and keep them strings.
 /// - `reject_unsupported_tags`: a `!tag` node fails the document instead of
 ///   being silently detagged — norway errored the same way when a
 ///   `Value::Tagged` reached a `serde_json::Value`/struct target.

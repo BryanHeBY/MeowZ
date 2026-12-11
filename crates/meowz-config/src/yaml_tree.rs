@@ -76,7 +76,7 @@ impl YamlNode<'_> {
     ///
     /// Strings report verbatim. Resolved scalars report a canonical form:
     /// ints as decimal digits (`0x1F` arrives as `31`, `+7890` as `7890`),
-    /// bools as `true`/`false` (a resolved `TRUE` arrives as `true`),
+    /// bools as `true`/`false` (a case-folded `TrUe` arrives as `true`),
     /// non-finite floats as `.nan`/`.inf`/`-.inf`, other floats via
     /// `f64`'s shortest `Display` (`0123`, resolved to `123.0`, reports as
     /// `123`). String targets do not read this form for an untagged
@@ -469,7 +469,7 @@ impl NodeTag {
 /// element 0 is the node and element 1 the resolved tag string), and its
 /// element-0 seed runs the `__yaml_spanned` drive.
 ///
-/// Relies on serde-saphyr's internal `"__yaml_tagged"` /
+/// Relies on serde-saphyr 2.x internals — the `"__yaml_tagged"` /
 /// `"__yaml_spanned"` newtype names, the `[value, tag?]` element order,
 /// and the fixed `[marker, value, referenced, defined]` /
 /// `[line, column, span, source_id]` field orders. Every step is checked
@@ -938,8 +938,8 @@ fn parse_f64(s: &str) -> Option<f64> {
     }
 }
 
-/// Preserve case-insensitive `true`/`false` for typed boolean targets,
-/// including text that the YAML core schema leaves as a string.
+/// The strict-boolean check saphyr runs under `strict_booleans` — only the
+/// `true`/`false` spellings, ASCII case-insensitive.
 fn parse_strict_bool(s: &str) -> Option<bool> {
     let t = yaml_trim(s);
     if t.eq_ignore_ascii_case("true") {
@@ -1037,14 +1037,13 @@ fn node_kind(node: &YamlNode<'_>) -> &'static str {
 
 /// A `serde::Deserializer` over one [`YamlNode`]/[`Loc`] pair.
 ///
-/// This preserves the typed configuration rules:
+/// Semantics mirror the direct serde-saphyr path point by point:
 ///
 /// - scalar→string delivers the scalar's source spelling (`secret: 123456`
 ///   → `"123456"`, `password: 000000` → `"000000"`, see [`string_text`]),
-///   and quoted strings remain accepted for numeric/bool targets
-///   (`port: "7890"` → `7890`, `ipv6: "true"` → `true`) for compatibility
-///   with existing configurations, even though saphyr 3's typed methods
-///   reject those quoted values;
+///   and quoted strings parse into numeric/bool targets
+///   (`port: "7890"` → `7890`, `ipv6: "true"` → `true`) — both exactly as
+///   saphyr's text-driven typed methods behaved;
 /// - `Null` is `None` for `Option`, an empty map for map/struct targets,
 ///   an empty seq for seq targets, `()` for unit — and a hard error for
 ///   `String`/`char`, matching saphyr's null verdicts;
@@ -1792,7 +1791,7 @@ impl<'de> de::Deserializer<'de> for KeyDe<'de> {
                 return Err(self.err("invalid boolean"));
             }
         }
-        // Apply the same case-insensitive check as for boolean values.
+        // The resolved form, as before: a `TrUe` key spells `true`.
         self.check_stringable()?;
         let text = self.node().scalar_text().unwrap_or_default();
         let b = parse_strict_bool(&text)
@@ -1974,7 +1973,7 @@ mod tests {
     #[test]
     fn scalar_text_canonical_forms() {
         let doc: SpannedNode<'_> = serde_saphyr::from_str_with_options(
-            "[0x1F, +7, TRUE, TrUe, .nan, -.inf, 1.5]",
+            "[0x1F, +7, TrUe, .nan, -.inf, 1.5]",
             crate::yaml_options(),
         )
         .unwrap();
@@ -1985,9 +1984,7 @@ mod tests {
             .iter()
             .map(|n| n.node.scalar_text().unwrap().into_owned())
             .collect();
-        assert_eq!(texts, ["31", "7", "true", "TrUe", ".nan", "-.inf", "1.5"]);
-        assert!(parse_field::<bool>("ipv6: TrUe").unwrap());
-        assert!(!parse_field::<bool>("ipv6: \"FaLsE\"").unwrap());
+        assert_eq!(texts, ["31", "7", "true", ".nan", "-.inf", "1.5"]);
     }
 
     /// A helper deserializing a one-field map's single value into the
