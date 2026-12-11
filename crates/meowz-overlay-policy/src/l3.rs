@@ -849,11 +849,9 @@ mod tests {
         packet[3] = 20;
         packet[12..16].copy_from_slice(&[100, 88, 1, 9]);
         packet[16..20].copy_from_slice(&[172, 19, 0, 1]);
-        assert!(
-            router
-                .admit_local_packet(link, &packet, |_, _| None::<()>)
-                .is_none()
-        );
+        assert!(router
+            .admit_local_packet(link, &packet, |_, _| None::<()>)
+            .is_none());
         {
             let delivery = router
                 .admit_local_packet(link, &packet, |addresses, payload| {
@@ -869,11 +867,9 @@ mod tests {
         }
         assert!(!live.get());
         router.suspend(link).unwrap();
-        assert!(
-            router
-                .admit_local_packet::<()>(link, &packet, |_, _| panic!("stale link cannot acquire"))
-                .is_none()
-        );
+        assert!(router
+            .admit_local_packet::<()>(link, &packet, |_, _| panic!("stale link cannot acquire"))
+            .is_none());
     }
 
     #[test]
