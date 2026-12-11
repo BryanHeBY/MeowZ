@@ -19,6 +19,15 @@ enum {
     MEOWZ_SCOPED_DNS_MAX_WIRE_V1 = 65535
 };
 
+/* Optional EngineConfig.flags value, exclusive of MEOWZ_ENGINE_CONTROLLER.
+ * Requires a scoped DNS host and a live epoch before start. Use the existing
+ * credential and controller_port fields and meowz_engine_get_controller_port.
+ * The listener serves only GET /scoped-dns/status over IPv4 loopback and
+ * requires Authorization: Bearer <credential>. The JSON body is
+ * {"available":true} or {"available":false}. Treat MEOWZ_INVALID from
+ * engine_create with otherwise valid inputs as an unsupported flag. */
+enum { MEOWZ_ENGINE_SCOPED_DNS_STATUS = 2 };
+
 typedef struct meowz_scoped_dns_request_v1 meowz_scoped_dns_request_v1;
 
 /* The callback copies the question before returning. Return 1 to take

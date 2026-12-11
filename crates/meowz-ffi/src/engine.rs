@@ -30,6 +30,7 @@ pub(crate) struct Options {
     pub yaml: String,
     pub home: PathBuf,
     pub controller: Option<(u16, String)>,
+    pub scoped_status_only: bool,
     pub dashboard: Option<(u16, String)>,
     pub dns_checks: crate::diagnostics::DnsChecks,
     pub fallback_geoip: Option<meowz_config::PreparedFallbackGeoIp>,
@@ -99,6 +100,9 @@ impl Engine {
         let Some(options) = options.as_mut() else {
             return Status::Busy;
         };
+        if options.scoped_status_only {
+            return Status::Unsupported;
+        }
         if options
             .controller
             .as_ref()
@@ -211,6 +215,15 @@ impl Engine {
         let mut options = self.options.lock();
         if self.stop.is_cancelled() || options.is_none() {
             return Status::Busy;
+        }
+        #[cfg(feature = "scoped-dns-ffi")]
+        if options
+            .as_ref()
+            .is_some_and(|config| config.scoped_status_only)
+            && !self.host.scoped_dns.required()
+        {
+            self.state.lock().error = Some("scoped DNS status requires a scoped DNS host".into());
+            return Status::Unsupported;
         }
         #[cfg(feature = "scoped-dns-ffi")]
         if self.host.scoped_dns.required() {
@@ -476,6 +489,23 @@ async fn run(
 
     let mut controllers = tokio::task::JoinSet::new();
     for (listener, credential) in controller_listeners {
+        #[cfg(feature = "scoped-dns-ffi")]
+        if options.scoped_status_only {
+            let host = Arc::downgrade(&options.host);
+            let stop = engine.stop.clone();
+            controllers.spawn(meowz_api::serve_scoped_dns_status(
+                listener,
+                credential,
+                move || {
+                    !stop.is_cancelled()
+                        && host
+                            .upgrade()
+                            .is_some_and(|host| host.scoped_dns.status_available())
+                },
+                engine.stop.clone().cancelled_owned(),
+            ));
+            continue;
+        }
         let server = ApiServer::new(
             tunnel.clone(),
             Some(listener.local_addr()?),
@@ -527,7 +557,13 @@ async fn run(
     let controller_error = tokio::select! {
         () = engine.stop.cancelled() => None,
         Some(outcome) = controllers.join_next() => {
-            Some(io::Error::other(format!("controller exited: {outcome:?}")))
+            // The status server can finish its graceful shutdown before
+            // this task observes the same stop signal.
+            if options.scoped_status_only && engine.stop.is_cancelled() {
+                None
+            } else {
+                Some(io::Error::other(format!("controller exited: {outcome:?}")))
+            }
         }
     };
     controllers.shutdown().await;

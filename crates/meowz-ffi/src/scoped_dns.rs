@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-use meowz_dns::{ScopedDns, ScopedDnsAnswer};
+use meowz_dns::{HostOrIp, NameServerEntry, NameServerUrl, ScopedDns, ScopedDnsAnswer};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -65,6 +65,12 @@ impl Bridge {
 
     pub(crate) fn available(&self) -> bool {
         self.state.lock().live.is_some()
+    }
+
+    pub(crate) fn status_available(&self) -> bool {
+        self.state
+            .try_lock()
+            .is_some_and(|state| state.live.is_some())
     }
 
     pub(crate) fn revoke(&self, retire_replies: impl FnOnce()) {
@@ -153,7 +159,7 @@ pub(crate) fn validate_startup(
         "required scoped DNS host is unavailable"
     );
     ensure!(
-        options.controller.is_none()
+        (options.controller.is_none() || options.scoped_status_only)
             && options.dashboard.is_none()
             && !options.dns_checks.require_geoip
             && raw.proxies.as_ref().is_none_or(Vec::is_empty)
@@ -163,7 +169,7 @@ pub(crate) fn validate_startup(
             && raw.rules.as_ref().is_none_or(Vec::is_empty)
             && raw.sub_rules.as_ref().is_none_or(HashMap::is_empty)
             && raw.geodata.is_none(),
-        "scoped DNS host profile does not support controller or proxy/provider/rule bootstrap yet"
+        "scoped DNS host profile does not support the full controller or proxy/provider/rule bootstrap"
     );
     let dns = raw
         .dns
@@ -187,12 +193,11 @@ pub(crate) fn validate_startup(
             .flatten()
             .map(String::as_str)
             .chain(policy_urls)
-            .all(|v| v.parse::<std::net::IpAddr>().is_ok()
-                || v.parse::<std::net::SocketAddr>().is_ok()),
-        "scoped DNS host profile requires literal, untagged nameserver endpoints"
+            .all(explicit_numeric_upstream),
+        "scoped DNS host profile requires literal, untagged UDP or TCP nameservers"
     );
     ensure!(
-        dns.listen.is_none()
+        dns.listen.as_deref().is_none_or(str::is_empty)
             && dns.respect_rules != Some(true)
             && dns
                 .proxy_server_nameserver
@@ -217,6 +222,22 @@ pub(crate) fn validate_startup(
         );
     }
     Ok(())
+}
+
+fn explicit_numeric_upstream(value: &str) -> bool {
+    NameServerEntry::parse(value).is_ok_and(|entry| {
+        entry.proxy.is_none()
+            && matches!(
+                entry.url,
+                NameServerUrl::Udp {
+                    addr: HostOrIp::Ip(_),
+                    ..
+                } | NameServerUrl::Tcp {
+                    addr: HostOrIp::Ip(_),
+                    ..
+                }
+            )
+    })
 }
 
 /// # Safety
@@ -305,6 +326,32 @@ mod tests {
     use std::ptr;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn ordinary_upstreams_require_untagged_numeric_udp_or_tcp() {
+        for entry in [
+            "127.0.0.1",
+            "127.0.0.1:5300",
+            "::1",
+            "udp://[::1]:5300",
+            "tcp://127.0.0.1:5300",
+        ] {
+            assert!(explicit_numeric_upstream(entry), "{entry}");
+        }
+        for entry in [
+            "system",
+            "udp://system",
+            "resolver.test",
+            "tcp://resolver.test:5300",
+            "tcp://127.0.0.1#DIRECT",
+            "udp://127.0.0.1?proxy=DIRECT",
+            "tls://127.0.0.1",
+            "https://127.0.0.1/dns-query",
+            "rcode://success",
+        ] {
+            assert!(!explicit_numeric_upstream(entry), "{entry}");
+        }
+    }
 
     struct Work {
         id: u64,

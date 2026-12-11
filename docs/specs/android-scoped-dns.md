@@ -82,12 +82,39 @@ redacted reply data is insufficient to grant either `UNOWNED` or
 
 Use the enabled built-in DNS resolver and a DNS stub on the embedded TUN
 attachment with `MEOWZ_ATTACHMENT_DNS_HIJACK`. The ordinary pool and
-explicit named routes use literal, untagged endpoints. This version admits
-no separate DNS listener, raw DNS override, alternate direct/proxy
-resolver, or configuration with controller, proxy, provider or rule
-bootstrap that could issue lookups before scope is installed. Restart the
-engine for DNS configuration changes. These restrictions apply only when
-the host requires scoped DNS.
+explicit named routes use untagged numeric addresses. Bare IP addresses
+and numeric IP and port pairs use UDP. The `udp://` and `tcp://` forms also
+accept numeric addresses, with brackets for IPv6 when a port is supplied.
+Hostnames, system DNS, encrypted upstreams, and proxy tags are rejected.
+Omit the separate DNS listener or set `dns.listen: ""`. Raw DNS override,
+alternate direct or proxy resolver paths, the full controller, and
+proxy, provider or rule bootstrap remain unavailable. Restart the engine
+for DNS configuration changes. These restrictions apply only when the
+host requires scoped DNS.
+
+## Optional local availability probe
+
+The app may explicitly select `MEOWZ_ENGINE_SCOPED_DNS_STATUS` in
+`meowz_engine_config.flags`. This value is exclusive of
+`MEOWZ_ENGINE_CONTROLLER`. Reuse the existing port and credential fields
+and obtain the bound port with `meowz_engine_get_controller_port` after
+readiness. Supply a random bearer credential under the existing
+32–256 character base64url contract. The listener binds to
+`127.0.0.1` and serves `GET /scoped-dns/status` with the
+`Authorization: Bearer <credential>` header. The sole response field is
+`available`. A value of `true` reports a current local lease at the time
+of the probe. A revoked, transitioning or stopping lease can report
+`false`. The probe starts no DNS or SDK operation, extends no lease,
+and ends with the engine. A sample of availability does not authorize
+any subsequent request.
+
+An app requiring the probe treats an unsupported flag or a failed
+scoped startup as unavailable. The app must select the scoped profile
+and provide both callbacks and a live epoch before startup. Use the
+probe in place of the full controller readiness check on that app
+path. The other controller routes and the dashboard are unavailable on
+this listener. An app leaving the flag unset retains its existing startup
+and controller behavior.
 
 Kernel tests use synthetic authority outcomes and loopback ordinary DNS.
 The C fixture drives the actual host ABI through the embedded TUN handler

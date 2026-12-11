@@ -30,6 +30,55 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
+/// Serve the embedded scoped DNS availability probe on its own loopback listener.
+pub async fn serve_scoped_dns_status(
+    listener: tokio::net::TcpListener,
+    credential: String,
+    available: impl Fn() -> bool + Clone + Send + Sync + 'static,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    use axum::{
+        http::{header, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::get,
+        Json, Router,
+    };
+
+    if !listener.local_addr()?.ip().is_loopback() || credential.len() < 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "scoped DNS status requires a loopback listener and credential",
+        ));
+    }
+    let credential: Arc<str> = credential.into();
+    let status = get(move |headers: HeaderMap| {
+        let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+        let authorized = authorization
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|token| routes::token_matches(token, &credential))
+            && authorization.next().is_none();
+        let response = if authorized {
+            Json(serde_json::json!({"available": available()})).into_response()
+        } else {
+            StatusCode::UNAUTHORIZED.into_response()
+        };
+        std::future::ready((
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONNECTION, "close"),
+            ],
+            response,
+        ))
+    })
+    .head(|| async { StatusCode::METHOD_NOT_ALLOWED });
+
+    axum::serve(listener, Router::new().route("/scoped-dns/status", status))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
 /// How long to wait for the TUN readiness signal (device creation + stack
 /// init + child-task setup) before treating the listener as failed to
 /// start. Shared between the startup path (`meowz/src/main.rs`) and the

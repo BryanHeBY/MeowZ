@@ -266,7 +266,13 @@ pub unsafe extern "C" fn meowz_engine_create(
         return Status::Invalid;
     }
     let config = unsafe { &*config };
-    if config.flags & !1 != 0 || (cfg!(target_os = "android") && config.protect.is_none()) {
+    const SCOPED_DNS_STATUS: u32 = 2;
+    let scoped_status_only = match config.flags {
+        0 | 1 => false,
+        SCOPED_DNS_STATUS if cfg!(feature = "scoped-dns-ffi") => true,
+        _ => return Status::Invalid,
+    };
+    if cfg!(target_os = "android") && config.protect.is_none() {
         return Status::Invalid;
     }
     let Some(yaml) = (unsafe { config.yaml.to_string(8 * 1024 * 1024) }) else {
@@ -278,7 +284,7 @@ pub unsafe extern "C" fn meowz_engine_create(
     if home.is_empty() || home.contains('\0') {
         return Status::Invalid;
     }
-    let controller = if config.flags == 1 {
+    let controller = if config.flags != 0 {
         let Some(credential) = (unsafe { config.credential.to_string(256) }) else {
             return Status::Invalid;
         };
@@ -307,6 +313,7 @@ pub unsafe extern "C" fn meowz_engine_create(
         yaml,
         home: PathBuf::from(home),
         controller,
+        scoped_status_only,
         dashboard: None,
         dns_checks: diagnostics::DnsChecks::default(),
         fallback_geoip: None,
