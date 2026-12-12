@@ -7475,11 +7475,16 @@ async fn refresh_rule_provider(
 
 // ── Listeners ─────────────────────────────────────────────────────────
 
-async fn get_listeners(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+async fn get_listeners(
+    State(state): State<Arc<AppState>>,
+    status: Option<axum::Extension<crate::ListenerStatus>>,
+) -> Json<serde_json::Value> {
     let items: Vec<serde_json::Value> = state
         .listeners
         .iter()
-        .map(|l| {
+        .enumerate()
+        .filter(|(index, _)| status.as_ref().is_none_or(|status| (status.0)(*index)))
+        .map(|(_, l)| {
             // A `type: tun` entry owns no socket — report name and type
             // only; `port`/`listen` would claim an endpoint that does not
             // exist.
@@ -9386,7 +9391,7 @@ mod anytls_listeners_api_tests {
     #[tokio::test]
     async fn listeners_reports_every_anytls_address_and_no_secrets() {
         let state = test_state(vec![anytls_listener(&[("127.0.0.1", 8443), ("::1", 8443)])]);
-        let Json(body) = get_listeners(State(state)).await;
+        let Json(body) = get_listeners(State(state), None).await;
         let item = &body[0];
         assert_eq!(item["name"], "at");
         assert_eq!(item["type"], "anytls");
@@ -9423,7 +9428,7 @@ mod anytls_listeners_api_tests {
     #[tokio::test]
     async fn listeners_single_address_anytls_omits_addresses_key() {
         let state = test_state(vec![anytls_listener(&[("0.0.0.0", 9443)])]);
-        let Json(body) = get_listeners(State(state)).await;
+        let Json(body) = get_listeners(State(state), None).await;
         let item = &body[0];
         assert_eq!(item["type"], "anytls");
         assert_eq!(item["listen"], "0.0.0.0");

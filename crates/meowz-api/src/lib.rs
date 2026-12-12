@@ -421,6 +421,9 @@ pub fn ensure_listeners_supported(
     )
 }
 
+/// Checks whether a configured listener index has a running listener.
+pub type ListenerStatus = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
 pub struct ApiServer {
     /// The plain `external-controller` TCP address, when configured — the
     /// only endpoint whose bind is startup-fatal (issue #974).
@@ -430,6 +433,7 @@ pub struct ApiServer {
     /// `external-controller-unix`, `external-controller-pipe` — serves a
     /// clone of the router over this one `AppState` (issue #974).
     state: Arc<routes::AppState>,
+    listener_status: Option<ListenerStatus>,
 }
 
 impl ApiServer {
@@ -461,6 +465,7 @@ impl ApiServer {
     ) -> Self {
         Self {
             listen_addr,
+            listener_status: None,
             state: Arc::new(routes::AppState {
                 tunnel,
                 secret,
@@ -512,11 +517,21 @@ impl ApiServer {
         self
     }
 
+    #[must_use]
+    pub fn with_listener_status(mut self, listener_status: ListenerStatus) -> Self {
+        self.listener_status = Some(listener_status);
+        self
+    }
+
     /// A fresh router over the shared state — one per configured endpoint
     /// transport (issue #974). Routes, auth and the CORS middleware are
     /// identical on all of them.
     pub fn router(&self) -> axum::Router {
-        routes::create_router(Arc::clone(&self.state))
+        let router = routes::create_router(Arc::clone(&self.state));
+        match &self.listener_status {
+            Some(status) => router.layer(axum::Extension(Arc::clone(status))),
+            None => router,
+        }
     }
 
     /// Bind and serve the plain `external-controller` TCP listener in one

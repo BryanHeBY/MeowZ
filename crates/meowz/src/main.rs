@@ -2263,7 +2263,8 @@ async fn run(
     let named_activation = NamedListenerActivation::default();
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
     let mut deferred_named_tun = None;
-    for nl in &mut named_listeners {
+    for (index, nl) in named_listeners.iter_mut().enumerate() {
+        let _ = index;
         // A named `type: tun` owns no socket — skip the bind entirely
         // (`""` is not a bindable address). It spawns here like every
         // named inbound, but its startup failures are fatal: the sole
@@ -2273,12 +2274,16 @@ async fn run(
             #[cfg(all(feature = "listener-tun", target_os = "linux"))]
             {
                 named_activation.defer = true;
-                deferred_named_tun =
-                    Some((cfg.clone(), nl.name.clone(), nl.route_override.clone()));
+                deferred_named_tun = Some((
+                    index,
+                    cfg.clone(),
+                    nl.name.clone(),
+                    nl.route_override.clone(),
+                ));
             }
             #[cfg(all(feature = "listener-tun", not(target_os = "linux")))]
             {
-                if let Err(msg) = spawn_named_tun(
+                match spawn_named_tun(
                     &tunnel,
                     cfg,
                     &nl.name,
@@ -2288,11 +2293,14 @@ async fn run(
                 )
                 .await
                 {
-                    listener_failed(&nl.name, &format!("TUN failed to start: {msg}"));
-                    return Err(anyhow::anyhow!(
-                        "listener '{}': TUN failed to start: {msg}",
-                        nl.name
-                    ));
+                    Ok(NamedTunStartupOutcome::Ready(task)) => named_activation.track(index, task),
+                    Err(msg) => {
+                        listener_failed(&nl.name, &format!("TUN failed to start: {msg}"));
+                        return Err(anyhow::anyhow!(
+                            "listener '{}': TUN failed to start: {msg}",
+                            nl.name
+                        ));
+                    }
                 }
             }
             #[cfg(not(feature = "listener-tun"))]
@@ -2339,12 +2347,12 @@ async fn run(
                         // association inside the listener — its mark cannot
                         // come from the listen socket's inheritance.
                         .with_routing_mark(nl.routing_mark);
-                    named_activation.launch(move || {
-                        tokio::spawn(async move {
+                    named_activation.launch_tracked(index, move || {
+                        Some(tokio::spawn(async move {
                             if let Err(e) = listener.run_on(socket).await {
                                 error!("Listener error: {}", e);
                             }
-                        });
+                        }))
                     });
                 }
                 #[cfg(not(feature = "listener-mixed"))]
@@ -2400,12 +2408,12 @@ async fn run(
                             continue;
                         }
                     };
-                    named_activation.launch(move || {
-                        tokio::spawn(async move {
+                    named_activation.launch_tracked(index, move || {
+                        Some(tokio::spawn(async move {
                             if let Err(e) = listener.run_on(socket).await {
                                 error!("TProxy listener error: {}", e);
                             }
-                        });
+                        }))
                     });
                 }
                 #[cfg(not(feature = "listener-tproxy"))]
@@ -2475,12 +2483,12 @@ async fn run(
                             continue;
                         }
                     };
-                    named_activation.launch(move || {
-                        tokio::spawn(async move {
+                    named_activation.launch_tracked(index, move || {
+                        Some(tokio::spawn(async move {
                             if let Err(e) = listener.run_on_udp(socket, udp_sock).await {
                                 error!("Shadowsocks listener error: {}", e);
                             }
-                        });
+                        }))
                     });
                 }
                 #[cfg(not(feature = "listener-shadowsocks"))]
@@ -2537,16 +2545,15 @@ async fn run(
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_route_override(nl.route_override.clone());
                     let name = nl.name.clone();
-                    named_activation.launch(move || match listener.spawn(socket) {
-                        Ok(guard) => {
-                            tokio::spawn(async move {
-                                if let Err(e) = guard.wait().await {
-                                    error!("WireGuard listener error: {e}");
-                                }
-                            });
-                        }
+                    named_activation.launch_tracked(index, move || match listener.spawn(socket) {
+                        Ok(guard) => Some(tokio::spawn(async move {
+                            if let Err(e) = guard.wait().await {
+                                error!("WireGuard listener error: {e}");
+                            }
+                        })),
                         Err(e) => {
                             listener_failed(&name, &format!("spawn failed: {e}"));
+                            None
                         }
                     });
                 }
@@ -2623,12 +2630,12 @@ async fn run(
                     }
                     for socket in sockets {
                         let listener = std::sync::Arc::clone(&listener);
-                        named_activation.launch(move || {
-                            tokio::spawn(async move {
+                        named_activation.launch_tracked(index, move || {
+                            Some(tokio::spawn(async move {
                                 if let Err(e) = listener.run_on(socket).await {
                                     error!("AnyTLS listener error: {}", e);
                                 }
-                            });
+                            }))
                         });
                     }
                 }
@@ -2713,12 +2720,12 @@ async fn run(
                     }
                     for socket in sockets {
                         let listener = std::sync::Arc::clone(&listener);
-                        named_activation.launch(move || {
-                            tokio::spawn(async move {
+                        named_activation.launch_tracked(index, move || {
+                            Some(tokio::spawn(async move {
                                 if let Err(e) = listener.run_on(socket).await {
                                     error!("VLESS listener error: {}", e);
                                 }
-                            });
+                            }))
                         });
                     }
                 }
@@ -2746,7 +2753,9 @@ async fn run(
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
     let mut named_startup_stopped = false;
     #[cfg(all(feature = "listener-tun", target_os = "linux"))]
-    let named_controller_socket = if let Some((cfg, name, route_override)) = deferred_named_tun {
+    let named_controller_socket = if let Some((index, cfg, name, route_override)) =
+        deferred_named_tun
+    {
         prepare_named_tun_startup(
             async {
                 let tcp = match config.api.external_controller {
@@ -2776,7 +2785,7 @@ async fn run(
                 )
                 .await
                 {
-                    Ok(NamedTunStartupOutcome::Ready) => {}
+                    Ok(NamedTunStartupOutcome::Ready(task)) => named_activation.track(index, task),
                     Ok(NamedTunStartupOutcome::Stopped) => named_startup_stopped = true,
                     Err(msg) => {
                         listener_failed(&name, &format!("TUN failed to start: {msg}"));
@@ -2855,28 +2864,31 @@ async fn run(
             }
             #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
             prepare_external_ui(&config.api).await;
-            let api_server = std::sync::Arc::new(ApiServer::new(
-                tunnel.clone(),
-                config.api.external_controller,
-                config.api.secret.clone(),
-                config.api.cors.clone(),
-                config_path.clone(),
-                Arc::clone(&raw_config),
-                log_tx.clone(),
-                Arc::clone(&proxy_providers),
-                Arc::clone(&rule_providers),
-                Arc::clone(&rule_provider_refresh),
-                Arc::clone(&proxy_provider_refresh),
-                named_listeners.clone(),
-                config.api.external_ui.as_deref(),
-                Arc::clone(&dns_server_handle),
-                config.provider_dialer_registry.clone(),
-                Some({
-                    let supervisor = Arc::clone(&ntp_supervisor);
-                    Arc::new(move |cfg| supervisor.reconcile(cfg))
-                        as meowz_api::routes::NtpReconcile
-                }),
-            ));
+            let api_server = std::sync::Arc::new(
+                ApiServer::new(
+                    tunnel.clone(),
+                    config.api.external_controller,
+                    config.api.secret.clone(),
+                    config.api.cors.clone(),
+                    config_path.clone(),
+                    Arc::clone(&raw_config),
+                    log_tx.clone(),
+                    Arc::clone(&proxy_providers),
+                    Arc::clone(&rule_providers),
+                    Arc::clone(&rule_provider_refresh),
+                    Arc::clone(&proxy_provider_refresh),
+                    named_listeners.clone(),
+                    config.api.external_ui.as_deref(),
+                    Arc::clone(&dns_server_handle),
+                    config.provider_dialer_registry.clone(),
+                    Some({
+                        let supervisor = Arc::clone(&ntp_supervisor);
+                        Arc::new(move |cfg| supervisor.reconcile(cfg))
+                            as meowz_api::routes::NtpReconcile
+                    }),
+                )
+                .with_listener_status(named_activation.status()),
+            );
             // Every configured endpoint attempts its own bind: the plain TCP
             // controller stays startup-fatal (issue #641), while the TLS/unix/
             // pipe listeners are best-effort — a bad one is logged and skipped
@@ -3379,6 +3391,13 @@ async fn linux_final_tun_cleanup(
 struct NamedListenerActivation {
     defer: bool,
     pending: Vec<Box<dyn FnOnce() + Send>>,
+    active: Arc<RwLock<NamedListenerTasks>>,
+}
+
+#[derive(Default)]
+struct NamedListenerTasks {
+    ready: bool,
+    by_index: std::collections::HashMap<usize, Vec<tokio::task::AbortHandle>>,
 }
 
 impl NamedListenerActivation {
@@ -3391,11 +3410,83 @@ impl NamedListenerActivation {
         }
     }
 
+    fn status(&self) -> meowz_api::ListenerStatus {
+        let active = Arc::clone(&self.active);
+        Arc::new(move |index| {
+            let active = active.read();
+            // A multi-address listener reports the complete address set.
+            active.ready
+                && active
+                    .by_index
+                    .get(&index)
+                    .is_some_and(|tasks| tasks.iter().all(|task| !task.is_finished()))
+        })
+    }
+
+    #[cfg(feature = "listener-tun")]
+    fn track(&self, index: usize, task: tokio::task::AbortHandle) {
+        self.active
+            .write()
+            .by_index
+            .entry(index)
+            .or_default()
+            .push(task);
+    }
+
+    #[allow(dead_code, reason = "no-feature builds have no accept loops")]
+    fn launch_tracked(
+        &mut self,
+        index: usize,
+        launch: impl FnOnce() -> Option<tokio::task::JoinHandle<()>> + Send + 'static,
+    ) {
+        let active = Arc::clone(&self.active);
+        self.launch(move || {
+            if let Some(task) = launch() {
+                active
+                    .write()
+                    .by_index
+                    .entry(index)
+                    .or_default()
+                    .push(task.abort_handle());
+            }
+        });
+    }
+
     fn release(self) {
         for launch in self.pending {
             launch();
         }
+        self.active.write().ready = true;
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn named_listener_status_tracks_only_running_tasks() {
+    let mut activation = NamedListenerActivation {
+        defer: true,
+        ..Default::default()
+    };
+    let status = activation.status();
+    let (stop, wait) = tokio::sync::oneshot::channel();
+    activation.launch_tracked(0, move || {
+        Some(tokio::spawn(async move {
+            let _ = wait.await;
+        }))
+    });
+    activation.launch_tracked(1, || None);
+    assert!(!status(0));
+    activation.release();
+    assert!(status(0));
+    assert!(!status(1));
+    stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while status(0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn prepare_external_ui(api: &meowz_config::ApiConfig) {
@@ -3717,7 +3808,7 @@ async fn publish_tun_if_committed(
 
 #[cfg(feature = "listener-tun")]
 enum NamedTunStartupOutcome {
-    Ready,
+    Ready(tokio::task::AbortHandle),
     #[cfg(target_os = "linux")]
     Stopped,
 }
@@ -3857,8 +3948,9 @@ async fn spawn_named_tun(
         tunnel.teardown_tun_handle(tun_handle).await;
         return Err("TUN listener exited after reporting ready".into());
     }
+    let task = tun_handle.task.abort_handle();
     tunnel.set_tun_handle(tun_handle).await;
-    Ok(NamedTunStartupOutcome::Ready)
+    Ok(NamedTunStartupOutcome::Ready(task))
 }
 
 /// Named startup is fatal. In contrast with top-level startup, returning
@@ -4964,7 +5056,7 @@ mod tests {
             let late = tokio::spawn(async move {
                 let mut activation = crate::NamedListenerActivation {
                     defer: true,
-                    pending: Vec::new(),
+                    ..Default::default()
                 };
                 let reservation = Reservation(dropped_worker);
                 activation.launch(move || {
