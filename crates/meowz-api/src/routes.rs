@@ -3684,7 +3684,7 @@ async fn add_subscription(
 async fn delete_subscription(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
@@ -3713,8 +3713,20 @@ async fn delete_subscription(
     };
     let change = config_change(format!("Removed subscription '{name}'")).subject(name.as_str());
     let _mutation = commit_raw_candidate(&state, snapshot.clone(), change, mutation).await?;
-    persist_candidate(&state, &snapshot, &name).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let persisted = persist_candidate(&state, &snapshot, &name).await;
+    if persisted.is_err() {
+        warn!(subscription = %name, "subscription removed from the running configuration but saving failed");
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    // Deletion has already committed. Callers can retry POST /api/config/save
+    // for the current document without replaying the deletion itself.
+    if !matches!(persisted, Ok(true)) {
+        response.headers_mut().insert(
+            "x-meowz-config-persisted",
+            axum::http::HeaderValue::from_static("false"),
+        );
+    }
+    Ok(response)
 }
 
 async fn refresh_subscription(
