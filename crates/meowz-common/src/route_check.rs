@@ -25,6 +25,21 @@ pub fn subscribe() -> watch::Receiver<Revision> {
     REVISION.subscribe()
 }
 
+pub fn current_revision() -> Option<u64> {
+    REVISION.borrow().current()
+}
+
+/// Serialize a short, synchronous result publication with route writers.
+/// The callback must not enter a route publication itself.
+pub fn commit_if_current(expected: Option<u64>, commit: impl FnOnce()) -> bool {
+    let current = REVISION.borrow();
+    if expected.is_none() || current.current() != expected {
+        return false;
+    }
+    commit();
+    true
+}
+
 /// Keep alive from before the first live write until after the last one.
 /// Installers may nest and must enter before acquiring their own locks.
 #[derive(Debug)]

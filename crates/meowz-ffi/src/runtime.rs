@@ -39,6 +39,8 @@ pub unsafe extern "C" fn meowz_engine_network_changed(
     let Some(ready) = &state.ready else {
         return Status::Busy;
     };
+    let _publication =
+        (generation > engine.host.dns.generation()).then(meowz_common::route_check::publishing);
     let result = engine.host.dns.advance(generation);
     if result != Status::Ok || generation == state.network_generation {
         return result;

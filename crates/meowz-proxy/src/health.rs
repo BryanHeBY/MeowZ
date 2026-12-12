@@ -4,6 +4,7 @@ pub mod bandwidth;
 use async_trait::async_trait;
 use futures::{future::BoxFuture, FutureExt, Stream, StreamExt, TryStreamExt};
 use meowz_common::logbook::{self, Level};
+use meowz_common::route_check;
 use meowz_common::{
     failure_reason, AdapterType, ChainTarget, ChainVerdict, MeowZError, Metadata, Proxy,
     ProxyAdapter, ProxyConn, ProxyPacketConn,
@@ -204,15 +205,23 @@ async fn url_test_with(
 
 /// Probe a proxy and record the result in its [`ProxyHealth`].
 ///
-/// On success the measured delay (ms) is recorded; on any failure `0` is
-/// recorded so `last_delay == 0` and `alive() == false`.
+/// A result from the current route and network records its measured delay
+/// (or zero for a failed probe). Expired results leave health untouched.
 pub async fn probe_and_record(
     proxy: &Arc<dyn Proxy>,
     url: &str,
     expected: Option<&str>,
     timeout: Duration,
 ) -> Result<u16, UrlTestError> {
-    probe_and_record_with(proxy, url, expected, timeout, unified_delay()).await
+    probe_and_record_with(
+        proxy,
+        url,
+        expected,
+        timeout,
+        unified_delay(),
+        route_check::current_revision(),
+    )
+    .await
 }
 
 /// [`probe_and_record`] under the caller's `unified-delay` mode; see
@@ -223,6 +232,7 @@ async fn probe_and_record_with(
     expected: Option<&str>,
     timeout: Duration,
     unified: bool,
+    revision: Option<u64>,
 ) -> Result<u16, UrlTestError> {
     let _permit = global_delay_probe_limiter()
         .acquire()
@@ -230,11 +240,23 @@ async fn probe_and_record_with(
         .expect("global delay probe semaphore is never closed");
     let adapter: &dyn ProxyAdapter = proxy.as_ref();
     let result = url_test_with(adapter, url, expected, timeout, unified).await;
-    match &result {
-        Ok(d) => proxy.health().record_delay(*d),
-        Err(_) => proxy.health().record_delay(0),
+    publish_delay(proxy.health(), revision, result)
+}
+
+fn publish_delay(
+    health: &ProxyHealth,
+    revision: Option<u64>,
+    result: Result<u16, UrlTestError>,
+) -> Result<u16, UrlTestError> {
+    if route_check::commit_if_current(revision, || {
+        health.record_delay(result.as_ref().copied().unwrap_or(0));
+    }) {
+        result
+    } else {
+        Err(UrlTestError::Transport(
+            "delay test route or network changed".into(),
+        ))
     }
-    result
 }
 
 pub async fn probe_many_bounded(
@@ -280,6 +302,7 @@ pub fn probe_stream_bounded(
     // flipping the flag mid-stream must not mix dial-inclusive and
     // warm-only measurements the caller compares.
     let unified = unified_delay();
+    let revision = route_check::current_revision();
     futures::stream::iter(probes)
         .map(move |(name, proxy)| {
             named_probe_future(
@@ -289,6 +312,7 @@ pub fn probe_stream_bounded(
                 expected.clone(),
                 timeout,
                 unified,
+                revision,
             )
         })
         .buffer_unordered(concurrency.max(1))
@@ -301,10 +325,18 @@ fn named_probe_future(
     expected: Option<Arc<str>>,
     timeout: Duration,
     unified: bool,
+    revision: Option<u64>,
 ) -> BoxFuture<'static, NamedProbeResult> {
     async move {
-        match probe_and_record_with(&proxy, url.as_ref(), expected.as_deref(), timeout, unified)
-            .await
+        match probe_and_record_with(
+            &proxy,
+            url.as_ref(),
+            expected.as_deref(),
+            timeout,
+            unified,
+            revision,
+        )
+        .await
         {
             Ok(delay) => NamedProbeResult {
                 name,
@@ -1356,6 +1388,31 @@ fn parse_expected(spec: Option<&str>) -> Result<Vec<(u16, u16)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_delay_results_cannot_change_current_health() {
+        let health = ProxyHealth::new();
+        let old = route_check::current_revision();
+        {
+            let _publication = route_check::publishing();
+            assert!(publish_delay(&health, old, Ok(5)).is_err());
+        }
+        let current = route_check::current_revision();
+        assert!(matches!(publish_delay(&health, current, Ok(7)), Ok(7)));
+        assert!(publish_delay(&health, old, Err(UrlTestError::Timeout)).is_err());
+        assert!(health.alive());
+        assert_eq!(health.last_delay(), 7);
+        assert_eq!(health.delay_history().len(), 1);
+
+        assert!(matches!(
+            publish_delay(&health, current, Err(UrlTestError::Timeout)),
+            Err(UrlTestError::Timeout)
+        ));
+        assert!(publish_delay(&health, old, Ok(3)).is_err());
+        assert!(!health.alive());
+        assert_eq!(health.last_delay(), 0);
+        assert_eq!(health.delay_history().len(), 2);
+    }
 
     /// `unified-delay`: two HEADs on one connection, the first keep-alive;
     /// the second's start is reported. A peer closing after the first
