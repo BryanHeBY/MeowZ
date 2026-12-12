@@ -502,6 +502,7 @@ pub(crate) struct UdpOut {
 
 pub(crate) struct LwipCore {
     streams: HashMap<StreamId, StreamState>,
+    scope: Option<PacketEpoch>,
     listener_pcb: usize,
     listener_ctx: usize,
     udp_pcb: usize,
@@ -538,10 +539,14 @@ impl LwipCore {
         stack_buffer_size: usize,
         udp_buffer_size: usize,
         mtu: u16,
+        scope: Option<PacketEpoch>,
     ) -> Result<CoreParts, crate::Error> {
         use std::sync::Once;
         static LWIP_INIT: Once = Once::new();
         LWIP_INIT.call_once(|| unsafe { lwip_init() });
+        if scope.is_some() {
+            Self::discard_residual_tcp();
+        }
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(stack_buffer_size);
@@ -609,6 +614,7 @@ impl LwipCore {
 
         let core = LwipCore {
             streams: HashMap::new(),
+            scope,
             listener_pcb,
             listener_ctx,
             udp_pcb,
@@ -639,10 +645,28 @@ impl LwipCore {
     pub(crate) async fn run(mut self) {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let scope = self.scope.clone();
+        let retired = async {
+            match &scope {
+                Some(scope) => scope.retired().await,
+                None => std::future::pending().await,
+            }
+        };
+        let mut retired = std::pin::pin!(retired);
         loop {
             tokio::select! {
+                () = &mut retired => break,
                 frame = self.ingress_rx.recv() => match frame {
-                    Some(f) => self.input(f),
+                    Some(f) => {
+                        let _guard = match &scope {
+                            Some(scope) => match scope.acquire() {
+                                Some(guard) => Some(guard),
+                                None => break,
+                            },
+                            None => None,
+                        };
+                        self.input(f);
+                    },
                     None => break,
                 },
                 cmd = self.cmd_rx.recv() => {
@@ -988,6 +1012,9 @@ impl LwipCore {
         for id in ids {
             self.finish_stream(id);
         }
+        if self.scope.is_some() {
+            Self::discard_residual_tcp();
+        }
         self.close_listener();
         self.remove_udp();
         unsafe {
@@ -998,6 +1025,21 @@ impl LwipCore {
         }
         self.output_ctx = 0;
         let _ = self.done_tx.send(true);
+    }
+
+    fn discard_residual_tcp() {
+        // Only the admitted core (or its constructor, after the previous
+        // core's teardown) accesses lwIP's process-global lists. The accept
+        // queue doesn't own half-open connections and graceful close can
+        // hand a PCB back to lwIP. Neither may survive a scoped cutover.
+        unsafe {
+            while !tcp_active_pcbs.is_null() {
+                tcp_abort(tcp_active_pcbs);
+            }
+            while !tcp_tw_pcbs.is_null() {
+                tcp_abort(tcp_tw_pcbs);
+            }
+        }
     }
 }
 

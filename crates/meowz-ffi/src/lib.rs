@@ -207,6 +207,7 @@ impl meowz_common::SocketProtector for Host {
 pub struct Attachment {
     engine: Weak<Engine>,
     stop: CancellationToken,
+    scope: Option<meowz_common::packet_epoch::PacketEpoch>,
     state: watch::Sender<AttachmentState>,
     packets: Option<Arc<packets::Queues>>,
     policy: attachment::ForwardingPolicy,
@@ -510,6 +511,14 @@ fn wait_attachment(attachment: &Attachment, wait_ready: bool, timeout_ms: u32) -
     };
     let mut lock = engine.state.lock();
     loop {
+        if wait_ready
+            && attachment
+                .scope
+                .as_ref()
+                .is_some_and(|scope| !scope.is_current())
+        {
+            return Status::Closed;
+        }
         match *attachment.state.borrow() {
             AttachmentState::Stopped(result) => {
                 return if wait_ready && result == Status::Ok {

@@ -57,6 +57,11 @@ meowz_status meowz_engine_set_scoped_dns_v1(const meowz_engine *,
  * prove ownership on the current protected route. Publish available=0 on
  * revocation, or advance the existing physical generation on a network
  * change; old completions become invalid. Start needs an available epoch. */
+/* Each scoped attachment owns one epoch. Retiring it closes packet input
+ * and stops its stack. A grant while the old attachment is still running
+ * retires that attachment and returns REQUIRES_REATTACH without accepting
+ * the new generation. Wait for Stopped, then retry the grant and attach.
+ * Reused fds have pending input discarded before the new attachment is ready. */
 meowz_status meowz_engine_scoped_dns_set_epoch_v1(const meowz_engine *,
     uint64_t scope_generation, uint64_t network_generation, uint32_t available);
 

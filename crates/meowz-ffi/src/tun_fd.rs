@@ -9,7 +9,7 @@ use tokio::io::unix::AsyncFd;
 use crate::{attachment, engine::Engine};
 use crate::{AttachmentConfig, AttachmentHandle, Status};
 
-pub(crate) struct TunFd(AsyncFd<OwnedFd>);
+pub(crate) struct TunFd(AsyncFd<OwnedFd>, Option<PacketEpoch>);
 
 impl TunFd {
     pub(crate) fn new(fd: OwnedFd) -> io::Result<Self> {
@@ -21,8 +21,40 @@ impl TunFd {
         }
         // SAFETY: AsyncFd owns this stable descriptor until deregistration.
         unsafe { AsyncFd::register(fd) }
-            .map(Self)
+            .map(|fd| Self(fd, None))
             .map_err(io::Error::from)
+    }
+
+    pub(crate) fn bind_scope(&mut self, scope: &PacketEpoch) -> io::Result<()> {
+        // A repeated attach may receive a duplicate of the same kernel FD.
+        // Drop that FD's old unread data before offering Ready. Bound the
+        // work and refuse readiness if the queue cannot be made empty.
+        let mut discard = vec![0u8; 65535];
+        for _ in 0..256 {
+            if !scope.is_current() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let size = result(unsafe {
+                libc::read(
+                    self.0.get_ref().as_raw_fd(),
+                    discard.as_mut_ptr().cast(),
+                    discard.len(),
+                )
+            });
+            match size {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.1 = Some(scope.clone());
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other(
+            "scoped TUN input did not quiesce before attachment",
+        ))
     }
     pub(crate) async fn send_guarded<G>(
         &self,
@@ -59,6 +91,10 @@ impl PacketDevice for TunFd {
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.0
             .async_io(tokio::io::Interest::READABLE, |fd| {
+                let _scope_guard = match &self.1 {
+                    Some(scope) => Some(scope.acquire().ok_or(io::ErrorKind::Interrupted)?),
+                    None => None,
+                };
                 // SAFETY: the live fd and caller's exclusive buffer outlive read.
                 result(unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) })
             })
@@ -100,7 +136,10 @@ pub(crate) unsafe fn attach(
         policy,
         None,
         move |worker, owner, tunnel| async move {
-            let device = TunFd::new(fd)?;
+            let mut device = TunFd::new(fd)?;
+            if let Some(scope) = &worker.scope {
+                device.bind_scope(scope)?;
+            }
             attachment::forward(
                 &worker,
                 &owner,

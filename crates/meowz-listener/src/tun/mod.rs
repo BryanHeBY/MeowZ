@@ -153,6 +153,7 @@ const PREVIOUS_CORE_TEARDOWN_WAIT: Duration = Duration::from_secs(10);
 
 async fn acquire_lwip(
     mtu: u16,
+    scope: Option<meowz_common::packet_epoch::PacketEpoch>,
 ) -> io::Result<(
     meowz_lwip::NetStack,
     meowz_lwip::TcpListener,
@@ -173,6 +174,11 @@ async fn acquire_lwip(
             // Teardown signalled, or the core's sender vanished entirely
             // (core panicked/exited without signalling — nothing left to
             // wait on either way).
+            Ok(Err(_)) if scope.is_some() => {
+                return Err(io::Error::other(
+                    "previous lwIP core did not acknowledge teardown",
+                ));
+            }
             Ok(_) => {}
             // A still-living predecessor owns the process-global pcb
             // lists `NetStack::new` is about to overwrite — proceeding
@@ -187,8 +193,12 @@ async fn acquire_lwip(
             }
         }
     }
-    let (stack, tcp_listener, udp_socket) = meowz_lwip::NetStack::with_mtu(mtu)
-        .map_err(|e| io::Error::other(format!("lwIP netstack: {e}")))?;
+    let stack = match scope {
+        Some(scope) => meowz_lwip::NetStack::with_isolated_mtu(mtu, scope),
+        None => meowz_lwip::NetStack::with_mtu(mtu),
+    };
+    let (stack, tcp_listener, udp_socket) =
+        stack.map_err(|e| io::Error::other(format!("lwIP netstack: {e}")))?;
     // Publish this generation's done signal so the next stack build
     // gates on it — including the case where this listener is aborted
     // before readiness fires.
@@ -1140,7 +1150,7 @@ impl TunListener {
         // that reaping, so gate construction on the previous core's
         // `core_done` signal instead of trusting task ordering.
         let t_stack = Instant::now();
-        let (stack, tcp_listener, udp_socket) = acquire_lwip(cfg.mtu).await?;
+        let (stack, tcp_listener, udp_socket) = acquire_lwip(cfg.mtu, None).await?;
         let core_done = stack.core_done();
 
         let stack_ms = t_stack.elapsed().as_secs_f64() * 1000.0;

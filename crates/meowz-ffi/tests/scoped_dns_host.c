@@ -306,12 +306,43 @@ int main(int argc, char **argv) {
     assert(atomic_load(&fixture.cancels) == 1);
     meowz_scoped_dns_request_release_v1(old);
     assert(readable(pair[1], 100) == 0 && readable(upstream, 0) == 0);
-    send_question(pair[1], "priv");
-    check_reply(pair[1], 2, NULL);
+    assert(meowz_attachment_wait_stopped(attached, 15000) == MEOWZ_OK);
+    assert(meowz_attachment_destroy(attached) == MEOWZ_OK);
+    unsigned starts = atomic_load(&fixture.starts);
+    /* A repeated attach does not inherit data already waiting on its FD. */
+    send_question(pair[1], "free");
     assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 2, 2, 1) == MEOWZ_OK);
     check_status(port, "GET", "/scoped-dns/status", authorization, 200, "{\"available\":true}");
+    assert(meowz_attachment_from_fd(engine, pair[0], &tun, &attached) == MEOWZ_OK);
+    assert(meowz_attachment_wait_ready(attached, 15000) == MEOWZ_OK);
+    assert(readable(pair[1], 100) == 0 && readable(upstream, 0) == 0);
+    assert(atomic_load(&fixture.starts) == starts);
     send_question(pair[1], "priv");
     check_reply(pair[1], 0, private_ip);
+
+    assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 3, 2, 0) == MEOWZ_OK);
+    assert(meowz_attachment_wait_stopped(attached, 15000) == MEOWZ_OK);
+    assert(meowz_attachment_destroy(attached) == MEOWZ_OK);
+    assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 4, 2, 1) == MEOWZ_OK);
+    assert(meowz_attachment_from_packets(engine, &tun, &attached) == MEOWZ_OK);
+    assert(meowz_attachment_wait_ready(attached, 15000) == MEOWZ_OK);
+    uint8_t packet[55], reply[512];
+    const size_t packet_size = make_packet(packet, "priv");
+    const meowz_packet_view_v1 view = {.data = packet, .len = packet_size};
+    size_t accepted = 0, written = 0;
+    assert(meowz_packets_submit(attached, &view, 1, &accepted) == MEOWZ_OK && accepted == 1);
+    meowz_packet_buffer_v1 buffer = {.data = reply, .capacity = sizeof(reply)};
+    for (int i = 0; i < 200 && written == 0; i++) {
+        assert(meowz_packets_drain(attached, &buffer, 1, &written) == MEOWZ_OK);
+        if (written == 0) nanosleep(&pause, NULL);
+    }
+    assert(written == 1 && buffer.len >= 44);
+    assert(reply[28] == 0xc0 && reply[29] == 0xde);
+    assert(memcmp(reply + buffer.len - 4, private_ip, 4) == 0);
+    assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 5, 2, 0) == MEOWZ_OK);
+    assert(meowz_packets_submit(attached, &view, 1, &accepted) == MEOWZ_CLOSED && accepted == 0);
+    assert(readable(upstream, 0) == 0);
+    puts("scoped ingress passed (FD backlog discarded, new packet queue answers, revoked queue rejects)");
 
     int incomplete = connect_status(port);
     static const char partial_request[] = "GET /scoped-dns/status HTTP/1.1\r\n";

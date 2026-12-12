@@ -1,8 +1,34 @@
+use std::future::Future;
 use std::io;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{DNSClass, Name, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
+use meowz_common::packet_epoch::PacketEpoch;
+
+tokio::task_local! {
+    static INGRESS_EPOCH: PacketEpoch;
+}
+
+/// Carry the receiving attachment's authorization through resolver subcalls,
+/// including hosts aliases which issue a fresh DNS message internally.
+#[doc(hidden)]
+pub async fn with_scoped_ingress<T>(
+    epoch: Option<PacketEpoch>,
+    query: impl Future<Output = T>,
+) -> T {
+    match epoch {
+        Some(epoch) => INGRESS_EPOCH.scope(epoch, query).await,
+        None => query.await,
+    }
+}
+
+#[doc(hidden)]
+pub fn scoped_ingress_matches(current: &PacketEpoch) -> bool {
+    INGRESS_EPOCH
+        .try_with(|expected| expected.same_generation(current) && expected.is_current())
+        .unwrap_or(true)
+}
 
 /// A decision from the current host's scoped DNS authority.
 pub enum ScopedDnsAnswer {

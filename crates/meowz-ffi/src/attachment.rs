@@ -198,9 +198,21 @@ where
     {
         return Status::Unsupported;
     }
+    #[cfg(feature = "scoped-dns-ffi")]
+    let scope = match engine
+        .host
+        .scoped_dns
+        .attachment_epoch(engine.host.dns.generation())
+    {
+        Ok(scope) => scope,
+        Err(status) => return status,
+    };
+    #[cfg(not(feature = "scoped-dns-ffi"))]
+    let scope = None;
     let attachment = Arc::new(Attachment {
         engine: Arc::downgrade(engine),
         stop: engine.stop.child_token(),
+        scope,
         state: engine::attachment_state(),
         packets,
         policy,
@@ -262,7 +274,7 @@ pub(crate) async fn forward(
         }
     };
     let (signal, readiness) = tokio::sync::oneshot::channel();
-    let forwarding = meowz_listener::tun::embedded::run(
+    let forwarding = meowz_listener::tun::embedded::run_with_scope(
         tunnel,
         config,
         meowz_listener::tun::embedded::Forwarding {
@@ -277,6 +289,7 @@ pub(crate) async fn forward(
         device,
         stop.cancelled(),
         signal,
+        worker.scope.clone(),
     );
     #[cfg(target_os = "android")]
     let forwarding = async {

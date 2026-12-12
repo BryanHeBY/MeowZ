@@ -15,6 +15,10 @@ struct Inner {
 }
 
 impl PacketEpoch {
+    pub fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Hold only while handing a packet to the device or caller. Do not await
     /// with the guard held: the next generation must be able to retire it.
     pub fn acquire(&self) -> Option<RwLockReadGuard<'_, ()>> {

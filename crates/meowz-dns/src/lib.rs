@@ -31,7 +31,7 @@ pub use resolver::{
 pub use respect_rules::{
     new_respect_rules_cell, RespectRulesCell, RespectRulesProxy, RESPECT_RULES_PROXY,
 };
-pub use scoped_dns::{ScopedDns, ScopedDnsAnswer};
+pub use scoped_dns::{scoped_ingress_matches, with_scoped_ingress, ScopedDns, ScopedDnsAnswer};
 pub use server::{
     new_dns_outbound_cell, new_resolver_slot, new_resolver_slot_state, BoundDnsServer,
     DnsOutboundCell, DnsServer, LocalAnswer, QueryResolver, ResolverGen, ResolverSlot,

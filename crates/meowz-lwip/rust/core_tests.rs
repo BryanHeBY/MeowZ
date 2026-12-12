@@ -44,6 +44,63 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 static STACK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
+async fn isolated_stack_retires_half_open_tcp_before_successor() {
+    use meowz_common::packet_epoch::PacketEpoch;
+
+    let _serial = STACK_LOCK.lock().await;
+    let scope = PacketEpoch::default();
+    let (stack, old_listener, old_udp) = NetStack::with_isolated_mtu(1500, scope.clone()).unwrap();
+    let mut done = stack.core_done();
+    let (mut input, mut output) = stack.split_packets();
+    let sport = 41236;
+    input
+        .send(tcp_frame(sport, CLIENT_ISN, 0, SYN, &[]))
+        .await
+        .unwrap();
+    let packet = timeout(STEP_TIMEOUT, output.recv()).await.unwrap().unwrap();
+    let syn = parse(&packet.data).unwrap();
+    assert_eq!(syn.flags & (SYN | ACK), SYN | ACK);
+    scope.retire();
+    timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+    drop((input, output, old_listener, old_udp));
+
+    let (stack, mut listener, udp) =
+        NetStack::with_isolated_mtu(1500, PacketEpoch::default()).unwrap();
+    let mut done = stack.core_done();
+    let (mut input, mut output) = stack.split_packets();
+    input
+        .send(tcp_frame(sport, CLIENT_ISN + 1, syn.seq + 1, ACK, &[]))
+        .await
+        .unwrap();
+    let packet = timeout(STEP_TIMEOUT, output.recv()).await.unwrap().unwrap();
+    assert_ne!(parse(&packet.data).unwrap().flags & RST, 0);
+
+    input
+        .send(tcp_frame(sport, CLIENT_ISN, 0, SYN, &[]))
+        .await
+        .unwrap();
+    let packet = timeout(STEP_TIMEOUT, output.recv()).await.unwrap().unwrap();
+    let syn = parse(&packet.data).unwrap();
+    assert_eq!(syn.flags & (SYN | ACK), SYN | ACK);
+    input
+        .send(tcp_frame(sport, CLIENT_ISN + 1, syn.seq + 1, ACK, &[]))
+        .await
+        .unwrap();
+    let stream = timeout(STEP_TIMEOUT, listener.next())
+        .await
+        .unwrap()
+        .unwrap();
+    drop((input, output, listener, udp, stream));
+    timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn queued_tcp_payload_carries_its_delivery_epoch() {
     let _serial = STACK_LOCK.lock().await;
     let (stack, mut listener, udp) = NetStack::new().unwrap();

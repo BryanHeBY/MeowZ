@@ -387,7 +387,10 @@ unsafe extern "C" fn attach_fd(
         policy,
         None,
         move |worker, owner, tunnel| async move {
-            let fd = tun_fd::TunFd::new(fd)?;
+            let mut fd = tun_fd::TunFd::new(fd)?;
+            if let Some(scope) = &worker.scope {
+                fd.bind_scope(scope)?;
+            }
             loop {
                 let lease = attached.0.worker.policy().read().proxy_epoch.clone();
                 let (core, host) = PacketQueues::pair();

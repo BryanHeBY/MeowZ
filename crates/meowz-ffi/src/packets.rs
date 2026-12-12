@@ -241,6 +241,10 @@ fn queues(attachment: Option<&AttachmentHandle>) -> Result<&Queues, Status> {
     let attachment = attachment.ok_or(Status::Invalid)?;
     if attachment.stop.is_cancelled()
         || matches!(*attachment.state.borrow(), AttachmentState::Stopped(_))
+        || attachment
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.is_current())
     {
         return Err(Status::Closed);
     }
@@ -339,11 +343,21 @@ pub unsafe extern "C" fn meowz_packets_submit(
     if packets.is_null() || count > CAPACITY {
         return Status::Invalid;
     }
-    let queues = match queues(unsafe { handle.as_ref() }) {
+    let attachment = unsafe { handle.as_ref() };
+    let queues = match queues(attachment) {
         Ok(value) => value,
         Err(status) => return status,
     };
     let mut state = queues.state.lock();
+    // All packets in this queue inherit its attachment's immutable epoch.
+    // Hold the admission guard through the accepted-prefix copy.
+    let _scope_guard = match attachment.and_then(|attachment| attachment.scope.as_ref()) {
+        Some(scope) => match scope.acquire() {
+            Some(guard) => Some(guard),
+            None => return Status::Closed,
+        },
+        None => None,
+    };
     for packet in unsafe { std::slice::from_raw_parts(packets, count) } {
         if state.input.len() >= CAPACITY {
             return Status::WouldBlock;

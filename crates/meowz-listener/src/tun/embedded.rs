@@ -58,7 +58,21 @@ pub async fn run(
     stop: impl Future<Output = ()> + Send,
     ready: oneshot::Sender<()>,
 ) -> io::Result<()> {
-    let (stack, mut tcp, udp_socket) = acquire_lwip(config.mtu).await?;
+    run_with_scope(tunnel, config, forwarding, device, stop, ready, None).await
+}
+
+/// A scoped attachment owns its stack, queues and streams for one epoch.
+#[doc(hidden)]
+pub async fn run_with_scope(
+    tunnel: Tunnel,
+    config: TunListenerConfig,
+    forwarding: Forwarding,
+    device: impl PacketDevice,
+    stop: impl Future<Output = ()> + Send,
+    ready: oneshot::Sender<()>,
+    scope: Option<PacketEpoch>,
+) -> io::Result<()> {
+    let (stack, mut tcp, udp_socket) = acquire_lwip(config.mtu, scope.clone()).await?;
     let mut core_done = stack.core_done();
     let (mut stack_tx, mut stack_rx) = stack.split_packets();
     let device = Arc::new(device);
@@ -74,10 +88,12 @@ pub async fn run(
         forwarding.flags,
         dns_tx,
         forwarding.wire_dns,
+        scope.clone(),
     );
     let udp_capture = capture.clone();
 
     let mut pumps = JoinSet::new();
+    let input_scope = scope.clone();
     pumps.spawn(async move {
         let mut packet = vec![0; 65535];
         loop {
@@ -91,12 +107,19 @@ pub async fn run(
             if nets.v6.is_none() && packet[0] >> 4 == 6 {
                 continue;
             }
+            if input_scope
+                .as_ref()
+                .is_some_and(|scope| !scope.is_current())
+            {
+                return Ok(());
+            }
             stack_tx
                 .send(packet[..size].to_vec())
                 .await
                 .map_err(io::Error::other)?;
         }
     });
+    let output_scope = scope.clone();
     pumps.spawn(async move {
         let mut dns_packet = Vec::new();
         let mut ip_id = 0;
@@ -109,7 +132,7 @@ pub async fn run(
                 }
                 packet = stack_rx.recv() => {
                     let Some(packet) = packet else { break };
-                    if let Some(epoch) = packet.epoch {
+                    if let Some(epoch) = output_scope.clone().or(packet.epoch) {
                         device.send_dns(&packet.data, epoch).await?;
                     } else {
                         device.send(&packet.data).await?;
@@ -153,10 +176,18 @@ pub async fn run(
         config.max_connections
     };
     let mut stop = std::pin::pin!(stop);
+    let retired = async {
+        match &scope {
+            Some(scope) => scope.retired().await,
+            None => std::future::pending().await,
+        }
+    };
+    let mut retired = std::pin::pin!(retired);
     let _ = ready.send(());
     let result = loop {
         tokio::select! {
             () = &mut stop => break Ok(()),
+            () = &mut retired => break Ok(()),
             Some(pump) = pumps.join_next() => break pump.unwrap_or_else(|err| Err(io::Error::other(err))),
             Some(_) = flows.join_next() => {},
             accepted = tcp.next(), if flows.len() < max_connections => {
@@ -170,15 +201,23 @@ pub async fn run(
                 let tunnel = tunnel.clone();
                 let dns_budget = Arc::clone(&dns_budget);
                 let wire_dns = capture.wire.clone().filter(|_| dns);
+                let scope = scope.clone();
                 flows.spawn(async move {
+                    if scope.as_ref().is_some_and(|scope| !scope.is_current()) {
+                        return;
+                    }
                     if dns {
                         let (query, enabled, epoch) = {
                             let slot = tunnel.resolver_slot();
                             let current = slot.read();
-                            (current.snapshot_query(), current.enabled, current.resolver.reply_epoch())
+                            (current.snapshot_query(), current.enabled,
+                                scope.clone().unwrap_or_else(|| current.resolver.reply_epoch()))
                         };
                         if stream.guard_delivery(epoch.clone()).is_ok() {
-                            let _ = meowz_dns::server::serve_embedded_tcp(stream, query, enabled, epoch, dns_budget, wire_dns.as_deref()).await;
+                            let serve = meowz_dns::server::serve_embedded_tcp(
+                                stream, query, enabled, epoch, dns_budget, wire_dns.as_deref(),
+                            );
+                            let _ = meowz_dns::with_scoped_ingress(scope, serve).await;
                         }
                     } else {
                         let Ok(prefix) = sniff_first_payload(&mut stream).await else { return };
@@ -193,6 +232,13 @@ pub async fn run(
     drop(tcp);
     // The UDP flow supervisor owns further tasks. Wait for the last stack
     // handle to retire before allowing the host to attach a successor.
-    let _ = core_done.wait_for(|done| *done).await;
-    result
+    let cleared = core_done.wait_for(|done| *done).await.is_ok();
+    if scope.is_some() && !cleared {
+        return Err(io::Error::other("scoped lwIP teardown did not complete"));
+    }
+    if scope.as_ref().is_some_and(|scope| !scope.is_current()) {
+        Ok(())
+    } else {
+        result
+    }
 }

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
+use meowz_common::packet_epoch::PacketEpoch;
 use meowz_dns::{HostOrIp, NameServerEntry, NameServerUrl, ScopedDns, ScopedDnsAnswer};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
@@ -26,7 +27,13 @@ struct State {
     required: bool,
     callbacks: Option<(ScopedStart, Cancel)>,
     generation: u64,
-    live: Option<CancellationToken>,
+    live: Option<LiveScope>,
+}
+
+struct LiveScope {
+    network: u64,
+    requests: CancellationToken,
+    ingress: PacketEpoch,
 }
 
 impl Default for Bridge {
@@ -41,7 +48,8 @@ impl Default for Bridge {
 impl State {
     fn revoke(&mut self) {
         if let Some(live) = self.live.take() {
-            live.cancel();
+            live.ingress.retire();
+            live.requests.cancel();
         }
     }
 }
@@ -67,6 +75,21 @@ impl Bridge {
         self.state.lock().live.is_some()
     }
 
+    // Called in the engine mutation lane. The whole attachment (including
+    // its device queue and TCP stack) belongs to this one scope.
+    pub(crate) fn attachment_epoch(&self, network: u64) -> Result<Option<PacketEpoch>, Status> {
+        let state = self.state.lock();
+        if !state.required {
+            return Ok(None);
+        }
+        state
+            .live
+            .as_ref()
+            .filter(|live| live.network == network)
+            .map(|live| Some(live.ingress.clone()))
+            .ok_or(Status::Unsupported)
+    }
+
     pub(crate) fn status_available(&self) -> bool {
         self.state
             .try_lock()
@@ -81,7 +104,14 @@ impl Bridge {
         }
     }
 
-    fn update(&self, generation: u64, available: bool, retire_replies: impl FnOnce()) -> Status {
+    fn update(
+        &self,
+        generation: u64,
+        network: u64,
+        available: bool,
+        attached: bool,
+        retire_replies: impl FnOnce(),
+    ) -> Status {
         let mut state = self.state.lock();
         if state.callbacks.is_none() {
             return Status::Unsupported;
@@ -94,8 +124,18 @@ impl Bridge {
         // after the resolver rotates its reply epoch.
         retire_replies();
         state.revoke();
+        if available && attached {
+            // There is no new authority until the old stack, its workers
+            // and all its buffered input have finished teardown. A caller
+            // can retry this grant after observing Stopped.
+            return Status::RequiresReattach;
+        }
         state.generation = generation;
-        state.live = available.then(CancellationToken::new);
+        state.live = available.then(|| LiveScope {
+            network,
+            requests: CancellationToken::new(),
+            ingress: PacketEpoch::default(),
+        });
         Status::Ok
     }
 }
@@ -115,9 +155,13 @@ impl ScopedDns for Host {
             let state = self.scoped_dns.state.lock();
             let ((start, cancel), live) = state
                 .callbacks
-                .zip(state.live.clone())
+                .zip(state.live.as_ref())
+                .filter(|(_, live)| {
+                    live.network == self.dns.generation()
+                        && meowz_dns::scoped_ingress_matches(&live.ingress)
+                })
                 .ok_or(io::ErrorKind::Unsupported)?;
-            (start, cancel, state.generation, live)
+            (start, cancel, state.generation, live.requests.clone())
         };
         self.start_dns_request(wire, start, Some(cancel), (generation, live))
             .await
@@ -262,14 +306,17 @@ pub unsafe extern "C" fn meowz_engine_scoped_dns_set_epoch_v1(
     if engine.host.dns.generation() != network_generation {
         return Status::Expired;
     }
-    engine
-        .host
-        .scoped_dns
-        .update(scope_generation, available == 1, || {
+    engine.host.scoped_dns.update(
+        scope_generation,
+        network_generation,
+        available == 1,
+        state.attachment.is_some(),
+        || {
             if let Some(ready) = &state.ready {
                 ready.tunnel.resolver().clear_cache();
             }
-        })
+        },
+    )
 }
 
 /// # Safety
@@ -431,13 +478,44 @@ mod tests {
             host.scoped_dns.configure(Some(start), Some(cancel), false),
             Status::Ok
         );
-        assert_eq!(host.scoped_dns.update(1, true, || {}), Status::Ok);
+        assert_eq!(host.scoped_dns.update(1, 0, true, false, || {}), Status::Ok);
         (host, ctx, receiver)
     }
 
     fn start_query(host: &Arc<Host>) -> tokio::task::JoinHandle<io::Result<ScopedDnsAnswer>> {
         let host = Arc::clone(host);
         tokio::spawn(async move { host.query(&[0; 12]).await })
+    }
+
+    #[tokio::test]
+    async fn queued_ingress_keeps_its_original_authority_through_dispatch() {
+        let (host, _context, mut receiver) = fixture();
+        let old = host.scoped_dns.attachment_epoch(0).unwrap().unwrap();
+        assert_eq!(
+            host.scoped_dns.update(2, 0, true, true, || {}),
+            Status::RequiresReattach
+        );
+        assert!(!old.is_current());
+        assert!(host.scoped_dns.attachment_epoch(0).is_err());
+        assert_eq!(host.dns.advance(1), Status::Ok);
+        assert_eq!(host.scoped_dns.update(2, 1, true, false, || {}), Status::Ok);
+        assert!(host.scoped_dns.attachment_epoch(0).is_err());
+        let current = host.scoped_dns.attachment_epoch(1).unwrap().unwrap();
+
+        // Dispatch a job already stamped by the former input queue.
+        let stale = meowz_dns::with_scoped_ingress(Some(old), host.query(&[0; 12])).await;
+        assert!(stale.is_err());
+        assert!(receiver.try_recv().is_err());
+        let task = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                meowz_dns::with_scoped_ingress(Some(current), host.query(&[0; 12])).await
+            })
+        };
+        let work = receiver.recv().await.unwrap();
+        assert_eq!(work.generation, 2);
+        assert_eq!(work.complete(0, &[]), Status::Ok);
+        assert!(matches!(task.await.unwrap(), Ok(ScopedDnsAnswer::Unowned)));
     }
 
     #[tokio::test]
@@ -450,7 +528,7 @@ mod tests {
         let token = ptr::with_exposed_provenance::<ScopedRequestHandle>(stale.token);
         let old_request = unsafe { token.as_ref() }.unwrap();
         assert_eq!(
-            host.scoped_dns.update(2, false, || {
+            host.scoped_dns.update(2, 0, false, false, || {
                 assert!(!old_request.stale.is_cancelled());
                 packet.retire();
             }),
@@ -464,11 +542,12 @@ mod tests {
             matches!(host.query(&[0; 12]).await, Err(e) if e.kind() == io::ErrorKind::Unsupported)
         );
         assert_eq!(
-            host.scoped_dns
-                .update(1, true, || panic!("expired epoch must not retire replies")),
+            host.scoped_dns.update(1, 0, true, false, || panic!(
+                "expired epoch must not retire replies"
+            )),
             Status::Expired
         );
-        assert_eq!(host.scoped_dns.update(3, true, || {}), Status::Ok);
+        assert_eq!(host.scoped_dns.update(3, 0, true, false, || {}), Status::Ok);
         let query = start_query(&host);
         let current = receiver.recv().await.unwrap();
         assert_ne!(current.id, stale.id);

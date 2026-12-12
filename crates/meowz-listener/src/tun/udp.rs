@@ -75,6 +75,7 @@ pub(super) struct DnsCapture {
     stub: Option<IpAddr>,
     live: Option<Arc<AtomicU32>>,
     guarded: Option<mpsc::Sender<GuardedReply>>,
+    scope: Option<PacketEpoch>,
     pub(super) wire: Option<Arc<dyn WireResolver>>,
 }
 
@@ -85,6 +86,7 @@ impl DnsCapture {
             stub: None,
             live: None,
             guarded: None,
+            scope: None,
             wire: None,
         }
     }
@@ -94,12 +96,14 @@ impl DnsCapture {
         capture: Arc<AtomicU32>,
         guarded: mpsc::Sender<GuardedReply>,
         wire: Option<Arc<dyn WireResolver>>,
+        scope: Option<PacketEpoch>,
     ) -> Self {
         Self {
             initial: false,
             stub,
             live: Some(capture),
             guarded: Some(guarded),
+            scope,
             wire,
         }
     }
@@ -404,6 +408,13 @@ pub(super) async fn run_udp(
         let Some((data, src, dst)) = packet else {
             break;
         };
+        if dns_hijack
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.is_current())
+        {
+            break;
+        }
         // The TCP NAT's trust boundary holds for UDP too: the peer
         // addresses are assigned to nothing, so a datagram claiming one
         // as its source is forged (a LAN peer forwarded in under loose
@@ -418,7 +429,13 @@ pub(super) async fn run_udp(
                 let slot = tunnel.resolver_slot();
                 let current = slot.read();
                 let replies = match &dns_hijack.guarded {
-                    Some(tx) => DnsReplies::Embedded(tx.clone(), current.resolver.reply_epoch()),
+                    Some(tx) => DnsReplies::Embedded(
+                        tx.clone(),
+                        dns_hijack
+                            .scope
+                            .clone()
+                            .unwrap_or_else(|| current.resolver.reply_epoch()),
+                    ),
                     None => DnsReplies::Stack(reply_tx.clone()),
                 };
                 (
@@ -481,19 +498,21 @@ pub(super) async fn run_udp(
                 Ok(permit) => {
                     let hijack_dropped = Arc::clone(&hijack_dropped);
                     let wire = dns_hijack.wire.clone().filter(|_| !enabled);
+                    let scope = dns_hijack.scope.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
                         // Panic guard — parity with the serve loop in
                         // meowz-dns: a panicked task would silently drop the
                         // query otherwise.
-                        let answer = AssertUnwindSafe(async {
-                            if let Some(wire) = wire {
-                                Ok(answer_platform_wire(&data, wire.as_ref()).await)
-                            } else {
-                                DnsServer::handle_query(&data, &resolver).await.map(Some)
-                            }
-                        })
-                        .catch_unwind();
+                        let answer =
+                            AssertUnwindSafe(meowz_dns::with_scoped_ingress(scope, async {
+                                if let Some(wire) = wire {
+                                    Ok(answer_platform_wire(&data, wire.as_ref()).await)
+                                } else {
+                                    DnsServer::handle_query(&data, &resolver).await.map(Some)
+                                }
+                            }))
+                            .catch_unwind();
                         let outcome = match &replies {
                             DnsReplies::Embedded(_, epoch) => tokio::select! {
                                 biased;

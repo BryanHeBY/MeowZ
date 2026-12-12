@@ -60,6 +60,16 @@ the MeowZ network generation before installing any new scope. A new scope
 can be published only after the new route and ownership are verified.
 Shutdown and termination of the TUN attachment also retire pending work.
 
+The attachment snapshots the authorized scope and network at creation. Its
+input queue, TCP stack and reply path use that snapshot until teardown.
+Revocation or a network change retires the attachment. If an available
+grant is attempted while the previous attachment still exists, the call
+returns `MEOWZ_REQUIRES_REATTACH` and leaves the proposed generation
+unconsumed. Wait for the old attachment to stop, release it, then publish
+the verified new grant and attach on the same VPN owner. Quiesce the host
+packet producer first. A reused FD is drained before Ready and refused if
+it cannot be quiesced within the bounded drain. Resume traffic after Ready.
+
 The start callback copies the borrowed DNS query and promptly queues the
 work or rejects it. MeowZ admits up to 16 in-flight host requests per
 engine with the existing three-second DNS callback timeout. Cancel tells
