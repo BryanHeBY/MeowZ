@@ -5538,6 +5538,21 @@ async fn put_configs(
             return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"));
         }
     };
+    let mode = match raw_config
+        .mode
+        .as_deref()
+        .map(str::parse::<TunnelMode>)
+        .transpose()
+    {
+        Ok(mode) => mode,
+        Err(error) if raw_config.strict == Some(true) => {
+            return reload_rejected(
+                StatusCode::BAD_REQUEST,
+                &format!("mode: {error} (strict mode)"),
+            );
+        }
+        Err(_) => None,
+    };
 
     // Duplicate `subscriptions:` names must never commit — not even under
     // `?force=true`: they split `applied-*` contribution bookkeeping
@@ -6553,10 +6568,6 @@ async fn put_configs(
 
     // Prepare routing before the synchronous admission/cancellation boundary.
     // No old-policy setup can register after this cold reload completes.
-    let mode = raw_config
-        .mode
-        .as_deref()
-        .and_then(|mode| mode.parse().ok());
     // Snapshot the resolver being replaced before the commit — the swap
     // compares its fake-IP inputs against the publish payload's new
     // generation (issue #533 review).
