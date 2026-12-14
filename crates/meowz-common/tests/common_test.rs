@@ -1,6 +1,9 @@
 use meowz_common::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+#[cfg(feature = "logbook")]
+mod subscription_cursor;
+
 // ============================================================
 // AdapterType Display
 // ============================================================

@@ -1,5 +1,3 @@
-#![cfg(feature = "logbook")]
-
 use std::collections::BTreeMap;
 
 use meowz_common::logbook::{self, kind, Entry, Level, Page, Query};
