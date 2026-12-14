@@ -4,6 +4,7 @@
 //! directly can wire the same auto-refresh behavior in without
 //! reimplementing it.
 
+use meowz_common::logbook::{self, Level};
 use meowz_config::proxy_provider::ProxyProvider;
 use meowz_config::raw::RawConfig;
 use meowz_tunnel::Tunnel;
@@ -452,9 +453,9 @@ pub async fn run_loop(
                                 &proxy_provider_refresh,
                             );
                             dropped_providers.record();
-                            // Commit raw + routing together inside the lane:
-                            // the on-disk/dashboard view and the running
-                            // router can no longer diverge on failure.
+                            // Keep the dashboard's live raw view with the
+                            // running router. Persistence follows below and
+                            // can be refused independently.
                             // NB: this bypasses `swap_config_and_reconcile_tun`
                             // — sound only because a fetched subscription can
                             // never alter `tun:`/`dns:`/`max-connections`, so
@@ -480,10 +481,6 @@ pub async fn run_loop(
                                     candidate.proxy_groups.as_deref().unwrap_or(&[]),
                                 ),
                             );
-                            info!("Subscription '{}' refreshed successfully", name);
-                            if let Some(update) = update {
-                                update.record();
-                            }
                             // Save while still in the lane: every other
                             // writer serializes its rename under
                             // `CONFIG_MUTATION`, so the file's last writer
@@ -494,20 +491,45 @@ pub async fn run_loop(
                             // backing file — keep the in-memory refresh and
                             // skip the write instead of inventing
                             // `./config.yaml` (issue #717).
-                            match config_path.as_deref().filter(|p| !p.is_empty()) {
-                                Some(path) => {
-                                    if let Err(e) =
-                                        meowz_config::save_raw_config_async(path, &candidate).await
-                                    {
-                                        // Runtime and raw committed — disk may
-                                        // diverge until the next successful save.
-                                        warn!("auto-save after refreshing '{name}' failed: {e}");
+                            let persisted = match config_path.as_deref().filter(|p| !p.is_empty()) {
+                                Some(path) => meowz_config::save_raw_config_async(path, &candidate)
+                                    .await
+                                    .map(|()| true),
+                                None => Ok(false),
+                            };
+                            match persisted {
+                                Ok(persisted) => {
+                                    if persisted {
+                                        info!(subscription = %name, runtime_applied = true, persisted, "Subscription refreshed and saved");
+                                    } else {
+                                        warn!(subscription = %name, runtime_applied = true, persisted, "Subscription refreshed in memory. No backing config file (--config-string)");
+                                    }
+                                    if let Some(update) = update {
+                                        update
+                                            .field("runtime_applied", true)
+                                            .field("persisted", persisted)
+                                            .record();
                                     }
                                 }
-                                None => warn!(
-                                    "subscription '{name}' refreshed but not persisted — \
-                                     no backing config file (--config-string)"
-                                ),
+                                Err(error) => {
+                                    // The routing commit already landed. A failed
+                                    // write must show up even when the feed was
+                                    // unchanged, and must not clear the failure
+                                    // state with a success event for this refresh.
+                                    let error = error.to_string();
+                                    warn!(subscription = %name, runtime_applied = true, persisted = false, %error, "Subscription refreshed in memory. Saving config failed");
+                                    logbook::event(
+                                        logbook::kind::SUBSCRIPTION_UPDATE,
+                                        Level::Error,
+                                        format!("Subscription '{name}' refreshed in memory. Saving config failed: {error}"),
+                                    )
+                                    .subject(name.as_str())
+                                    .field("runtime_applied", true)
+                                    .field("persisted", false)
+                                    .field("error", error)
+                                    .coalesce()
+                                    .record();
+                                }
                             }
                         }
                         Ok(Err(e)) => {
