@@ -21,6 +21,7 @@ pub mod external_ui;
 pub mod geodata;
 pub mod internal_http;
 mod private_file;
+pub use private_file::{ConfigFileChanged, ConfigFileRevision};
 mod provider_payload;
 pub mod proxy_parser;
 pub mod proxy_provider;
@@ -2208,6 +2209,7 @@ pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|e| anyhow::anyhow!("failed to read config file {path}: {e}"))?;
+    let revision = ConfigFileRevision::from_bytes(Path::new(path), &bytes);
     // Strip an optional UTF-8 BOM, which YAML 1.2 permits but some
     // editors (especially on Windows) leave behind.
     let bytes = bytes
@@ -2219,7 +2221,9 @@ pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error
             e.valid_up_to()
         )
     })?;
-    parse_raw_yaml(content)
+    let mut raw = parse_raw_yaml(content)?;
+    raw.disk_revision = Some(revision);
+    Ok(raw)
 }
 
 pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error> {
@@ -2560,7 +2564,7 @@ pub(crate) fn unique_scratch_path(path: &Path) -> PathBuf {
 /// hand-edited original (pre-existing shape).
 pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
-    private_file::save_config(Path::new(path), &yaml)?;
+    private_file::save_config(Path::new(path), &yaml, raw.disk_revision.clone())?;
     info!("Config saved to {}", path);
     Ok(())
 }
@@ -2570,8 +2574,32 @@ pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::E
 /// the `CONFIG_MUTATION` lane so file order follows commit order (issue #543).
 pub async fn save_raw_config_async(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
-    private_file::save_config_async(Path::new(path), yaml).await?;
+    private_file::save_config_async(Path::new(path), yaml, raw.disk_revision.clone()).await?;
     info!("Config saved to {}", path);
+    Ok(())
+}
+
+/// Replace a validated document only if the caller's original bytes still match.
+/// The same lock serializes this with the controller's configuration writers.
+pub fn replace_config_if_current(path: &Path, current: &[u8], yaml: &str) -> std::io::Result<()> {
+    private_file::save_config(
+        path,
+        yaml,
+        Some(ConfigFileRevision::from_bytes(path, current)),
+    )
+}
+
+/// Refuse a mutation early when its loaded backing file has already changed.
+/// The writer repeats this check before renaming.
+pub async fn check_raw_config_revision(path: &str, raw: &raw::RawConfig) -> anyhow::Result<()> {
+    let Some(revision) = raw.disk_revision.clone() else {
+        return Ok(());
+    };
+    let path = PathBuf::from(path);
+    spawn_blocking_with_current_dispatcher(move || {
+        private_file::check_revision(&path, Some(&revision))
+    })
+    .await??;
     Ok(())
 }
 

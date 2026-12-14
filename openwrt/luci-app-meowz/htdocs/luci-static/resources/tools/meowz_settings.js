@@ -35,6 +35,8 @@ function transform(content, settings) {
 	doc.set('secret', settings.secret || '');
 
 	var listeners = doc.get('listeners', true), managed;
+	if (config.listeners === null)
+		listeners = null;
 	if (listeners && !yaml.isSeq(listeners))
 		throw new Error(_('listeners must be a YAML sequence.'));
 	if (listeners) {
@@ -135,9 +137,40 @@ function values() {
 	};
 }
 
+function commit(path, original, candidate) {
+	if (path !== '/etc/meowz/config.yaml')
+		return Promise.reject(new Error(_('LuCI edits require /etc/meowz/config.yaml.')));
+	if (candidate === original) {
+		return fs.read_direct(path).then(function(current) {
+			if (current !== original)
+				throw new Error(_('Configuration changed on disk. Reload and try again.'));
+		});
+	}
+	var token = Array.from(crypto.getRandomValues(new Uint32Array(4)), function(n) {
+		return n.toString(16).padStart(8, '0');
+	}).join('');
+	var stem = '/tmp/meowz-luci-settings-' + token;
+	var scratch = stem + '.yaml';
+	var baseline = stem + '-base.yaml';
+	return write(scratch, candidate).then(function() {
+		return write(baseline, original);
+	}).then(function() {
+		return fs.exec('/usr/libexec/meowz-validate', ['commit', token]);
+	}).then(function(res) {
+		if (res.code === 0)
+			return;
+		var output = ((res.stdout || '') + (res.stderr || '')).replace(/\x1b\[[0-9;]*m/g, '');
+		var errors = output.split('\n').filter(function(line) { return /ERROR|Error/.test(line); });
+		throw new Error(errors.join('\n') || _('Configuration test failed; configuration was not saved.'));
+	}).finally(function() {
+		return Promise.all([fs.remove(scratch).catch(function() {}), fs.remove(baseline).catch(function() {})]);
+	});
+}
+
 return baseclass.extend({
 	transform: transform,
 	prepare: function(content) { return transform(content, values()); },
+	commit: commit,
 
 	// Called after form.parse(), before UCI is saved/applied. The returned
 	// rollback is used if the subsequent UCI save fails.
@@ -145,39 +178,13 @@ return baseclass.extend({
 		var path = uci.get('meowz', 'main', 'config_file') || '/etc/meowz/config.yaml';
 		if (path !== '/etc/meowz/config.yaml' || (uci.get('meowz', 'main', 'work_dir') || '/etc/meowz') !== '/etc/meowz')
 			return Promise.reject(new Error(_('LuCI edits require /etc/meowz/config.yaml and working directory /etc/meowz.')));
-		// getRandomValues also works on plain HTTP LuCI pages.
-		var token = Array.from(crypto.getRandomValues(new Uint32Array(4)), function(n) {
-			return n.toString(16).padStart(8, '0');
-		}).join('');
-		var scratch = '/tmp/meowz-luci-settings-' + token + '.yaml';
 		var original, candidate;
 		return fs.read_direct(path).then(function(content) {
 			original = content;
 			candidate = transform(content, values());
-			return write(scratch, candidate);
+			return commit(path, original, candidate);
 		}).then(function() {
-			return fs.exec('/usr/libexec/meowz-validate', [token]);
-		}).then(function(res) {
-			if (res.code !== 0) {
-				var output = ((res.stdout || '') + (res.stderr || '')).replace(/\x1b\[[0-9;]*m/g, '');
-				var errors = output.split('\n').filter(function(line) { return /ERROR|Error/.test(line); });
-				throw new Error(errors.join('\n') || _('Configuration test failed; settings were not saved.'));
-			}
-			return fs.read_direct(path);
-		}).then(function(current) {
-			if (current !== original)
-				throw new Error(_('Configuration changed during validation. Reload and try again.'));
-			return candidate === original ? null : write(path, candidate);
-		}).then(function() {
-			return function() {
-				return fs.read_direct(path).then(function(current) {
-					if (current !== candidate)
-						throw new Error(_('Cannot restore YAML: configuration was changed by another session.'));
-					return write(path, original);
-				});
-			};
-		}).finally(function() {
-			return fs.remove(scratch).catch(function() {});
+			return function() { return commit(path, candidate, original); };
 		});
 	}
 });

@@ -30,7 +30,6 @@
 				"/etc/init.d/meowz restart": [ "exec" ],
 				"/etc/init.d/meowz-arp restart": [ "exec" ],
 				"/usr/libexec/meowz-api PATCH /configs *": [ "exec" ],
-				"/etc/meowz/config.yaml": [ "write" ],
 				"/usr/libexec/meowz-validate *": [ "exec" ]
 			},
 			"ubus": {

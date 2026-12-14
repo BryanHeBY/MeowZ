@@ -1,9 +1,17 @@
 #!/bin/sh
 # No caller-supplied CLI flags or paths: only the generated scratch token.
 set -eu
+commit=false
+if [ "$#" -eq 2 ] && [ "$1" = commit ]; then
+    commit=true
+    shift
+fi
 [ "$#" -eq 1 ] || exit 1
 case "$1" in
-    check) scratch=/tmp/meowz-luci-check.yaml ;;
+    check)
+        [ "$commit" = false ] || exit 1
+        scratch=/tmp/meowz-luci-check.yaml
+        ;;
     *)
         [ "${#1}" -eq 32 ] || exit 1
         case "$1" in *[!0-9a-f]*) exit 1 ;; esac
@@ -11,4 +19,9 @@ case "$1" in
         ;;
 esac
 # Delegated LuCI configuration is deliberately confined to /etc/meowz.
+if [ "$commit" = true ]; then
+    exec /usr/bin/meowz --no-external-plugins -d /etc/meowz -f "$scratch" -t \
+        --config-base "/tmp/meowz-luci-settings-$1-base.yaml" \
+        --commit-config-to /etc/meowz/config.yaml
+fi
 exec /usr/bin/meowz --no-external-plugins -d /etc/meowz -f "$scratch" -t

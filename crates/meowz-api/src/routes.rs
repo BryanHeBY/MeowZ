@@ -2272,8 +2272,21 @@ async fn save_config(
     let raw = state.raw_config.read().clone();
     meowz_config::save_raw_config_async(backing_config_path(&state)?, &raw)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(config_save_error)?;
     Ok(Json(serde_json::json!({"message": "config saved"})))
+}
+
+fn config_save_error(error: anyhow::Error) -> (StatusCode, String) {
+    let status = if error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .is_some_and(|cause| cause.is::<meowz_config::ConfigFileChanged>())
+    {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, error.to_string())
 }
 
 // ── Helper: rebuild proxies/rules from raw and apply to tunnel ───────
@@ -3779,6 +3792,11 @@ async fn refresh_subscription(
 
         (raw, counts)
     };
+    if let Ok(path) = backing_config_path(&state) {
+        meowz_config::check_raw_config_revision(path, &snapshot)
+            .await
+            .map_err(config_save_error)?;
+    }
     let update = subscription_update(&state.raw_config.read(), &snapshot, &name);
     let _mutation = commit_raw_candidate(&state, snapshot.clone(), update, mutation)
         .await
@@ -3812,7 +3830,7 @@ async fn persist_candidate(
         Ok(path) => {
             meowz_config::save_raw_config_async(path, snapshot)
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(config_save_error)?;
             Ok(true)
         }
         Err(_) => {
@@ -5503,6 +5521,7 @@ async fn put_configs(
         };
     let force = params.get("force").is_some_and(|v| v == "true");
 
+    let requested_path = body.path.clone();
     let yaml = match (body.path, body.payload) {
         (Some(p), _) => match tokio::fs::read_to_string(&p).await {
             Ok(s) => s,
@@ -5852,6 +5871,23 @@ async fn put_configs(
     // `applied-*` mark user content for removal.
     let prior_rules = {
         let live = state.raw_config.read();
+        // Only reloading the backing file itself accepts a new on-disk revision.
+        // A replacement payload or an import from another path still starts
+        // with the existing write precondition.
+        raw_config.disk_revision = match (requested_path.as_deref(), state.config_path.as_deref()) {
+            (Some(requested), Some(backing))
+                if std::path::absolute(requested)
+                    .ok()
+                    .zip(std::path::absolute(backing).ok())
+                    .is_some_and(|(requested, backing)| requested == backing) =>
+            {
+                Some(meowz_config::ConfigFileRevision::from_bytes(
+                    std::path::Path::new(backing),
+                    yaml.as_bytes(),
+                ))
+            }
+            _ => live.disk_revision.clone(),
+        };
         let live_subs = live.subscriptions.as_deref().unwrap_or(&[]);
         if let Some(new_subs) = raw_config.subscriptions.as_mut() {
             for new in new_subs.iter_mut() {

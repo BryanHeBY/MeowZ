@@ -78,6 +78,13 @@ struct Args {
     #[arg(short = 't', long = "test")]
     test: bool,
 
+    /// Delegated configuration save, after validating the same candidate bytes.
+    #[arg(long, hide = true, requires_all = ["test", "config_base"], conflicts_with = "config_string")]
+    commit_config_to: Option<PathBuf>,
+
+    #[arg(long, hide = true, requires = "commit_config_to")]
+    config_base: Option<PathBuf>,
+
     /// Wait for the automatic physical IPv4 or IPv6 default before launching Linux global TUN.
     /// While pending no controller, listeners or capture routes are started.
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
@@ -688,6 +695,7 @@ fn run_application_inner(
             .enable_all()
             .build()?;
         runtime.block_on(async {
+            let mut pending_save = None;
             // Same source as the run path: `-t --config-string` must
             // validate the string, not the file (issue #711).
             let config = if let Some(ref cs) = args.config_string {
@@ -695,6 +703,14 @@ fn run_application_inner(
                 meowz_config::build_config(raw, None)
                     .await
                     .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?
+            } else if let (Some(target), Some(base)) = (&args.commit_config_to, &args.config_base) {
+                let yaml = read_config_save_input(std::path::Path::new(&config_path))?;
+                let expected = read_config_save_input(base)?;
+                let raw =
+                    meowz_config::parse_raw_yaml(yaml.strip_prefix('\u{feff}').unwrap_or(&yaml))?;
+                let resources = meowz_config::resource_cache_dir_for_config_path(&config_path);
+                pending_save = Some((target, expected, yaml));
+                meowz_config::build_config(raw, Some(&resources)).await?
             } else {
                 load_config(&config_path).await?
             };
@@ -707,6 +723,9 @@ fn run_application_inner(
                 feature = "listener-vless"
             ))]
             ensure_listener_construction_valid(&config)?;
+            if let Some((target, expected, yaml)) = pending_save {
+                meowz_config::replace_config_if_current(target, expected.as_bytes(), &yaml)?;
+            }
             if args.config_string.is_some() {
                 info!("Configuration test passed (--config-string)");
             } else {
@@ -941,6 +960,25 @@ fn run_application_inner(
         )
         .await
     })
+}
+
+fn read_config_save_input(path: &std::path::Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Configuration save input must be a regular file."
+    );
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn read_api_secret(path: &Path) -> Result<String> {

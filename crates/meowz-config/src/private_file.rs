@@ -1,20 +1,148 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
 
 const OWNER_READ_WRITE: u32 = 0o600;
 
-pub(crate) fn save_config(path: &Path, yaml: &str) -> io::Result<()> {
-    stage_config(path, yaml)?.publish()
+/// The bytes last loaded or committed by this running configuration.
+#[derive(Clone, Debug)]
+pub struct ConfigFileRevision {
+    path: PathBuf,
+    digest: Arc<Mutex<[u8; 32]>>,
 }
 
-pub(crate) async fn save_config_async(path: &Path, yaml: String) -> anyhow::Result<()> {
+impl ConfigFileRevision {
+    pub fn from_bytes(path: &Path, bytes: &[u8]) -> Self {
+        Self {
+            path: absolute_path(path),
+            digest: Arc::new(Mutex::new(Sha256::digest(bytes).into())),
+        }
+    }
+
+    fn applies_to(&self, path: &Path) -> bool {
+        self.path == absolute_path(path)
+    }
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[derive(Debug)]
+pub struct ConfigFileChanged;
+
+impl std::fmt::Display for ConfigFileChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Configuration changed on disk. Reload and try again.")
+    }
+}
+
+impl std::error::Error for ConfigFileChanged {}
+
+pub(crate) fn save_config(
+    path: &Path,
+    yaml: &str,
+    revision: Option<ConfigFileRevision>,
+) -> io::Result<()> {
+    prepare_save(path, yaml, revision)?.publish()
+}
+
+pub(crate) async fn save_config_async(
+    path: &Path,
+    yaml: String,
+    revision: Option<ConfigFileRevision>,
+) -> anyhow::Result<()> {
     let path = path.to_path_buf();
     let config =
-        crate::spawn_blocking_with_current_dispatcher(move || stage_config(&path, &yaml)).await??;
+        crate::spawn_blocking_with_current_dispatcher(move || prepare_save(&path, &yaml, revision))
+            .await??;
     // A save cancelled during staging drops the pending files. The caller
     // only starts publication once staging has completed under its save lane.
     crate::spawn_blocking_with_current_dispatcher(move || config.publish()).await??;
+    Ok(())
+}
+
+struct PendingSave {
+    staged: StagedConfig,
+    // The lock is on a stable sibling so it survives replacement of the YAML.
+    _lock: File,
+    revision: Option<ConfigFileRevision>,
+    digest: [u8; 32],
+}
+
+impl PendingSave {
+    fn publish(self) -> io::Result<()> {
+        check_revision(&self.staged.config.target, self.revision.as_ref())?;
+        self.staged.publish()?;
+        if let Some(revision) = self.revision {
+            *revision.digest.lock().expect("config revision lock") = self.digest;
+        }
+        Ok(())
+    }
+}
+
+fn prepare_save(
+    path: &Path,
+    yaml: &str,
+    revision: Option<ConfigFileRevision>,
+) -> io::Result<PendingSave> {
+    let revision = revision.filter(|revision| revision.applies_to(path));
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".save.lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(OWNER_READ_WRITE)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let lock = options.open(lock_path)?;
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::other(
+            "configuration save lock is not a regular file",
+        ));
+    }
+    lock.lock()?;
+    check_revision(path, revision.as_ref())?;
+    Ok(PendingSave {
+        staged: stage_config(path, yaml)?,
+        _lock: lock,
+        revision,
+        digest: Sha256::digest(yaml.as_bytes()).into(),
+    })
+}
+
+pub(crate) fn check_revision(path: &Path, revision: Option<&ConfigFileRevision>) -> io::Result<()> {
+    if let Some(revision) = revision.filter(|revision| revision.applies_to(path)) {
+        let expected = *revision.digest.lock().expect("config revision lock");
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::other(ConfigFileChanged));
+            }
+            Err(e) => return Err(e),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(ConfigFileChanged));
+        }
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        if <[u8; 32]>::from(hash.finalize()) != expected {
+            return Err(io::Error::other(ConfigFileChanged));
+        }
+    }
     Ok(())
 }
 
@@ -182,5 +310,59 @@ mod tests {
         assert_eq!(fs::read_to_string(&config).unwrap(), "mode: rule");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "mode: global");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn external_replacement_during_staging_keeps_both_live_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let backup = dir.path().join("config.yaml.bak");
+        fs::write(&path, "mode: rule\n").unwrap();
+        fs::write(&backup, "mode: global\n").unwrap();
+        let revision = ConfigFileRevision::from_bytes(&path, b"mode: rule\n");
+        let pending = prepare_save(&path, "mode: direct\n", Some(revision)).unwrap();
+        let newer = dir.path().join("newer.yaml");
+        fs::write(&newer, b"mode: rule\nx-late: true\n").unwrap();
+        fs::rename(newer, &path).unwrap();
+
+        let error = pending.publish().unwrap_err();
+        assert!(error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<ConfigFileChanged>()));
+        assert_eq!(fs::read(&path).unwrap(), b"mode: rule\nx-late: true\n");
+        assert_eq!(fs::read(&backup).unwrap(), b"mode: global\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn separate_writers_with_the_same_base_have_only_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "mode: rule\n").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writers = ["mode: direct\n", "mode: global\n"].map(|yaml| {
+                let revision = ConfigFileRevision::from_bytes(&path, b"mode: rule\n");
+                let (path, barrier) = (&path, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    save_config(path, yaml, Some(revision))
+                })
+            });
+            let mut successes = 0;
+            for writer in writers {
+                match writer.join().unwrap() {
+                    Ok(()) => successes += 1,
+                    Err(error) => assert!(error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<ConfigFileChanged>())),
+                }
+            }
+            assert_eq!(successes, 1);
+        });
+        assert_eq!(
+            fs::read(path.with_extension("yaml.bak")).unwrap(),
+            b"mode: rule\n"
+        );
     }
 }

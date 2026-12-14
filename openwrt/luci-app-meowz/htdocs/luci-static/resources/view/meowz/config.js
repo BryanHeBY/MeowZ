@@ -88,36 +88,30 @@ return view.extend({
 
 		return this.saving = Promise.resolve().then(function() {
 			content = settings.prepare(content);
-			return this.validate(content);
-		}.bind(this)).then(function(err) {
-			if (err) {
-				ui.addNotification(_('Invalid configuration, not saved'), E('pre', {}, err), 'error');
-				return;
-			}
-			return writeConfig(path, content).then(function() {
-				// Keep edits entered while validation/upload was in progress.
-				if (textarea.value === original) textarea.value = content;
-				self.saved = content;
-				self.updateStatus();
-				return meowz.serviceRunning().then(function(running) {
-					if (!running) return false;
-					return fs.exec('/etc/init.d/meowz', ['restart']).then(function(res) {
-						if (res.code !== 0) throw new Error(res.stderr || _('Service restart failed'));
-						return meowz.serviceRunning().then(function(active) {
-							if (!active) throw new Error(_('Service did not start'));
-							return true;
-						});
+			return settings.commit(path, self.saved, content);
+		}).then(function() {
+			// Keep edits entered while validation/upload was in progress.
+			if (textarea.value === original) textarea.value = content;
+			self.saved = content;
+			self.updateStatus();
+			return meowz.serviceRunning().then(function(running) {
+				if (!running) return false;
+				return fs.exec('/etc/init.d/meowz', ['restart']).then(function(res) {
+					if (res.code !== 0) throw new Error(res.stderr || _('Service restart failed'));
+					return meowz.serviceRunning().then(function(active) {
+						if (!active) throw new Error(_('Service did not start'));
+						return true;
 					});
-				}).then(function(restarted) {
-					meowz.addTimeLimitedNotification(null, E('p', restarted
-						? _('Configuration saved and service restarted.')
-						: _('Configuration saved; service remains stopped.')), 5000, 'info');
-				}).catch(function(error) {
-					ui.addNotification(null, E('p', _('Configuration saved, but restart failed: %s').format(error.message)), 'error');
 				});
+			}).then(function(restarted) {
+				meowz.addTimeLimitedNotification(null, E('p', restarted
+					? _('Configuration saved and service restarted.')
+					: _('Configuration saved; service remains stopped.')), 5000, 'info');
+			}).catch(function(error) {
+				ui.addNotification(null, E('p', _('Configuration saved, but restart failed: %s').format(error.message)), 'error');
 			});
 		}).catch(function(e) {
-			ui.addNotification(null, E('p', _('Unable to save: %s').format(e.message)));
+			ui.addNotification(_('Configuration not saved'), E('pre', {}, e.message), 'error');
 		}).finally(function() {
 			self.saving = null;
 		});
