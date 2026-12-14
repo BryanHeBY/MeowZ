@@ -75,7 +75,15 @@ struct PendingSave {
 
 impl PendingSave {
     fn publish(self) -> io::Result<()> {
-        check_revision(&self.staged.config.target, self.revision.as_ref())?;
+        self.check_current()?;
+        self.publish_after_check()
+    }
+
+    fn check_current(&self) -> io::Result<()> {
+        check_revision(&self.staged.config.target, self.revision.as_ref())
+    }
+
+    fn publish_after_check(self) -> io::Result<()> {
         self.staged.publish()?;
         if let Some(revision) = self.revision {
             *revision.digest.lock().expect("config revision lock") = self.digest;
@@ -167,10 +175,13 @@ struct StagedConfig {
 
 impl StagedConfig {
     fn publish(self) -> io::Result<()> {
+        // Put the live rename immediately after the revision check.
+        // Keep the previous backup if publication of the live file fails.
+        self.config.publish()?;
         if let Some(backup) = self.backup {
             let _ = backup.publish();
         }
-        self.config.publish()
+        Ok(())
     }
 }
 
@@ -360,6 +371,46 @@ mod tests {
             }
             assert_eq!(successes, 1);
         });
+        assert_eq!(
+            fs::read(path.with_extension("yaml.bak")).unwrap(),
+            b"mode: rule\n"
+        );
+    }
+
+    #[test]
+    fn failed_live_rename_leaves_the_previous_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let backup = dir.path().join("config.yaml.bak");
+        fs::write(&path, b"mode: rule\n").unwrap();
+        fs::write(&backup, b"mode: global\n").unwrap();
+        let revision = ConfigFileRevision::from_bytes(&path, b"mode: rule\n");
+        let pending = prepare_save(&path, "mode: direct\n", Some(revision)).unwrap();
+        fs::remove_file(&pending.staged.config.scratch).unwrap();
+
+        let error = pending.publish().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&path).unwrap(), b"mode: rule\n");
+        assert_eq!(fs::read(&backup).unwrap(), b"mode: global\n");
+    }
+
+    #[test]
+    fn an_unlocked_writer_can_replace_the_file_after_the_final_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, b"mode: rule\n").unwrap();
+        let revision = ConfigFileRevision::from_bytes(&path, b"mode: rule\n");
+        let pending = prepare_save(&path, "mode: direct\n", Some(revision)).unwrap();
+
+        pending.check_current().unwrap();
+        let external = dir.path().join("external.yaml");
+        fs::write(&external, b"mode: rule\nx-unlocked: true\n").unwrap();
+        fs::rename(external, &path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"mode: rule\nx-unlocked: true\n");
+        pending.publish_after_check().unwrap();
+
+        // An ordinary rename cannot condition its update on the inode/hash read above.
+        assert_eq!(fs::read(&path).unwrap(), b"mode: direct\n");
         assert_eq!(
             fs::read(path.with_extension("yaml.bak")).unwrap(),
             b"mode: rule\n"
