@@ -2272,16 +2272,16 @@ async fn save_config(
     let raw = state.raw_config.read().clone();
     meowz_config::save_raw_config_async(backing_config_path(&state)?, &raw)
         .await
-        .map_err(config_save_error)?;
+        .map_err(|error| config_save_error(&error))?;
     state.raw_config.write().disk_revision = raw.disk_revision;
     Ok(Json(serde_json::json!({"message": "config saved"})))
 }
 
-fn config_save_error(error: anyhow::Error) -> (StatusCode, String) {
+fn config_save_error(error: &anyhow::Error) -> (StatusCode, String) {
     let status = if error
         .downcast_ref::<std::io::Error>()
         .and_then(std::io::Error::get_ref)
-        .is_some_and(|cause| cause.is::<meowz_config::ConfigFileChanged>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<meowz_config::ConfigFileChanged>)
     {
         StatusCode::CONFLICT
     } else {
@@ -3808,7 +3808,7 @@ async fn refresh_subscription(
     if let Ok(path) = backing_config_path(&state) {
         meowz_config::check_raw_config_revision(path, &snapshot)
             .await
-            .map_err(config_save_error)?;
+            .map_err(|error| config_save_error(&error))?;
     }
     let update = subscription_update(&state.raw_config.read(), &snapshot, &name);
     let _mutation = commit_raw_candidate(&state, snapshot.clone(), update, mutation)
@@ -3843,7 +3843,7 @@ async fn persist_candidate(
         Ok(path) => {
             meowz_config::save_raw_config_async(path, snapshot)
                 .await
-                .map_err(config_save_error)?;
+                .map_err(|error| config_save_error(&error))?;
             // The caller holds CONFIG_MUTATION and has committed this
             // snapshot. Advance only the live owner to its written bytes.
             state.raw_config.write().disk_revision = snapshot.disk_revision.clone();

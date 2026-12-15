@@ -359,7 +359,7 @@ mod tests {
         let error = pending.publish().unwrap_err();
         assert!(error
             .get_ref()
-            .is_some_and(|cause| cause.is::<ConfigFileChanged>()));
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ConfigFileChanged>));
         assert_eq!(fs::read(&path).unwrap(), b"mode: rule\nx-late: true\n");
         assert_eq!(fs::read(&backup).unwrap(), b"mode: global\n");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
@@ -384,9 +384,9 @@ mod tests {
             for writer in writers {
                 match writer.join().unwrap() {
                     Ok(()) => successes += 1,
-                    Err(error) => assert!(error
-                        .get_ref()
-                        .is_some_and(|cause| cause.is::<ConfigFileChanged>())),
+                    Err(error) => assert!(error.get_ref().is_some_and(
+                        <dyn std::error::Error + Send + Sync>::is::<ConfigFileChanged>
+                    )),
                 }
             }
             assert_eq!(successes, 1);
