@@ -567,8 +567,11 @@ async fn run(
         }
     };
     controllers.shutdown().await;
-    engine.stop.cancel();
-    let attachment = engine.state.lock().attachment.clone();
+    let attachment = {
+        let state = engine.state.lock();
+        engine.stop.cancel();
+        state.attachment.clone()
+    };
     if let Some(attachment) = attachment {
         let mut state = attachment.state.subscribe();
         let _ = state
@@ -584,6 +587,8 @@ async fn run(
 pub(crate) enum AttachmentState {
     Starting,
     Ready,
+    // The forwarding result is known, but the exit callback may still run.
+    Finishing(Status),
     Stopped(Status),
 }
 

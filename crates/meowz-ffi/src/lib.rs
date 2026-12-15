@@ -214,6 +214,26 @@ pub struct Attachment {
     error: Mutex<Option<String>>,
 }
 
+impl Attachment {
+    fn ready_result(&self) -> Option<Status> {
+        let state = *self.state.borrow();
+        match state {
+            AttachmentState::Finishing(status) | AttachmentState::Stopped(status) => {
+                Some(if status == Status::Ok {
+                    Status::Closed
+                } else {
+                    status
+                })
+            }
+            _ if self.scope.as_ref().is_some_and(|scope| !scope.is_current()) => {
+                Some(Status::Closed)
+            }
+            AttachmentState::Ready if !self.stop.is_cancelled() => Some(Status::Ok),
+            _ => None,
+        }
+    }
+}
+
 pub type EngineHandle = Arc<Engine>;
 pub type AttachmentHandle = Arc<Attachment>;
 
@@ -487,9 +507,9 @@ pub unsafe extern "C" fn meowz_attachment_request_stop(handle: *const Attachment
     let Some(attachment) = (unsafe { handle.as_ref() }) else {
         return Status::Invalid;
     };
-    #[cfg(feature = "scoped-dns-ffi")]
     if let Some(engine) = attachment.engine.upgrade() {
         let state = engine.state.lock();
+        #[cfg(feature = "scoped-dns-ffi")]
         if state
             .attachment
             .as_ref()
@@ -497,8 +517,11 @@ pub unsafe extern "C" fn meowz_attachment_request_stop(handle: *const Attachment
         {
             engine.invalidate_scoped_dns(&state);
         }
+        attachment.stop.cancel();
+        drop(state);
+    } else {
+        attachment.stop.cancel();
     }
-    attachment.stop.cancel();
     Status::Ok
 }
 
@@ -511,26 +534,12 @@ fn wait_attachment(attachment: &Attachment, wait_ready: bool, timeout_ms: u32) -
     };
     let mut lock = engine.state.lock();
     loop {
-        if wait_ready
-            && attachment
-                .scope
-                .as_ref()
-                .is_some_and(|scope| !scope.is_current())
-        {
-            return Status::Closed;
-        }
-        match *attachment.state.borrow() {
-            AttachmentState::Stopped(result) => {
-                return if wait_ready && result == Status::Ok {
-                    Status::Closed
-                } else {
-                    result
-                }
+        if wait_ready {
+            if let Some(status) = attachment.ready_result() {
+                return status;
             }
-            AttachmentState::Ready if wait_ready && !attachment.stop.is_cancelled() => {
-                return Status::Ok
-            }
-            _ => {}
+        } else if let AttachmentState::Stopped(status) = *attachment.state.borrow() {
+            return status;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

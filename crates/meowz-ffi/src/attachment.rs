@@ -101,6 +101,28 @@ impl ForwardingPolicy {
     }
 }
 
+impl Attachment {
+    fn with_ready_policy(&self, access: impl FnOnce() -> Status) -> Status {
+        let Some(engine) = self.engine.upgrade() else {
+            return Status::Closed;
+        };
+        // Match the engine's lock order for retire and stop. The lease stays
+        // live until both the policy flags and their revision are committed.
+        let _state = engine.state.lock();
+        let _epoch = match &self.scope {
+            Some(scope) => match scope.acquire() {
+                Some(lease) => Some(lease),
+                None => return Status::Closed,
+            },
+            None => None,
+        };
+        if self.ready_result() != Some(Status::Ok) {
+            return Status::Closed;
+        }
+        access()
+    }
+}
+
 /// # Safety
 /// The handle and output are valid throughout the call.
 #[no_mangle]
@@ -111,13 +133,10 @@ pub unsafe extern "C" fn meowz_attachment_get_policy_revision(
     let (Some(attachment), Some(out)) = (unsafe { (handle.as_ref(), out.as_mut()) }) else {
         return Status::Invalid;
     };
-    if attachment.stop.is_cancelled()
-        || !matches!(*attachment.state.borrow(), AttachmentState::Ready)
-    {
-        return Status::Closed;
-    }
-    *out = *attachment.policy.revision.lock();
-    Status::Ok
+    attachment.with_ready_policy(|| {
+        *out = *attachment.policy.revision.lock();
+        Status::Ok
+    })
 }
 
 /// # Safety
@@ -136,34 +155,27 @@ pub unsafe extern "C" fn meowz_attachment_apply_policy(
         Ok(settings) => settings,
         Err(status) => return status,
     };
-    let mut revision = attachment.policy.revision.lock();
-    if attachment.stop.is_cancelled()
-        || !matches!(*attachment.state.borrow(), AttachmentState::Ready)
-    {
-        return Status::Closed;
-    }
-    if *revision != expected {
-        return Status::Expired;
-    }
-    if attachment.policy.envelope != ForwardingPolicy::envelope(&settings.tun, settings.stub) {
-        return Status::RequiresReattach;
-    }
-    #[cfg(feature = "scoped-dns-ffi")]
-    if settings.flags & DNS_HIJACK == 0
-        && attachment
-            .engine
-            .upgrade()
-            .is_some_and(|engine| engine.host.scoped_dns.required())
-    {
-        return Status::Unsupported;
-    }
-    attachment.policy.flags.store(
-        settings.flags & attachment.policy.allowed,
-        std::sync::atomic::Ordering::Release,
-    );
-    *revision += 1;
-    *out = *revision;
-    Status::Ok
+    attachment.with_ready_policy(|| {
+        let mut revision = attachment.policy.revision.lock();
+        if *revision != expected {
+            return Status::Expired;
+        }
+        if attachment.policy.envelope != ForwardingPolicy::envelope(&settings.tun, settings.stub) {
+            return Status::RequiresReattach;
+        }
+        // A scoped attachment always has an epoch. Avoid taking the bridge
+        // mutex while holding its epoch lease.
+        if settings.flags & DNS_HIJACK == 0 && attachment.scope.is_some() {
+            return Status::Unsupported;
+        }
+        attachment.policy.flags.store(
+            settings.flags & attachment.policy.allowed,
+            std::sync::atomic::Ordering::Release,
+        );
+        *revision += 1;
+        *out = *revision;
+        Status::Ok
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -223,8 +235,6 @@ where
     let tunnel = ready.tunnel.clone();
     ready.runtime.spawn(async move {
         let outcome = run(Arc::clone(&worker), Arc::clone(&owner), tunnel).await;
-        #[cfg(feature = "scoped-dns-ffi")]
-        owner.invalidate_scoped_dns(&owner.state.lock());
         let status = if let Err(error) = outcome {
             tracing::warn!(%error, "embedded TUN stopped with an error");
             *worker.error.lock() = Some(format!("TUN forwarding: {error}"));
@@ -232,6 +242,16 @@ where
         } else {
             Status::Ok
         };
+        {
+            let state = owner.state.lock();
+            worker
+                .state
+                .send_replace(AttachmentState::Finishing(status));
+            #[cfg(feature = "scoped-dns-ffi")]
+            owner.invalidate_scoped_dns(&state);
+            owner.changed.notify_all();
+            drop(state);
+        }
         if !worker.stop.is_cancelled() {
             if let Some(callback) = callback {
                 // SAFETY: the host retains the context through the stop acknowledgement.
@@ -313,4 +333,149 @@ pub(crate) async fn forward(
         forwarding
     );
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Bytes, EngineConfig};
+    use meowz_common::packet_epoch::PacketEpoch;
+    use std::ptr;
+
+    fn bytes(value: &'static [u8]) -> Bytes {
+        Bytes {
+            data: value.as_ptr(),
+            len: value.len(),
+        }
+    }
+
+    fn fixture(scope: Option<PacketEpoch>) -> (Arc<Engine>, AttachmentHandle, AttachmentConfig) {
+        unsafe extern "C" fn protect(_: *mut std::ffi::c_void, _: i32) -> i32 {
+            1
+        }
+        let mut engine = ptr::null_mut();
+        let config = EngineConfig {
+            struct_size: std::mem::size_of::<EngineConfig>() as u32,
+            flags: 0,
+            yaml: bytes(b"{}"),
+            data_dir: bytes(b"unused-attachment-fixture"),
+            credential: bytes(b""),
+            controller_port: 0,
+            context: ptr::null_mut(),
+            protect: Some(protect),
+            dns_start: None,
+            dns_cancel: None,
+        };
+        // This allocates an engine handle. It does not start the engine.
+        assert_eq!(
+            unsafe { crate::meowz_engine_create(&config, &mut engine) },
+            Status::Ok
+        );
+        let engine = *unsafe { Box::from_raw(engine) };
+        let config = AttachmentConfig {
+            struct_size: std::mem::size_of::<AttachmentConfig>() as u32,
+            flags: DNS_HIJACK,
+            ipv4: bytes(b"192.0.2.1/24"),
+            ipv6: bytes(b""),
+            mtu: 1500,
+            dns_stub_ipv4: [192, 0, 2, 53],
+            context: ptr::null_mut(),
+            on_exit: None,
+            on_packets_ready: None,
+        };
+        let settings = unsafe { settings(&config) }.unwrap();
+        let attachment = Arc::new(Attachment {
+            engine: Arc::downgrade(&engine),
+            stop: engine.stop.child_token(),
+            scope,
+            state: engine::attachment_state(),
+            packets: None,
+            policy: ForwardingPolicy::new(&settings, true),
+            error: parking_lot::Mutex::new(None),
+        });
+        (engine, attachment, config)
+    }
+
+    #[test]
+    fn policy_uses_attachment_epoch_through_revision_commit() {
+        for scoped in [false, true] {
+            let scope = scoped.then(PacketEpoch::default);
+            let (_engine, attachment, mut config) = fixture(scope.clone());
+            let handle = &attachment;
+            attachment.state.send_replace(AttachmentState::Ready);
+            let mut out = 0;
+            assert_eq!(
+                unsafe { meowz_attachment_get_policy_revision(handle, &mut out) },
+                Status::Ok
+            );
+            assert_eq!(out, 1);
+            config.flags |= BLOCK_UDP_443;
+            assert_eq!(
+                unsafe { meowz_attachment_apply_policy(handle, 0, &config, &mut out) },
+                Status::Expired
+            );
+            assert_eq!(
+                unsafe { meowz_attachment_apply_policy(handle, 1, &config, &mut out) },
+                Status::Ok
+            );
+            assert_eq!(out, 2);
+
+            if let Some(scope) = scope {
+                scope.retire();
+            } else {
+                assert_eq!(
+                    unsafe { crate::meowz_attachment_request_stop(handle) },
+                    Status::Ok
+                );
+            }
+            out = 99;
+            config.flags &= !BLOCK_UDP_443;
+            assert_eq!(
+                unsafe { meowz_attachment_get_policy_revision(handle, &mut out) },
+                Status::Closed
+            );
+            assert_eq!(
+                unsafe { meowz_attachment_apply_policy(handle, 2, &config, &mut out) },
+                Status::Closed
+            );
+            assert_eq!(out, 99);
+            assert_eq!(*attachment.policy.revision.lock(), 2);
+            assert_ne!(
+                attachment
+                    .policy
+                    .flags
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    & BLOCK_UDP_443,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn startup_failure_survives_scope_retirement_without_early_stop_ack() {
+        let scope = PacketEpoch::default();
+        let (_engine, attachment, _config) = fixture(Some(scope.clone()));
+        attachment
+            .state
+            .send_replace(AttachmentState::Finishing(Status::Failed));
+        scope.retire();
+        assert_eq!(crate::wait_attachment(&attachment, true, 0), Status::Failed);
+        assert_eq!(
+            crate::wait_attachment(&attachment, false, 0),
+            Status::Timeout
+        );
+        attachment
+            .state
+            .send_replace(AttachmentState::Stopped(Status::Failed));
+        assert_eq!(crate::wait_attachment(&attachment, true, 0), Status::Failed);
+        assert_eq!(
+            crate::wait_attachment(&attachment, false, 0),
+            Status::Failed
+        );
+        attachment
+            .state
+            .send_replace(AttachmentState::Stopped(Status::Ok));
+        assert_eq!(crate::wait_attachment(&attachment, true, 0), Status::Closed);
+        assert_eq!(crate::wait_attachment(&attachment, false, 0), Status::Ok);
+    }
 }
