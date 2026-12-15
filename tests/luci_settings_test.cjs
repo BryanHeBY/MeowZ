@@ -90,7 +90,8 @@ test('custom listener conflicts are rejected instead of silently replacing it', 
 });
 
 function setup(options = {}) {
-  let live = input, reads = 0;
+  let live = input;
+  const staged = new Map();
   const calls = [], removed = [];
   const path = '/etc/meowz/config.yaml';
   const uci = { get: (_, section, key) => {
@@ -105,47 +106,67 @@ function setup(options = {}) {
       read_direct: async p => {
         assert.equal(p, path);
         if (options.readError) throw new Error('read failed');
-        if (++reads === 2 && options.concurrent) live += '# external change\n';
         return live;
       },
       exec: async (cmd, args) => {
-        calls.push('validate');
+        calls.push('commit');
         assert.equal(cmd, '/usr/libexec/meowz-validate');
-        assert.equal(args.length, 1);
-        assert.match(args[0], /^[a-f0-9]{32}$/);
-        return options.invalid ? { code: 1, stdout: 'ERROR invalid candidate' } : { code: 0 };
+        assert.equal(args.length, 2);
+        assert.equal(args[0], 'commit');
+        assert.match(args[1], /^[a-f0-9]{32}$/);
+        const stem = '/tmp/meowz-luci-settings-' + args[1];
+        assert.ok(staged.has(stem + '.yaml'));
+        assert.ok(staged.has(stem + '-base.yaml'));
+        if (options.invalid) return { code: 1, stdout: 'ERROR invalid candidate' };
+        if (options.concurrent) live += '# external change\n';
+        if (staged.get(stem + '-base.yaml') !== live)
+          return { code: 1, stderr: 'Error: Configuration changed on disk. Reload and try again.' };
+        live = staged.get(stem + '.yaml');
+        calls.push('changed-live');
+        return { code: 0 };
       },
-      remove: async p => removed.push(p)
+      remove: async p => { removed.push(p); staged.delete(p); }
     },
     request: { post: async (url, data) => {
       assert.equal(url, '/cgi-bin/cgi-upload');
       const p = data.get('filename'), content = await data.get('filedata').text();
-      calls.push(p === path ? 'write-live' : 'write-scratch');
+      assert.notEqual(p, path);
+      calls.push(p.endsWith('-base.yaml') ? 'write-baseline' : 'write-scratch');
       if (options.uploadError) return { ok: true, json: () => ({ failure: true, message: 'upload failed' }) };
-      if (p === path) live = content;
+      staged.set(p, content);
       return { ok: true, json: () => ({ size: content.length }) };
     } }
   });
-  return { helper, calls, removed, uci, live: () => live };
+  return { helper, calls, removed, uci, live: () => live, replaceExternally: value => { live = value; } };
 }
 
 test('validates selected YAML before replacement and can roll back a failed UCI save', async () => {
   const state = setup();
   const rollback = await state.helper.save();
-  assert.deepEqual(state.calls, ['write-scratch', 'validate', 'write-live']);
+  assert.deepEqual(state.calls, ['write-scratch', 'write-baseline', 'commit', 'changed-live']);
   assert.equal(parse(state.live()).listeners[0].port, 7893);
   await rollback();
   assert.equal(state.live(), input);
-  assert.equal(state.removed.length, 1);
+  assert.equal(state.removed.length, 4);
 });
 for (const options of [{ invalid: true }, { concurrent: true }, { readError: true }, { uploadError: true }]) {
   test('failure never replaces YAML: ' + JSON.stringify(options), async () => {
     const state = setup(options);
     await assert.rejects(state.helper.save());
-    assert.ok(!state.calls.includes('write-live'));
-    assert.equal(state.removed.length, 1);
+    assert.ok(!state.calls.includes('changed-live'));
+    assert.equal(state.removed.length, options.readError ? 0 : 2);
+    assert.equal(state.live(), input + (options.concurrent ? '# external change\n' : ''));
   });
 }
+
+test('failed UCI rollback cannot replace a newer external configuration', async () => {
+  const state = setup();
+  const rollback = await state.helper.save();
+  const external = state.live() + 'x-external: keep\n';
+  state.replaceExternally(external);
+  await assert.rejects(rollback(), /Configuration changed on disk/);
+  assert.equal(state.live(), external);
+});
 
 test('Settings map synchronizes after parsing and rolls back when UCI save fails', async () => {
   for (const fail of [false, true]) {

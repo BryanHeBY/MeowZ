@@ -7,22 +7,21 @@ const vm = require('node:vm');
 const resources = require('node:path').join(__dirname,
   '../openwrt/luci-app-meowz/htdocs/luci-static/resources');
 const source = readFileSync(require('node:path').join(resources, 'view/meowz/config.js'), 'utf8');
+const settingsSource = readFileSync(require('node:path').join(resources, 'tools/meowz_settings.js'), 'utf8');
 const helperSource = readFileSync(require('node:path').join(resources, 'tools/meowz.js'), 'utf8');
 const scratchPattern = /^\/tmp\/meowz-luci-settings-[0-9a-f]{32}\.yaml$/;
 const path = '/etc/meowz/config.yaml';
 
 function setup(options = {}) {
   const uploads = [], notifications = [], removed = [], calls = [], timers = [];
-  const content = options.content ?? 'rules:\r\n  - MATCH,🎯Direct';
+  const content = options.content ?? options.textarea?.value ?? 'rules:\r\n  - MATCH,🎯Direct';
+  const pending = new Map(), commits = [];
+  let live = content;
   const context = vm.createContext({
     Blob, FormData, crypto: require('node:crypto').webcrypto,
     baseclass: { extend: value => value },
     rpc: { declare: () => async () => ({ meowz: { instances: { meowz: { running: !!options.running } } } }) },
     setTimeout: (callback, timeout) => { timers.push({ callback, timeout }); },
-    settings: { prepare: value => {
-      if (options.transformError) throw new Error(options.transformError);
-      return options.prepare ? options.prepare(value) : value;
-    } },
     view: { extend: value => value },
     L: { env: { sessionid: 'test-session', cgi_base: '/cgi-bin' },
       resolveDefault: (promise, fallback) => promise.catch(() => fallback) },
@@ -43,7 +42,7 @@ function setup(options = {}) {
       read_direct: async p => {
         assert.equal(p, path);
         if (options.readError) throw new Error(options.readError);
-        return content;
+        return live;
       },
       write: async () => { throw new Error('XHR request aborted by browser'); },
       exec: async (command, args) => {
@@ -53,12 +52,27 @@ function setup(options = {}) {
           return options.restartResult ?? { code: 0 };
         }
         assert.equal(command, '/usr/libexec/meowz-validate');
-        assert.match(args[0], /^[0-9a-f]{32}$/);
-        calls.push('validate');
+        const commit = args[0] === 'commit';
+        const token = args[commit ? 1 : 0];
+        assert.equal(args.length, commit ? 2 : 1);
+        assert.match(token, /^[0-9a-f]{32}$/);
+        const stem = '/tmp/meowz-luci-settings-' + token;
+        assert.ok(pending.has(stem + '.yaml'));
+        calls.push(commit ? 'commit' : 'validate');
         if (options.execError) throw new Error(options.execError);
-        return options.result ?? { code: 0 };
+        if (options.result?.code) return options.result;
+        if (commit) {
+          assert.ok(pending.has(stem + '-base.yaml'));
+          if (options.onCommit) await options.onCommit();
+          if (pending.get(stem + '-base.yaml') !== live)
+            return { code: 1, stderr: 'Error: Configuration changed on disk. Reload and try again.' };
+          if (options.saveError) return { code: 1, stderr: 'Error: ' + options.saveError };
+          live = pending.get(stem + '.yaml');
+          commits.push(live);
+        }
+        return { code: 0 };
       },
-      remove: async p => { removed.push(p); }
+      remove: async p => { removed.push(p); pending.delete(p); }
     },
     request: { post: async (url, data, opts) => {
       assert.equal(url, '/cgi-bin/cgi-upload');
@@ -68,8 +82,8 @@ function setup(options = {}) {
       const payload = await data.get('filedata').text();
       uploads.push({ target, payload });
       calls.push(target);
-      if (options.onUpload) await options.onUpload(target, payload);
-      if (target === path && options.saveError) throw new Error(options.saveError);
+      assert.notEqual(target, path, 'the browser must never overwrite the live config directly');
+      pending.set(target, payload);
       if (options.networkError) throw new Error(options.networkError);
       return {
         ok: !options.httpError,
@@ -80,8 +94,15 @@ function setup(options = {}) {
   });
   vm.runInContext("String.prototype.format = function(value) { return this.replace('%s', value); };", context);
   context.meowz = vm.runInContext('(function() {\n' + helperSource + '\n})()', context);
+  context.settings = vm.runInContext('(function() {\n' + settingsSource + '\n})()', context);
+  context.settings.prepare = value => {
+    if (options.transformError) throw new Error(options.transformError);
+    return options.prepare ? options.prepare(value) : value;
+  };
   const view = vm.runInContext('(function() {\n' + source + '\n})()', context);
-  return { view, content, uploads, notifications, removed, calls, timers };
+  view.saved = content;
+  return { view, content, uploads, notifications, removed, calls, timers, commits,
+    live: () => live, replaceExternally: value => { live = value; } };
 }
 
 function messages(state) { return JSON.stringify(state.notifications); }
@@ -98,9 +119,9 @@ test('large Unicode YAML loads and saves without RPC file transfers', async () =
   await actions[2].attrs.click({});
   const scratch = state.uploads[0].target;
   assert.match(scratch, scratchPattern);
-  assert.deepEqual(state.calls, [scratch, 'validate', path]);
-  assert.deepEqual(state.uploads.map(u => u.payload), Array(2).fill(state.content.replace(/\r\n/g, '\n')));
-  assert.deepEqual(state.removed, [state.uploads[0].target]);
+  assert.deepEqual(state.calls, [scratch, scratch.replace(/\.yaml$/, '-base.yaml'), 'commit']);
+  assert.deepEqual(state.uploads.map(u => u.payload), [state.content.replace(/\r\n/g, '\n'), state.content]);
+  assert.deepEqual(state.removed, state.uploads.map(u => u.target));
   assert.match(messages(state), /Configuration saved/);
   assert.doesNotMatch(JSON.stringify(tree), /<code>/);
 });
@@ -108,16 +129,18 @@ test('large Unicode YAML loads and saves without RPC file transfers', async () =
 test('saving appends a trailing newline', async () => {
   const state = setup();
   await state.view.handleSave(null, path);
-  assert.equal(state.uploads[1].payload, 'rules:\n  - MATCH,🎯Direct\n');
+  assert.equal(state.commits[0], 'rules:\n  - MATCH,🎯Direct\n');
 });
 
 for (const result of [{ code: 1, stderr: '\x1b[31mERROR bad YAML\x1b[0m' }, { code: 1 }]) {
   test('invalid configuration never replaces the live file: ' + JSON.stringify(result), async () => {
     const state = setup({ result });
     await state.view.handleSave(null, path);
-    assert.equal(state.uploads.length, 1);
-    assert.match(messages(state), /Invalid configuration, not saved/);
-    assert.deepEqual(state.removed, [state.uploads[0].target]);
+    assert.equal(state.uploads.length, 2);
+    assert.equal(state.commits.length, 0);
+    assert.equal(state.live(), state.content);
+    assert.match(messages(state), /Configuration not saved/);
+    assert.deepEqual(state.removed, state.uploads.map(u => u.target));
   });
 }
 
@@ -130,9 +153,10 @@ for (const options of [
   test('failed transfer/validation is reported and never saves: ' + JSON.stringify(options), async () => {
     const state = setup(options);
     await state.view.handleSave(null, path);
-    assert.equal(state.uploads.length, 1);
-    assert.deepEqual(state.removed, [state.uploads[0].target]);
-    assert.match(messages(state), /Unable to save/);
+    assert.equal(state.uploads.length, options.execError ? 2 : 1);
+    assert.equal(state.live(), state.content);
+    assert.equal(state.removed.length, 2);
+    assert.match(messages(state), /Configuration not saved/);
     assert.doesNotMatch(messages(state), /Configuration saved/);
   });
 }
@@ -156,8 +180,8 @@ test('a failed final upload does not claim the configuration was saved', async (
   await state.view.handleSave(null, path);
   const scratch = state.uploads[0].target;
   assert.match(scratch, scratchPattern);
-  assert.deepEqual(state.calls, [scratch, 'validate', path]);
-  assert.match(messages(state), /Unable to save.*No space left on device/);
+  assert.deepEqual(state.calls, [scratch, scratch.replace(/\.yaml$/, '-base.yaml'), 'commit']);
+  assert.match(messages(state), /Configuration not saved.*No space left on device/);
   assert.doesNotMatch(messages(state), /Configuration saved/);
 });
 
@@ -181,8 +205,8 @@ test('Configuration Save reapplies LuCI settings before validation and live uplo
   await state.view.handleSave(null, path);
   const scratch = state.uploads[0].target;
   assert.match(scratch, scratchPattern);
-  assert.deepEqual(state.calls, [scratch, 'validate', path]);
-  const saved = yaml.parseDocument(state.uploads[1].payload).toJS();
+  assert.deepEqual(state.calls, [scratch, scratch.replace(/\.yaml$/, '-base.yaml'), 'commit']);
+  const saved = yaml.parseDocument(state.commits[0]).toJS();
   assert.equal(saved.listeners[0].port, 7893);
   assert.equal(saved.dns.listen, '0.0.0.0:1053');
 });
@@ -199,7 +223,7 @@ test('saving reloads a running service after writing the validated YAML', async 
   await state.view.handleSave(null, path);
   const scratch = state.uploads[0].target;
   assert.match(scratch, scratchPattern);
-  assert.deepEqual(state.calls, [scratch, 'validate', path, 'restart']);
+  assert.deepEqual(state.calls, [scratch, scratch.replace(/\.yaml$/, '-base.yaml'), 'commit', 'restart']);
   assert.match(messages(state), /service restarted/);
   assert.deepEqual(state.notifications.map(n => n[2]), ['info']);
 });
@@ -249,7 +273,7 @@ test('editor tracks unsaved changes, reverts, and indents with spaces', async ()
   state.view.handleKey(path, { key: 's', metaKey: true, target: textarea, preventDefault: () => prevented++ });
   await new Promise(r => setImmediate(r));
   for (let i = 0; i < 20 && state.view.dirty; i++) await new Promise(r => setTimeout(r, 5));
-  assert.equal(state.uploads.at(-1).payload, 'a: 2\n');
+  assert.equal(state.commits.at(-1), 'a: 2\n');
   assert.equal(state.view.dirty, false);
 });
 
@@ -262,11 +286,13 @@ function deferred() {
 
 test('overlapping keyboard saves share one operation and preserve newer edits', { timeout: 2000 }, async () => {
   const entered = deferred(), release = deferred();
-  const textarea = { value: 'a: 1\n' };
-  const state = setup({ textarea, onUpload: async target => {
-    if (target === path) { entered.resolve(); await release.promise; }
+  const textarea = { value: 'a: edited\n' };
+  const state = setup({ textarea, content: 'a: initial\n', onCommit: async () => {
+    entered.resolve();
+    await release.promise;
   } });
-  state.view.render({ path, content: textarea.value });
+  state.view.render({ path, content: state.content });
+  textarea.value = 'a: 1\n';
   const saving = state.view.handleSave(null, path);
   await entered.promise;
   textarea.value = 'a: 2\n';
@@ -274,7 +300,7 @@ test('overlapping keyboard saves share one operation and preserve newer edits', 
   const repeated = state.view.handleSave(null, path);
   release.resolve();
   await Promise.all([saving, repeated]);
-  assert.equal(state.uploads.filter(u => u.target === path).length, 1);
+  assert.equal(state.commits.length, 1);
   assert.equal(textarea.value, 'a: 2\n');
   assert.equal(state.view.saved, 'a: 1\n');
   assert.equal(state.view.dirty, true);
@@ -294,11 +320,13 @@ test('concurrent validations use separate scratch files', async () => {
 
 test('edits typed during an upload are retained as unsaved', { timeout: 2000 }, async () => {
   const entered = deferred(), release = deferred();
-  const textarea = { value: 'a: 1\n' };
-  const state = setup({ textarea, onUpload: async target => {
-    if (target === path) { entered.resolve(); await release.promise; }
+  const textarea = { value: 'a: edited\n' };
+  const state = setup({ textarea, content: 'a: initial\n', onCommit: async () => {
+    entered.resolve();
+    await release.promise;
   } });
-  state.view.render({ path, content: textarea.value });
+  state.view.render({ path, content: state.content });
+  textarea.value = 'a: 1\n';
   const saving = state.view.handleSave(null, path);
   await entered.promise;
   textarea.value = 'a: 2\n';
@@ -315,6 +343,26 @@ test('a failed save releases the guard so the user can retry', async () => {
   await state.view.handleSave(null, path);
   options.saveError = null;
   await state.view.handleSave(null, path);
-  assert.equal(state.uploads.filter(u => u.target === path).length, 2);
+  assert.equal(state.calls.filter(call => call === 'commit').length, 2);
   assert.match(messages(state), /Configuration saved/);
+});
+
+test('stale editor save preserves new disk bytes and a reloaded edit keeps both unknown fields', async () => {
+  const textarea = { value: 'rules: []\nx-old: keep\n' };
+  const state = setup({ textarea, content: textarea.value, running: true });
+  state.view.render({ path, content: state.content });
+  const external = state.content + 'x-external: retained\n';
+  state.replaceExternally(external);
+  textarea.value = state.content + 'log-level: debug\n';
+  await state.view.handleSave(null, path);
+  assert.equal(state.live(), external);
+  assert.equal(state.commits.length, 0);
+  assert.ok(!state.calls.includes('restart'));
+  assert.match(messages(state), /Configuration changed on disk/);
+
+  state.view.render(await state.view.load());
+  textarea.value = external + 'log-level: debug\n';
+  await state.view.handleSave(null, path);
+  assert.equal(state.live(), textarea.value);
+  assert.equal(state.commits.length, 1);
 });
