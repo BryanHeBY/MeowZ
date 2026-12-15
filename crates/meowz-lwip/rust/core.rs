@@ -545,7 +545,7 @@ impl LwipCore {
         static LWIP_INIT: Once = Once::new();
         LWIP_INIT.call_once(|| unsafe { lwip_init() });
         if scope.is_some() {
-            Self::discard_residual_tcp();
+            Self::discard_residual_state();
         }
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1013,7 +1013,7 @@ impl LwipCore {
             self.finish_stream(id);
         }
         if self.scope.is_some() {
-            Self::discard_residual_tcp();
+            Self::discard_residual_state();
         }
         self.close_listener();
         self.remove_udp();
@@ -1027,7 +1027,7 @@ impl LwipCore {
         let _ = self.done_tx.send(true);
     }
 
-    fn discard_residual_tcp() {
+    fn discard_residual_state() {
         // Only the admitted core (or its constructor, after the previous
         // core's teardown) accesses lwIP's process-global lists. The accept
         // queue doesn't own half-open connections and graceful close can
@@ -1039,6 +1039,8 @@ impl LwipCore {
             while !tcp_tw_pcbs.is_null() {
                 tcp_abort(tcp_tw_pcbs);
             }
+            meowz_ip_reass_clear();
+            meowz_ip6_reass_clear();
         }
     }
 }

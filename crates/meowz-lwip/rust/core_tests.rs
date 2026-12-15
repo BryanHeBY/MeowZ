@@ -549,6 +549,49 @@ fn udp_test_fragments(ipv6: bool, mtu: u16, payload: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+#[tokio::test]
+async fn scoped_cutover_releases_pending_reassembly_without_output() {
+    use super::LwipCore;
+    use meowz_common::packet_epoch::PacketEpoch;
+
+    let _serial = STACK_LOCK.lock().await;
+    let expected_empty = || {
+        // The test has exclusive stack ownership before spawning any core.
+        assert_eq!(unsafe { crate::lwip::meowz_ip_reass_clear() }, 0);
+        assert_eq!(unsafe { crate::lwip::meowz_ip6_reass_clear() }, 0);
+    };
+    let seed = |core: &mut LwipCore| {
+        for ipv6 in [false, true] {
+            let first = udp_test_fragments(ipv6, 1280, &[0x27; 2048]).remove(0);
+            core.input(first);
+        }
+    };
+
+    // Scoped teardown retires both queues before signalling completion.
+    let scope = PacketEpoch::default();
+    let mut scoped = LwipCore::build(8, 8, 1500, Some(scope.clone())).unwrap();
+    seed(&mut scoped.core);
+    // Verify both ordinary input fragments reached the reassembly queues.
+    assert_eq!(unsafe { crate::lwip::meowz_ip_reass_clear() }, 1);
+    assert_eq!(unsafe { crate::lwip::meowz_ip6_reass_clear() }, 1);
+    assert!(scoped.egress_rx.try_recv().is_err());
+    seed(&mut scoped.core);
+    scope.retire();
+    scoped.core.teardown();
+    assert!(*scoped.done_rx.borrow());
+    assert!(scoped.egress_rx.try_recv().is_err());
+    expected_empty();
+
+    // A scoped attachment may also take ownership after an unscoped one.
+    let mut ordinary = LwipCore::build(8, 8, 1500, None).unwrap();
+    seed(&mut ordinary.core);
+    ordinary.core.teardown();
+    let mut successor = LwipCore::build(8, 8, 1500, Some(PacketEpoch::default())).unwrap();
+    expected_empty();
+    assert!(successor.egress_rx.try_recv().is_err());
+    successor.core.teardown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_fragmented_udp_reassembles() {
     let _serial = STACK_LOCK.lock().await;

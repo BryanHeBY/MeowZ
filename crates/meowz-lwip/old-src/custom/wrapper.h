@@ -6,3 +6,5 @@
 #include "../include/lwip/udp.h"
 #include "../include/lwip/ip_addr.h"
 #include "../include/lwip/priv/tcp_priv.h"
+#include "../include/lwip/ip4_frag.h"
+#include "../include/lwip/ip6_frag.h"
