@@ -339,22 +339,36 @@ async fn scheduled_refresh_reports_persistence_conflict_and_recovery() {
     );
 
     let prior_nodes = stale.raw.read().proxies.clone();
-    // The prior rebuild can republish the provider registry from the YAML.
-    // Reinstall the same in-memory adapter before the next attempt.
-    stale.provider_registry.publish(Arc::new(
-        [(
-            "fixture-feed".into(),
-            Arc::<Feed>::clone(&stale.feed) as Arc<dyn Proxy>,
-        )]
-        .into(),
-    ));
-    mark_due(&stale);
-    // Allow the real loop to reach its next sleep, then run the next due tick.
+    let previous_good = fs::read(&good.path).unwrap();
+    // A rebuild can republish the provider registry from the YAML. Restore
+    // the same in-memory feed before testing the next real timer tick.
+    for case in [&good, &stale] {
+        case.provider_registry.publish(Arc::new(
+            [(
+                "fixture-feed".into(),
+                Arc::<Feed>::clone(&case.feed) as Arc<dyn Proxy>,
+            )]
+            .into(),
+        ));
+        mark_due(case);
+    }
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(61)).await;
-    until(|| stale.feed.signals.accepted.load(Ordering::SeqCst) == 2).await;
+    until(|| {
+        good.feed.signals.accepted.load(Ordering::SeqCst) == 2
+            && stale.feed.signals.accepted.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    good.feed.signals.release.notify_one();
     stale.feed.signals.release.notify_one();
+    finish(&good).await;
     finish(&stale).await;
+    assert_eq!(
+        fs::read(good.path.with_extension("yaml.bak")).unwrap(),
+        previous_good,
+        "the same running scheduler must accept its previous save"
+    );
+    assert_eq!(entries("scheduled-success").len(), 1);
     assert_eq!(stale.raw.read().proxies, prior_nodes);
     let repeated = entries("scheduled-conflict");
     assert_eq!(repeated.len(), 1);
