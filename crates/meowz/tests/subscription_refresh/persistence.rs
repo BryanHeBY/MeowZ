@@ -93,7 +93,7 @@ impl ProxyAdapter for Feed {
 
     async fn dial_tcp(&self, _: &Metadata) -> meowz_common::Result<Box<dyn ProxyConn>> {
         let (client, mut server) = tokio::io::duplex(4096);
-        let signals = self.signals.clone();
+        let signals = Arc::clone(&self.signals);
         tokio::spawn(async move {
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -166,7 +166,11 @@ async fn arm(path: PathBuf, raw: RawConfig) -> Case {
     let feed = Arc::new(Feed::default());
     let provider_registry = meowz_proxy::dialer::ProxyRegistry::default();
     provider_registry.publish(Arc::new(
-        [("fixture-feed".into(), feed.clone() as Arc<dyn Proxy>)].into(),
+        [(
+            "fixture-feed".into(),
+            Arc::<Feed>::clone(&feed) as Arc<dyn Proxy>,
+        )]
+        .into(),
     ));
     let resolver = Arc::new(meowz_dns::Resolver::new(
         Vec::new(),
@@ -178,7 +182,7 @@ async fn arm(path: PathBuf, raw: RawConfig) -> Case {
     ));
     let tunnel = Tunnel::new(resolver);
     let mut loop_future = Box::pin(meowz::subscription_refresh::run_loop(
-        raw.clone(),
+        Arc::clone(&raw),
         tunnel.clone(),
         Some(path.to_str().unwrap().into()),
         Default::default(),
@@ -338,7 +342,11 @@ async fn scheduled_refresh_reports_persistence_conflict_and_recovery() {
     // The prior rebuild can republish the provider registry from the YAML.
     // Reinstall the same in-memory adapter before the next attempt.
     stale.provider_registry.publish(Arc::new(
-        [("fixture-feed".into(), stale.feed.clone() as Arc<dyn Proxy>)].into(),
+        [(
+            "fixture-feed".into(),
+            Arc::<Feed>::clone(&stale.feed) as Arc<dyn Proxy>,
+        )]
+        .into(),
     ));
     mark_due(&stale);
     // Allow the real loop to reach its next sleep, then run the next due tick.

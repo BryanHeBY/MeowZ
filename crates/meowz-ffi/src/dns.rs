@@ -61,7 +61,6 @@ impl Bridge {
         self.raw.lock().is_some()
     }
 
-    #[cfg(feature = "scoped-dns-ffi")]
     pub(crate) fn generation(&self) -> u64 {
         self.epoch.lock().0
     }
