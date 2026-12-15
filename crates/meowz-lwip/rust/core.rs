@@ -1008,6 +1008,16 @@ impl LwipCore {
     /// (which each took the global lock from whatever thread ran them).
     fn teardown(&mut self) {
         trace!("netstack core teardown");
+        // An accept callback may have allocated its context on the last
+        // input turn without the core handling NewStream yet. Adopt those
+        // contexts before disconnecting the pcbs. Discard all other queued
+        // work so teardown cannot send data on behalf of a retired owner.
+        self.cmd_rx.close();
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            if let Cmd::NewStream { .. } = cmd {
+                self.handle_cmd(cmd);
+            }
+        }
         let ids: Vec<StreamId> = self.streams.keys().copied().collect();
         for id in ids {
             self.finish_stream(id);

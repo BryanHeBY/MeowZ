@@ -550,6 +550,48 @@ fn udp_test_fragments(ipv6: bool, mtu: u16, payload: &[u8]) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn teardown_releases_an_accept_context_still_in_the_command_queue() {
+    use super::{CbCtx, Cmd, LwipCore};
+    use std::sync::{atomic::AtomicBool, Arc};
+    use tokio::sync::mpsc;
+
+    let _serial = STACK_LOCK.lock().await;
+    let mut stack = LwipCore::build(8, 8, 1500, None).unwrap();
+    let (read_tx, mut read_rx) = mpsc::unbounded_channel();
+    let (write_tx, write_rx) = mpsc::channel(1);
+    // lwIP has already released this synthetic PCB.  Only the queued
+    // ownership transfer still holds the Rust callback context.
+    let dead = Arc::new(AtomicBool::new(true));
+    let cbctx = Box::into_raw(Box::new(CbCtx {
+        id: 1,
+        read_tx: Some(read_tx),
+        cmd_tx: stack.cmd_tx.clone(),
+        local_addr: SocketAddr::from((CLIENT, 0)),
+        dead: Arc::clone(&dead),
+    }));
+    assert!(stack
+        .cmd_tx
+        .send(Cmd::NewStream {
+            id: 1,
+            pcb: 0,
+            write_rx,
+            cbctx: cbctx as usize,
+            dead: Arc::clone(&dead),
+        })
+        .is_ok());
+    assert_eq!(Arc::strong_count(&dead), 3);
+
+    stack.core.teardown();
+    assert!(*stack.done_rx.borrow());
+    assert_eq!(Arc::strong_count(&dead), 1);
+    assert!(write_tx.is_closed());
+    assert_eq!(
+        read_rx.try_recv().unwrap_err(),
+        mpsc::error::TryRecvError::Disconnected
+    );
+}
+
+#[tokio::test]
 async fn scoped_cutover_releases_pending_reassembly_without_output() {
     use super::LwipCore;
     use meowz_common::packet_epoch::PacketEpoch;
