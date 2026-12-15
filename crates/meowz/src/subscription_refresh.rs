@@ -500,10 +500,23 @@ pub async fn run_loop(
                             match persisted {
                                 Ok(persisted) => {
                                     if persisted {
+                                        raw_config.write().disk_revision =
+                                            candidate.disk_revision.clone();
                                         info!(subscription = %name, runtime_applied = true, persisted, "Subscription refreshed and saved");
                                     } else {
                                         warn!(subscription = %name, runtime_applied = true, persisted, "Subscription refreshed in memory. No backing config file (--config-string)");
                                     }
+                                    let update = update.or_else(|| {
+                                        (persisted && logbook::failing(logbook::kind::SUBSCRIPTION_UPDATE, &name))
+                                            .then(|| {
+                                                logbook::event(
+                                                    logbook::kind::SUBSCRIPTION_UPDATE,
+                                                    Level::Info,
+                                                    "Subscription refresh saved after a previous failure",
+                                                )
+                                                .subject(name.as_str())
+                                            })
+                                    });
                                     if let Some(update) = update {
                                         update
                                             .field("runtime_applied", true)

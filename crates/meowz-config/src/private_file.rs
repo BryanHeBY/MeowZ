@@ -8,13 +8,33 @@ use sha2::{Digest, Sha256};
 const OWNER_READ_WRITE: u32 = 0o600;
 
 /// The bytes last loaded or committed by this running configuration.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ConfigFileRevision {
     path: PathBuf,
     digest: Arc<Mutex<[u8; 32]>>,
 }
 
+impl Clone for ConfigFileRevision {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            digest: Arc::new(Mutex::new(
+                *self.digest.lock().expect("config revision lock"),
+            )),
+        }
+    }
+}
+
 impl ConfigFileRevision {
+    /// Only a save of this owner may advance its digest. Transfer that
+    /// owner into the blocking writer without sharing it with snapshots.
+    pub(crate) fn for_save(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            digest: Arc::clone(&self.digest),
+        }
+    }
+
     pub fn from_bytes(path: &Path, bytes: &[u8]) -> Self {
         Self {
             path: absolute_path(path),

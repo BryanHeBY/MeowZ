@@ -2564,7 +2564,11 @@ pub(crate) fn unique_scratch_path(path: &Path) -> PathBuf {
 /// hand-edited original (pre-existing shape).
 pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
-    private_file::save_config(Path::new(path), &yaml, raw.disk_revision.clone())?;
+    private_file::save_config(
+        Path::new(path),
+        &yaml,
+        raw.disk_revision.as_ref().map(ConfigFileRevision::for_save),
+    )?;
     info!("Config saved to {}", path);
     Ok(())
 }

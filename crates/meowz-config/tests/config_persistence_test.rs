@@ -745,3 +745,46 @@ fn raw_config_clone() {
         raw.subscriptions.as_ref().unwrap()[0].name
     );
 }
+
+#[tokio::test]
+async fn a_saved_snapshot_does_not_authorize_its_stale_clones() {
+    use meowz_config::{load_raw_config, save_raw_config_async};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    let backup = dir.path().join("config.yaml.bak");
+    let path = config.to_str().unwrap();
+    let original = b"mode: rule\nlog-level: info\nx-original: keep\n";
+    std::fs::write(&config, original).unwrap();
+    let mut accepted = load_raw_config(path).await.unwrap();
+    let mut stale = accepted.clone();
+
+    accepted.mode = Some("global".into());
+    save_raw_config(path, &accepted).unwrap();
+    let committed = std::fs::read(&config).unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+
+    stale.log_level = Some("debug".into());
+    let error = save_raw_config_async(path, &stale).await.unwrap_err();
+    assert!(error.to_string().contains("Configuration changed on disk"));
+    assert_eq!(std::fs::read(&config).unwrap(), committed);
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+
+    accepted.log_level = Some("warning".into());
+    save_raw_config_async(path, &accepted).await.unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), committed);
+    let external = b"mode: global\nlog-level: error\nx-original: keep\nx-external: preserve\n";
+    std::fs::write(&config, external).unwrap();
+    assert!(save_raw_config(path, &accepted).is_err());
+    assert_eq!(std::fs::read(&config).unwrap(), external);
+
+    let mut reloaded = load_raw_config(path).await.unwrap();
+    reloaded.log_level = Some("info".into());
+    save_raw_config_async(path, &reloaded).await.unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), external);
+    let reloaded = load_raw_config(path).await.unwrap();
+    assert_eq!(reloaded.mode.as_deref(), Some("global"));
+    assert_eq!(reloaded.log_level.as_deref(), Some("info"));
+    assert!(reloaded.extra.contains_key("x-original"));
+    assert!(reloaded.extra.contains_key("x-external"));
+}

@@ -2273,6 +2273,7 @@ async fn save_config(
     meowz_config::save_raw_config_async(backing_config_path(&state)?, &raw)
         .await
         .map_err(config_save_error)?;
+    state.raw_config.write().disk_revision = raw.disk_revision;
     Ok(Json(serde_json::json!({"message": "config saved"})))
 }
 
@@ -3831,6 +3832,9 @@ async fn persist_candidate(
             meowz_config::save_raw_config_async(path, snapshot)
                 .await
                 .map_err(config_save_error)?;
+            // The caller holds CONFIG_MUTATION and has committed this
+            // snapshot. Advance only the live owner to its written bytes.
+            state.raw_config.write().disk_revision = snapshot.disk_revision.clone();
             Ok(true)
         }
         Err(_) => {
