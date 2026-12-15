@@ -190,6 +190,17 @@ static void check_status(uint16_t port, const char *method, const char *path,
     }
 }
 
+static void assert_retired_policy(meowz_attachment *attachment,
+                                  const meowz_attachment_config *tun) {
+    meowz_attachment_config next = *tun;
+    next.flags |= MEOWZ_ATTACHMENT_BLOCK_UDP_443;
+    uint64_t unchanged = UINT64_MAX;
+    assert(meowz_attachment_wait_ready(attachment, 0) == MEOWZ_CLOSED);
+    assert(meowz_attachment_get_policy_revision(attachment, &unchanged) == MEOWZ_CLOSED);
+    assert(meowz_attachment_apply_policy(attachment, 1, &next, &unchanged) == MEOWZ_CLOSED);
+    assert(unchanged == UINT64_MAX);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 && meowz_abi_version() == 1u << 16);
     assert(meowz_scoped_dns_abi_version() == MEOWZ_SCOPED_DNS_ABI_V1);
@@ -297,6 +308,7 @@ int main(int argc, char **argv) {
     meowz_scoped_dns_request_v1 *old = atomic_exchange(&fixture.held, NULL);
     assert(old != NULL);
     assert(meowz_engine_network_changed(engine, 2) == MEOWZ_OK);
+    assert_retired_policy(attached, &tun);
     check_status(port, "GET", "/scoped-dns/status", authorization, 200, "{\"available\":false}");
     assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 1, 2, 1) == MEOWZ_EXPIRED);
     assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 2, 0, 1) == MEOWZ_EXPIRED);
@@ -321,6 +333,7 @@ int main(int argc, char **argv) {
     check_reply(pair[1], 0, private_ip);
 
     assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 3, 2, 0) == MEOWZ_OK);
+    assert_retired_policy(attached, &tun);
     assert(meowz_attachment_wait_stopped(attached, 15000) == MEOWZ_OK);
     assert(meowz_attachment_destroy(attached) == MEOWZ_OK);
     assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 4, 2, 1) == MEOWZ_OK);
