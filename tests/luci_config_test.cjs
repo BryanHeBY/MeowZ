@@ -366,3 +366,13 @@ test('stale editor save preserves new disk bytes and a reloaded edit keeps both 
   assert.equal(state.live(), textarea.value);
   assert.equal(state.commits.length, 1);
 });
+
+test('an unchanged invalid config does not request a restart', async () => {
+  const content = 'strict: true\nmode: invalid\n';
+  const state = setup({ content, running: true, result: { code: 1 } });
+  state.view.render({ path, content });
+  await state.view.handleSave(null, path);
+  assert.equal(state.calls.length, 0);
+  assert.equal(state.live(), content);
+  assert.match(messages(state), /Configuration unchanged/);
+});

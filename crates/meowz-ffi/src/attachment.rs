@@ -102,13 +102,14 @@ impl ForwardingPolicy {
 }
 
 impl Attachment {
-    fn with_ready_policy(&self, access: impl FnOnce() -> Status) -> Status {
+    fn with_ready_policy(&self, access: impl FnOnce(&mut u64) -> Status) -> Status {
         let Some(engine) = self.engine.upgrade() else {
             return Status::Closed;
         };
-        // Match the engine's lock order for retire and stop. The lease stays
-        // live until both the policy flags and their revision are committed.
-        let _state = engine.state.lock();
+        // Scoped retirement and policy publication share the engine lane.
+        // A legacy attachment has its own, short stop/policy lane instead.
+        let _state = self.scope.as_ref().map(|_| engine.state.lock());
+        let mut revision = self.policy.revision.lock();
         let _epoch = match &self.scope {
             Some(scope) => match scope.acquire() {
                 Some(lease) => Some(lease),
@@ -119,7 +120,12 @@ impl Attachment {
         if self.ready_result() != Some(Status::Ok) {
             return Status::Closed;
         }
-        access()
+        access(&mut revision)
+    }
+
+    pub(crate) fn cancel_policy(&self) {
+        let _revision = self.policy.revision.lock();
+        self.stop.cancel();
     }
 }
 
@@ -133,8 +139,8 @@ pub unsafe extern "C" fn meowz_attachment_get_policy_revision(
     let (Some(attachment), Some(out)) = (unsafe { (handle.as_ref(), out.as_mut()) }) else {
         return Status::Invalid;
     };
-    attachment.with_ready_policy(|| {
-        *out = *attachment.policy.revision.lock();
+    attachment.with_ready_policy(|revision| {
+        *out = *revision;
         Status::Ok
     })
 }
@@ -155,8 +161,7 @@ pub unsafe extern "C" fn meowz_attachment_apply_policy(
         Ok(settings) => settings,
         Err(status) => return status,
     };
-    attachment.with_ready_policy(|| {
-        let mut revision = attachment.policy.revision.lock();
+    attachment.with_ready_policy(|revision| {
         if *revision != expected {
             return Status::Expired;
         }
@@ -244,9 +249,12 @@ where
         };
         {
             let state = owner.state.lock();
-            worker
-                .state
-                .send_replace(AttachmentState::Finishing(status));
+            {
+                let _revision = worker.policy.revision.lock();
+                worker
+                    .state
+                    .send_replace(AttachmentState::Finishing(status));
+            }
             #[cfg(feature = "scoped-dns-ffi")]
             owner.invalidate_scoped_dns(&state);
             owner.changed.notify_all();
@@ -449,6 +457,26 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn legacy_stop_and_policy_can_run_while_engine_lane_is_held() {
+        let (engine, attachment, _) = fixture(None);
+        attachment.state.send_replace(AttachmentState::Ready);
+        let held = engine.state.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut revision = 0;
+            let before =
+                unsafe { meowz_attachment_get_policy_revision(&attachment, &mut revision) };
+            let stop = unsafe { crate::meowz_attachment_request_stop(&attachment) };
+            let after = unsafe { meowz_attachment_get_policy_revision(&attachment, &mut revision) };
+            tx.send((before, stop, after, revision)).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), (Status::Ok, Status::Ok, Status::Closed, 1));
     }
 
     #[test]

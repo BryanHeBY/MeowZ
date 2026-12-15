@@ -502,9 +502,21 @@ impl ProxySelection for UrlTestGroup {
         // suppressed for this generation even if the store write is
         // fenced out; `""` on disk is the same cleared pin upstream
         // persists.
-        *self.fixed.write() = Some(name.map_or_else(SmolStr::default, SmolStr::from));
+        let name = name.unwrap_or("");
+        {
+            let mut fixed = self.fixed.write();
+            let previous = fixed.clone().or_else(|| {
+                self.store
+                    .as_ref()
+                    .and_then(|store| store.get(&self.name))
+                    .map(SmolStr::from)
+            });
+            let _publication = (previous.as_deref().unwrap_or("") != name)
+                .then(meowz_common::route_check::publishing);
+            *fixed = Some(SmolStr::from(name));
+        }
         if let Some(store) = &self.store {
-            store.set(&self.name, name.unwrap_or(""));
+            store.set(&self.name, name);
         }
     }
 

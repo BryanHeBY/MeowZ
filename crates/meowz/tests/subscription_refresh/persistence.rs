@@ -100,16 +100,21 @@ impl ProxyAdapter for Feed {
                 request.push(server.read_u8().await.unwrap());
                 assert!(request.len() < 4096);
             }
-            assert!(request.starts_with(b"GET /scheduled HTTP/1.1\r\n"));
+            let body = if request.starts_with(b"GET /broken HTTP/1.1\r\n") {
+                "proxies: {broken: true}\n"
+            } else {
+                assert!(request.starts_with(b"GET /scheduled HTTP/1.1\r\n"));
+                BODY
+            };
             signals.accepted.fetch_add(1, Ordering::SeqCst);
             signals.request_arrived.notify_one();
             signals.release.notified().await;
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                BODY.len()
+                body.len()
             );
             server.write_all(header.as_bytes()).await.unwrap();
-            server.write_all(BODY.as_bytes()).await.unwrap();
+            server.write_all(body.as_bytes()).await.unwrap();
         });
         Ok(Box::new(MemoryStream(client)))
     }
@@ -161,7 +166,8 @@ fn install_input(root: &Path, label: &str) -> (PathBuf, String) {
     (path, initial)
 }
 
-async fn arm(path: PathBuf, raw: RawConfig) -> Case {
+async fn arm(path: PathBuf, loaded: (RawConfig, meowz_config::ConfigFileRevision)) -> Case {
+    let (raw, revision) = loaded;
     let raw = Arc::new(RwLock::new(raw));
     let feed = Arc::new(Feed::default());
     let provider_registry = meowz_proxy::dialer::ProxyRegistry::default();
@@ -181,10 +187,11 @@ async fn arm(path: PathBuf, raw: RawConfig) -> Case {
         false,
     ));
     let tunnel = Tunnel::new(resolver);
-    let mut loop_future = Box::pin(meowz::subscription_refresh::run_loop(
+    let mut loop_future = Box::pin(meowz::subscription_refresh::run_loop_with_revision(
         Arc::clone(&raw),
         tunnel.clone(),
         Some(path.to_str().unwrap().into()),
+        Some(Arc::new(revision)),
         Default::default(),
         Default::default(),
         Default::default(),
@@ -245,8 +252,8 @@ async fn stop(case: Case) {
     assert!(case.loop_task.await.unwrap_err().is_cancelled());
 }
 
-async fn load(path: &Path) -> RawConfig {
-    meowz_config::load_raw_config(path.to_str().unwrap())
+async fn load(path: &Path) -> (RawConfig, meowz_config::ConfigFileRevision) {
+    meowz_config::load_raw_config_with_revision(path.to_str().unwrap())
         .await
         .unwrap()
 }
@@ -384,8 +391,8 @@ async fn scheduled_refresh_reports_persistence_conflict_and_recovery() {
     stop(good).await;
     stop(stale).await;
     let reloaded = load(&reload_path).await;
-    assert!(reloaded.extra.contains_key("x-loaded"));
-    assert!(reloaded.extra.contains_key("x-external"));
+    assert!(reloaded.0.extra.contains_key("x-loaded"));
+    assert!(reloaded.0.extra.contains_key("x-external"));
     let recovered = arm(reload_path, reloaded).await;
     tokio::time::advance(Duration::from_secs(61)).await;
     until(|| recovered.feed.signals.accepted.load(Ordering::SeqCst) == 1).await;
@@ -416,4 +423,38 @@ async fn scheduled_refresh_reports_persistence_conflict_and_recovery() {
     assert_fields(&readback.entries[0], true);
     assert_fields(&readback.entries[1], false);
     assert_eq!(readback.entries[1].count, 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retired_subscription_failure_does_not_skip_the_new_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, initial) = install_input(dir.path(), "source-replaced");
+    let initial = initial.replace("/scheduled", "/broken");
+    fs::write(&path, initial).unwrap();
+    let loaded = load(&path).await;
+    tokio::time::pause();
+    let case = arm(path, loaded).await;
+    tokio::time::advance(Duration::from_secs(61)).await;
+    until(|| case.feed.signals.accepted.load(Ordering::SeqCst) == 1).await;
+    {
+        let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
+        let mut raw = case.raw.write();
+        let current = &mut raw.subscriptions.as_mut().unwrap()[0];
+        current.url = current.url.replace("/broken", "/scheduled");
+        current.interval = None;
+        current.last_updated = None;
+    }
+    case.feed.signals.release.notify_one();
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        case.raw.read().subscriptions.as_ref().unwrap()[0].last_updated,
+        None
+    );
+    tokio::time::advance(Duration::from_secs(61)).await;
+    until(|| case.feed.signals.accepted.load(Ordering::SeqCst) == 2).await;
+    case.feed.signals.release.notify_one();
+    finish(&case).await;
+    stop(case).await;
 }

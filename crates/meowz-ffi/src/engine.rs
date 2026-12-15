@@ -243,6 +243,12 @@ impl Engine {
             .name("meowz-engine".into())
             .spawn(move || {
                 let result = run_with_logging(&engine, config);
+                // Close admission before retiring host callbacks. A setter
+                // holds the same lane when publishing a new scope.
+                {
+                    let _state = engine.state.lock();
+                    engine.stop.cancel();
+                }
                 if result.is_err() {
                     meowz_common::logbook::engine_stopped(meowz_common::logbook::Stop::Failed(
                         "embedded engine failed",
@@ -288,6 +294,7 @@ impl Engine {
 
     fn finish(&self, error: Option<anyhow::Error>) {
         let mut state = self.state.lock();
+        self.stop.cancel();
         state.ready = None;
         state.stopped =
             Some(error.as_ref().map_or(

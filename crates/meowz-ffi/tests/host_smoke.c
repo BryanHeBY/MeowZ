@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -254,6 +255,71 @@ static int32_t raw_dns(void *context, uint64_t id, uint64_t generation,
 static int32_t persist_dns(void *context) {
     int *attempts = context;
     return ++*attempts > 1;
+}
+
+struct persistence_overlap {
+    meowz_engine *engine;
+    meowz_attachment *attachment;
+    meowz_dns_candidate *candidate;
+    atomic_bool in_callback;
+    atomic_bool release;
+    atomic_bool stop_returned;
+};
+
+static int wait_flag(const atomic_bool *flag) {
+    const struct timespec interval = {0, 1000000};
+    for (int i = 0; i < 3000; i++) {
+        if (atomic_load(flag)) return 1;
+        nanosleep(&interval, NULL);
+    }
+    return 0;
+}
+
+static int32_t hold_persistence(void *context) {
+    struct persistence_overlap *overlap = context;
+    atomic_store(&overlap->in_callback, 1);
+    while (!atomic_load(&overlap->release)) {
+        const struct timespec interval = {0, 1000000};
+        nanosleep(&interval, NULL);
+    }
+    return 0;
+}
+
+static void *commit_with_held_persistence(void *context) {
+    struct persistence_overlap *overlap = context;
+    uint64_t revision = 0;
+    assert(meowz_engine_commit_dns(overlap->engine, overlap->candidate, hold_persistence,
+        overlap, &revision) == MEOWZ_FAILED);
+    return NULL;
+}
+
+static void *stop_while_persisting(void *context) {
+    struct persistence_overlap *overlap = context;
+    uint64_t policy = 0;
+    assert(meowz_attachment_get_policy_revision(overlap->attachment, &policy) == MEOWZ_OK);
+    assert(policy == 2);
+    assert(meowz_attachment_request_stop(overlap->attachment) == MEOWZ_OK);
+    atomic_store(&overlap->stop_returned, 1);
+    return NULL;
+}
+
+static void request_stop_during_persistence(meowz_engine *engine, meowz_attachment *attachment) {
+    struct persistence_overlap overlap = {.engine = engine, .attachment = attachment};
+    uint64_t revision = 0;
+    assert(meowz_engine_get_dns_revision(engine, &revision) == MEOWZ_OK);
+    assert(meowz_engine_prepare_dns(engine, revision,
+        bytes("enable: true\nenhanced-mode: redir-host\nnameserver: [127.0.0.1:9]"),
+        &overlap.candidate, NULL, 0, NULL) == MEOWZ_OK);
+    pthread_t writer, stopper;
+    assert(pthread_create(&writer, NULL, commit_with_held_persistence, &overlap) == 0);
+    assert(wait_flag(&overlap.in_callback));
+    assert(pthread_create(&stopper, NULL, stop_while_persisting, &overlap) == 0);
+    int returned_before_persistence = wait_flag(&overlap.stop_returned);
+    atomic_store(&overlap.release, 1);
+    assert(pthread_join(writer, NULL) == 0);
+    assert(pthread_join(stopper, NULL) == 0);
+    assert(returned_before_persistence);
+    meowz_dns_candidate_release(overlap.candidate);
 }
 
 int main(int argc, char **argv) {
@@ -518,7 +584,7 @@ int main(int argc, char **argv) {
         check_dns(pair[1], 53, 0);
         assert(meowz_attachment_destroy(attachment) == MEOWZ_BUSY);
         if (i == 0) {
-            assert(meowz_attachment_request_stop(attachment) == MEOWZ_OK);
+            request_stop_during_persistence(engine, attachment);
         } else {
             assert(meowz_engine_request_stop(engine) == MEOWZ_OK);
         }

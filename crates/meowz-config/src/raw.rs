@@ -878,8 +878,6 @@ pub struct RawGeoXUrl {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawConfig {
-    #[serde(skip)]
-    pub disk_revision: Option<crate::ConfigFileRevision>,
     pub port: Option<u16>,
     pub socks_port: Option<u16>,
     pub mixed_port: Option<u16>,

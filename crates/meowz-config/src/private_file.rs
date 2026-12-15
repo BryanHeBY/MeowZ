@@ -42,6 +42,12 @@ impl ConfigFileRevision {
         }
     }
 
+    /// Adopt the exact bytes of the backing document after a successful reload.
+    /// The caller must hold the runtime's configuration mutation lane.
+    pub fn admit(&self, bytes: &[u8]) {
+        *self.digest.lock().expect("config revision lock") = Sha256::digest(bytes).into();
+    }
+
     fn applies_to(&self, path: &Path) -> bool {
         self.path == absolute_path(path)
     }
@@ -117,7 +123,6 @@ fn prepare_save(
     yaml: &str,
     revision: Option<ConfigFileRevision>,
 ) -> io::Result<PendingSave> {
-    let revision = revision.filter(|revision| revision.applies_to(path));
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".save.lock");
     let mut options = OpenOptions::new();
@@ -146,7 +151,13 @@ fn prepare_save(
 }
 
 pub(crate) fn check_revision(path: &Path, revision: Option<&ConfigFileRevision>) -> io::Result<()> {
-    if let Some(revision) = revision.filter(|revision| revision.applies_to(path)) {
+    if let Some(revision) = revision {
+        if !revision.applies_to(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configuration revision belongs to a different path",
+            ));
+        }
         let expected = *revision.digest.lock().expect("config revision lock");
         let mut options = OpenOptions::new();
         options.read(true);

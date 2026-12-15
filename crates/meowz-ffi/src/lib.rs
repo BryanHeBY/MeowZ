@@ -507,21 +507,22 @@ pub unsafe extern "C" fn meowz_attachment_request_stop(handle: *const Attachment
     let Some(attachment) = (unsafe { handle.as_ref() }) else {
         return Status::Invalid;
     };
-    if let Some(engine) = attachment.engine.upgrade() {
-        let state = engine.state.lock();
-        #[cfg(feature = "scoped-dns-ffi")]
-        if state
-            .attachment
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, attachment))
-        {
-            engine.invalidate_scoped_dns(&state);
+    #[cfg(feature = "scoped-dns-ffi")]
+    if attachment.scope.is_some() {
+        if let Some(engine) = attachment.engine.upgrade() {
+            let state = engine.state.lock();
+            if state
+                .attachment
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, attachment))
+            {
+                engine.invalidate_scoped_dns(&state);
+            }
+            attachment.cancel_policy();
+            return Status::Ok;
         }
-        attachment.stop.cancel();
-        drop(state);
-    } else {
-        attachment.stop.cancel();
     }
+    attachment.cancel_policy();
     Status::Ok
 }
 

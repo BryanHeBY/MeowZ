@@ -246,7 +246,10 @@ async function api(path, opts) {
     const text = await res.text();
     throw new Error(text || res.statusText);
   }
-  if (res.status === 204) return null;
+  if (res.status === 204) {
+    const persisted = res.headers.get('x-meowz-config-persisted');
+    return persisted === null ? null : { persisted: persisted === 'true' };
+  }
   return res.json();
 }
 
@@ -362,7 +365,9 @@ async function addSubscription() {
   if (!name || !url) return toast('Name and URL required', 'error');
   try {
     const r = await api('/api/subscriptions', { method: 'POST', body: JSON.stringify({ name, url, interval }) });
-    toast(`Added: ${r.proxy_count} proxies, ${r.group_count} groups, ${r.rule_count} rules`, 'success');
+    toast(r.persisted === false
+      ? 'Added in memory. Configuration was not saved.'
+      : `Added: ${r.proxy_count} proxies, ${r.group_count} groups, ${r.rule_count} rules`, r.persisted === false ? 'error' : 'success');
     document.getElementById('sub-name').value = '';
     document.getElementById('sub-url').value = '';
     document.getElementById('sub-interval').value = '';
@@ -373,7 +378,9 @@ async function addSubscription() {
 async function refreshSub(name) {
   try {
     const r = await api(`/api/subscriptions/${encodeURIComponent(name)}/refresh`, { method: 'POST' });
-    toast(`Refreshed: ${r.proxy_count} proxies, ${r.group_count} groups, ${r.rule_count} rules`, 'success');
+    toast(r.persisted === false
+      ? 'Refreshed in memory. Configuration was not saved.'
+      : `Refreshed: ${r.proxy_count} proxies, ${r.group_count} groups, ${r.rule_count} rules`, r.persisted === false ? 'error' : 'success');
     loadSubscriptions();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }
@@ -381,8 +388,10 @@ async function refreshSub(name) {
 async function deleteSub(name) {
   if (!confirm(`Delete subscription "${name}"? This removes the nodes, groups, and rules it contributed.`)) return;
   try {
-    await api(`/api/subscriptions/${encodeURIComponent(name)}`, { method: 'DELETE' });
-    toast('Subscription deleted', 'success');
+    const r = await api(`/api/subscriptions/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    toast(r?.persisted === false
+      ? 'Subscription deleted in memory. Saving configuration failed.'
+      : 'Subscription deleted', r?.persisted === false ? 'error' : 'success');
     loadSubscriptions();
   } catch (e) { toast('Failed: ' + e.message, 'error'); }
 }

@@ -82,18 +82,23 @@ return view.extend({
 		var self = this;
 		var textarea = document.getElementById('meowz-yaml');
 		var original = textarea.value;
+		var baseline = self.saved;
 		var content = original.replace(/\r\n/g, '\n');
 		if (!/\n$/.test(content))
 			content += '\n';
 
 		return this.saving = Promise.resolve().then(function() {
 			content = settings.prepare(content);
-			return settings.commit(path, self.saved, content);
+			return settings.commit(path, baseline, content);
 		}).then(function() {
 			// Keep edits entered while validation/upload was in progress.
 			if (textarea.value === original) textarea.value = content;
 			self.saved = content;
 			self.updateStatus();
+			if (content === baseline) {
+				meowz.addTimeLimitedNotification(null, E('p', _('Configuration unchanged.')), 3000, 'info');
+				return;
+			}
 			return meowz.serviceRunning().then(function(running) {
 				if (!running) return false;
 				return fs.exec('/etc/init.d/meowz', ['restart']).then(function(res) {

@@ -240,6 +240,8 @@ int main(int argc, char **argv) {
     assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 1, 0, 1) == MEOWZ_OK);
     assert(meowz_engine_start(engine) == MEOWZ_OK);
     assert(meowz_engine_wait_ready(engine, 15000) == MEOWZ_FAILED);
+    assert(meowz_engine_wait_stopped(engine, 0) == MEOWZ_FAILED);
+    assert(meowz_engine_scoped_dns_set_epoch_v1(engine, 2, 0, 1) == MEOWZ_CLOSED);
     char diagnostic[256];
     assert(meowz_engine_error(engine, diagnostic, sizeof(diagnostic), NULL) == MEOWZ_OK);
     assert(strstr(diagnostic, "requires literal, untagged UDP or TCP") != NULL);

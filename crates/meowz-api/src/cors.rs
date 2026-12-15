@@ -146,11 +146,13 @@ pub async fn handle(
                         HeaderValue::from_str(&origin).unwrap_or(STAR)
                     },
                 );
-                if h.contains_key(CONFIG_RELOAD_TUN_HEADER) {
-                    h.append(
-                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                        HeaderValue::from_static(CONFIG_RELOAD_TUN_HEADER),
-                    );
+                for name in [CONFIG_RELOAD_TUN_HEADER, "x-meowz-config-persisted"] {
+                    if h.contains_key(name) {
+                        h.append(
+                            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                            HeaderValue::from_static(name),
+                        );
+                    }
                 }
             }
         }

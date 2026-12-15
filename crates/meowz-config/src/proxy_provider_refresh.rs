@@ -303,13 +303,13 @@ async fn health_check_loop(
         // sleep listens on that provider's member-commit Notify, so a
         // registry swap rebinds the wait to the live provider — parked on
         // a retired one's Notify the loop would only ever wake on ticks.
-        let Some(registry) = registry.upgrade() else {
+        let Some(live_registry) = registry.upgrade() else {
             return;
         };
-        let provider = registry.get(&name).map(|e| Arc::clone(e.value()));
+        let provider = live_registry.get(&name).map(|e| Arc::clone(e.value()));
         // Release the registry `Arc` before the long wait/probe — same
         // swapped-generation pinning concern as [`refresh_loop`].
-        drop(registry);
+        drop(live_registry);
         let Some(provider) = provider else {
             debug!(provider = %name, "proxy-provider gone; health-check task idle until reconcile aborts it");
             ticker.tick().await;
@@ -327,11 +327,22 @@ async fn health_check_loop(
         // a payload landing between ticks is probed on arrival, not an
         // interval late (a commit made before this wait left a stored
         // permit and fires the first `notified()` immediately). The
-        // generation parked on may swap out mid-sleep; the probe below
-        // still runs on it — harmless — and the next iteration rebinds.
+        // generation parked on may swap out mid-sleep, so confirm that
+        // it is still registered before resolving the member snapshot.
         tokio::select! {
             _ = ticker.tick() => {}
             _ = provider.members_changed().notified() => {}
+        }
+        let revision = meowz_common::route_check::current_revision();
+        let Some(live_registry) = registry.upgrade() else {
+            return;
+        };
+        let still_registered = live_registry
+            .get(&name)
+            .is_some_and(|entry| Arc::ptr_eq(entry.value(), &provider));
+        drop(live_registry);
+        if !still_registered {
+            continue;
         }
         let members: Vec<_> = provider
             .proxies()
@@ -348,12 +359,13 @@ async fn health_check_loop(
         }
         let expected = (!hc.expected_status.is_empty()).then_some(hc.expected_status.as_str());
         debug!(provider = %name, members = members.len(), "proxy-provider health-check");
-        let _ = meowz_proxy::health::probe_many_bounded(
+        let _ = meowz_proxy::health::probe_many_at_revision(
             members,
             &hc.url,
             expected,
             Duration::from_millis(hc.timeout.max(1)),
             meowz_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
+            revision,
         )
         .await;
     }

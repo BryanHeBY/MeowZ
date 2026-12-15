@@ -750,10 +750,11 @@ fn run_application_inner(
         // `tun.auto-route: global` config needs its outbound-interface
         // binding in place before the first of those sockets exists
         // (issue #695) — see `preinstall_global_route_binding`.
-        let raw = if let Some(ref cs) = args.config_string {
-            parse_config_string(cs)?
+        let (raw, config_revision) = if let Some(ref cs) = args.config_string {
+            (parse_config_string(cs)?, None)
         } else {
-            meowz_config::load_raw_config(&config_path).await?
+            let (raw, revision) = meowz_config::load_raw_config_with_revision(&config_path).await?;
+            (raw, Some(Arc::new(revision)))
         };
 
         // `log-level:` is the deployment's stated level — apply it to the
@@ -951,6 +952,7 @@ fn run_application_inner(
             // (PUT/save, subscription write-back) must not invent one
             // (issue #717).
             args.config_string.is_none().then_some(config_path),
+            config_revision,
             log_tx,
             shutdown,
             on_ready,
@@ -1915,9 +1917,11 @@ async fn bind_multi_tcp_sockets(
     Ok(sockets)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     config: meowz_config::Config,
     config_path: Option<String>,
+    config_revision: Option<Arc<meowz_config::ConfigFileRevision>>,
     log_tx: tokio::sync::broadcast::Sender<meowz_api::log_stream::LogMessage>,
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
@@ -2130,6 +2134,7 @@ async fn run(
         let raw_config = Arc::clone(&raw_config);
         let tunnel = tunnel.clone();
         let config_path = config_path.clone();
+        let config_revision = config_revision.clone();
         let dns_server = Arc::clone(&dns_server_handle);
         let rule_providers = Arc::clone(&rule_providers);
         let proxy_providers = Arc::clone(&proxy_providers);
@@ -2140,10 +2145,11 @@ async fn run(
         // right dependency set for the prospective-route sweep.
         let running_listeners = config.listeners.named.clone();
         tokio::spawn(async move {
-            meowz::subscription_refresh::run_loop(
+            meowz::subscription_refresh::run_loop_with_revision(
                 raw_config,
                 tunnel,
                 config_path,
+                config_revision,
                 dns_server,
                 rule_providers,
                 proxy_providers,
@@ -2887,6 +2893,7 @@ async fn run(
                             as meowz_api::routes::NtpReconcile
                     }),
                 )
+                .with_config_revision(config_revision.clone())
                 .with_listener_status(named_activation.status()),
             );
             // Every configured endpoint attempts its own bind: the plain TCP

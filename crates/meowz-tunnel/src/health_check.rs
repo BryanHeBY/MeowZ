@@ -101,6 +101,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             return;
         };
+        let revision = meowz_common::route_check::current_revision();
         let route = inner.route();
         let proxies = &route.proxies;
         let Some(group) = proxies.get(spec.group_name.as_str()).cloned() else {
@@ -151,8 +152,11 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
                 PROBE_TIMEOUT,
             )
             .await;
-            (probe.complete)(delay.ok());
-            last_probed_generation = generation;
+            if meowz_common::route_check::commit_if_current(revision, || {
+                (probe.complete)(delay.ok());
+            }) {
+                last_probed_generation = generation;
+            }
             continue;
         }
         // Resolve through the group, not the route table: `use:` /
@@ -187,7 +191,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
 
         let mut alive_count = 0u32;
         let mut total_count = 0u32;
-        for member in meowz_proxy::health::sweep_members(
+        for member in meowz_proxy::health::sweep_members_at_revision(
             members,
             &fronts,
             &spec.url,
@@ -195,6 +199,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             PROBE_TIMEOUT,
             meowz_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
             hold,
+            revision,
         )
         .await
         {
@@ -214,6 +219,9 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
         // the probes must still trigger the next tick).  Consuming it
         // earlier would let a tick with zero resolved members starve a
         // lazy group of its next probe.
+        if revision.is_none() || meowz_common::route_check::current_revision() != revision {
+            continue;
+        }
         if total_count > 0 {
             last_probed_generation = generation;
         }
@@ -227,7 +235,16 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             // A block outlives the gap to the next round, which probes
             // the member again if it is among those the round tries: one
             // that still fails stays blocked, one that passes is cleared.
-            probe_chain_targets(&spec, &group, chain, proxies, expected_status, hold).await;
+            probe_chain_targets(
+                &spec,
+                &group,
+                chain,
+                proxies,
+                expected_status,
+                hold,
+                revision,
+            )
+            .await;
         }
     }
 }
@@ -242,6 +259,7 @@ async fn probe_chain_targets(
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
     expected_status: Option<&str>,
     hold: Duration,
+    revision: Option<u64>,
 ) {
     for (target, owners) in chain.targets() {
         let Some(owner) = owners
@@ -255,7 +273,7 @@ async fn probe_chain_targets(
             );
             continue;
         };
-        let report = meowz_proxy::health::probe_chain_target(
+        let report = meowz_proxy::health::probe_chain_at_revision(
             group,
             &target,
             &owner,
@@ -263,6 +281,7 @@ async fn probe_chain_targets(
             expected_status,
             PROBE_TIMEOUT,
             hold,
+            revision,
         )
         .await;
         if !report.reached.is_empty() || !report.blocked.is_empty() || !report.failed.is_empty() {
@@ -627,6 +646,7 @@ mod tests {
         name: String,
         health: meowz_common::ProxyHealth,
         dials: std::sync::atomic::AtomicUsize,
+        first_probe: Option<(Arc<tokio::sync::Notify>, bool)>,
     }
 
     impl ProbeMock {
@@ -635,6 +655,7 @@ mod tests {
                 name: name.to_string(),
                 health: meowz_common::ProxyHealth::new(),
                 dials: std::sync::atomic::AtomicUsize::new(0),
+                first_probe: None,
             })
         }
 
@@ -665,8 +686,17 @@ mod tests {
             &self,
             _metadata: &Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
-            self.dials
+            let dial = self
+                .dials
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some((release, success)) = self.first_probe.as_ref().filter(|_| dial == 0) {
+                release.notified().await;
+                if !success {
+                    return Err(meowz_common::MeowZError::Proxy(
+                        "controlled old failure".into(),
+                    ));
+                }
+            }
             Ok(Box::new(Canned204Conn::new()))
         }
 
@@ -814,6 +844,54 @@ mod tests {
         assert_eq!(b.dials(), b_before + 1, "probe resumed after new use");
 
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_probe_discards_success_and_failure_across_network_change() {
+        use meowz_common::ProxyAdapter as _;
+        for old_succeeds in [false, true] {
+            let tunnel = Tunnel::new(Arc::new(meowz_dns::Resolver::new(
+                Vec::new(),
+                Vec::new(),
+                meowz_common::DnsMode::Normal,
+                Default::default(),
+                false,
+                false,
+            )));
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut member = ProbeMock::named("member");
+            Arc::get_mut(&mut member).unwrap().first_probe =
+                Some((Arc::clone(&release), old_succeeds));
+            let group = Arc::new(meowz_proxy::FallbackGroup::new(
+                "lazy-fb",
+                vec![member.clone()],
+            ));
+            tunnel_with_lazy_fallback(&tunnel, &group, &[("member", member.clone())]);
+            let task = tokio::spawn(run_health_check_loop(
+                Arc::downgrade(tunnel.inner()),
+                HealthCheckSpec {
+                    group_name: "lazy-fb".into(),
+                    url: "http://probe.test/204".into(),
+                    interval_secs: 2,
+                    lazy: false,
+                },
+            ));
+            until(Duration::from_secs(1), || member.dials() == 1).await;
+            tunnel.flush_for_outbound_interface_change(crate::TrackedTcp::Cancel, []);
+            let new_delay = if old_succeeds { 0 } else { 37 };
+            member.health().record_delay(new_delay);
+            release.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(member.last_delay(), new_delay);
+            assert_eq!(member.delay_history().len(), 1);
+            assert_eq!(member.alive(), !old_succeeds);
+
+            until(Duration::from_secs(3), || member.delay_history().len() == 2).await;
+            assert!(member.alive());
+            assert_eq!(member.dials(), 2);
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
     }
 
     #[tokio::test(start_paused = true)]

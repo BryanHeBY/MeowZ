@@ -4811,21 +4811,37 @@ async fn add_subscription_merges_with_local_config() {
 #[tokio::test]
 async fn subscription_delete_reports_runtime_commit_when_disk_version_changed() {
     let _globals_lane = process_globals_lane().await;
-    let state = test_state_default();
+    let mut state = test_state_default();
+    let fixture = Arc::get_mut(&mut state).unwrap();
+    fixture.secret = Some("fixture-token".into());
+    fixture.cors.allow_origins = vec!["https://panel.test".into()];
     let path = state.config_path.as_deref().unwrap();
     let original =
         "mode: rule\nsubscriptions:\n  - { name: stale, url: 'http://fixture.invalid/feed' }\n";
     std::fs::write(path, original).unwrap();
-    let loaded = meowz_config::load_raw_config(path).await.unwrap();
+    let (loaded, revision) = meowz_config::load_raw_config_with_revision(path)
+        .await
+        .unwrap();
     *state.raw_config.write() = loaded;
     let external = format!("{original}x-external: preserved\n");
     std::fs::write(path, &external).unwrap();
 
-    let app = create_router(Arc::clone(&state));
+    let app = create_router(Arc::clone(&state))
+        .layer(axum::Extension(Arc::new(revision)))
+        .layer(axum::middleware::map_request(
+            |mut request: axum::extract::Request| async move {
+                request.headers_mut().insert(
+                    axum::http::header::AUTHORIZATION,
+                    axum::http::HeaderValue::from_static("Bearer fixture-token"),
+                );
+                request
+            },
+        ));
     let deleted = app
         .clone()
         .oneshot(
             Request::delete("/api/subscriptions/stale")
+                .header("origin", "https://panel.test")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -4833,6 +4849,10 @@ async fn subscription_delete_reports_runtime_commit_when_disk_version_changed() 
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     assert_eq!(deleted.headers()["x-meowz-config-persisted"], "false");
+    assert_eq!(
+        deleted.headers()["access-control-expose-headers"],
+        "x-meowz-config-persisted"
+    );
     assert!(state
         .raw_config
         .read()
@@ -4854,9 +4874,25 @@ async fn subscription_delete_reports_runtime_commit_when_disk_version_changed() 
     assert_eq!(save.status(), StatusCode::CONFLICT);
     assert_eq!(std::fs::read_to_string(path).unwrap(), external);
 
-    // Load the accepted backing-file snapshot as startup/reload would.
-    // Consecutive Dashboard saves must advance that snapshot's revision.
-    *state.raw_config.write() = meowz_config::load_raw_config(path).await.unwrap();
+    // The CLI sends bytes even if it shares the daemon's filesystem.
+    // A different payload can be applied, but cannot accept the disk version.
+    let other = put_configs_payload_router(app.clone(), "mode: direct\n", "").await;
+    assert_eq!(other.status(), StatusCode::NO_CONTENT);
+    let save = app
+        .clone()
+        .oneshot(
+            Request::post("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), external);
+    let reloaded = put_configs_payload_router(app.clone(), &external, "").await;
+    assert_eq!(reloaded.status(), StatusCode::NO_CONTENT);
+
+    // Consecutive Dashboard saves advance the running disk revision.
     for level in ["debug", "error"] {
         state.raw_config.write().log_level = Some(level.into());
         let saved = app
@@ -5696,6 +5732,7 @@ mod delay_support {
         /// response returns the given status code. Exercises the
         /// `expected`-param path and the status-line parsing path.
         InstantStatus(u16, &'static str),
+        SubscriptionPayload,
         /// Dials to the port fail as refused; the rest succeed instantly.
         RefusesPort(u16),
     }
@@ -5861,6 +5898,17 @@ mod delay_support {
                 DialBehavior::ImmediateError => Err(MeowZError::Proxy("test immediate".into())),
                 DialBehavior::InstantStatus(code, reason) => {
                     Ok(Box::new(CannedConn::with_status(*code, reason)))
+                }
+                DialBehavior::SubscriptionPayload => {
+                    let body = "proxies:\n  - {name: attached-feed-node, type: socks5, server: 192.0.2.20, port: 1080}\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    Ok(Box::new(CannedConn {
+                        response: response.into_bytes(),
+                        cursor: 0,
+                    }))
                 }
             }
         }
@@ -6068,6 +6116,132 @@ async fn delay_req(app: axum::Router, path: String) -> axum::response::Response 
     app.oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn subscription_add_distinguishes_early_conflict_from_applied_without_save() {
+    let _globals_lane = process_globals_lane().await;
+    let incoming =
+        TestAdapter::new("feed-transport", DialBehavior::SubscriptionPayload).into_proxy();
+    let mut state = test_state_default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let path = path.to_str().unwrap();
+    Arc::get_mut(&mut state).unwrap().config_path = Some(path.to_owned());
+    state
+        .provider_dialer_registry
+        .publish(Arc::new([("feed-transport".into(), incoming)].into()));
+    let original = "mode: rule\nproxies: [{name: feed-transport, type: direct}]\n";
+    std::fs::write(path, original).unwrap();
+    let (raw, revision) = meowz_config::load_raw_config_with_revision(path)
+        .await
+        .unwrap();
+    *state.raw_config.write() = raw;
+    let app = create_router(Arc::clone(&state)).layer(axum::Extension(Arc::new(revision)));
+    let request =
+        || {
+            Request::post("/api/subscriptions").header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::json!({
+                "name": "new", "url": "http://fixture.invalid/feed", "proxy": "feed-transport"
+            }).to_string())).unwrap()
+        };
+
+    let external = format!("{original}x-external: keep\n");
+    std::fs::write(path, &external).unwrap();
+    let rejected = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert!(state.raw_config.read().subscriptions.is_none());
+    assert!(state.tunnel.proxy("attached-feed-node").is_none());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), external);
+
+    std::fs::write(path, original).unwrap();
+    std::fs::create_dir(format!("{path}.save.lock")).unwrap();
+    let committed = app.oneshot(request()).await.unwrap();
+    assert_eq!(committed.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&committed.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["persisted"], false);
+    assert!(state.tunnel.proxy("attached-feed-node").is_some());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn invalid_delay_query_does_not_unfix_or_update_member_health() {
+    let _globals_lane = process_globals_lane().await;
+    let a = TestAdapter::new("A", DialBehavior::InstantOk);
+    let dials = Arc::clone(&a.dial_starts);
+    let a = a.into_proxy();
+    let b = TestAdapter::new("B", DialBehavior::InstantOk).into_proxy();
+    let group = url_test_group("G", vec![a.clone(), b.clone()]);
+    group.selection().unwrap().force_set(Some("A"));
+    a.health().record_delay(17);
+    b.health().record_delay(24);
+    let app = create_router(state_with_proxies(vec![
+        ("A", a.clone()),
+        ("G", group.clone()),
+    ]));
+    for path in ["/group/G/delay", "/proxies/A/delay"] {
+        let resp = delay_req(
+            app.clone(),
+            format!("{path}?url={}&timeout=500&expected=300-200", url_q()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(dials.lock().unwrap().is_empty());
+    assert_eq!(group.selection().unwrap().fixed().as_deref(), Some("A"));
+    assert_eq!((a.last_delay(), b.last_delay()), (17, 24));
+    assert!(a.alive() && b.alive());
+}
+
+#[tokio::test(start_paused = true)]
+async fn delay_probe_survives_unrelated_patch_but_cannot_publish_after_selection_changes() {
+    use meowz_common::ProxyAdapter as _;
+    use std::time::Duration;
+    let _globals_lane = process_globals_lane().await;
+    let a = TestAdapter::new(
+        "A",
+        DialBehavior::SleepThenError(Duration::from_millis(200)),
+    );
+    let a_dials = Arc::clone(&a.dial_starts);
+    let a = a.into_proxy();
+    let b = TestAdapter::new("B", DialBehavior::SleepThenOk(Duration::from_millis(50)));
+    let b_dials = Arc::clone(&b.dial_starts);
+    let b = b.into_proxy();
+    let group = Arc::new(meowz_proxy::SelectorGroup::new("G", vec![a, b.clone()]));
+    let app = create_router(state_with_proxies(vec![("G", group.clone())]));
+    let uri = format!("/proxies/G/delay?url={}&timeout=500", url_q());
+    let old = tokio::spawn(delay_req(app.clone(), uri.clone()));
+    while a_dials.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!old.is_finished());
+    }
+
+    assert!(group.select("B"));
+    let fresh = tokio::spawn(delay_req(app.clone(), uri));
+    while b_dials.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!fresh.is_finished());
+    }
+    assert!(group.select("B"));
+    for payload in ["{}", "{\"log-level\":\"debug\"}"] {
+        let patched = app
+            .clone()
+            .oneshot(
+                Request::patch("/configs")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(fresh.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(old.await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(group.health().delay_history().len(), 1);
+    assert!(group.alive());
+    assert!(b.alive());
 }
 
 // ── A: single-proxy happy path ───────────────────────────────────────
@@ -13408,21 +13582,28 @@ async fn put_configs_payload(
     yaml: &str,
     query: &str,
 ) -> axum::response::Response {
+    put_configs_payload_router(create_router(Arc::clone(state)), yaml, query).await
+}
+
+async fn put_configs_payload_router(
+    app: axum::Router,
+    yaml: &str,
+    query: &str,
+) -> axum::response::Response {
     use base64::Engine as _;
     let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
-    create_router(Arc::clone(state))
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/configs{query}"))
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    serde_json::json!({"payload": payload}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    app.oneshot(
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/configs{query}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({"payload": payload}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
 }
 
 /// Store a stand-in *named* `type: tun` device in the slot — the owner

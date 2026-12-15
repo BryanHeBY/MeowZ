@@ -213,15 +213,25 @@ pub async fn probe_and_record(
     expected: Option<&str>,
     timeout: Duration,
 ) -> Result<u16, UrlTestError> {
-    probe_and_record_with(
+    probe_and_record_at_revision(
         proxy,
         url,
         expected,
         timeout,
-        unified_delay(),
         route_check::current_revision(),
     )
     .await
+}
+
+/// Record only while the route captured before resolving the member is current.
+pub async fn probe_and_record_at_revision(
+    proxy: &Arc<dyn Proxy>,
+    url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+    revision: Option<u64>,
+) -> Result<u16, UrlTestError> {
+    probe_and_record_with(proxy, url, expected, timeout, unified_delay(), revision).await
 }
 
 /// [`probe_and_record`] under the caller's `unified-delay` mode; see
@@ -234,10 +244,14 @@ async fn probe_and_record_with(
     unified: bool,
     revision: Option<u64>,
 ) -> Result<u16, UrlTestError> {
+    validate_delay_target(url, expected).map_err(UrlTestError::Transport)?;
     let _permit = global_delay_probe_limiter()
         .acquire()
         .await
         .expect("global delay probe semaphore is never closed");
+    if revision.is_none() || route_check::current_revision() != revision {
+        return Err(retired_probe());
+    }
     let adapter: &dyn ProxyAdapter = proxy.as_ref();
     let result = url_test_with(adapter, url, expected, timeout, unified).await;
     publish_delay(proxy.health(), revision, result)
@@ -253,10 +267,21 @@ fn publish_delay(
     }) {
         result
     } else {
-        Err(UrlTestError::Transport(
-            "delay test route or network changed".into(),
-        ))
+        Err(retired_probe())
     }
+}
+
+fn retired_probe() -> UrlTestError {
+    UrlTestError::Transport("delay test route or network changed".into())
+}
+
+/// Validate a health check before it is allowed to mutate any probe state.
+pub fn validate_delay_target(url: &str, expected: Option<&str>) -> Result<(), String> {
+    let url = ParsedUrl::parse(url).ok_or_else(|| "invalid HTTP(S) probe URL".to_string())?;
+    if url.host.is_empty() || url.host.contains('@') || url.port == 0 {
+        return Err("invalid HTTP(S) probe URL".into());
+    }
+    parse_expected(expected).map(drop)
 }
 
 pub async fn probe_many_bounded(
@@ -271,6 +296,20 @@ pub async fn probe_many_bounded(
         .into_iter()
         .map(|result| (result.name, result.delay))
         .collect()
+}
+
+/// Run an already-resolved member batch under its original route revision.
+pub async fn probe_many_at_revision(
+    probes: Vec<(String, Arc<dyn Proxy + 'static>)>,
+    url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+    concurrency: usize,
+    revision: Option<u64>,
+) -> Vec<NamedProbeResult> {
+    probe_stream_at_revision(probes, url, expected, timeout, concurrency, revision)
+        .collect()
+        .await
 }
 
 pub async fn probe_many_bounded_detailed(
@@ -296,13 +335,30 @@ pub fn probe_stream_bounded(
     timeout: Duration,
     concurrency: usize,
 ) -> impl Stream<Item = NamedProbeResult> + Send + 'static {
+    probe_stream_at_revision(
+        probes,
+        url,
+        expected,
+        timeout,
+        concurrency,
+        route_check::current_revision(),
+    )
+}
+
+pub fn probe_stream_at_revision(
+    probes: Vec<(String, Arc<dyn Proxy + 'static>)>,
+    url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+    concurrency: usize,
+    revision: Option<u64>,
+) -> impl Stream<Item = NamedProbeResult> + Send + 'static {
     let url = Arc::<str>::from(url.to_owned());
     let expected = expected.map(|s| Arc::<str>::from(s.to_owned()));
     // One `unified-delay` mode for the whole batch: a `PUT /configs`
     // flipping the flag mid-stream must not mix dial-inclusive and
     // warm-only measurements the caller compares.
     let unified = unified_delay();
-    let revision = route_check::current_revision();
     futures::stream::iter(probes)
         .map(move |(name, proxy)| {
             named_probe_future(
@@ -416,6 +472,30 @@ pub async fn probe_chain_target(
     timeout: Duration,
     hold: Duration,
 ) -> ChainProbeReport {
+    probe_chain_at_revision(
+        group,
+        target,
+        owner,
+        url,
+        expected,
+        timeout,
+        hold,
+        route_check::current_revision(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_chain_at_revision(
+    group: &Arc<dyn Proxy>,
+    target: &ChainTarget,
+    owner: &Arc<dyn Proxy>,
+    url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+    hold: Duration,
+    revision: Option<u64>,
+) -> ChainProbeReport {
     let round = ChainRound {
         group,
         target,
@@ -425,6 +505,7 @@ pub async fn probe_chain_target(
         timeout,
         hold,
         unified: unified_delay(),
+        revision,
         tried: None,
     };
     let report = round
@@ -433,7 +514,9 @@ pub async fn probe_chain_target(
         .unwrap_or_default();
     if let Some((member, delay)) = report.reached.first() {
         if !owner.alive() {
-            revive_owner(group.name(), owner, member, *delay);
+            route_check::commit_if_current(revision, || {
+                revive_owner(group.name(), owner, member, *delay);
+            });
         }
     }
     report
@@ -486,6 +569,7 @@ struct ChainRound<'a> {
     hold: Duration,
     /// The `unified-delay` mode the caller's batch runs under.
     unified: bool,
+    revision: Option<u64>,
     /// The member a probe of the owner itself went through and failed, for
     /// the reason given: a check counts it as tried rather than dialling it
     /// again.
@@ -500,6 +584,9 @@ impl ChainRound<'_> {
     /// dialling the owner may run before the front group's. `None` when the
     /// group keeps no verdicts or the owner cannot be relayed.
     async fn run(&self, passes: usize, limit: usize, check: bool) -> Option<ChainProbeReport> {
+        if self.revision.is_none() || route_check::current_revision() != self.revision {
+            return None;
+        }
         let health = self.group.chain_health()?;
         let members = self.group.member_proxies()?;
         let group_name = self.group.name();
@@ -580,30 +667,37 @@ impl ChainRound<'_> {
                 ..ChainProbeReport::default()
             });
         }
-        // Failures first: a carrier blocked here hands over to the first
-        // member that reached the target.
-        for (member, reason) in &failed {
-            let probe = ChainVerdict::Probe { hold: self.hold };
-            if let Some(length) = health.record_failed(self.target, member.name(), probe, reason) {
-                info!(
-                    "proxy-group '{group_name}': member '{}' cannot carry '{}' to {} \
-                     ({reason}); skipping it for that target for {}s",
-                    member.name(),
-                    owner.name(),
-                    self.target,
-                    length.as_secs()
-                );
-            }
-        }
-        // So does a carrier that is no longer a live member of the group.
+        // A carrier that is no longer a live member also hands over.
         let mut carrier_down = carrier
             .as_deref()
             .is_some_and(|carrier| !members.iter().any(|m| m.name() == carrier && m.alive()));
-        for (member, _) in &reached {
-            let down = std::mem::take(&mut carrier_down);
-            if let Some(change) = health.record_probe_reached(self.target, member.name(), down) {
-                crate::group::carrier_changed(group_name, self.target, member.name(), &change);
+        if !route_check::commit_if_current(self.revision, || {
+            // Failures first: a carrier blocked here hands over to the first
+            // member that reached the target.
+            for (member, reason) in &failed {
+                let probe = ChainVerdict::Probe { hold: self.hold };
+                if let Some(length) =
+                    health.record_failed(self.target, member.name(), probe, reason)
+                {
+                    info!(
+                        "proxy-group '{group_name}': member '{}' cannot carry '{}' to {} \
+                         ({reason}); skipping it for that target for {}s",
+                        member.name(),
+                        owner.name(),
+                        self.target,
+                        length.as_secs()
+                    );
+                }
             }
+            for (member, _) in &reached {
+                let down = std::mem::take(&mut carrier_down);
+                if let Some(change) = health.record_probe_reached(self.target, member.name(), down)
+                {
+                    crate::group::carrier_changed(group_name, self.target, member.name(), &change);
+                }
+            }
+        }) {
+            return None;
         }
         Some(ChainProbeReport {
             reached: reached.iter().map(|(m, delay)| (name(m), *delay)).collect(),
@@ -657,6 +751,33 @@ pub async fn sweep_members(
     concurrency: usize,
     hold: Duration,
 ) -> Vec<SweptMember> {
+    sweep_members_at_revision(
+        members,
+        fronts,
+        url,
+        expected,
+        timeout,
+        concurrency,
+        hold,
+        route_check::current_revision(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sweep_members_at_revision(
+    members: Vec<(String, Arc<dyn Proxy>)>,
+    fronts: &[Arc<dyn Proxy>],
+    url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+    concurrency: usize,
+    hold: Duration,
+    revision: Option<u64>,
+) -> Vec<SweptMember> {
+    if validate_delay_target(url, expected).is_err() {
+        return Vec::new();
+    }
     // One `unified-delay` mode for the whole sweep: a `PUT /configs`
     // flipping the flag mid-sweep must not mix dial-inclusive and
     // warm-only measurements the group ranks members by.
@@ -664,11 +785,14 @@ pub async fn sweep_members(
     let sweeps: Vec<_> = members
         .into_iter()
         .map(|(name, proxy)| {
-            sweep_member(name, proxy, fronts, url, expected, timeout, hold, unified)
+            sweep_member(
+                name, proxy, fronts, url, expected, timeout, hold, unified, revision,
+            )
         })
         .collect();
     futures::stream::iter(sweeps)
         .buffer_unordered(concurrency.max(1))
+        .filter_map(std::future::ready)
         .collect()
         .await
 }
@@ -687,12 +811,16 @@ async fn sweep_member(
     timeout: Duration,
     hold: Duration,
     unified: bool,
-) -> SweptMember {
+    revision: Option<u64>,
+) -> Option<SweptMember> {
     let (result, front_pick) = {
         let _permit = global_delay_probe_limiter()
             .acquire()
             .await
             .expect("global delay probe semaphore is never closed");
+        if revision.is_none() || route_check::current_revision() != revision {
+            return None;
+        }
         crate::group::watch_member_dial(url_test_with(
             proxy.as_ref(),
             url,
@@ -717,6 +845,7 @@ async fn sweep_member(
                         timeout,
                         hold,
                         unified,
+                        revision,
                         tried: front_pick.as_ref().map(|member| (member.name(), reason)),
                     };
                     check_chain(&round, &name, reason).await
@@ -725,11 +854,13 @@ async fn sweep_member(
             }
         }
     };
-    proxy.health().record_delay(delay);
-    if delay > 0 {
-        record_passing(&name, None);
-    }
-    SweptMember { name, delay }
+    route_check::commit_if_current(revision, || {
+        proxy.health().record_delay(delay);
+        if delay > 0 {
+            record_passing(&name, None);
+        }
+    })
+    .then_some(SweptMember { name, delay })
 }
 
 /// The automatic group among `fronts` that `owner` dials through, with the
@@ -769,22 +900,24 @@ async fn check_chain(round: &ChainRound<'_>, owner: &str, reason: &'static str) 
     } else {
         format!("{reason}; unreachable through {tried} members of '{front}' tried")
     };
-    warn!("health-check: '{owner}' is down: {why}");
-    let message = if tried == 0 {
-        format!("'{owner}' failed its health check ({reason}) and no member of '{front}' was left to try")
-    } else {
-        format!(
-            "'{owner}' failed its health check ({reason}) through every member of '{front}' tried: {}",
-            quoted(&report.failed)
-        )
-    };
-    logbook::event(logbook::kind::DIALER_PROXY_CHECK, Level::Error, message)
-        .subject(owner)
-        .field("group", front)
-        .field("reason", reason)
-        .field("tried", tried)
-        .coalesce()
-        .record();
+    route_check::commit_if_current(round.revision, || {
+        warn!("health-check: '{owner}' is down: {why}");
+        let message = if tried == 0 {
+            format!("'{owner}' failed its health check ({reason}) and no member of '{front}' was left to try")
+        } else {
+            format!(
+                "'{owner}' failed its health check ({reason}) through every member of '{front}' tried: {}",
+                quoted(&report.failed)
+            )
+        };
+        logbook::event(logbook::kind::DIALER_PROXY_CHECK, Level::Error, message)
+            .subject(owner)
+            .field("group", front)
+            .field("reason", reason)
+            .field("tried", tried)
+            .coalesce()
+            .record();
+    });
     0
 }
 

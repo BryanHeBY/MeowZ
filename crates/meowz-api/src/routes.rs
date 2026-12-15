@@ -6,7 +6,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::{delete, get, patch, post, put, MethodFilter},
-    Router,
+    Extension, Router,
 };
 use dashmap::DashMap;
 use meowz_common::logbook::{self, Level};
@@ -16,7 +16,7 @@ use meowz_config::{
     proxy_provider::ProxyProvider,
     raw::{RawAutoRoute, RawConfig, RawProxyGroup, RawSubscription, RawTun},
     rule_provider::RuleProvider,
-    NamedListener,
+    ConfigFileRevision, NamedListener,
 };
 use meowz_tunnel::{TrackedTcp, Tunnel};
 use parking_lot::RwLock;
@@ -1821,7 +1821,31 @@ fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
                 .into_response();
         }
     }
-    let _publication = meowz_common::route_check::publishing();
+    let changes_probe_route = tail.mode.is_some_and(|mode| mode != state.tunnel.mode())
+        || tail
+            .routing_mark
+            .is_some_and(|mark| mark != meowz_common::routing_mark())
+        || tail.interface_name.as_ref().is_some_and(|name| {
+            let name = name.trim();
+            meowz_common::global_interface_name()
+                .as_deref()
+                .unwrap_or("")
+                != name
+        })
+        || tail.global_ua.as_ref().is_some_and(|ua| {
+            state.raw_config.read().global_ua.as_deref().map(str::trim) != Some(ua.trim())
+        })
+        || tail
+            .tcp_concurrent
+            .is_some_and(|setting| setting != meowz_common::dial::tcp_concurrent())
+        || tail
+            .find_process_mode
+            .is_some_and(|mode| state.raw_config.read().find_process_mode != Some(mode))
+        || tail
+            .keepalive
+            .as_ref()
+            .is_some_and(|(_, policy)| *policy != meowz_common::outbound_tcp_keepalive());
+    let _publication = changes_probe_route.then(meowz_common::route_check::publishing);
     let mut raw = state.raw_config.write();
     if let Some(parsed_mode) = tail.mode {
         state.tunnel.set_mode(parsed_mode);
@@ -2262,18 +2286,24 @@ fn backing_config_path(state: &AppState) -> Result<&str, (StatusCode, String)> {
         })
 }
 
+type ConfigRevision = Option<Extension<Arc<ConfigFileRevision>>>;
+
 async fn save_config(
     State(state): State<Arc<AppState>>,
+    revision: ConfigRevision,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // Hold the lane so the snapshot cannot land mid-commit — between the
     // raw swap and a possible `tun.enable` rollback — and persist a state
     // the runtime immediately reverts (issue #543).
     let _mutation = CONFIG_MUTATION.lock().await;
     let raw = state.raw_config.read().clone();
-    meowz_config::save_raw_config_async(backing_config_path(&state)?, &raw)
-        .await
-        .map_err(|error| config_save_error(&error))?;
-    state.raw_config.write().disk_revision = raw.disk_revision;
+    meowz_config::save_raw_config_checked_async(
+        backing_config_path(&state)?,
+        &raw,
+        revision.as_deref().map(Arc::as_ref),
+    )
+    .await
+    .map_err(|error| config_save_error(&error))?;
     Ok(Json(serde_json::json!({"message": "config saved"})))
 }
 
@@ -3590,6 +3620,7 @@ struct AddSubscriptionRequest {
 
 async fn add_subscription(
     State(state): State<Arc<AppState>>,
+    revision: ConfigRevision,
     Json(body): Json<AddSubscriptionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // `strict` follows the daemon's live config — the subscription payload
@@ -3664,13 +3695,14 @@ async fn add_subscription(
 
         (raw, counts)
     };
+    check_subscription_revision(&state, &revision).await?;
     let change = subscription_event(logbook::kind::CONFIG_CHANGE, "Added", &snapshot, &body.name);
     let _mutation = commit_raw_candidate(&state, snapshot.clone(), change, mutation).await?;
 
     // Auto-save so subscription data is cached on disk — skipped (with a
     // warning and `persisted: false`) when the daemon was started via
     // `--config-string` and has no backing file (issue #717).
-    let persisted = persist_candidate(&state, &snapshot, &body.name).await?;
+    let persisted = persist_subscription(&state, &snapshot, &revision, &body.name).await;
 
     Ok(Json(serde_json::json!({
         "message": "subscription added",
@@ -3683,6 +3715,7 @@ async fn add_subscription(
 
 async fn delete_subscription(
     State(state): State<Arc<AppState>>,
+    revision: ConfigRevision,
     Path(name): Path<String>,
 ) -> Result<Response, (StatusCode, String)> {
     let mutation = CONFIG_MUTATION.lock().await;
@@ -3713,14 +3746,11 @@ async fn delete_subscription(
     };
     let change = config_change(format!("Removed subscription '{name}'")).subject(name.as_str());
     let _mutation = commit_raw_candidate(&state, snapshot.clone(), change, mutation).await?;
-    let persisted = persist_candidate(&state, &snapshot, &name).await;
-    if persisted.is_err() {
-        warn!(subscription = %name, "subscription removed from the running configuration but saving failed");
-    }
+    let persisted = persist_subscription(&state, &snapshot, &revision, &name).await;
     let mut response = StatusCode::NO_CONTENT.into_response();
     // Deletion has already committed. Callers can retry POST /api/config/save
     // for the current document without replaying the deletion itself.
-    if !matches!(persisted, Ok(true)) {
+    if !persisted {
         response.headers_mut().insert(
             "x-meowz-config-persisted",
             axum::http::HeaderValue::from_static("false"),
@@ -3731,6 +3761,7 @@ async fn delete_subscription(
 
 async fn refresh_subscription(
     State(state): State<Arc<AppState>>,
+    revision: ConfigRevision,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let (url, proxy_name, strict) = {
@@ -3805,11 +3836,7 @@ async fn refresh_subscription(
 
         (raw, counts)
     };
-    if let Ok(path) = backing_config_path(&state) {
-        meowz_config::check_raw_config_revision(path, &snapshot)
-            .await
-            .map_err(|error| config_save_error(&error))?;
-    }
+    check_subscription_revision(&state, &revision).await?;
     let update = subscription_update(&state.raw_config.read(), &snapshot, &name);
     let _mutation = commit_raw_candidate(&state, snapshot.clone(), update, mutation)
         .await
@@ -3818,7 +3845,7 @@ async fn refresh_subscription(
     // Auto-save so subscription data is cached on disk — skipped (with a
     // warning and `persisted: false`) when the daemon was started via
     // `--config-string` and has no backing file (issue #717).
-    let persisted = persist_candidate(&state, &snapshot, &name).await?;
+    let persisted = persist_subscription(&state, &snapshot, &revision, &name).await;
 
     Ok(Json(serde_json::json!({
         "message": "subscription refreshed",
@@ -3829,32 +3856,41 @@ async fn refresh_subscription(
     })))
 }
 
-/// Persist a committed subscription candidate to the backing file.
-/// Returns `false` without writing when the daemon was started via
-/// `--config-string` — there is no file to update, and inventing
-/// `./config.yaml` would resurrect as an unrelated backing file next boot
-/// (issue #717).
-async fn persist_candidate(
+async fn check_subscription_revision(
+    state: &AppState,
+    revision: &ConfigRevision,
+) -> Result<(), (StatusCode, String)> {
+    if let (Ok(path), Some(revision)) = (backing_config_path(state), revision.as_deref()) {
+        meowz_config::check_raw_config_revision(path, revision)
+            .await
+            .map_err(|error| config_save_error(&error))?;
+    }
+    Ok(())
+}
+
+/// This runs after the subscription mutation committed. A late disk conflict
+/// or write error changes the persistence receipt, not the applied verdict.
+async fn persist_subscription(
     state: &AppState,
     snapshot: &RawConfig,
+    revision: &ConfigRevision,
     name: &str,
-) -> Result<bool, (StatusCode, String)> {
-    match backing_config_path(state) {
-        Ok(path) => {
-            meowz_config::save_raw_config_async(path, snapshot)
-                .await
-                .map_err(|error| config_save_error(&error))?;
-            // The caller holds CONFIG_MUTATION and has committed this
-            // snapshot. Advance only the live owner to its written bytes.
-            state.raw_config.write().disk_revision = snapshot.disk_revision.clone();
-            Ok(true)
-        }
-        Err(_) => {
-            warn!(
-                "subscription '{name}' change not persisted — \
-                 no backing config file (--config-string)"
-            );
-            Ok(false)
+) -> bool {
+    let Ok(path) = backing_config_path(state) else {
+        warn!(subscription = %name, "subscription applied without a backing config file");
+        return false;
+    };
+    match meowz_config::save_raw_config_checked_async(
+        path,
+        snapshot,
+        revision.as_deref().map(Arc::as_ref),
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(subscription = %name, %error, "subscription applied but saving failed");
+            false
         }
     }
 }
@@ -4257,7 +4293,7 @@ fn parse_delay_params(params: &DelayParams) -> Result<Duration, Box<Response>> {
     // upstream: hub/route/proxies.go::getProxyDelay — url is not strictly
     // validated upstream, but an empty host would panic our prober.
     let url = params.url.as_deref().unwrap_or("").trim();
-    if url.is_empty() {
+    if meowz_proxy::health::validate_delay_target(url, params.expected.as_deref()).is_err() {
         return Err(Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")));
     }
 
@@ -4277,18 +4313,6 @@ fn parse_delay_params(params: &DelayParams) -> Result<Duration, Box<Response>> {
     Ok(Duration::from_millis(timeout_ms as u64))
 }
 
-/// Probe a single adapter and record the result into its health handle.
-/// On success records the measured delay; on any failure records `0` so
-/// the proxy's `last_delay` tracks the most recent outcome.
-async fn probe_and_record(
-    proxy: &Arc<dyn meowz_common::Proxy>,
-    url: &str,
-    expected: Option<&str>,
-    timeout: Duration,
-) -> Result<u16, meowz_proxy::health::UrlTestError> {
-    meowz_proxy::health::probe_and_record(proxy, url, expected, timeout).await
-}
-
 async fn get_proxy_delay(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -4301,6 +4325,7 @@ async fn get_proxy_delay(
     let url = params.url.as_deref().unwrap_or("").to_string();
     let expected = params.expected.clone();
 
+    let revision = meowz_common::route_check::current_revision();
     let route = state.tunnel.route_snapshot();
     // upstream: hub/route/proxies.go::getProxyDelay — findProxyByName
     // middleware; provider members also resolve here (see `find_proxy`).
@@ -4311,7 +4336,15 @@ async fn get_proxy_delay(
     // dialer registry, and a mid-probe route swap would fail a chained
     // member closed and report a live node dead (issue #533).
 
-    match probe_and_record(&proxy, &url, expected.as_deref(), timeout).await {
+    match meowz_proxy::health::probe_and_record_at_revision(
+        &proxy,
+        &url,
+        expected.as_deref(),
+        timeout,
+        revision,
+    )
+    .await
+    {
         Ok(delay) => Json(DelayResp { delay }).into_response(),
         // upstream: `render.Status(r, http.StatusGatewayTimeout)` → 504.
         Err(meowz_proxy::health::UrlTestError::Timeout) => {
@@ -4340,9 +4373,9 @@ async fn get_group_delay(
     // Resolved through the group rather than the proxies map so `use:` /
     // `include-all` provider members — which are not registry keys — are
     // probed and reported too (issue #543 item 1).
-    let Some(member_proxies) = group.member_proxies() else {
+    if group.members().is_none() {
         return msg_err(StatusCode::NOT_FOUND, "resource not found");
-    };
+    }
 
     let timeout = match parse_delay_params(&params) {
         Ok(t) => t,
@@ -4363,6 +4396,16 @@ async fn get_group_delay(
     // only needs to outlive the probe — it owns this generation's dialer
     // registry, and a mid-probe route swap would fail chained members
     // closed and report live nodes dead (issue #533).
+    let revision = meowz_common::route_check::current_revision();
+    if !Arc::ptr_eq(&route, &state.tunnel.route_snapshot()) {
+        return msg_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The group changed before the delay test",
+        );
+    }
+    let Some(member_proxies) = group.member_proxies() else {
+        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+    };
     let members: Vec<(String, Arc<dyn meowz_common::Proxy>)> = member_proxies
         .into_iter()
         .map(|p| (p.name().to_string(), p))
@@ -4373,12 +4416,13 @@ async fn get_group_delay(
     // passed by then to their delay; one that failed or was still probing
     // is left out, and only a batch where none passed is a 504.
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut probes = std::pin::pin!(meowz_proxy::health::probe_stream_bounded(
+    let mut probes = std::pin::pin!(meowz_proxy::health::probe_stream_at_revision(
         members,
         &url,
         expected.as_deref(),
         timeout,
         meowz_proxy::health::GROUP_DELAY_CONCURRENCY,
+        revision,
     ));
     let mut result: BTreeMap<String, u16> = BTreeMap::new();
     while let Ok(Some(probe)) = tokio::time::timeout_at(deadline, probes.next()).await {
@@ -5519,6 +5563,7 @@ struct PutConfigsBody {
 
 async fn put_configs(
     State(state): State<Arc<AppState>>,
+    revision: ConfigRevision,
     Query(params): Query<HashMap<String, String>>,
     request: axum::extract::Request,
 ) -> Response {
@@ -5617,6 +5662,29 @@ async fn put_configs(
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
     let mutation = CONFIG_MUTATION.lock().await;
+    // A CLI may send its local file as a payload. Only exact agreement with
+    // the daemon's backing file admits a new disk revision.
+    let admit_revision =
+        if let (Some(Extension(revision)), Ok(path)) = (revision, backing_config_path(&state)) {
+            let same_path = requested_path
+                .as_deref()
+                .and_then(|requested| std::path::absolute(requested).ok())
+                .zip(std::path::absolute(path).ok())
+                .is_some_and(|(requested, backing)| requested == backing);
+            let same_bytes = (same_path || requested_path.is_none())
+                && tokio::fs::read(path)
+                    .await
+                    .is_ok_and(|bytes| bytes == yaml.as_bytes());
+            if same_path && !same_bytes {
+                return reload_rejected(
+                    StatusCode::CONFLICT,
+                    &meowz_config::ConfigFileChanged.to_string(),
+                );
+            }
+            same_bytes.then_some(revision)
+        } else {
+            None
+        };
     // Compare YAML fields to preserve reloads with a startup secret override.
     let secret_changed = {
         let live = state.raw_config.read();
@@ -5887,23 +5955,6 @@ async fn put_configs(
     // `applied-*` mark user content for removal.
     let prior_rules = {
         let live = state.raw_config.read();
-        // Only reloading the backing file itself accepts a new on-disk revision.
-        // A replacement payload or an import from another path still starts
-        // with the existing write precondition.
-        raw_config.disk_revision = match (requested_path.as_deref(), state.config_path.as_deref()) {
-            (Some(requested), Some(backing))
-                if std::path::absolute(requested)
-                    .ok()
-                    .zip(std::path::absolute(backing).ok())
-                    .is_some_and(|(requested, backing)| requested == backing) =>
-            {
-                Some(meowz_config::ConfigFileRevision::from_bytes(
-                    std::path::Path::new(backing),
-                    yaml.as_bytes(),
-                ))
-            }
-            _ => live.disk_revision.clone(),
-        };
         let live_subs = live.subscriptions.as_deref().unwrap_or(&[]);
         if let Some(new_subs) = raw_config.subscriptions.as_mut() {
             for new in new_subs.iter_mut() {
@@ -6423,7 +6474,7 @@ async fn put_configs(
         // is still live. A TUN that fails to come up is rolled back and
         // recorded there; the document is committed, so the PUT succeeds.
         let (_lane, receipt) = run_owned_mutation(&state, mutation, |state| async move {
-            swap_config_and_reconcile_tun(
+            let receipt = swap_config_and_reconcile_tun(
                 &state,
                 raw_config,
                 PendingPublish {
@@ -6435,7 +6486,11 @@ async fn put_configs(
                 TrackedTcp::Cancel,
                 None,
             )
-            .await
+            .await;
+            if let Some(revision) = admit_revision.filter(|_| receipt.blocked.is_none()) {
+                revision.admit(yaml.as_bytes());
+            }
+            receipt
         })
         .await;
         if let Some(message) = receipt.blocked {
@@ -6667,7 +6722,7 @@ async fn put_configs(
     // that fails to come up is rolled back and recorded there; the
     // document is committed, so the PUT succeeds.
     let (_lane, receipt) = run_owned_mutation(&state, mutation, |state| async move {
-        swap_config_and_reconcile_tun(
+        let receipt = swap_config_and_reconcile_tun(
             &state,
             raw_config,
             publish,
@@ -6676,7 +6731,11 @@ async fn put_configs(
             TrackedTcp::AlreadyCancelled,
             None,
         )
-        .await
+        .await;
+        if let Some(revision) = admit_revision.filter(|_| receipt.blocked.is_none()) {
+            revision.admit(yaml.as_bytes());
+        }
+        receipt
     })
     .await;
     if let Some(message) = receipt.blocked {
@@ -7277,6 +7336,7 @@ async fn provider_healthcheck(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Response {
+    let revision = meowz_common::route_check::current_revision();
     let provider = match state.proxy_providers.get(&name) {
         Some(entry) => Arc::clone(entry.value()),
         None => return msg_err(StatusCode::NOT_FOUND, "resource not found"),
@@ -7303,12 +7363,13 @@ async fn provider_healthcheck(
         .map(|proxy| (proxy.name().to_string(), proxy))
         .collect();
 
-    let _ = meowz_proxy::health::probe_many_bounded(
+    let _ = meowz_proxy::health::probe_many_at_revision(
         members,
         &url,
         expected.as_deref(),
         timeout,
         meowz_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
+        revision,
     )
     .await;
 
@@ -7341,6 +7402,7 @@ async fn provider_proxy_healthcheck(
         Ok(timeout) => timeout,
         Err(response) => return *response,
     };
+    let revision = meowz_common::route_check::current_revision();
     let Some(provider) = state.proxy_providers.get(&provider_name) else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
@@ -7351,11 +7413,12 @@ async fn provider_proxy_healthcheck(
     else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
-    match probe_and_record(
+    match meowz_proxy::health::probe_and_record_at_revision(
         &proxy,
         params.url.as_deref().unwrap_or(""),
         params.expected.as_deref(),
         timeout,
+        revision,
     )
     .await
     {

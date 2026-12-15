@@ -90,13 +90,45 @@ impl SelectorGroup {
     /// Selection survives provider refreshes because it is stored by name.
     pub fn select(&self, name: &str) -> bool {
         if self.contains_name(name) {
-            *self.selected.write() = Some(SmolStr::from(name));
-            if let Some(store) = &self.store {
-                store.set(&self.name, name);
-            }
+            self.set_choice(name);
             true
         } else {
             false
+        }
+    }
+
+    fn set_choice(&self, name: &str) {
+        let mut selected = self.selected.write();
+        let previous = selected.clone().or_else(|| {
+            self.store
+                .as_ref()
+                .and_then(|store| store.get(&self.name))
+                .map(SmolStr::from)
+        });
+        let first = || {
+            self.static_proxies.first().cloned().or_else(|| {
+                self.provider_slots
+                    .iter()
+                    .find_map(|slot| slot.read().first().cloned())
+            })
+        };
+        let unchanged = previous
+            .as_deref()
+            .filter(|pick| self.contains_name(pick))
+            .map_or_else(
+                || first().is_some_and(|proxy| proxy.name() == name),
+                |pick| pick == name,
+            );
+        {
+            let _publication = (!unchanged).then(meowz_common::route_check::publishing);
+            *selected = Some(SmolStr::from(name));
+            if !unchanged {
+                self.health.set_alive(true);
+            }
+        }
+        drop(selected);
+        if let Some(store) = &self.store {
+            store.set(&self.name, name);
         }
     }
 
@@ -308,10 +340,7 @@ impl ProxySelection for SelectorGroup {
         // selection has no sensible routing target. Automatic groups (UrlTest,
         // Fallback) handle None by reverting to auto mode.
         if let Some(name) = name {
-            *self.selected.write() = Some(SmolStr::from(name));
-            if let Some(store) = &self.store {
-                store.set(&self.name, name);
-            }
+            self.set_choice(name);
         }
     }
 

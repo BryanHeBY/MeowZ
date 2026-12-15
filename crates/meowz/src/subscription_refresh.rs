@@ -6,7 +6,7 @@
 
 use meowz_common::logbook::{self, Level};
 use meowz_config::proxy_provider::ProxyProvider;
-use meowz_config::raw::RawConfig;
+use meowz_config::raw::{RawConfig, RawSubscription};
 use meowz_tunnel::Tunnel;
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -61,6 +61,44 @@ pub async fn run_loop(
     // the loop would publish.
     running_listeners: Vec<meowz_config::NamedListener>,
 ) {
+    run_loop_with_revision(
+        raw_config,
+        tunnel,
+        config_path,
+        None,
+        dns_server,
+        rule_providers,
+        proxy_providers,
+        provider_dialer_registry,
+        rule_provider_refresh,
+        proxy_provider_refresh,
+        running_listeners,
+    )
+    .await;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a shared handle wired at startup; grouping \
+              them would only rename the same list"
+)]
+pub async fn run_loop_with_revision(
+    raw_config: Arc<RwLock<RawConfig>>,
+    tunnel: Tunnel,
+    config_path: Option<String>,
+    config_revision: Option<Arc<meowz_config::ConfigFileRevision>>,
+    dns_server: Arc<RwLock<Option<meowz_api::routes::DnsServerHandle>>>,
+    rule_providers: Arc<
+        RwLock<std::collections::HashMap<String, Arc<meowz_config::rule_provider::RuleProvider>>>,
+    >,
+    proxy_providers: Arc<dashmap::DashMap<String, Arc<ProxyProvider>>>,
+    provider_dialer_registry: meowz_proxy::dialer::ProxyRegistry,
+    rule_provider_refresh: Arc<meowz_config::rule_provider_refresh::RefreshSupervisor>,
+    proxy_provider_refresh: Arc<
+        meowz_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor,
+    >,
+    running_listeners: Vec<meowz_config::NamedListener>,
+) {
     // Same provider-cache directory `load_config` used at startup — trusted
     // rebuilds of the daemon's own config must keep resolving relative
     // rule-provider paths the same way, not hard-fail with `cache_dir: None`
@@ -81,7 +119,7 @@ pub async fn run_loop(
             return;
         };
         let tunnel = Tunnel::from_inner(inner);
-        let subs_to_refresh: Vec<(String, String, Option<String>)> = {
+        let subs_to_refresh: Vec<RawSubscription> = {
             let raw = raw_config.read();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -102,11 +140,23 @@ pub async fn run_loop(
                     }
                     (None, Some(_)) => false,
                 })
-                .map(|s| (s.name.clone(), s.url.clone(), s.proxy.clone()))
+                .cloned()
                 .collect()
         };
 
-        for (name, url, proxy_name) in subs_to_refresh {
+        for source in subs_to_refresh {
+            let (name, url, proxy_name) = (&source.name, &source.url, &source.proxy);
+            let matches_source = |current: &&mut RawSubscription| {
+                current.name == source.name
+                    && current.url == source.url
+                    && current.proxy == source.proxy
+                    && current.interval == source.interval
+                    && current.last_updated == source.last_updated
+            };
+            // A removed and re-added identical feed can still be a new
+            // incarnation. Runtime routing commits replace this snapshot.
+            let route = tunnel.route_snapshot();
+            let route_is_current = || Arc::ptr_eq(&route, &tunnel.route_snapshot());
             info!("Auto-refreshing subscription '{}'", name);
             // `strict` is a property of the daemon's live config, not the
             // fetched subscription payload — it gates both payload shape
@@ -128,12 +178,12 @@ pub async fn run_loop(
                 Ok(p) => p,
                 Err(e) => {
                     warn!("subscription '{name}': {e:#}");
-                    meowz_api::routes::subscription_failed(&name, &format!("{e:#}"));
+                    meowz_api::routes::subscription_failed(name, &format!("{e:#}"));
                     continue;
                 }
             };
             match meowz_config::subscription::fetch_subscription(
-                &url,
+                url,
                 strict,
                 download_proxy.as_ref(),
             )
@@ -157,7 +207,7 @@ pub async fn run_loop(
                             name, e
                         );
                         meowz_api::routes::subscription_failed(
-                            &name,
+                            name,
                             &format!("ECH pre-resolution failed: {e}"),
                         );
                         // Same stamping as the rebuild-error arms below —
@@ -166,11 +216,14 @@ pub async fn run_loop(
                         // In-lane so a sibling commit's clone→write can't
                         // silently drop the stamp.
                         let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
+                        if !route_is_current() {
+                            continue;
+                        }
                         let mut live = raw_config.write();
                         if let Some(sub) = live
                             .subscriptions
                             .as_mut()
-                            .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                            .and_then(|subs| subs.iter_mut().find(matches_source))
                         {
                             sub.last_updated = Some(now);
                         }
@@ -186,6 +239,9 @@ pub async fn run_loop(
                     // next cold start carrying a rejected config while the
                     // running routing stayed old.
                     let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
+                    if !route_is_current() {
+                        continue;
+                    }
                     let candidate = {
                         let mut c = raw_config.read().clone();
 
@@ -198,9 +254,11 @@ pub async fn run_loop(
                         // A same-name re-add or rewrite with a different
                         // URL is likewise stale — the fetched payload came
                         // from the old source (issue #543 review).
-                        let Some(sub) = c.subscriptions.as_mut().and_then(|subs| {
-                            subs.iter_mut().find(|s| s.name == name && s.url == url)
-                        }) else {
+                        let Some(sub) = c
+                            .subscriptions
+                            .as_mut()
+                            .and_then(|subs| subs.iter_mut().find(matches_source))
+                        else {
                             info!(
                                 "subscription '{name}' removed or changed while its \
                                  refresh was in flight; discarding fetched payload"
@@ -214,7 +272,7 @@ pub async fn run_loop(
                         // — local proxies/groups/rules and sibling
                         // subscriptions' content survive the refresh.
                         let counts =
-                            meowz_config::subscription::apply_subscription(&mut c, &name, fetched)
+                            meowz_config::subscription::apply_subscription(&mut c, name, fetched)
                                 .expect("the subscription entry was just re-verified");
                         debug!(
                             "subscription '{name}': committed \
@@ -294,14 +352,14 @@ pub async fn run_loop(
                                      failed validation; NOT committing"
                                 );
                                 meowz_api::routes::subscription_failed(
-                                    &name,
+                                    name,
                                     &format!("proxy group '{missing}' failed validation"),
                                 );
                                 let mut live = raw_config.write();
                                 if let Some(sub) = live
                                     .subscriptions
                                     .as_mut()
-                                    .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                                    .and_then(|subs| subs.iter_mut().find(matches_source))
                                 {
                                     sub.last_updated = Some(now);
                                 }
@@ -322,12 +380,12 @@ pub async fn run_loop(
                                 )
                             {
                                 warn!("subscription '{name}': {msg}; NOT committing");
-                                meowz_api::routes::subscription_failed(&name, &msg);
+                                meowz_api::routes::subscription_failed(name, &msg);
                                 let mut live = raw_config.write();
                                 if let Some(sub) = live
                                     .subscriptions
                                     .as_mut()
-                                    .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                                    .and_then(|subs| subs.iter_mut().find(matches_source))
                                 {
                                     sub.last_updated = Some(now);
                                 }
@@ -365,14 +423,14 @@ pub async fn run_loop(
                                          NOT committing: {msg}"
                                     );
                                     meowz_api::routes::subscription_failed(
-                                        &name,
+                                        name,
                                         &format!("DNS reconcile failed: {msg}"),
                                     );
                                     let mut live = raw_config.write();
                                     if let Some(sub) = live
                                         .subscriptions
                                         .as_mut()
-                                        .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                                        .and_then(|subs| subs.iter_mut().find(matches_source))
                                     {
                                         sub.last_updated = Some(now);
                                     }
@@ -399,12 +457,12 @@ pub async fn run_loop(
                                          restart meowz to apply it"
                                     );
                                     warn!("subscription '{name}': {msg}; NOT committing");
-                                    meowz_api::routes::subscription_failed(&name, &msg);
+                                    meowz_api::routes::subscription_failed(name, &msg);
                                     let mut live = raw_config.write();
                                     if let Some(sub) = live
                                         .subscriptions
                                         .as_mut()
-                                        .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                                        .and_then(|subs| subs.iter_mut().find(matches_source))
                                     {
                                         sub.last_updated = Some(now);
                                     }
@@ -466,7 +524,7 @@ pub async fn run_loop(
                             let update = meowz_api::routes::subscription_update(
                                 &raw_config.read(),
                                 &candidate,
-                                &name,
+                                name,
                             );
                             *raw_config.write() = candidate.clone();
                             drop(publication);
@@ -492,16 +550,18 @@ pub async fn run_loop(
                             // skip the write instead of inventing
                             // `./config.yaml` (issue #717).
                             let persisted = match config_path.as_deref().filter(|p| !p.is_empty()) {
-                                Some(path) => meowz_config::save_raw_config_async(path, &candidate)
-                                    .await
-                                    .map(|()| true),
+                                Some(path) => meowz_config::save_raw_config_checked_async(
+                                    path,
+                                    &candidate,
+                                    config_revision.as_deref(),
+                                )
+                                .await
+                                .map(|()| true),
                                 None => Ok(false),
                             };
                             match persisted {
                                 Ok(persisted) => {
                                     if persisted {
-                                        raw_config.write().disk_revision =
-                                            candidate.disk_revision.clone();
                                         info!(subscription = %name, runtime_applied = true, persisted, "Subscription refreshed and saved");
                                     } else {
                                         warn!(subscription = %name, runtime_applied = true, persisted, "Subscription refreshed in memory. No backing config file (--config-string)");
@@ -536,7 +596,7 @@ pub async fn run_loop(
                         }
                         Ok(Err(e)) => {
                             error!("Failed to rebuild after refreshing '{}': {}", name, e);
-                            meowz_api::routes::subscription_failed(&name, &format!("{e:#}"));
+                            meowz_api::routes::subscription_failed(name, &format!("{e:#}"));
                             // Still stamp `last_updated` on the live raw —
                             // without it the next 60 s pass re-downloads and
                             // re-fails forever instead of honoring
@@ -545,7 +605,7 @@ pub async fn run_loop(
                             if let Some(sub) = live
                                 .subscriptions
                                 .as_mut()
-                                .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                                .and_then(|subs| subs.iter_mut().find(matches_source))
                             {
                                 sub.last_updated = Some(now);
                             }
@@ -556,7 +616,7 @@ pub async fn run_loop(
                                 name, e
                             );
                             meowz_api::routes::subscription_failed(
-                                &name,
+                                name,
                                 &format!("the rebuild task failed: {e}"),
                             );
                             // Same stamping as the rebuild-error arm — a
@@ -566,7 +626,7 @@ pub async fn run_loop(
                             if let Some(sub) = live
                                 .subscriptions
                                 .as_mut()
-                                .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                                .and_then(|subs| subs.iter_mut().find(matches_source))
                             {
                                 sub.last_updated = Some(now);
                             }
@@ -575,7 +635,7 @@ pub async fn run_loop(
                 }
                 Err(e) => {
                     error!("Failed to refresh subscription '{}': {}", name, e);
-                    meowz_api::routes::subscription_failed(&name, &format!("{e:#}"));
+                    meowz_api::routes::subscription_failed(name, &format!("{e:#}"));
                     // A payload defect is permanent until the publisher fixes
                     // it — stamp `last_updated` so the pass honors `interval`
                     // rather than re-downloading the same garbled body every
@@ -591,11 +651,14 @@ pub async fn run_loop(
                         // In-lane so a sibling commit's clone→write can't
                         // silently drop the stamp.
                         let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
+                        if !route_is_current() {
+                            continue;
+                        }
                         let mut live = raw_config.write();
                         if let Some(sub) = live
                             .subscriptions
                             .as_mut()
-                            .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                            .and_then(|subs| subs.iter_mut().find(matches_source))
                         {
                             sub.last_updated = Some(now);
                         }

@@ -433,6 +433,7 @@ pub struct ApiServer {
     /// `external-controller-unix`, `external-controller-pipe` — serves a
     /// clone of the router over this one `AppState` (issue #974).
     state: Arc<routes::AppState>,
+    config_revision: Option<Arc<meowz_config::ConfigFileRevision>>,
     listener_status: Option<ListenerStatus>,
 }
 
@@ -466,6 +467,7 @@ impl ApiServer {
         Self {
             listen_addr,
             listener_status: None,
+            config_revision: None,
             state: Arc::new(routes::AppState {
                 tunnel,
                 secret,
@@ -517,6 +519,16 @@ impl ApiServer {
         self
     }
 
+    /// Share the accepted backing-file revision across daemon writers.
+    #[must_use]
+    pub fn with_config_revision(
+        mut self,
+        revision: Option<Arc<meowz_config::ConfigFileRevision>>,
+    ) -> Self {
+        self.config_revision = revision;
+        self
+    }
+
     #[must_use]
     pub fn with_listener_status(mut self, listener_status: ListenerStatus) -> Self {
         self.listener_status = Some(listener_status);
@@ -527,7 +539,10 @@ impl ApiServer {
     /// transport (issue #974). Routes, auth and the CORS middleware are
     /// identical on all of them.
     pub fn router(&self) -> axum::Router {
-        let router = routes::create_router(Arc::clone(&self.state));
+        let mut router = routes::create_router(Arc::clone(&self.state));
+        if let Some(revision) = &self.config_revision {
+            router = router.layer(axum::Extension(Arc::clone(revision)));
+        }
         match &self.listener_status {
             Some(status) => router.layer(axum::Extension(Arc::clone(status))),
             None => router,

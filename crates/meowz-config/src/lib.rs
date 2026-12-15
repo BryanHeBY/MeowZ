@@ -2206,6 +2206,13 @@ pub async fn load_config(path: &str) -> Result<Config, anyhow::Error> {
 /// document (the TUN global-route interface binding, issue #695) before
 /// the build's provider / geodata / ECH fetches open their first socket.
 pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error> {
+    Ok(load_raw_config_with_revision(path).await?.0)
+}
+
+/// Load a document and its exact disk revision for the runtime write-back owner.
+pub async fn load_raw_config_with_revision(
+    path: &str,
+) -> Result<(raw::RawConfig, ConfigFileRevision), anyhow::Error> {
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|e| anyhow::anyhow!("failed to read config file {path}: {e}"))?;
@@ -2221,9 +2228,7 @@ pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error
             e.valid_up_to()
         )
     })?;
-    let mut raw = parse_raw_yaml(content)?;
-    raw.disk_revision = Some(revision);
-    Ok(raw)
+    Ok((parse_raw_yaml(content)?, revision))
 }
 
 pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error> {
@@ -2564,11 +2569,7 @@ pub(crate) fn unique_scratch_path(path: &Path) -> PathBuf {
 /// hand-edited original (pre-existing shape).
 pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
-    private_file::save_config(
-        Path::new(path),
-        &yaml,
-        raw.disk_revision.as_ref().map(ConfigFileRevision::for_save),
-    )?;
+    private_file::save_config(Path::new(path), &yaml, None)?;
     info!("Config saved to {}", path);
     Ok(())
 }
@@ -2577,11 +2578,20 @@ pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::E
 /// Same ordering contract: callers persisting a committed config should hold
 /// the `CONFIG_MUTATION` lane so file order follows commit order (issue #543).
 pub async fn save_raw_config_async(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
+    save_raw_config_checked_async(path, raw, None).await
+}
+
+/// Save the current document and advance its accepted disk revision on success.
+pub async fn save_raw_config_checked_async(
+    path: &str,
+    raw: &raw::RawConfig,
+    revision: Option<&ConfigFileRevision>,
+) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
     private_file::save_config_async(
         Path::new(path),
         yaml,
-        raw.disk_revision.as_ref().map(ConfigFileRevision::for_save),
+        revision.map(ConfigFileRevision::for_save),
     )
     .await?;
     info!("Config saved to {}", path);
@@ -2600,10 +2610,11 @@ pub fn replace_config_if_current(path: &Path, current: &[u8], yaml: &str) -> std
 
 /// Refuse a mutation early when its loaded backing file has already changed.
 /// The writer repeats this check before renaming.
-pub async fn check_raw_config_revision(path: &str, raw: &raw::RawConfig) -> anyhow::Result<()> {
-    let Some(revision) = raw.disk_revision.clone() else {
-        return Ok(());
-    };
+pub async fn check_raw_config_revision(
+    path: &str,
+    revision: &ConfigFileRevision,
+) -> anyhow::Result<()> {
+    let revision = revision.clone();
     let path = PathBuf::from(path);
     spawn_blocking_with_current_dispatcher(move || {
         private_file::check_revision(&path, Some(&revision))
