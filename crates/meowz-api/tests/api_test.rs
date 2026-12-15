@@ -4809,6 +4809,73 @@ async fn add_subscription_merges_with_local_config() {
 // ── Config save test ─────────────────────────────────────────────
 
 #[tokio::test]
+async fn subscription_delete_reports_runtime_commit_when_disk_version_changed() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let path = state.config_path.as_deref().unwrap();
+    let original =
+        "mode: rule\nsubscriptions:\n  - { name: stale, url: 'http://fixture.invalid/feed' }\n";
+    std::fs::write(path, original).unwrap();
+    let loaded = meowz_config::load_raw_config(path).await.unwrap();
+    *state.raw_config.write() = loaded;
+    let external = format!("{original}x-external: preserved\n");
+    std::fs::write(path, &external).unwrap();
+
+    let app = create_router(Arc::clone(&state));
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/subscriptions/stale")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(deleted.headers()["x-meowz-config-persisted"], "false");
+    assert!(state
+        .raw_config
+        .read()
+        .subscriptions
+        .as_deref()
+        .unwrap_or_default()
+        .is_empty());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), external);
+
+    let save = app
+        .clone()
+        .oneshot(
+            Request::post("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), external);
+
+    // Load the accepted backing-file snapshot as startup/reload would.
+    // Consecutive Dashboard saves must advance that snapshot's revision.
+    *state.raw_config.write() = meowz_config::load_raw_config(path).await.unwrap();
+    for level in ["debug", "error"] {
+        state.raw_config.write().log_level = Some(level.into());
+        let saved = app
+            .clone()
+            .oneshot(
+                Request::post("/api/config/save")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let cold = meowz_config::load_raw_config(path).await.unwrap();
+        assert_eq!(cold.log_level.as_deref(), Some(level));
+        assert!(cold.extra.contains_key("x-external"));
+    }
+}
+
+#[tokio::test]
 async fn save_config_creates_file() {
     let state = test_state_default();
     let app = create_router(Arc::clone(&state));
