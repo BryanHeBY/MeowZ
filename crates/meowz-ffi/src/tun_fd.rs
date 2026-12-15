@@ -30,31 +30,30 @@ impl TunFd {
         // Drop that FD's old unread data before offering Ready. Bound the
         // work and refuse readiness if the queue cannot be made empty.
         let mut discard = vec![0u8; 65535];
-        for _ in 0..256 {
-            if !scope.is_current() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let size = result(unsafe {
-                libc::read(
-                    self.0.get_ref().as_raw_fd(),
-                    discard.as_mut_ptr().cast(),
-                    discard.len(),
-                )
-            });
-            match size {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.1 = Some(scope.clone());
-                    return Ok(());
+        let raw = self.0.get_ref().as_raw_fd();
+        drain_pending(
+            scope,
+            || {
+                // SAFETY: the descriptor stays live and discard is writable.
+                result(unsafe { libc::read(raw, discard.as_mut_ptr().cast(), discard.len()) })
+            },
+            || {
+                let mut fd = libc::pollfd {
+                    fd: raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: fd points to one valid pollfd for this call.
+                let pending = unsafe { libc::poll(&mut fd, 1, 0) };
+                if pending < 0 {
+                    return Err(io::Error::last_os_error());
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(_) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::other(
-            "scoped TUN input did not quiesce before attachment",
-        ))
+                Ok(pending == 0)
+            },
+        )?;
+        let _lease = scope.acquire().ok_or(io::ErrorKind::Interrupted)?;
+        self.1 = Some(scope.clone());
+        Ok(())
     }
     pub(crate) async fn send_guarded<G>(
         &self,
@@ -81,6 +80,35 @@ impl TunFd {
             })
             .await
     }
+}
+
+const DRAIN_LIMIT: usize = 256;
+
+fn drain_pending(
+    scope: &PacketEpoch,
+    mut read_packet: impl FnMut() -> io::Result<usize>,
+    queue_empty: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<()> {
+    for _ in 0..DRAIN_LIMIT {
+        if !scope.is_current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match read_packet() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // Observe emptiness after the final allowed read without consuming a
+    // packet from a queue that exceeded the drain budget.
+    if queue_empty()? {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "scoped TUN input did not quiesce before attachment",
+    ))
 }
 
 fn result(size: libc::ssize_t) -> io::Result<usize> {
@@ -162,4 +190,43 @@ pub(crate) unsafe fn duplicate(fd: i32) -> Result<OwnedFd, Status> {
     unsafe { BorrowedFd::borrow_raw(fd) }
         .try_clone_to_owned()
         .map_err(|_| Status::Invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn draining_exactly_the_limit_can_confirm_empty_without_an_extra_read() {
+        let scope = PacketEpoch::default();
+        for packets in [DRAIN_LIMIT - 1, DRAIN_LIMIT, DRAIN_LIMIT + 1] {
+            let remaining = Cell::new(packets);
+            let drained = drain_pending(
+                &scope,
+                || {
+                    let pending = remaining.get();
+                    if pending == 0 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    remaining.set(pending - 1);
+                    Ok(1)
+                },
+                || Ok(remaining.get() == 0),
+            );
+            assert_eq!(drained.is_ok(), packets <= DRAIN_LIMIT);
+            assert_eq!(remaining.get(), packets.saturating_sub(DRAIN_LIMIT));
+        }
+        scope.retire();
+        assert_eq!(
+            drain_pending(
+                &scope,
+                || panic!("retired scope read"),
+                || panic!("retired scope poll")
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::Interrupted,
+        );
+    }
 }
