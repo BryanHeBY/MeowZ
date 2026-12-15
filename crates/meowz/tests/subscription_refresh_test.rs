@@ -944,3 +944,7 @@ async fn strict_subscription_payload_defect_stamps_and_heals() {
         vec!["node-2".to_string()]
     );
 }
+
+#[cfg(feature = "logbook")]
+#[path = "subscription_refresh/persistence.rs"]
+mod persistence;
