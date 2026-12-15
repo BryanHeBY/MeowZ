@@ -773,6 +773,10 @@ async fn a_saved_snapshot_does_not_authorize_its_stale_clones() {
     accepted.log_level = Some("warning".into());
     save_raw_config_async(path, &accepted).await.unwrap();
     assert_eq!(std::fs::read(&backup).unwrap(), committed);
+    let accepted_disk = std::fs::read(&config).unwrap();
+    accepted.log_level = Some("debug".into());
+    save_raw_config_async(path, &accepted).await.unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), accepted_disk);
     let external = b"mode: global\nlog-level: error\nx-original: keep\nx-external: preserve\n";
     std::fs::write(&config, external).unwrap();
     assert!(save_raw_config(path, &accepted).is_err());

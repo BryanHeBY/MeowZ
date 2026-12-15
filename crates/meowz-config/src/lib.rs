@@ -2578,7 +2578,12 @@ pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::E
 /// the `CONFIG_MUTATION` lane so file order follows commit order (issue #543).
 pub async fn save_raw_config_async(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
-    private_file::save_config_async(Path::new(path), yaml, raw.disk_revision.clone()).await?;
+    private_file::save_config_async(
+        Path::new(path),
+        yaml,
+        raw.disk_revision.as_ref().map(ConfigFileRevision::for_save),
+    )
+    .await?;
     info!("Config saved to {}", path);
     Ok(())
 }
