@@ -73,7 +73,8 @@ pub(crate) struct State {
 
 pub struct Engine {
     pub(crate) state: Mutex<State>,
-    pub(crate) changed: Condvar,
+    changed: Condvar,
+    notification_generation: Mutex<u64>,
     pub(crate) stop: CancellationToken,
     pub(crate) host: Arc<Host>,
     pub(crate) probe_slots: Arc<tokio::sync::Semaphore>,
@@ -85,6 +86,7 @@ impl Engine {
         Arc::new(Self {
             state: Mutex::default(),
             changed: Condvar::new(),
+            notification_generation: Mutex::new(0),
             stop: CancellationToken::new(),
             host: Arc::clone(&options.host),
             probe_slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -305,29 +307,71 @@ impl Engine {
                 },
             ));
         state.error = error.map(|failure| format!("{failure:#}"));
+        self.notify_waiters();
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        let mut generation = self.notification_generation.lock();
+        *generation = generation.wrapping_add(1);
         self.changed.notify_all();
     }
 
-    pub(crate) fn wait(&self, wait_ready: bool, timeout_ms: u32) -> Status {
+    pub(crate) fn wait_for_state(
+        &self,
+        timeout_ms: u32,
+        result: impl Fn(&State) -> Option<Status>,
+    ) -> Status {
+        if timeout_ms == 0 {
+            return self
+                .state
+                .try_lock()
+                .and_then(|state| result(&state))
+                .unwrap_or(Status::Timeout);
+        }
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
-        let mut state = self.state.lock();
         loop {
+            let Some(generation) = self.notification_generation.try_lock_until(deadline) else {
+                return Status::Timeout;
+            };
+            let observed = *generation;
+            drop(generation);
+            let Some(state) = self.state.try_lock_until(deadline) else {
+                return Status::Timeout;
+            };
+            if let Some(status) = result(&state) {
+                return status;
+            }
+            drop(state);
+            // The condvar only reacquires this short-lived notification
+            // lock. Persistence callbacks can hold the state lock.
+            let Some(mut generation) = self.notification_generation.try_lock_until(deadline) else {
+                return Status::Timeout;
+            };
+            if Instant::now() >= deadline {
+                return Status::Timeout;
+            }
+            if *generation == observed
+                && self
+                    .changed
+                    .wait_until(&mut generation, deadline)
+                    .timed_out()
+            {
+                return Status::Timeout;
+            }
+        }
+    }
+
+    pub(crate) fn wait(&self, wait_ready: bool, timeout_ms: u32) -> Status {
+        self.wait_for_state(timeout_ms, |state| {
             if let Some(status) = state.stopped {
-                return if wait_ready && status == Status::Ok {
+                return Some(if wait_ready && status == Status::Ok {
                     Status::Closed
                 } else {
                     status
-                };
+                });
             }
-            if wait_ready && state.ready.is_some() && !self.stop.is_cancelled() {
-                return Status::Ok;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Status::Timeout;
-            }
-            self.changed.wait_for(&mut state, remaining);
-        }
+            (wait_ready && state.ready.is_some() && !self.stop.is_cancelled()).then_some(Status::Ok)
+        })
     }
 }
 
@@ -557,7 +601,7 @@ async fn run(
             proxies: Arc::clone(&proxies),
             rule_providers: rules,
         });
-        engine.changed.notify_all();
+        engine.notify_waiters();
     }
     meowz_config::proxy_provider::spawn_deferred_initial_fetches(&proxies);
 

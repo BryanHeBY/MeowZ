@@ -257,7 +257,7 @@ where
             }
             #[cfg(feature = "scoped-dns-ffi")]
             owner.invalidate_scoped_dns(&state);
-            owner.changed.notify_all();
+            owner.notify_waiters();
             drop(state);
         }
         if !worker.stop.is_cancelled() {
@@ -269,7 +269,7 @@ where
         let mut state = owner.state.lock();
         worker.state.send_replace(AttachmentState::Stopped(status));
         state.attachment.take();
-        owner.changed.notify_all();
+        owner.notify_waiters();
     });
     state.children += 1;
     state.attachment = Some(Arc::clone(&attachment));
@@ -335,7 +335,7 @@ pub(crate) async fn forward(
             if readiness.await.is_ok() {
                 let _state = owner.state.lock();
                 worker.state.send_replace(AttachmentState::Ready);
-                owner.changed.notify_all();
+                owner.notify_waiters();
             }
         },
         forwarding

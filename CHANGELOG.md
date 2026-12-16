@@ -15,6 +15,13 @@ the canonical, in-repo source a release is cut from.
 - Provide a versioned host interface for scoped DNS on the embedded TUN. Explicit local DNS policy still takes priority. The ordinary resolver runs only after the configured authority confirms a name is unowned.
 - Keep ordinary DNS available to existing Android hosts. Configured scoped DNS fails closed on unavailable ownership, incomplete replies, and retired routes or networks.
 
+### Configuration and runtime
+
+- Strict configurations require valid health-check URLs and status ranges. Fix the affected group before reloading or saving. Forced reload applies the same check. Permissive mode pauses malformed periodic checks and reports the group.
+- Subscription refresh and removal preserve rule occurrence order. If a manually edited or older document no longer establishes who owns a rule, the request returns a conflict and preserves the current configuration.
+- During a rollback, restore the configuration backup alongside its matching release. Validate the restored file with `meowz -t` before starting that release.
+- Discard superseded probe results, apply per-request deadlines to the probe queue, and bound native waits during configuration persistence.
+
 ## [1.4.1] - 2026-12-11
 
 ### Android Full

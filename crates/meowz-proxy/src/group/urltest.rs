@@ -209,15 +209,23 @@ impl UrlTestGroup {
 
         if let Some(bp) = best_proxy.as_ref() {
             if best_delay.saturating_add(self.tolerance) < current_delay || !current_alive {
-                *self.fastest.write() = Some(SmolStr::from(bp.name()));
+                self.update_fastest(Some(SmolStr::from(bp.name())));
                 return Some(Arc::clone(bp));
             }
         } else if !current_alive {
             let fb = first_any.clone();
-            *self.fastest.write() = fb.as_ref().map(|p| SmolStr::from(p.name()));
+            self.update_fastest(fb.as_ref().map(|p| SmolStr::from(p.name())));
             return fb;
         }
         current_proxy.or(best_proxy).or(first_any)
+    }
+
+    fn update_fastest(&self, next: Option<SmolStr>) {
+        let mut fastest = self.fastest.write();
+        if *fastest != next {
+            *fastest = next;
+            self.health.selection_changed();
+        }
     }
 
     /// [`Self::pick_for_dial`], or for a `dialer-proxy` front hop the

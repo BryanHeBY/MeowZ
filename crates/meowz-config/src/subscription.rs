@@ -1,6 +1,8 @@
-use crate::raw::{RawConfig, RawProxyGroup};
+use crate::raw::{RawConfig, RawProxyGroup, RawSubscription, UnknownYamlValue};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Result of parsing a subscription YAML.
@@ -22,23 +24,141 @@ fn proxy_entry_name(entry: &HashMap<String, Value>) -> Option<&str> {
     entry.get("name").and_then(Value::as_str)
 }
 
-/// Remove each string in `applied` from `rules` at most once (multiset
-/// subtraction): a rule the user also wrote by hand keeps its own copy.
-fn subtract_rules(rules: &mut Vec<String>, applied: &[String]) {
-    if applied.is_empty() {
-        return;
+/// Internal persisted metadata in the existing extension map, so old
+/// documents and Rust callers keep the same public struct shape.
+pub const RULE_PLACEMENT: &str = "x-meowz-rule-placement";
+const AMBIGUOUS_RULES: &str =
+    "subscription rule ownership is ambiguous; configuration was not changed";
+
+fn rule_revision(rules: &[String]) -> String {
+    let mut digest = Sha256::new();
+    for rule in rules {
+        digest.update((rule.len() as u64).to_be_bytes());
+        digest.update(rule.as_bytes());
     }
-    let mut pending: HashMap<&str, usize> = HashMap::new();
-    for r in applied {
-        *pending.entry(r.as_str()).or_default() += 1;
-    }
-    rules.retain(|r| match pending.get_mut(r.as_str()) {
-        Some(remaining) if *remaining > 0 => {
-            *remaining -= 1;
-            false
+    format!("{:x}", digest.finalize())
+}
+
+fn rule_placements(
+    rules: &[String],
+    subscriptions: &[RawSubscription],
+) -> Result<Vec<Option<Range<usize>>>, &'static str> {
+    let revision = rule_revision(rules);
+    let mut occupied = vec![false; rules.len()];
+    let mut placements = vec![None; subscriptions.len()];
+    for (subscription, placement) in subscriptions.iter().zip(&mut placements) {
+        let Some((saved_revision, start)) = subscription
+            .extra
+            .get(RULE_PLACEMENT)
+            .and_then(|entry| entry.0.as_str())
+            .and_then(|entry| entry.split_once(':'))
+        else {
+            continue;
+        };
+        if saved_revision != revision || subscription.applied_rules.is_empty() {
+            continue;
         }
-        _ => true,
-    });
+        let start = start.parse::<usize>().map_err(|_| AMBIGUOUS_RULES)?;
+        let end = start
+            .checked_add(subscription.applied_rules.len())
+            .ok_or(AMBIGUOUS_RULES)?;
+        if rules.get(start..end) != Some(subscription.applied_rules.as_slice())
+            || occupied[start..end].iter().any(|used| *used)
+        {
+            return Err(AMBIGUOUS_RULES);
+        }
+        occupied[start..end].fill(true);
+        *placement = Some(start..end);
+    }
+    // Legacy files have strings but no locations. Claim only an exact
+    // contiguous occurrence that can be proven unique against other feeds.
+    loop {
+        let mut progress = false;
+        let mut unresolved = false;
+        for (subscription, placement) in subscriptions.iter().zip(&mut placements) {
+            let applied = &subscription.applied_rules;
+            if applied.is_empty() || placement.is_some() {
+                continue;
+            }
+            let mut candidates =
+                rules
+                    .windows(applied.len())
+                    .enumerate()
+                    .filter(|(start, window)| {
+                        *window == applied.as_slice()
+                            && !occupied[*start..*start + applied.len()]
+                                .iter()
+                                .any(|used| *used)
+                    });
+            let Some((start, _)) = candidates.next() else {
+                return Err(AMBIGUOUS_RULES);
+            };
+            if candidates.next().is_some() {
+                unresolved = true;
+                continue;
+            }
+            let end = start + applied.len();
+            occupied[start..end].fill(true);
+            *placement = Some(start..end);
+            progress = true;
+        }
+        if !unresolved {
+            return Ok(placements);
+        }
+        if !progress {
+            return Err(AMBIGUOUS_RULES);
+        }
+    }
+}
+
+fn replace_rules(
+    raw: &mut RawConfig,
+    subject: &str,
+    replacement: Vec<String>,
+) -> Result<(), &'static str> {
+    let Some(subscriptions) = raw.subscriptions.as_mut() else {
+        return Ok(());
+    };
+    let Some(target) = subscriptions
+        .iter()
+        .position(|source| source.name == subject)
+    else {
+        return Ok(());
+    };
+    if replacement.is_empty() && subscriptions[target].applied_rules.is_empty() {
+        return Ok(());
+    }
+    let current = raw.rules.as_deref().unwrap_or_default();
+    let placements = rule_placements(current, subscriptions)?;
+    let range = placements[target].clone().unwrap_or(0..0);
+    let mut rules = raw.rules.take().unwrap_or_default();
+    let replacement_count = replacement.len();
+    rules.splice(range.clone(), replacement.iter().cloned());
+    subscriptions[target].applied_rules = replacement;
+    let revision = rule_revision(&rules);
+    for (index, (subscription, position)) in subscriptions.iter_mut().zip(placements).enumerate() {
+        let offset = if index == target {
+            (!subscription.applied_rules.is_empty()).then_some(range.start)
+        } else {
+            position.map(|position| {
+                if position.start >= range.end {
+                    position.start - range.len() + replacement_count
+                } else {
+                    position.start
+                }
+            })
+        };
+        if let Some(offset) = offset {
+            subscription.extra.insert(
+                RULE_PLACEMENT.into(),
+                UnknownYamlValue(Value::String(format!("{revision}:{offset}"))),
+            );
+        } else {
+            subscription.extra.remove(RULE_PLACEMENT);
+        }
+    }
+    raw.rules = Some(rules);
+    Ok(())
 }
 
 /// Merge a fetched payload into `raw` as subscription `name`'s
@@ -50,10 +170,9 @@ fn subtract_rules(rules: &mut Vec<String>, applied: &[String]) {
 ///
 /// `proxies`/`proxy-groups` merge by name — a remote name shadows the
 /// kept entry (remote wins). `rules` has no key to merge on, so the
-/// payload's rule strings are prepended ahead of the kept rules: the
-/// subscription's own routing table keeps working even when the local
-/// table ends in a `MATCH,` rule. A payload that ships no rules vacates
-/// the subscription's previous rule contribution.
+/// first contribution is prepended ahead of the local rules, even when
+/// they end in a `MATCH,` rule. A refresh replaces the previous block at
+/// its recorded location. An empty refresh removes the old block.
 ///
 /// Must run on the candidate inside the `CONFIG_MUTATION` lane — it reads
 /// and rewrites `raw.subscriptions` (the apply also releases names a
@@ -64,6 +183,22 @@ pub fn apply_subscription(
     name: &str,
     fetched: SubscriptionData,
 ) -> Option<SubscriptionCounts> {
+    try_apply_subscription(raw, name, fetched).ok().flatten()
+}
+
+pub fn try_apply_subscription(
+    raw: &mut RawConfig,
+    name: &str,
+    mut fetched: SubscriptionData,
+) -> Result<Option<SubscriptionCounts>, &'static str> {
+    let Some(idx) = raw
+        .subscriptions
+        .as_ref()
+        .and_then(|subs| subs.iter().position(|source| source.name == name))
+    else {
+        return Ok(None);
+    };
+    replace_rules(raw, name, std::mem::take(&mut fetched.rules))?;
     let remote_proxies: HashSet<String> = fetched
         .proxies
         .iter()
@@ -78,7 +213,6 @@ pub fn apply_subscription(
     let subs = raw.subscriptions.get_or_insert_with(Vec::new);
     // Locate the entry first so a missing name exits before any sibling
     // tracking is released.
-    let idx = subs.iter().position(|s| s.name == name)?;
     // Names tracked by ANY subscription — snapshot before the sibling
     // release below, so a remote name in this union is either this
     // subscription's own previous contribution or a sibling's (an
@@ -95,10 +229,7 @@ pub fn apply_subscription(
     // the refreshed payload ships now belongs to this subscription —
     // release it from every sibling's applied set so the sibling's
     // delete does not remove this subscription's fresh node. Rules are
-    // NOT transferred: they are a multiset, and shared strings are
-    // already handled correctly by per-subscription `subtract_rules`
-    // counts — stripping a sibling's tracked copies here would leak the
-    // strings it applied (issue #640 review).
+    // NOT transferred. The ordered replacement above owns each occurrence.
     for s in subs
         .iter_mut()
         .enumerate()
@@ -115,7 +246,6 @@ pub fn apply_subscription(
     let prev_groups: HashSet<String> = std::mem::take(&mut sub.applied_groups)
         .into_iter()
         .collect();
-    let prev_rules = std::mem::take(&mut sub.applied_rules);
 
     // Proxies: keep entries neither contributed by this subscription last
     // time nor shadowed by the fresh payload; append the remote nodes.
@@ -151,17 +281,6 @@ pub fn apply_subscription(
     groups.extend(fetched.proxy_groups);
     raw.proxy_groups = Some(groups);
 
-    // Rules: drop the subscription's previous contribution (multiset
-    // subtraction), then prepend the fresh remote table. The applied set
-    // stores the contributed strings verbatim — duplicates included — so
-    // the next apply removes exactly what was added.
-    let mut rules: Vec<String> = raw.rules.take().unwrap_or_default();
-    subtract_rules(&mut rules, &prev_rules);
-    sub.applied_rules = fetched.rules;
-    let mut merged = sub.applied_rules.clone();
-    merged.extend(rules);
-    raw.rules = Some(merged);
-
     // Sorted for deterministic written-back YAML — the sets iterate in
     // arbitrary order otherwise and churn the save file every refresh.
     sub.applied_proxies = remote_proxies.into_iter().collect();
@@ -169,11 +288,11 @@ pub fn apply_subscription(
     sub.applied_groups = remote_groups.into_iter().collect();
     sub.applied_groups.sort();
 
-    Some(SubscriptionCounts {
+    Ok(Some(SubscriptionCounts {
         proxies: raw.proxies.as_ref().map_or(0, Vec::len),
         proxy_groups: raw.proxy_groups.as_ref().map_or(0, Vec::len),
         rules: raw.rules.as_ref().map_or(0, Vec::len),
-    })
+    }))
 }
 
 /// Remove `name`'s tracked contribution from `raw` — the inverse of
@@ -182,25 +301,29 @@ pub fn apply_subscription(
 /// proxies, groups, and rules it never declared stay (issue #640). The
 /// `subscriptions` entry itself is retained for the caller to remove.
 pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
+    let _ = try_remove_subscription_contribution(raw, name);
+}
+
+pub fn try_remove_subscription_contribution(
+    raw: &mut RawConfig,
+    name: &str,
+) -> Result<(), &'static str> {
+    replace_rules(raw, name, Vec::new())?;
     let Some(sub) = raw
         .subscriptions
         .as_ref()
         .and_then(|subs| subs.iter().find(|s| s.name == name))
     else {
-        return;
+        return Ok(());
     };
     let prev_proxies: HashSet<String> = sub.applied_proxies.iter().cloned().collect();
     let prev_groups: HashSet<String> = sub.applied_groups.iter().cloned().collect();
-    let prev_rules = sub.applied_rules.clone();
 
     if let Some(proxies) = raw.proxies.as_mut() {
         proxies.retain(|p| !proxy_entry_name(p).is_some_and(|n| prev_proxies.contains(n)));
     }
     if let Some(groups) = raw.proxy_groups.as_mut() {
         groups.retain(|g| !prev_groups.contains(&g.name));
-    }
-    if let Some(rules) = raw.rules.as_mut() {
-        subtract_rules(rules, &prev_rules);
     }
 
     // Clear the entry's tracking too: the sole caller deletes the entry
@@ -215,6 +338,7 @@ pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
         sub.applied_groups.clear();
         sub.applied_rules.clear();
     }
+    Ok(())
 }
 
 /// Reconcile `applied-*` claims against physical presence after a
@@ -296,6 +420,9 @@ pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]
         }
     }
     for s in subs.iter_mut() {
+        if raw.rules.as_deref().unwrap_or_default() != prior_rules {
+            s.extra.remove(RULE_PLACEMENT);
+        }
         s.applied_proxies.retain(|n| present_proxies.contains(n));
         s.applied_groups
             .retain(|n| present_groups.contains(n.as_str()));
@@ -837,6 +964,49 @@ mod tests {
         );
         remove_subscription_contribution(&mut raw, "b");
         assert!(raw.rules.as_deref().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn withdrawal_keeps_sibling_precedence_after_reload() {
+        let exact = "DOMAIN,x.test,REJECT";
+        let broad = "DOMAIN-SUFFIX,test,DIRECT";
+        let local = "MATCH,REJECT";
+        for refresh in [false, true] {
+            let mut raw = raw_with_sub(sub("a"));
+            raw.subscriptions.as_mut().unwrap().push(sub("b"));
+            raw.rules = Some(vec![local.into()]);
+            let data = |rules: &[&str]| SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: rules.iter().map(|rule| (*rule).to_owned()).collect(),
+            };
+            apply_subscription(&mut raw, "a", data(&[exact])).unwrap();
+            apply_subscription(&mut raw, "b", data(&[exact, broad])).unwrap();
+            let bytes = serde_saphyr::to_string(&raw).unwrap();
+            let mut reloaded: RawConfig = serde_saphyr::from_str(&bytes).unwrap();
+            if refresh {
+                try_apply_subscription(&mut reloaded, "a", data(&[]))
+                    .unwrap()
+                    .unwrap();
+            } else {
+                try_remove_subscription_contribution(&mut reloaded, "a").unwrap();
+            }
+            assert_eq!(reloaded.rules.unwrap(), [exact, broad, local]);
+        }
+    }
+
+    #[test]
+    fn ambiguous_legacy_occurrences_are_left_intact() {
+        let mut raw = raw_with_sub(sub("a"));
+        raw.rules = Some(vec![
+            "DOMAIN,x.test,REJECT".into(),
+            "DOMAIN-SUFFIX,test,DIRECT".into(),
+            "DOMAIN,x.test,REJECT".into(),
+        ]);
+        raw.subscriptions.as_mut().unwrap()[0].applied_rules = vec!["DOMAIN,x.test,REJECT".into()];
+        let before = serde_saphyr::to_string(&raw).unwrap();
+        assert!(try_remove_subscription_contribution(&mut raw, "a").is_err());
+        assert_eq!(serde_saphyr::to_string(&raw).unwrap(), before);
     }
 
     /// `proxies:` entries without a string `name` cannot be tracked or

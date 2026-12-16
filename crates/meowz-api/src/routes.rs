@@ -3626,18 +3626,22 @@ async fn add_subscription(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // `strict` follows the daemon's live config — the subscription payload
     // doesn't carry the flag (issue #533).
-    let strict = state.raw_config.read().strict.unwrap_or(false);
-    // `proxy:` resolves against the live route map — an unknown name fails
-    // the request instead of silently fetching direct (issue #625).
-    let download_proxy = meowz_config::internal_http::resolve_download_proxy(
-        &state.provider_dialer_registry,
-        body.proxy.as_deref(),
+    let (strict, download_proxy, lane) = {
+        let lane = CONFIG_MUTATION.lock().await;
+        let strict = state.raw_config.read().strict.unwrap_or(false);
+        let proxy = meowz_config::internal_http::resolve_download_proxy(
+            &state.provider_dialer_registry,
+            body.proxy.as_deref(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        (strict, proxy, lane)
+    };
+    let mut fetched = dispatch_subscription_fetch(
+        lane,
+        meowz_config::subscription::fetch_subscription(&body.url, strict, download_proxy.as_ref()),
     )
-    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let mut fetched =
-        meowz_config::subscription::fetch_subscription(&body.url, strict, download_proxy.as_ref())
-            .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("fetch failed: {e}")))?;
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("fetch failed: {e}")))?;
     // Resolve DNS-sourced ECH configs BEFORE the mutation lane — this is
     // async network I/O and must not serialize other config commits; the
     // stored snapshot then carries inline `ech-opts.config` so the in-lane
@@ -3659,6 +3663,21 @@ async fn add_subscription(
             return Err((
                 StatusCode::BAD_REQUEST,
                 "subscription name must not be empty".into(),
+            ));
+        }
+        let active_proxy = meowz_config::internal_http::resolve_download_proxy(
+            &state.provider_dialer_registry,
+            body.proxy.as_deref(),
+        );
+        let same_proxy = match (&download_proxy, &active_proxy) {
+            (None, Ok(None)) => true,
+            (Some(previous), Ok(Some(current))) => Arc::ptr_eq(previous, current),
+            _ => false,
+        };
+        if strict != raw.strict.unwrap_or(false) || !same_proxy {
+            return Err((
+                StatusCode::CONFLICT,
+                "subscription download policy changed while the request was in flight".into(),
             ));
         }
         if let Some(ref subs) = raw.subscriptions {
@@ -3691,8 +3710,10 @@ async fn add_subscription(
         // Contribution merge (issue #640): the payload replaces only this
         // subscription's tracked entries — local proxies/groups/rules and
         // other subscriptions' content survive.
-        let counts = meowz_config::subscription::apply_subscription(&mut raw, &body.name, fetched)
-            .expect("the subscription entry was just pushed");
+        let counts =
+            meowz_config::subscription::try_apply_subscription(&mut raw, &body.name, fetched)
+                .map_err(|error| (StatusCode::CONFLICT, error.into()))?
+                .expect("the subscription entry was just pushed");
 
         (raw, counts)
     };
@@ -3735,7 +3756,8 @@ async fn delete_subscription(
         // local proxies/groups/rules and sibling subscriptions' content
         // stay. A subscription written before contribution tracking
         // existed removes nothing.
-        meowz_config::subscription::remove_subscription_contribution(&mut raw, &name);
+        meowz_config::subscription::try_remove_subscription_contribution(&mut raw, &name)
+            .map_err(|error| (StatusCode::CONFLICT, error.into()))?;
         if let Some(ref mut subs) = raw.subscriptions {
             subs.retain(|s| s.name != name);
             if subs.is_empty() {
@@ -3845,7 +3867,8 @@ async fn refresh_subscription(
         // Contribution merge (issue #640): local content and sibling
         // subscriptions' entries survive; only this subscription's tracked
         // contribution is replaced.
-        let counts = meowz_config::subscription::apply_subscription(&mut raw, &name, fetched)
+        let counts = meowz_config::subscription::try_apply_subscription(&mut raw, &name, fetched)
+            .map_err(|error| (StatusCode::CONFLICT, error.into()))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
 
         (raw, counts)
@@ -5666,6 +5689,9 @@ async fn put_configs(
             return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"));
         }
     };
+    if let Err(error) = meowz_config::validate_strict_group_health(&raw_config) {
+        return reload_rejected(StatusCode::BAD_REQUEST, &error.to_string());
+    }
     let mode = match raw_config
         .mode
         .as_deref()
@@ -6006,6 +6032,8 @@ async fn put_configs(
         let live_subs = live.subscriptions.as_deref().unwrap_or(&[]);
         if let Some(new_subs) = raw_config.subscriptions.as_mut() {
             for new in new_subs.iter_mut() {
+                use meowz_config::subscription::RULE_PLACEMENT;
+                new.extra.remove(RULE_PLACEMENT);
                 match live_subs
                     .iter()
                     .find(|o| o.name == new.name && o.url == new.url)
@@ -6014,6 +6042,9 @@ async fn put_configs(
                         new.applied_proxies = old.applied_proxies.clone();
                         new.applied_groups = old.applied_groups.clone();
                         new.applied_rules = old.applied_rules.clone();
+                        if let Some(placement) = old.extra.get(RULE_PLACEMENT) {
+                            new.extra.insert(RULE_PLACEMENT.into(), placement.clone());
+                        }
                     }
                     None => {
                         new.applied_proxies.clear();

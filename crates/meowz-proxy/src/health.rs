@@ -245,17 +245,34 @@ async fn probe_and_record_with(
     revision: Option<u64>,
 ) -> Result<u16, UrlTestError> {
     validate_delay_target(url, expected).map_err(UrlTestError::Transport)?;
-    let _permit = global_delay_probe_limiter()
-        .acquire()
-        .await
-        .expect("global delay probe semaphore is never closed");
+    let sequence = proxy.health().begin_probe();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let _permit = acquire_probe(deadline).await?;
     if !route_check::probe_is_current(revision) {
         return Err(retired_probe());
     }
     let path = ProbePath::capture(proxy, url);
     let adapter: &dyn ProxyAdapter = proxy.as_ref();
-    let result = url_test_with(adapter, url, expected, timeout, unified).await;
-    publish_delay(proxy.health(), revision, result, Some((proxy, url, &path)))
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(UrlTestError::Timeout);
+    }
+    let result = url_test_with(adapter, url, expected, remaining, unified).await;
+    publish_delay(
+        proxy.health(),
+        revision,
+        result,
+        Some((proxy, url, &path, sequence)),
+    )
+}
+
+async fn acquire_probe(
+    deadline: tokio::time::Instant,
+) -> Result<tokio::sync::SemaphorePermit<'static>, UrlTestError> {
+    tokio::time::timeout_at(deadline, global_delay_probe_limiter().acquire())
+        .await
+        .map_err(|_| UrlTestError::Timeout)
+        .map(|permit| permit.expect("global delay probe semaphore is never closed"))
 }
 
 struct ProbePath {
@@ -289,24 +306,45 @@ impl ProbePath {
             // than the URL. Preserve the full selection fence for it.
             path.needs_global_selection |= proxy.has_configured_dialer();
             let kind = proxy.adapter_type();
-            let selection = proxy.health().selection_revision();
+            let selected = if matches!(kind, AdapterType::Relay | AdapterType::LoadBalance) {
+                None
+            } else {
+                proxy.unwrap_proxy(&metadata, false)
+            };
             if matches!(kind, AdapterType::Fallback | AdapterType::UrlTest) {
-                // Automatic picks can switch away and back while a probe
-                // is pending. Retain the members' liveness transitions.
+                let fixed = proxy.selection().and_then(|selection| selection.fixed());
+                let fixed_is_selected = fixed
+                    .as_deref()
+                    .zip(selected.as_ref())
+                    .is_some_and(|(name, selected)| selected.name() == name);
+                let selected_is_alive = selected.as_ref().is_some_and(|member| member.alive());
+                let mut after_selected = false;
                 for member in proxy.member_proxies().unwrap_or_default() {
+                    let is_selected = selected
+                        .as_ref()
+                        .is_some_and(|selected| Arc::ptr_eq(selected, &member));
+                    if kind == AdapterType::Fallback
+                        && !is_selected
+                        && (fixed_is_selected || (after_selected && selected_is_alive))
+                        && fixed.as_deref() != Some(member.name())
+                    {
+                        continue;
+                    }
                     let health = member.health();
                     let stamp = (health.selection_revision(), health.liveness_revision());
                     path.members.push((member, stamp.0, Some(stamp.1)));
+                    after_selected |= is_selected;
                 }
             }
             if matches!(kind, AdapterType::Relay | AdapterType::LoadBalance) {
                 pending.extend(proxy.member_proxies().unwrap_or_default());
-            } else if let Some(member) = proxy.unwrap_proxy(&metadata, false) {
+            } else if let Some(member) = selected {
                 pending.push(member);
             }
             if let Some(front) = proxy.dialer_hop(&metadata) {
                 pending.push(front);
             }
+            let selection = proxy.health().selection_revision();
             path.members.push((proxy, selection, None));
         }
         path
@@ -329,14 +367,16 @@ fn publish_delay(
     health: &ProxyHealth,
     revision: Option<u64>,
     result: Result<u16, UrlTestError>,
-    path: Option<(&Arc<dyn Proxy>, &str, &ProbePath)>,
+    path: Option<(&Arc<dyn Proxy>, &str, &ProbePath, u64)>,
 ) -> Result<u16, UrlTestError> {
-    let global_selection = path.is_none_or(|(_, _, path)| path.needs_global_selection);
+    let global_selection = path.is_none_or(|(_, _, path, _)| path.needs_global_selection);
     if route_check::commit_probe_if_current(revision, global_selection, || {
-        if path.is_some_and(|(proxy, url, path)| !path.matches(&ProbePath::capture(proxy, url))) {
-            return false;
+        let delay = result.as_ref().copied().unwrap_or(0);
+        if let Some((proxy, url, path, sequence)) = path {
+            return path.matches(&ProbePath::capture(proxy, url))
+                && health.record_probe(sequence, delay);
         }
-        health.record_delay(result.as_ref().copied().unwrap_or(0));
+        health.record_delay(delay);
         true
     }) == Some(true)
     {
@@ -571,6 +611,7 @@ pub async fn probe_chain_at_revision(
     hold: Duration,
     revision: Option<u64>,
 ) -> ChainProbeReport {
+    let sequence = owner.health().begin_probe();
     let round = ChainRound {
         group,
         target,
@@ -588,11 +629,11 @@ pub async fn probe_chain_at_revision(
         .await
         .unwrap_or_default();
     if let Some((member, delay)) = report.reached.first() {
-        if !owner.alive() {
-            route_check::commit_if_current(revision, || {
-                revive_owner(group.name(), owner, member, *delay);
-            });
-        }
+        route_check::commit_probe_if_current(revision, true, || {
+            if !owner.alive() && owner.health().record_probe(sequence, *delay) {
+                revive_owner(group.name(), owner, member);
+            }
+        });
     }
     report
 }
@@ -602,13 +643,12 @@ pub async fn probe_chain_at_revision(
 /// own, which marks it alive, and the recovery in the logbook. Only a
 /// health check marked it down, or its dial failures did, and either
 /// recorded that in the logbook.
-fn revive_owner(group: &str, owner: &Arc<dyn Proxy>, member: &str, delay: u16) {
+fn revive_owner(group: &str, owner: &Arc<dyn Proxy>, member: &str) {
     let name = owner.name();
     info!(
         "proxy-group '{group}': chained outbound '{name}' reached its server through \
          '{member}' in a chain probe; marking it alive"
     );
-    owner.health().record_delay(delay);
     record_passing(name, Some((group, member)));
 }
 
@@ -701,6 +741,7 @@ impl ChainRound<'_> {
         let mut reached: Vec<(&Arc<dyn Proxy>, u16)> = Vec::new();
         let mut failed: Vec<(&Arc<dyn Proxy>, &'static str)> = tried.into_iter().collect();
         let mut candidates = candidates.into_iter();
+        let deadline = tokio::time::Instant::now() + self.timeout;
         while reached.len() < passes {
             let batch: Vec<&Arc<dyn Proxy>> =
                 candidates.by_ref().take(passes - reached.len()).collect();
@@ -709,16 +750,20 @@ impl ChainRound<'_> {
             }
             let probes = batch.iter().map(|member| async move {
                 let probe = ChainProbe::new(member, owner);
-                let _permit = global_delay_probe_limiter()
-                    .acquire()
-                    .await
-                    .expect("global delay probe semaphore is never closed");
+                let _permit = acquire_probe(deadline).await.ok()?;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
                 let result =
-                    url_test_with(&probe, self.url, self.expected, self.timeout, self.unified)
-                        .await;
-                (*member, result, probe.unsupported.load(Ordering::Relaxed))
+                    url_test_with(&probe, self.url, self.expected, remaining, self.unified).await;
+                Some((*member, result, probe.unsupported.load(Ordering::Relaxed)))
             });
-            for (member, result, unsupported) in futures::future::join_all(probes).await {
+            for (member, result, unsupported) in futures::future::join_all(probes)
+                .await
+                .into_iter()
+                .flatten()
+            {
                 if unsupported {
                     debug!(
                         "proxy-group '{group_name}': cannot probe chains to {}: '{}' does not \
@@ -888,20 +933,23 @@ async fn sweep_member(
     unified: bool,
     revision: Option<u64>,
 ) -> Option<SweptMember> {
+    let sequence = proxy.health().begin_probe();
+    let deadline = tokio::time::Instant::now() + timeout;
     let ((result, front_pick), path) = {
-        let _permit = global_delay_probe_limiter()
-            .acquire()
-            .await
-            .expect("global delay probe semaphore is never closed");
+        let _permit = acquire_probe(deadline).await.ok()?;
         if !route_check::probe_is_current(revision) {
             return None;
         }
         let path = ProbePath::capture(&proxy, url);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
         let probe = crate::group::watch_member_dial(url_test_with(
             proxy.as_ref(),
             url,
             expected,
-            timeout,
+            remaining,
             unified,
         ))
         .await;
@@ -924,7 +972,7 @@ async fn sweep_member(
                         owner: &proxy,
                         url,
                         expected,
-                        timeout,
+                        timeout: deadline.saturating_duration_since(tokio::time::Instant::now()),
                         hold,
                         unified,
                         revision,
@@ -940,7 +988,9 @@ async fn sweep_member(
         if !path.matches(&ProbePath::capture(&proxy, url)) {
             return None;
         }
-        proxy.health().record_delay(delay);
+        if !proxy.health().record_probe(sequence, delay) {
+            return None;
+        }
         if delay > 0 {
             record_passing(&name, None);
         }
@@ -1506,36 +1556,47 @@ impl ParsedUrl {
         if rest.bytes().any(|b| b <= b' ' || b == 0x7f) {
             return None;
         }
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
+        let rest = rest.split_once('#').map_or(rest, |(target, _)| target);
+        let (authority, path) = match rest.find(['/', '?']) {
+            Some(i) if rest.as_bytes()[i] == b'?' => {
+                (&rest[..i], SmolStr::from(format!("/{}", &rest[i..])))
+            }
+            Some(i) => (&rest[..i], SmolStr::from(&rest[i..])),
+            None => (rest, SmolStr::new_static("/")),
         };
         if authority.is_empty() {
             return None;
         }
         // IPv6 literals wrap in `[...]`.
+        let default_port = if https { 443 } else { 80 };
         let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
             let end = rest.find(']')?;
             let host = &rest[..end];
+            host.parse::<std::net::Ipv6Addr>().ok()?;
             let tail = &rest[end + 1..];
-            let port = if let Some(p) = tail.strip_prefix(':') {
-                p.parse().ok()?
-            } else if https {
-                443
+            let port = if tail.is_empty() {
+                default_port
             } else {
-                80
+                tail.strip_prefix(':')?.parse().ok()?
             };
             (SmolStr::from(host), port)
         } else if let Some((h, p)) = authority.rsplit_once(':') {
             (SmolStr::from(h), p.parse().ok()?)
         } else {
-            (SmolStr::from(authority), if https { 443 } else { 80 })
+            (SmolStr::from(authority), default_port)
         };
+        if host.is_empty()
+            || host.contains('@')
+            || port == 0
+            || (!authority.starts_with('[') && host.contains([':', '[', ']', '\\']))
+        {
+            return None;
+        }
         Some(Self {
             https,
             host,
             port,
-            path: SmolStr::from(path),
+            path,
         })
     }
 }

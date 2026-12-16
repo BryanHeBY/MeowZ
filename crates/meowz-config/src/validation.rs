@@ -411,6 +411,12 @@ pub(crate) fn validate_and_warn(raw: &crate::raw::RawConfig) {
         warn_extra(&format!("rule-provider '{name}'"), &provider.extra);
     }
     for sub in raw.subscriptions.as_deref().unwrap_or(&[]) {
-        warn_extra(&format!("subscription '{}'", sub.name), &sub.extra);
+        let unknown: Vec<_> = sub
+            .extra
+            .keys()
+            .filter(|key| key.as_str() != crate::subscription::RULE_PLACEMENT)
+            .cloned()
+            .collect();
+        emit_unknown_keys_warn(&format!("subscription '{}'", sub.name), &unknown);
     }
 }

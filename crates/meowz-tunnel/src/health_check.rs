@@ -83,6 +83,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
     // missed-tick probe storm right after system suspend.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_probed_generation = 0;
+    let mut previous_group: Option<Weak<dyn Proxy>> = None;
 
     if spec.lazy {
         ticker.tick().await;
@@ -111,6 +112,14 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             continue;
         };
+        let identity = Arc::downgrade(&group);
+        if previous_group
+            .as_ref()
+            .is_none_or(|previous| !previous.ptr_eq(&identity))
+        {
+            last_probed_generation = 0;
+            previous_group = Some(identity);
+        }
         let generation = group.usage_generation();
         if !should_probe(spec.lazy, generation, last_probed_generation) {
             debug!(
@@ -842,6 +851,22 @@ mod tests {
         .await;
         assert_eq!(a.dials(), a_before + 2, "probe resumed after new use");
         assert_eq!(b.dials(), b_before + 1, "probe resumed after new use");
+
+        let replacement = ProbeMock::named("replacement");
+        let new_group = Arc::new(meowz_proxy::FallbackGroup::new(
+            "lazy-fb",
+            vec![Arc::clone(&replacement) as Arc<dyn Proxy>],
+        ));
+        tunnel_with_lazy_fallback(
+            &tunnel,
+            &new_group,
+            &[("replacement", Arc::clone(&replacement))],
+        );
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert_eq!(replacement.dials(), 0, "the replacement must start idle");
+        new_group.dial_tcp(&Metadata::default()).await.unwrap();
+        until(Duration::from_secs(3), || replacement.dials() >= 2).await;
+        assert_eq!(replacement.dials(), 2, "first use must trigger a new round");
 
         task.abort();
     }

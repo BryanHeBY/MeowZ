@@ -3734,7 +3734,7 @@ pub(crate) fn adaptive_options(
         };
     }
     if let Some(url) = &group.url {
-        meowz_proxy::health::validate_light_probe_url(url)?;
+        meowz_proxy::health::validate_light_probe_url(url.trim())?;
     }
     if let Some(status) = &group.expected_status {
         meowz_proxy::health::validate_expected_status(status)?;
@@ -6039,7 +6039,9 @@ fn parse_proxy_group_inner(
                 .with_runtime_options(
                     config
                         .url
-                        .clone()
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
                         .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
@@ -6052,7 +6054,9 @@ fn parse_proxy_group_inner(
                 .with_runtime_options(
                     config
                         .url
-                        .clone()
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
                         .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
@@ -6091,7 +6095,9 @@ fn parse_proxy_group_inner(
                     .with_test_url(
                         config
                             .url
-                            .clone()
+                            .as_deref()
+                            .map(str::trim)
+                            .map(str::to_owned)
                             .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
                     )
                     .with_expected_status(

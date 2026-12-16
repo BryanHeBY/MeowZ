@@ -2997,6 +2997,51 @@ async fn put_configs_local_gates_precede_ech_preresolve() {
     );
 }
 
+#[tokio::test]
+async fn force_reload_preserves_last_bootable_group_health_config() {
+    use base64::Engine as _;
+    let _globals_lane = process_globals_lane().await;
+    let initial = "strict: true\nmode: rule\nrules: ['MATCH,DIRECT']\n";
+    let state = test_state(meowz_config::parse_raw_yaml(initial).unwrap());
+    let path = state.config_path.as_deref().unwrap();
+    std::fs::write(path, initial).unwrap();
+    let app = create_router(Arc::clone(&state));
+    for kind in ["url-test", "fallback", "load-balance"] {
+        let invalid = format!("strict: true\nproxy-groups:\n  - {{name: g, type: {kind}, proxies: [DIRECT], expected-status: '300-200'}}\n");
+        for force in ["false", "true"] {
+            let payload = base64::engine::general_purpose::STANDARD.encode(&invalid);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::put(format!("/configs?force={force}"))
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({"payload":payload}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(state.raw_config.read().proxy_groups.is_none());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), initial);
+        }
+    }
+    assert_eq!(
+        app.oneshot(
+            Request::post("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK,
+    );
+    let saved = meowz_config::load_raw_config(path).await.unwrap();
+    assert!(meowz_config::rebuild_from_raw(&saved).is_ok());
+}
+
 /// A malformed `smux:`/`mux:` block on a static leaf is a node-level
 /// defect, so the `check_mux_shape` admission gate mirrors the parse's
 /// strictness: `strict` rejects the PUT before the ECH preresolve opens

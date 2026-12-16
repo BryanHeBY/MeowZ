@@ -300,9 +300,16 @@ pub async fn run_loop_with_revision(
                         // replaces only this subscription's tracked entries
                         // — local proxies/groups/rules and sibling
                         // subscriptions' content survive the refresh.
-                        let counts =
-                            meowz_config::subscription::apply_subscription(&mut c, name, fetched)
-                                .expect("the subscription entry was just re-verified");
+                        let counts = match meowz_config::subscription::try_apply_subscription(
+                            &mut c, name, fetched,
+                        ) {
+                            Ok(Some(counts)) => counts,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                meowz_api::routes::subscription_failed(name, error);
+                                continue;
+                            }
+                        };
                         debug!(
                             "subscription '{name}': committed \
                              {} proxies / {} groups / {} rules (merged totals)",

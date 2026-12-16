@@ -6,7 +6,7 @@ use meowz_common::{
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection,
     Result,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
 use std::sync::Arc;
 
@@ -19,6 +19,7 @@ pub struct FallbackGroup {
     /// the stored pin for this generation, `None` "never set" — the
     /// store's saved pin then applies lazily.
     fixed: RwLock<Option<SmolStr>>,
+    selection_intent: Mutex<u64>,
     store: Option<SelectorWriter>,
     test_url: String,
     expected_status: String,
@@ -36,6 +37,7 @@ impl FallbackGroup {
             static_proxies: proxies,
             provider_slots: Vec::new(),
             fixed: RwLock::new(None),
+            selection_intent: Mutex::new(0),
             store: None,
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             expected_status: String::new(),
@@ -57,6 +59,7 @@ impl FallbackGroup {
             static_proxies: proxies,
             provider_slots: slots,
             fixed: RwLock::new(None),
+            selection_intent: Mutex::new(0),
             store: None,
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             expected_status: String::new(),
@@ -156,6 +159,10 @@ impl FallbackGroup {
     /// proxy of any kind if none are alive.  Walks `static_proxies` and
     /// each provider slot directly without building a unified `Vec`.
     fn first_alive(&self) -> Option<Arc<dyn Proxy>> {
+        self.first_alive_for(false)
+    }
+
+    fn first_alive_for(&self, retire_dead_pin: bool) -> Option<Arc<dyn Proxy>> {
         let fixed_name = self.effective_fixed();
         if let Some(name) = fixed_name {
             if let Some(proxy) = self.find_member(&name) {
@@ -167,7 +174,9 @@ impl FallbackGroup {
             // observed dead, but leaves the persistent cache untouched —
             // here the `""` sentinel suppresses this generation's view of
             // the stored pin without rewriting the file.
-            self.suppress_pin_if_still(&name);
+            if retire_dead_pin {
+                self.suppress_pin_if_still(&name);
+            }
         }
         let mut fallback: Option<Arc<dyn Proxy>> = None;
         for p in &self.static_proxies {
@@ -204,7 +213,7 @@ impl FallbackGroup {
         metadata: &Metadata,
         dial: bool,
     ) -> Option<(Arc<dyn Proxy>, Option<ChainTarget>)> {
-        let pick = self.first_alive()?;
+        let pick = self.first_alive_for(dial)?;
         let Some(target) = super::front_hop_target(&self.chain_health, metadata, dial) else {
             return Some((pick, None));
         };
@@ -248,6 +257,31 @@ impl FallbackGroup {
         }
         out
     }
+
+    fn install_pin(&self, name: &str, recovered: bool) {
+        meowz_common::route_check::change_selection(|| {
+            let mut fixed = self.fixed.write();
+            let previous = fixed.clone().or_else(|| {
+                self.store
+                    .as_ref()
+                    .and_then(|store| store.get(&self.name))
+                    .map(SmolStr::from)
+            });
+            let changed =
+                previous.as_deref().unwrap_or("") != name || (recovered && !self.health.alive());
+            *fixed = Some(SmolStr::from(name));
+            if changed {
+                self.health.selection_changed();
+            }
+            if recovered {
+                self.health.set_alive(true);
+            }
+            changed
+        });
+        if let Some(store) = &self.store {
+            store.set(&self.name, name);
+        }
+    }
 }
 
 #[async_trait]
@@ -289,7 +323,7 @@ impl ProxyAdapter for FallbackGroup {
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         self.usage.touch_user_traffic(metadata);
         let lease_key = self as *const Self as usize;
-        let proxy = super::udp_pick_with_lease(lease_key, || self.first_alive())
+        let proxy = super::udp_pick_with_lease(lease_key, || self.first_alive_for(true))
             .ok_or_else(|| MeowZError::Proxy("no proxy available".into()))?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
         attempt.run(proxy.dial_udp(metadata)).await
@@ -391,16 +425,32 @@ impl ProxySelection for FallbackGroup {
         let proxy = self
             .find_member(name)
             .ok_or_else(|| MeowZError::Proxy("proxy not exist".into()))?;
-        self.force_set(Some(name));
+        let request = {
+            let mut intent = self.selection_intent.lock();
+            *intent = intent.wrapping_add(1);
+            *intent
+        };
         if !proxy.alive_for_url(&self.test_url) {
-            let _ = crate::health::probe_and_record(
+            crate::health::probe_and_record(
                 &proxy,
                 &self.test_url,
                 (!self.expected_status.is_empty()).then_some(self.expected_status.as_str()),
                 std::time::Duration::from_secs(5),
             )
-            .await;
+            .await
+            .map_err(|_| MeowZError::Proxy("selected fallback member is unavailable".into()))?;
         }
+        let intent = self.selection_intent.lock();
+        if *intent != request
+            || !self
+                .find_member(name)
+                .is_some_and(|current| Arc::ptr_eq(&current, &proxy))
+        {
+            return Err(MeowZError::Proxy(
+                "fallback selection was superseded".into(),
+            ));
+        }
+        self.install_pin(name, true);
         Ok(())
     }
 
@@ -408,25 +458,9 @@ impl ProxySelection for FallbackGroup {
         // Same contract as `UrlTestGroup::force_set`: `""` suppresses the
         // stored pin for this generation; `""` on disk is upstream's
         // cleared pin.
-        let name = name.unwrap_or("");
-        meowz_common::route_check::change_selection(|| {
-            let mut fixed = self.fixed.write();
-            let previous = fixed.clone().or_else(|| {
-                self.store
-                    .as_ref()
-                    .and_then(|store| store.get(&self.name))
-                    .map(SmolStr::from)
-            });
-            let changed = previous.as_deref().unwrap_or("") != name;
-            *fixed = Some(SmolStr::from(name));
-            if changed {
-                self.health.selection_changed();
-            }
-            changed
-        });
-        if let Some(store) = &self.store {
-            store.set(&self.name, name);
-        }
+        let mut intent = self.selection_intent.lock();
+        *intent = intent.wrapping_add(1);
+        self.install_pin(name.unwrap_or(""), false);
     }
 
     fn fixed(&self) -> Option<String> {
@@ -693,6 +727,8 @@ mod tests {
         ProxySelection::set(&g, "b").await.unwrap();
         b_ref.set_alive(false);
         assert_eq!(g.first_alive().unwrap().name(), "a");
+        assert_eq!(ProxySelection::fixed(&g).as_deref(), Some("b"));
+        assert_eq!(g.first_alive_for(true).unwrap().name(), "a");
         assert_eq!(ProxySelection::fixed(&g).as_deref(), Some(""));
     }
 

@@ -5,7 +5,6 @@ use std::ffi::{c_char, c_void};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
 
 use engine::{AttachmentState, Engine, Options};
 // The CLI crate's Full feature selects the same protocol and service
@@ -527,27 +526,18 @@ pub unsafe extern "C" fn meowz_attachment_request_stop(handle: *const Attachment
 }
 
 fn wait_attachment(attachment: &Attachment, wait_ready: bool, timeout_ms: u32) -> Status {
-    // The async watch is shared with the engine supervisor. The C wait uses
-    // a deadline and checks the same state under the notification lock.
-    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
     let Some(engine) = attachment.engine.upgrade() else {
         return Status::Closed;
     };
-    let mut lock = engine.state.lock();
-    loop {
+    engine.wait_for_state(timeout_ms, |_| {
         if wait_ready {
-            if let Some(status) = attachment.ready_result() {
-                return status;
-            }
+            attachment.ready_result()
         } else if let AttachmentState::Stopped(status) = *attachment.state.borrow() {
-            return status;
+            Some(status)
+        } else {
+            None
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Status::Timeout;
-        }
-        engine.changed.wait_for(&mut lock, remaining);
-    }
+    })
 }
 
 /// # Safety

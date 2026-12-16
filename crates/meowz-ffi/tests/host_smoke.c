@@ -264,6 +264,7 @@ struct persistence_overlap {
     atomic_bool in_callback;
     atomic_bool release;
     atomic_bool stop_returned;
+    atomic_bool waits_returned;
 };
 
 static int wait_flag(const atomic_bool *flag) {
@@ -303,6 +304,17 @@ static void *stop_while_persisting(void *context) {
     return NULL;
 }
 
+static void *wait_while_persisting(void *context) {
+    struct persistence_overlap *overlap = context;
+    for (uint32_t budget = 0; budget <= 1; ++budget) {
+        assert(meowz_attachment_wait_stopped(overlap->attachment, budget) == MEOWZ_TIMEOUT);
+        assert(meowz_engine_wait_stopped(overlap->engine, budget) == MEOWZ_TIMEOUT);
+        assert(meowz_engine_wait_ready(overlap->engine, budget) == MEOWZ_TIMEOUT);
+    }
+    atomic_store(&overlap->waits_returned, 1);
+    return NULL;
+}
+
 static void request_stop_during_persistence(meowz_engine *engine, meowz_attachment *attachment) {
     struct persistence_overlap overlap = {.engine = engine, .attachment = attachment};
     uint64_t revision = 0;
@@ -310,15 +322,19 @@ static void request_stop_during_persistence(meowz_engine *engine, meowz_attachme
     assert(meowz_engine_prepare_dns(engine, revision,
         bytes("enable: true\nenhanced-mode: redir-host\nnameserver: [127.0.0.1:9]"),
         &overlap.candidate, NULL, 0, NULL) == MEOWZ_OK);
-    pthread_t writer, stopper;
+    pthread_t writer, stopper, waiter;
     assert(pthread_create(&writer, NULL, commit_with_held_persistence, &overlap) == 0);
     assert(wait_flag(&overlap.in_callback));
     assert(pthread_create(&stopper, NULL, stop_while_persisting, &overlap) == 0);
     int returned_before_persistence = wait_flag(&overlap.stop_returned);
+    assert(pthread_create(&waiter, NULL, wait_while_persisting, &overlap) == 0);
+    int waits_before_persistence = wait_flag(&overlap.waits_returned);
     atomic_store(&overlap.release, 1);
     assert(pthread_join(writer, NULL) == 0);
     assert(pthread_join(stopper, NULL) == 0);
+    assert(pthread_join(waiter, NULL) == 0);
     assert(returned_before_persistence);
+    assert(waits_before_persistence);
     meowz_dns_candidate_release(overlap.candidate);
 }
 

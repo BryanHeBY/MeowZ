@@ -102,6 +102,8 @@ pub struct ProxyHealth {
     // Bit zero is liveness. The higher bits change on every transition.
     alive: AtomicU64,
     selection: AtomicU64,
+    next_probe: AtomicU64,
+    published_probe: AtomicU64,
     history: RwLock<VecDeque<DelayHistory>>,
     max_history: usize,
 }
@@ -111,6 +113,8 @@ impl ProxyHealth {
         Self {
             alive: AtomicU64::new(1),
             selection: AtomicU64::new(0),
+            next_probe: AtomicU64::new(0),
+            published_probe: AtomicU64::new(0),
             history: RwLock::new(VecDeque::new()),
             max_history: 10,
         }
@@ -147,6 +151,20 @@ impl ProxyHealth {
 
     pub fn selection_changed(&self) {
         self.selection.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn begin_probe(&self) -> u64 {
+        self.next_probe.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Called under the route publication gate, including the delay write.
+    pub fn record_probe(&self, sequence: u64, delay: u16) -> bool {
+        if self.published_probe.load(Ordering::Relaxed) >= sequence {
+            return false;
+        }
+        self.published_probe.store(sequence, Ordering::Relaxed);
+        self.record_delay(delay);
+        true
     }
 
     pub fn last_delay(&self) -> u16 {

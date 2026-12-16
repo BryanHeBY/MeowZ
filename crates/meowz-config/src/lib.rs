@@ -4733,13 +4733,10 @@ fn build_proxy_layer(
     // verbatim commit runs the same gate through
     // [`check_declared_group_name_conflicts`].
     ensure_group_names_unique(|name| proxies.contains_key(name), raw_groups)?;
+    validate_strict_group_health(raw)?;
     for group in raw_groups {
         proxy_parser::adaptive_options(group)
             .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
-        if strict {
-            validate_group_health_status(group)
-                .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
-        }
         // `interval` (seconds) reaches `tokio::time::interval` in the
         // health-check supervisor — an absurd u64 overflows
         // `Instant + Duration` and, with `panic = "abort"`, kills the
@@ -17395,7 +17392,10 @@ pub fn extract_health_check_specs(
             )
         })
         .filter_map(|g| {
-            if let Err(error) = validate_group_health_status(g) {
+            let url = g.url.as_deref().map(str::trim).unwrap_or(DEFAULT_URL);
+            if let Err(error) =
+                meowz_proxy::health::validate_delay_target(url, g.expected_status.as_deref())
+            {
                 tracing::warn!(group = %g.name, %error, "Periodic health check disabled");
                 return None;
             }
@@ -17412,7 +17412,7 @@ pub fn extract_health_check_specs(
             };
             Some(meowz_common::HealthCheckSpec {
                 group_name: g.name.clone(),
-                url: g.url.as_deref().unwrap_or(DEFAULT_URL).to_string(),
+                url: url.to_string(),
                 interval_secs,
                 // Upstream defaults `lazy: true`
                 // (`GroupCommonOption{Lazy: true}`, parser.go) — groups
@@ -17426,13 +17426,23 @@ pub fn extract_health_check_specs(
         .collect()
 }
 
-fn validate_group_health_status(group: &raw::RawProxyGroup) -> Result<(), String> {
-    if matches!(
-        group.group_type.as_str(),
-        "fallback" | "url-test" | "load-balance"
-    ) {
-        if let Some(status) = group.expected_status.as_deref() {
-            meowz_proxy::health::validate_expected_status(status)?;
+/// Required by both cold startup and hot replacement, including forced PUT.
+pub fn validate_strict_group_health(raw: &raw::RawConfig) -> anyhow::Result<()> {
+    if !raw.strict.unwrap_or(false) {
+        return Ok(());
+    }
+    for group in raw.proxy_groups.as_deref().unwrap_or_default() {
+        if matches!(
+            group.group_type.as_str(),
+            "fallback" | "url-test" | "load-balance"
+        ) {
+            let url = group
+                .url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("https://www.gstatic.com/generate_204");
+            meowz_proxy::health::validate_delay_target(url, group.expected_status.as_deref())
+                .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
         }
     }
     Ok(())
