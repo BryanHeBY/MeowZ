@@ -748,7 +748,9 @@ fn raw_config_clone() {
 
 #[tokio::test]
 async fn a_saved_snapshot_does_not_authorize_its_stale_clones() {
-    use meowz_config::{load_raw_config, save_raw_config_async};
+    use meowz_config::{
+        load_raw_config, load_raw_config_with_revision, save_raw_config_checked_async,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.yaml");
@@ -756,35 +758,50 @@ async fn a_saved_snapshot_does_not_authorize_its_stale_clones() {
     let path = config.to_str().unwrap();
     let original = b"mode: rule\nlog-level: info\nx-original: keep\n";
     std::fs::write(&config, original).unwrap();
-    let mut accepted = load_raw_config(path).await.unwrap();
+    let (mut accepted, revision) = load_raw_config_with_revision(path).await.unwrap();
     let mut stale = accepted.clone();
+    let stale_revision = revision.clone();
 
     accepted.mode = Some("global".into());
-    save_raw_config(path, &accepted).unwrap();
+    save_raw_config_checked_async(path, &accepted, Some(&revision))
+        .await
+        .unwrap();
     let committed = std::fs::read(&config).unwrap();
     assert_eq!(std::fs::read(&backup).unwrap(), original);
 
     stale.log_level = Some("debug".into());
-    let error = save_raw_config_async(path, &stale).await.unwrap_err();
+    let error = save_raw_config_checked_async(path, &stale, Some(&stale_revision))
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("Configuration changed on disk"));
     assert_eq!(std::fs::read(&config).unwrap(), committed);
     assert_eq!(std::fs::read(&backup).unwrap(), original);
 
     accepted.log_level = Some("warning".into());
-    save_raw_config_async(path, &accepted).await.unwrap();
+    save_raw_config_checked_async(path, &accepted, Some(&revision))
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&backup).unwrap(), committed);
     let accepted_disk = std::fs::read(&config).unwrap();
     accepted.log_level = Some("debug".into());
-    save_raw_config_async(path, &accepted).await.unwrap();
+    save_raw_config_checked_async(path, &accepted, Some(&revision))
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&backup).unwrap(), accepted_disk);
     let external = b"mode: global\nlog-level: error\nx-original: keep\nx-external: preserve\n";
     std::fs::write(&config, external).unwrap();
-    assert!(save_raw_config(path, &accepted).is_err());
+    assert!(
+        save_raw_config_checked_async(path, &accepted, Some(&revision))
+            .await
+            .is_err()
+    );
     assert_eq!(std::fs::read(&config).unwrap(), external);
 
-    let mut reloaded = load_raw_config(path).await.unwrap();
+    let (mut reloaded, reloaded_revision) = load_raw_config_with_revision(path).await.unwrap();
     reloaded.log_level = Some("info".into());
-    save_raw_config_async(path, &reloaded).await.unwrap();
+    save_raw_config_checked_async(path, &reloaded, Some(&reloaded_revision))
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&backup).unwrap(), external);
     let reloaded = load_raw_config(path).await.unwrap();
     assert_eq!(reloaded.mode.as_deref(), Some("global"));
