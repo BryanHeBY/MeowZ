@@ -82,6 +82,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
     // missed and the schedule is identical to before; this also prevents a
     // missed-tick probe storm right after system suspend.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut publication = meowz_common::route_check::subscribe();
     let mut last_probed_generation = 0;
     let mut previous_group: Option<Weak<dyn Proxy>> = None;
 
@@ -91,6 +92,16 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
 
     loop {
         ticker.tick().await;
+        // Reconcile can spawn this task while its route is being published.
+        // Preserve the first tick for the committed route, even if the
+        // configured interval would push the next tick far into the future.
+        let revision = match publication
+            .wait_for(|state| state.current().is_some())
+            .await
+        {
+            Ok(state) => state.current(),
+            Err(_) => return,
+        };
 
         // Weak capture: a tunnel that no external handle pins means the
         // embedder dropped it — stop probing instead of keeping
@@ -102,7 +113,6 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             return;
         };
-        let revision = meowz_common::route_check::current_revision();
         let route = inner.route();
         let proxies = &route.proxies;
         let Some(group) = proxies.get(spec.group_name.as_str()).cloned() else {
@@ -951,13 +961,18 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "lazy-fb".into(),
             url: "http://probe.test/204".into(),
-            interval_secs: 1,
+            interval_secs: 600,
             lazy: false,
         };
+        let publication = meowz_common::route_check::publishing();
         let task = tokio::spawn(run_health_check_loop(Arc::downgrade(tunnel.inner()), spec));
 
-        // Non-lazy: the first tick completes immediately and probes even
-        // though the group has never been used.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(a.dials(), 0);
+        assert_eq!(b.dials(), 0);
+        drop(publication);
+
+        // A task spawned during a reload keeps its immediate first tick.
         until(Duration::from_secs(5), || a.dials() >= 1 && b.dials() >= 1).await;
         assert_eq!(a.dials(), 1, "immediate first tick probes unused members");
         assert!(a.last_delay() >= 1);
