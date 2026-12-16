@@ -864,9 +864,9 @@ mod tests {
                 Some((Arc::clone(&release), old_succeeds));
             let group = Arc::new(meowz_proxy::FallbackGroup::new(
                 "lazy-fb",
-                vec![member.clone()],
+                vec![Arc::<ProbeMock>::clone(&member)],
             ));
-            tunnel_with_lazy_fallback(&tunnel, &group, &[("member", member.clone())]);
+            tunnel_with_lazy_fallback(&tunnel, &group, &[("member", Arc::clone(&member))]);
             let task = tokio::spawn(run_health_check_loop(
                 Arc::downgrade(tunnel.inner()),
                 HealthCheckSpec {

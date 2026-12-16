@@ -6172,13 +6172,13 @@ async fn invalid_delay_query_does_not_unfix_or_update_member_health() {
     let dials = Arc::clone(&a.dial_starts);
     let a = a.into_proxy();
     let b = TestAdapter::new("B", DialBehavior::InstantOk).into_proxy();
-    let group = url_test_group("G", vec![a.clone(), b.clone()]);
+    let group = url_test_group("G", vec![Arc::clone(&a), Arc::clone(&b)]);
     group.selection().unwrap().force_set(Some("A"));
     a.health().record_delay(17);
     b.health().record_delay(24);
     let app = create_router(state_with_proxies(vec![
-        ("A", a.clone()),
-        ("G", group.clone()),
+        ("A", Arc::clone(&a)),
+        ("G", Arc::clone(&group)),
     ]));
     for path in ["/group/G/delay", "/proxies/A/delay"] {
         let resp = delay_req(
@@ -6208,8 +6208,14 @@ async fn delay_probe_survives_unrelated_patch_but_cannot_publish_after_selection
     let b = TestAdapter::new("B", DialBehavior::SleepThenOk(Duration::from_millis(50)));
     let b_dials = Arc::clone(&b.dial_starts);
     let b = b.into_proxy();
-    let group = Arc::new(meowz_proxy::SelectorGroup::new("G", vec![a, b.clone()]));
-    let app = create_router(state_with_proxies(vec![("G", group.clone())]));
+    let group = Arc::new(meowz_proxy::SelectorGroup::new(
+        "G",
+        vec![a, Arc::clone(&b)],
+    ));
+    let app = create_router(state_with_proxies(vec![(
+        "G",
+        Arc::<meowz_proxy::SelectorGroup>::clone(&group),
+    )]));
     let uri = format!("/proxies/G/delay?url={}&timeout=500", url_q());
     let old = tokio::spawn(delay_req(app.clone(), uri.clone()));
     while a_dials.lock().unwrap().is_empty() {
