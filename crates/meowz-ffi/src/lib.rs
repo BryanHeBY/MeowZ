@@ -529,10 +529,13 @@ fn wait_attachment(attachment: &Attachment, wait_ready: bool, timeout_ms: u32) -
     let Some(engine) = attachment.engine.upgrade() else {
         return Status::Closed;
     };
+    if wait_ready {
+        // The attachment watch and scope already determine readiness.
+        // Retirement stays visible while the engine finishes teardown.
+        return engine.wait_for_result(timeout_ms, |_| attachment.ready_result());
+    }
     engine.wait_for_state(timeout_ms, |_| {
-        if wait_ready {
-            attachment.ready_result()
-        } else if let AttachmentState::Stopped(status) = *attachment.state.borrow() {
+        if let AttachmentState::Stopped(status) = *attachment.state.borrow() {
             Some(status)
         } else {
             None

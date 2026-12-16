@@ -480,6 +480,27 @@ mod tests {
     }
 
     #[test]
+    fn readiness_observes_scope_retirement_during_engine_teardown() {
+        let scope = PacketEpoch::default();
+        let (engine, attachment, _) = fixture(Some(scope.clone()));
+        attachment.state.send_replace(AttachmentState::Ready);
+        let _held = engine.state.lock();
+        assert_eq!(crate::wait_attachment(&attachment, true, 0), Status::Ok);
+
+        scope.retire();
+        for timeout in [0, 1] {
+            assert_eq!(
+                crate::wait_attachment(&attachment, true, timeout),
+                Status::Closed
+            );
+            assert_eq!(
+                crate::wait_attachment(&attachment, false, timeout),
+                Status::Timeout
+            );
+        }
+    }
+
+    #[test]
     fn startup_failure_survives_scope_retirement_without_early_stop_ack() {
         let scope = PacketEpoch::default();
         let (_engine, attachment, _config) = fixture(Some(scope.clone()));

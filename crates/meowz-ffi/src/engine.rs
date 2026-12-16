@@ -321,12 +321,22 @@ impl Engine {
         timeout_ms: u32,
         result: impl Fn(&State) -> Option<Status>,
     ) -> Status {
+        self.wait_for_result(timeout_ms, |deadline| {
+            let state = match deadline {
+                Some(deadline) => self.state.try_lock_until(deadline),
+                None => self.state.try_lock(),
+            }?;
+            result(&state)
+        })
+    }
+
+    pub(crate) fn wait_for_result(
+        &self,
+        timeout_ms: u32,
+        result: impl Fn(Option<Instant>) -> Option<Status>,
+    ) -> Status {
         if timeout_ms == 0 {
-            return self
-                .state
-                .try_lock()
-                .and_then(|state| result(&state))
-                .unwrap_or(Status::Timeout);
+            return result(None).unwrap_or(Status::Timeout);
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
@@ -335,13 +345,9 @@ impl Engine {
             };
             let observed = *generation;
             drop(generation);
-            let Some(state) = self.state.try_lock_until(deadline) else {
-                return Status::Timeout;
-            };
-            if let Some(status) = result(&state) {
+            if let Some(status) = result(Some(deadline)) {
                 return status;
             }
-            drop(state);
             // The condvar only reacquires this short-lived notification
             // lock. Persistence callbacks can hold the state lock.
             let Some(mut generation) = self.notification_generation.try_lock_until(deadline) else {
