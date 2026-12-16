@@ -17373,7 +17373,6 @@ rules:
 pub fn extract_health_check_specs(
     raw_groups: &[raw::RawProxyGroup],
 ) -> Vec<meowz_common::HealthCheckSpec> {
-    const DEFAULT_URL: &str = "https://www.gstatic.com/generate_204";
     const DEFAULT_INTERVAL_SECS: u64 = 300;
     // First pass: resolve duplicate names against every declaration
     // (last declaration wins on the name regardless of type).
@@ -17392,7 +17391,7 @@ pub fn extract_health_check_specs(
             )
         })
         .filter_map(|g| {
-            let url = g.url.as_deref().map(str::trim).unwrap_or(DEFAULT_URL);
+            let url = group_health_url(g);
             if let Err(error) =
                 meowz_proxy::health::validate_delay_target(url, g.expected_status.as_deref())
             {
@@ -17426,6 +17425,13 @@ pub fn extract_health_check_specs(
         .collect()
 }
 
+fn group_health_url(group: &raw::RawProxyGroup) -> &str {
+    group
+        .url
+        .as_deref()
+        .map_or("https://www.gstatic.com/generate_204", str::trim)
+}
+
 /// Required by both cold startup and hot replacement, including forced PUT.
 pub fn validate_strict_group_health(raw: &raw::RawConfig) -> anyhow::Result<()> {
     if !raw.strict.unwrap_or(false) {
@@ -17436,13 +17442,11 @@ pub fn validate_strict_group_health(raw: &raw::RawConfig) -> anyhow::Result<()> 
             group.group_type.as_str(),
             "fallback" | "url-test" | "load-balance"
         ) {
-            let url = group
-                .url
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("https://www.gstatic.com/generate_204");
-            meowz_proxy::health::validate_delay_target(url, group.expected_status.as_deref())
-                .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
+            meowz_proxy::health::validate_delay_target(
+                group_health_url(group),
+                group.expected_status.as_deref(),
+            )
+            .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
         }
     }
     Ok(())

@@ -312,7 +312,9 @@ impl ProbePath {
                 proxy.unwrap_proxy(&metadata, false)
             };
             if matches!(kind, AdapterType::Fallback | AdapterType::UrlTest) {
-                let fixed = proxy.selection().and_then(|selection| selection.fixed());
+                let fixed = proxy
+                    .selection()
+                    .and_then(meowz_common::ProxySelection::fixed);
                 let fixed_is_selected = fixed
                     .as_deref()
                     .zip(selected.as_ref())

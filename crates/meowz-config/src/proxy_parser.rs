@@ -6037,12 +6037,7 @@ fn parse_proxy_group_inner(
             let tolerance = config.tolerance.unwrap_or(150);
             let group = UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
                 .with_runtime_options(
-                    config
-                        .url
-                        .as_deref()
-                        .map(str::trim)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                    crate::group_health_url(config).to_owned(),
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
@@ -6052,12 +6047,7 @@ fn parse_proxy_group_inner(
         "fallback" => {
             let group = FallbackGroup::new_with_providers(&config.name, proxies, slots)
                 .with_runtime_options(
-                    config
-                        .url
-                        .as_deref()
-                        .map(str::trim)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                    crate::group_health_url(config).to_owned(),
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
@@ -6092,14 +6082,7 @@ fn parse_proxy_group_inner(
             };
             Ok(Arc::new(
                 LoadBalanceGroup::new_with_providers(&config.name, proxies, strategy, slots)
-                    .with_test_url(
-                        config
-                            .url
-                            .as_deref()
-                            .map(str::trim)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
-                    )
+                    .with_test_url(crate::group_health_url(config).to_owned())
                     .with_expected_status(
                         config
                             .expected_status
