@@ -148,6 +148,7 @@ impl FallbackGroup {
         };
         if still_stale {
             *pinned = Some(SmolStr::default());
+            self.health.selection_changed();
         }
     }
 
@@ -408,7 +409,7 @@ impl ProxySelection for FallbackGroup {
         // stored pin for this generation; `""` on disk is upstream's
         // cleared pin.
         let name = name.unwrap_or("");
-        {
+        meowz_common::route_check::change_selection(|| {
             let mut fixed = self.fixed.write();
             let previous = fixed.clone().or_else(|| {
                 self.store
@@ -416,10 +417,13 @@ impl ProxySelection for FallbackGroup {
                     .and_then(|store| store.get(&self.name))
                     .map(SmolStr::from)
             });
-            let _publication = (previous.as_deref().unwrap_or("") != name)
-                .then(meowz_common::route_check::publishing);
+            let changed = previous.as_deref().unwrap_or("") != name;
             *fixed = Some(SmolStr::from(name));
-        }
+            if changed {
+                self.health.selection_changed();
+            }
+            changed
+        });
         if let Some(store) = &self.store {
             store.set(&self.name, name);
         }

@@ -77,6 +77,7 @@ jobs:
       VERSION: ${{ needs.verify.outputs.version }}
       RELEASE_LABEL: ${{ needs.verify.outputs.label }}
       PUBLISHED_VERSION: ${{ needs.verify.outputs.publish == 'true' && needs.verify.outputs.version || '' }}
+      ANDROID_ASSETS: ${{ needs.verify.outputs.android }}
       SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -128,7 +129,7 @@ jobs:
           for file in *.ipk *.apk; do sha256sum "$file" > "$file.sha256"; done
 
       - name: Verify and assemble release assets
-        run: bash .release-tools/scripts/release/stage-assets.sh incoming dist "$RELEASE_LABEL" "$PUBLISHED_VERSION"
+        run: bash .release-tools/scripts/release/stage-assets.sh incoming dist "$RELEASE_LABEL" "$PUBLISHED_VERSION" "$VERSION" "$ANDROID_ASSETS"
 
       - name: Prepare release notes
         if: needs.verify.outputs.publish == 'true'

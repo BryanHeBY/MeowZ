@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -172,6 +173,69 @@ else:
                 archive.unlink()
         self.run_script('stage-assets.sh', incoming, self.root / 'bad-version',
                         'v1.0.1', '1.0.2', error='does not match published version')
+
+    def test_asset_matrix_rejects_a_missing_pair_and_unknown_assets(self):
+        incoming = self.root / 'incoming'
+        incoming.mkdir()
+        label = 'preview-abcdef0'
+        version = '1.4.2'
+        workflow = SCRIPTS.parents[1] / '.github/workflows/build.yml'
+        targets = re.findall(r'^          - target: (\S+)$', workflow.read_text(), re.MULTILINE)
+        self.assertEqual(len(targets), 12)
+        names = [
+            f'meowz-{label}-{target}.' + ('zip' if 'windows' in target else 'tar.gz')
+            for target in targets
+        ]
+        arches = ['x86_64', 'aarch64_generic', 'aarch64_cortex-a53',
+                  'aarch64_cortex-a72', 'aarch64_cortex-a76']
+        for suffix, release in [('ipk', '1'), ('apk', 'r1')]:
+            names += [f'meowz_{version}-{release}_{arch}.{suffix}' for arch in arches]
+            names += [f'luci-app-meowz_{version}-{release}_all.{suffix}']
+        android = f'meowz-android-ffi-{label}-full.zip'
+        names.append(android)
+
+        def write_pair(directory, name):
+            payload = name.encode()
+            (directory / name).write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            (directory / f'{name}.sha256').write_text(f'{digest}  {name}\n')
+
+        for name in names:
+            write_pair(incoming, name)
+        dist = self.root / 'complete'
+        self.run_script('stage-assets.sh', incoming, dist, label, '', version, 'true')
+        self.assertEqual(len((dist / 'SHA256SUMS').read_text().splitlines()), 25)
+        self.assertFalse((dist / 'version.txt').exists())
+
+        missing = f'meowz-{label}-x86_64-unknown-linux-gnu.tar.gz'
+        (incoming / missing).unlink()
+        (incoming / f'{missing}.sha256').unlink()
+        output = self.root / 'missing'
+        self.run_script('stage-assets.sh', incoming, output, label, '', version, 'true',
+                        error=f'Missing release asset: {missing}')
+        self.assertFalse(output.exists())
+        write_pair(incoming, missing)
+
+        alternate = incoming / 'alternate'
+        alternate.mkdir()
+        write_pair(alternate, missing)
+        self.run_script('stage-assets.sh', incoming, self.root / 'duplicate', label, '',
+                        version, 'true', error='Duplicate release asset:')
+        for file in alternate.iterdir():
+            file.unlink()
+
+        extra = f'meowz-{label}-s390x-unknown-linux-gnu.tar.gz'
+        write_pair(incoming, extra)
+        self.run_script('stage-assets.sh', incoming, self.root / 'unexpected', label, '',
+                        version, 'true', error='outside the release asset matrix')
+        (incoming / extra).unlink()
+        (incoming / f'{extra}.sha256').unlink()
+
+        (incoming / android).unlink()
+        (incoming / f'{android}.sha256').unlink()
+        dist = self.root / 'without-android'
+        self.run_script('stage-assets.sh', incoming, dist, label, '', version, 'false')
+        self.assertEqual(len((dist / 'SHA256SUMS').read_text().splitlines()), 24)
 
     def test_asset_staging_rejects_old_openwrt_package_names(self):
         incoming = self.root / 'incoming'

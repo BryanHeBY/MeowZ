@@ -2485,6 +2485,7 @@ async fn apply_raw_to_tunnel(
     }
     Ok((
         PendingPublish {
+            replace_subscriptions: false,
             routing: Some(PendingRouting {
                 proxies,
                 rules,
@@ -3759,12 +3760,31 @@ async fn delete_subscription(
     Ok(response)
 }
 
+/// Hand a fetch to the transport before releasing the admission lane.
+/// In-flight work can finish outside the lane. Publication still requires
+/// the instance and refresh ticket to be current.
+pub async fn dispatch_subscription_fetch<F: std::future::Future>(
+    lane: tokio::sync::MutexGuard<'static, ()>,
+    fetch: F,
+) -> F::Output {
+    use std::task::Poll;
+
+    let mut fetch = std::pin::pin!(fetch);
+    let first = std::future::poll_fn(|cx| Poll::Ready(fetch.as_mut().poll(cx))).await;
+    drop(lane);
+    match first {
+        Poll::Ready(result) => result,
+        Poll::Pending => fetch.await,
+    }
+}
+
 async fn refresh_subscription(
     State(state): State<Arc<AppState>>,
     revision: ConfigRevision,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let (url, proxy_name, strict) = {
+    let (url, proxy_name, strict, refresh, lane) = {
+        let lane = CONFIG_MUTATION.lock().await;
         let raw = state.raw_config.read();
         let (url, proxy_name) = raw
             .subscriptions
@@ -3772,26 +3792,27 @@ async fn refresh_subscription(
             .and_then(|subs| subs.iter().find(|s| s.name == name))
             .map(|s| (s.url.clone(), s.proxy.clone()))
             .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
-        (url, proxy_name, raw.strict.unwrap_or(false))
+        let refresh = state.tunnel.subscription_instance(&name).begin();
+        (url, proxy_name, raw.strict.unwrap_or(false), refresh, lane)
     };
 
-    let failed = |message: String| {
-        subscription_failed(&name, &message);
-        (StatusCode::BAD_REQUEST, message)
-    };
-    let download_proxy = meowz_config::internal_http::resolve_download_proxy(
-        &state.provider_dialer_registry,
-        proxy_name.as_deref(),
-    )
-    .map_err(|e| failed(e.to_string()))?;
-    let mut fetched =
-        meowz_config::subscription::fetch_subscription(&url, strict, download_proxy.as_ref())
+    let fetched = dispatch_subscription_fetch(lane, async {
+        let download_proxy = meowz_config::internal_http::resolve_download_proxy(
+            &state.provider_dialer_registry,
+            proxy_name.as_deref(),
+        )
+        .map_err(|error| error.to_string())?;
+        let mut fetched =
+            meowz_config::subscription::fetch_subscription(&url, strict, download_proxy.as_ref())
+                .await
+                .map_err(|error| format!("fetch failed: {error}"))?;
+        // Same pre-lane ECH resolution as `add_subscription` (issue #533).
+        meowz_config::ech_dns::preresolve_ech(&mut fetched.proxies, strict)
             .await
-            .map_err(|e| failed(format!("fetch failed: {e}")))?;
-    // Same pre-lane ECH resolution as `add_subscription` (issue #533).
-    meowz_config::ech_dns::preresolve_ech(&mut fetched.proxies, strict)
-        .await
-        .map_err(|e| failed(format!("{e} (strict mode)")))?;
+            .map_err(|error| format!("{error} (strict mode)"))?;
+        Ok::<_, String>(fetched)
+    })
+    .await;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3802,31 +3823,24 @@ async fn refresh_subscription(
     let (snapshot, counts) = {
         let mut raw = state.raw_config.read().clone();
 
-        // The subscription may have been deleted while the fetch ran —
-        // re-verify inside the lane so a removed subscription's payload
-        // cannot resurrect (issue #543).
-        let sub_url = raw
+        let sub = raw
             .subscriptions
-            .as_ref()
-            .and_then(|subs| subs.iter().find(|s| s.name == name))
-            .map(|s| s.url.clone())
+            .as_mut()
+            .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
             .ok_or_else(|| (StatusCode::NOT_FOUND, "subscription not found".into()))?;
-        // A same-name re-add (or `PUT /configs` rewrite) with a different
-        // URL must not inherit the payload fetched from the old one
-        // (issue #543 review).
-        if sub_url != url {
+        // The same name and URL can belong to a different instance. A
+        // newer refresh of this instance also supersedes this request.
+        if !refresh.is_current() || sub.url != url || sub.proxy != proxy_name {
             return Err((
                 StatusCode::CONFLICT,
                 "subscription changed while refresh was in flight".into(),
             ));
         }
-        if let Some(sub) = raw
-            .subscriptions
-            .as_mut()
-            .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-        {
-            sub.last_updated = Some(now);
-        }
+        let fetched = fetched.map_err(|message| {
+            subscription_failed(&name, &message);
+            (StatusCode::BAD_REQUEST, message)
+        })?;
+        sub.last_updated = Some(now);
 
         // Contribution merge (issue #640): local content and sibling
         // subscriptions' entries survive; only this subscription's tracked
@@ -4286,10 +4300,10 @@ pub(crate) fn msg_err(status: StatusCode, message: &str) -> Response {
     (status, Json(serde_json::json!({ "message": message }))).into_response()
 }
 
-/// Validate `url` and `timeout`. Returns `timeout` as `Duration` on success,
+/// Validate `url` and `timeout`. Returns the validated URL and timeout,
 /// or the `400 Body invalid` response on any validation failure — matching
 /// upstream's single "ErrBadRequest" shape for all parse errors.
-fn parse_delay_params(params: &DelayParams) -> Result<Duration, Box<Response>> {
+fn parse_delay_params(params: &DelayParams) -> Result<(&str, Duration), Box<Response>> {
     // upstream: hub/route/proxies.go::getProxyDelay — url is not strictly
     // validated upstream, but an empty host would panic our prober.
     let url = params.url.as_deref().unwrap_or("").trim();
@@ -4310,7 +4324,7 @@ fn parse_delay_params(params: &DelayParams) -> Result<Duration, Box<Response>> {
     if timeout_ms == 0 {
         return Err(Box::new(msg_err(StatusCode::BAD_REQUEST, "Body invalid")));
     }
-    Ok(Duration::from_millis(timeout_ms as u64))
+    Ok((url, Duration::from_millis(timeout_ms as u64)))
 }
 
 async fn get_proxy_delay(
@@ -4318,11 +4332,10 @@ async fn get_proxy_delay(
     Path(name): Path<String>,
     Query(params): Query<DelayParams>,
 ) -> Response {
-    let timeout = match parse_delay_params(&params) {
+    let (url, timeout) = match parse_delay_params(&params) {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
-    let url = params.url.as_deref().unwrap_or("").to_string();
     let expected = params.expected.clone();
 
     let revision = meowz_common::route_check::current_revision();
@@ -4338,7 +4351,7 @@ async fn get_proxy_delay(
 
     match meowz_proxy::health::probe_and_record_at_revision(
         &proxy,
-        &url,
+        url,
         expected.as_deref(),
         timeout,
         revision,
@@ -4377,7 +4390,7 @@ async fn get_group_delay(
         return msg_err(StatusCode::NOT_FOUND, "resource not found");
     }
 
-    let timeout = match parse_delay_params(&params) {
+    let (url, timeout) = match parse_delay_params(&params) {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
@@ -4389,7 +4402,6 @@ async fn get_group_delay(
         selection.force_set(None);
     }
 
-    let url = params.url.as_deref().unwrap_or("").to_string();
     let expected = params.expected.clone();
 
     // The spawned tasks hold their own Arc clones, so the route snapshot
@@ -4418,7 +4430,7 @@ async fn get_group_delay(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut probes = std::pin::pin!(meowz_proxy::health::probe_stream_at_revision(
         members,
-        &url,
+        url,
         expected.as_deref(),
         timeout,
         meowz_proxy::health::GROUP_DELAY_CONCURRENCY,
@@ -4509,14 +4521,13 @@ async fn get_chain_health(
 ) -> Response {
     use meowz_proxy::health::{diagnose_chain, ChainDiagnosisError};
 
-    let timeout = match parse_delay_params(&params) {
+    let (url, timeout) = match parse_delay_params(&params) {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
     let Some(dialer) = dialer.filter(|d| !d.is_empty()) else {
         return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
     };
-    let url = params.url.as_deref().unwrap_or("").trim();
 
     // Held across the probes, as in `get_proxy_delay` (issue #533).
     let route = state.tunnel.route_snapshot();
@@ -4765,6 +4776,9 @@ fn tun_wants_local_dns_bind(_raw: &RawConfig, _setup_resolver: &meowz_dns::Resol
 /// `await` between its steps (issue #974 review).
 #[derive(Default)]
 struct PendingPublish {
+    /// A full reload replaces subscription instances even when a feed's
+    /// name and URL were carried forward verbatim.
+    replace_subscriptions: bool,
     /// The rebuilt route table plus the provider registries its rules
     /// reference — `None` on lanes with no routing publish (PATCH, the
     /// forced verbatim fallback).
@@ -5195,7 +5209,11 @@ async fn swap_config_and_reconcile_tun(
     // so a request cancelled anywhere above leaves zero live change and
     // no reader can observe a new document against stale globals or old
     // routes (issue #974 review).
-    let PendingPublish { routing, dns } = publish;
+    let PendingPublish {
+        replace_subscriptions,
+        routing,
+        dns,
+    } = publish;
     let dns = dns.zip(dns_plan);
     let mut dropped = 0;
     {
@@ -5368,6 +5386,36 @@ async fn swap_config_and_reconcile_tun(
         // publish; lanes that reach here without one (the verbatim
         // fallback, a knobs-only PATCH) never carry a flag diff, so
         // nothing remains to retire.
+        state.tunnel.retain_subscription_instances(|name| {
+            if replace_subscriptions {
+                return false;
+            }
+            let Some(previous) = guard
+                .subscriptions
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|source| source.name == name)
+            else {
+                return false;
+            };
+            guard.strict == final_doc.strict
+                && final_doc
+                    .subscriptions
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|source| {
+                        source.name == name
+                            && source.url == previous.url
+                            && source.proxy == previous.proxy
+                            && source.interval == previous.interval
+                            && source.last_updated == previous.last_updated
+                            && source.applied_proxies == previous.applied_proxies
+                            && source.applied_groups == previous.applied_groups
+                            && source.applied_rules == previous.applied_rules
+                    })
+        });
         *guard = final_doc;
         // Reconcile health-check tasks with the committed proxy-group
         // section — groups added get a check, removed abort, changed
@@ -6478,6 +6526,7 @@ async fn put_configs(
                 &state,
                 raw_config,
                 PendingPublish {
+                    replace_subscriptions: true,
                     routing: None,
                     dns: verbatim_dns,
                 },
@@ -6695,6 +6744,7 @@ async fn put_configs(
         raw_config.rules.as_ref().map_or(0, Vec::len),
     );
     let publish = PendingPublish {
+        replace_subscriptions: true,
         routing: Some(PendingRouting {
             proxies,
             rules,
@@ -7398,7 +7448,7 @@ async fn provider_proxy_healthcheck(
     Path((provider_name, proxy_name)): Path<(String, String)>,
     Query(params): Query<DelayParams>,
 ) -> Response {
-    let timeout = match parse_delay_params(&params) {
+    let (url, timeout) = match parse_delay_params(&params) {
         Ok(timeout) => timeout,
         Err(response) => return *response,
     };
@@ -7415,7 +7465,7 @@ async fn provider_proxy_healthcheck(
     };
     match meowz_proxy::health::probe_and_record_at_revision(
         &proxy,
-        params.url.as_deref().unwrap_or(""),
+        url,
         params.expected.as_deref(),
         timeout,
         revision,

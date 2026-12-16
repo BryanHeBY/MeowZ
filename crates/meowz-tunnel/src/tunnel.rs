@@ -233,6 +233,7 @@ pub struct OutboundFlush {
 
 pub struct TunnelInner {
     host_resolver_publisher: std::sync::OnceLock<meowz_common::HostResolverPublisher>,
+    subscription_instances: Mutex<HashMap<String, Arc<crate::SubscriptionInstance>>>,
     pub mode: RwLock<TunnelMode>,
     /// Current route table (rules + domain index + proxies), replaced
     /// wholesale on config reload. Readers clone the `Arc` and drop the
@@ -1940,6 +1941,7 @@ impl Tunnel {
         Self {
             inner: Arc::new(TunnelInner {
                 host_resolver_publisher: std::sync::OnceLock::new(),
+                subscription_instances: Mutex::default(),
                 mode: RwLock::new(TunnelMode::Rule),
                 route: RwLock::new(Arc::new(RouteTable::empty())),
                 resolver,
@@ -1966,6 +1968,31 @@ impl Tunnel {
                 tcp_idle_timeout: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Return the identity for a live declaration checked in the config lane.
+    pub fn subscription_instance(&self, name: &str) -> Arc<crate::SubscriptionInstance> {
+        let mut instances = self.inner.subscription_instances.lock();
+        if let Some(instance) = instances.get(name) {
+            return Arc::clone(instance);
+        }
+        let instance = Arc::new(crate::SubscriptionInstance::default());
+        instances.insert(name.to_owned(), Arc::clone(&instance));
+        instance
+    }
+
+    /// Retire removed or replaced declarations at config publication.
+    pub fn retain_subscription_instances(&self, mut retain: impl FnMut(&str) -> bool) {
+        self.inner
+            .subscription_instances
+            .lock()
+            .retain(|name, instance| {
+                let keep = retain(name);
+                if !keep {
+                    instance.retire();
+                }
+                keep
+            });
     }
 
     /// Attribute an inbound flow before address rewriting and rule matching.

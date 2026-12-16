@@ -15,6 +15,8 @@ pub mod rule_stats;
 pub mod rules_dialer;
 mod sniff;
 pub mod statistics;
+mod subscription_refresh;
+pub use subscription_refresh::{SubscriptionInstance, SubscriptionRefresh};
 pub mod tcp;
 #[doc(hidden)]
 pub mod tun_retirement;

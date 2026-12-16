@@ -219,7 +219,7 @@ pub async fn subscription_update(ctx: &Ctx, name: &str) -> anyhow::Result<()> {
             refreshed.proxy_count, refreshed.group_count, refreshed.rule_count
         );
         if !refreshed.persisted {
-            text.push_str(" (in memory only: MeowZ runs without a config file)");
+            text.push_str(" (in memory only: configuration was not saved)");
         }
         text.push('\n');
         Ok(text)

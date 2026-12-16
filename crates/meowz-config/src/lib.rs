@@ -4736,6 +4736,10 @@ fn build_proxy_layer(
     for group in raw_groups {
         proxy_parser::adaptive_options(group)
             .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
+        if strict {
+            validate_group_health_status(group)
+                .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
+        }
         // `interval` (seconds) reaches `tokio::time::interval` in the
         // health-check supervisor — an absurd u64 overflows
         // `Instant + Duration` and, with `panic = "abort"`, kills the
@@ -15815,6 +15819,28 @@ rules:
     }
 
     #[test]
+    fn invalid_group_status_range_is_rejected_in_strict_mode_or_paused() {
+        for kind in ["fallback", "url-test", "load-balance"] {
+            let yaml = format!(
+                "strict: true\nproxy-groups:\n  - {{ name: g, type: {kind}, proxies: [DIRECT], expected-status: '300-200' }}\nrules: ['MATCH,g']\n"
+            );
+            let error = expect_strict_failure(&yaml, "an inverted probe status range");
+            assert!(error.to_string().contains("inverted range"), "{error}");
+            let lenient = raw_config(&yaml.replace("strict: true", "strict: false"));
+            assert!(rebuild_from_raw(&lenient).is_ok());
+            assert!(
+                extract_health_check_specs(lenient.proxy_groups.as_deref().unwrap()).is_empty()
+            );
+            let normal = raw_config(&yaml.replace("300-200", "204"));
+            assert!(rebuild_from_raw(&normal).is_ok());
+            assert_eq!(
+                extract_health_check_specs(normal.proxy_groups.as_deref().unwrap()).len(),
+                1
+            );
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_subscription_names() {
         // Subscription names key the `applied-*` contribution tracking
         // (issue #640): a duplicate would split ownership bookkeeping
@@ -17369,6 +17395,10 @@ pub fn extract_health_check_specs(
             )
         })
         .filter_map(|g| {
+            if let Err(error) = validate_group_health_status(g) {
+                tracing::warn!(group = %g.name, %error, "Periodic health check disabled");
+                return None;
+            }
             let adaptive = g.is_adaptive();
             // Upstream `HealthCheck.auto()` is `interval != 0`: an explicit
             // `interval: 0` DISABLES periodic checks (manual/on-demand
@@ -17394,6 +17424,18 @@ pub fn extract_health_check_specs(
             })
         })
         .collect()
+}
+
+fn validate_group_health_status(group: &raw::RawProxyGroup) -> Result<(), String> {
+    if matches!(
+        group.group_type.as_str(),
+        "fallback" | "url-test" | "load-balance"
+    ) {
+        if let Some(status) = group.expected_status.as_deref() {
+            meowz_proxy::health::validate_expected_status(status)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

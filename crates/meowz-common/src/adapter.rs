@@ -6,7 +6,7 @@ use crate::network::Network;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
@@ -99,7 +99,9 @@ pub struct RematchAction<'a> {
 /// adapter and accessed via [`ProxyAdapter::health`]. Writers use interior
 /// mutability so the trait method can return `&ProxyHealth`.
 pub struct ProxyHealth {
-    alive: AtomicBool,
+    // Bit zero is liveness. The higher bits change on every transition.
+    alive: AtomicU64,
+    selection: AtomicU64,
     history: RwLock<VecDeque<DelayHistory>>,
     max_history: usize,
 }
@@ -107,18 +109,44 @@ pub struct ProxyHealth {
 impl ProxyHealth {
     pub fn new() -> Self {
         Self {
-            alive: AtomicBool::new(true),
+            alive: AtomicU64::new(1),
+            selection: AtomicU64::new(0),
             history: RwLock::new(VecDeque::new()),
             max_history: 10,
         }
     }
 
     pub fn alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
+        self.liveness_revision() & 1 != 0
     }
 
     pub fn set_alive(&self, alive: bool) {
-        self.alive.store(alive, Ordering::Relaxed);
+        let bit = u64::from(alive);
+        let mut previous = self.liveness_revision();
+        while previous & 1 != bit {
+            let next = (previous & !1).wrapping_add(2) | bit;
+            match self.alive.compare_exchange_weak(
+                previous,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => previous = current,
+            }
+        }
+    }
+
+    pub fn liveness_revision(&self) -> u64 {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn selection_revision(&self) -> u64 {
+        self.selection.load(Ordering::Acquire)
+    }
+
+    pub fn selection_changed(&self) {
+        self.selection.fetch_add(1, Ordering::Release);
     }
 
     pub fn last_delay(&self) -> u16 {
@@ -150,7 +178,7 @@ impl ProxyHealth {
         if history.len() > self.max_history {
             history.pop_front();
         }
-        self.alive.store(delay > 0, Ordering::Relaxed);
+        self.set_alive(delay > 0);
     }
 
     pub fn state(&self) -> ProxyState {

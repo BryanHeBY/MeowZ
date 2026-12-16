@@ -98,35 +98,35 @@ impl SelectorGroup {
     }
 
     fn set_choice(&self, name: &str) {
-        let mut selected = self.selected.write();
-        let previous = selected.clone().or_else(|| {
-            self.store
-                .as_ref()
-                .and_then(|store| store.get(&self.name))
-                .map(SmolStr::from)
-        });
-        let first = || {
-            self.static_proxies.first().cloned().or_else(|| {
-                self.provider_slots
-                    .iter()
-                    .find_map(|slot| slot.read().first().cloned())
-            })
-        };
-        let unchanged = previous
-            .as_deref()
-            .filter(|pick| self.contains_name(pick))
-            .map_or_else(
-                || first().is_some_and(|proxy| proxy.name() == name),
-                |pick| pick == name,
-            );
-        {
-            let _publication = (!unchanged).then(meowz_common::route_check::publishing);
+        meowz_common::route_check::change_selection(|| {
+            let mut selected = self.selected.write();
+            let previous = selected.clone().or_else(|| {
+                self.store
+                    .as_ref()
+                    .and_then(|store| store.get(&self.name))
+                    .map(SmolStr::from)
+            });
+            let first = || {
+                self.static_proxies.first().cloned().or_else(|| {
+                    self.provider_slots
+                        .iter()
+                        .find_map(|slot| slot.read().first().cloned())
+                })
+            };
+            let unchanged = previous
+                .as_deref()
+                .filter(|pick| self.contains_name(pick))
+                .map_or_else(
+                    || first().is_some_and(|proxy| proxy.name() == name),
+                    |pick| pick == name,
+                );
             *selected = Some(SmolStr::from(name));
             if !unchanged {
+                self.health.selection_changed();
                 self.health.set_alive(true);
             }
-        }
-        drop(selected);
+            !unchanged
+        });
         if let Some(store) = &self.store {
             store.set(&self.name, name);
         }

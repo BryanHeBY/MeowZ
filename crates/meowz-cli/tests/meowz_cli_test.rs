@@ -455,6 +455,40 @@ async fn dns_cache_and_logbook_read_when_empty() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn subscription_update_reports_unsaved_changes_without_misdiagnosing_the_file() {
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let feed = axum::Router::new().route(
+        "/feed",
+        axum::routing::get(|| async { "proxies: []\nrules: ['DOMAIN,fixture.test,DIRECT']\n" }),
+    );
+    let origin_task = tokio::spawn(async move { axum::serve(origin, feed).await.unwrap() });
+    let original = format!(
+        "secret: {SECRET}\n{CONFIG}\nsubscriptions:\n  - name: demo\n    url: http://{addr}/feed\n"
+    );
+    let meowz = MeowZ::start_with(&original).await;
+    let path = meowz.state.config_path.as_deref().unwrap();
+    std::fs::write(path, &original).unwrap();
+    let lock = format!("{path}.save.lock");
+    std::fs::create_dir(&lock).unwrap();
+
+    let output = meowz.run(&["subscription", "update", "demo"]).await;
+    assert!(
+        output.contains("in memory only: configuration was not saved"),
+        "{output}"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+
+    std::fs::remove_dir(lock).unwrap();
+    let output = meowz.run(&["subscription", "update", "demo"]).await;
+    assert!(!output.contains("in memory only"), "{output}");
+    assert!(std::fs::read_to_string(path)
+        .unwrap()
+        .contains("fixture.test"));
+    origin_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn streams_stop_after_count() {
     let meowz = MeowZ::start().await;
     let text = meowz.run(&["traffic", "--count", "2", "--json"]).await;

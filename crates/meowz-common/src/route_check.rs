@@ -8,6 +8,7 @@ use tokio::sync::watch;
 #[derive(Clone, Copy, Default)]
 pub struct Revision {
     number: u64,
+    last_route_change: u64,
     publishers: usize,
 }
 
@@ -40,6 +41,44 @@ pub fn commit_if_current(expected: Option<u64>, commit: impl FnOnce()) -> bool {
     true
 }
 
+/// A delay probe checks its own group dependencies as well as this network
+/// and route-publication fence. Selection changes alone do not retire it.
+pub fn probe_is_current(start: Option<u64>) -> bool {
+    probe_revision_matches(*REVISION.borrow(), start)
+}
+
+fn probe_revision_matches(current: Revision, start: Option<u64>) -> bool {
+    current.publishers == 0
+        && start
+            .is_some_and(|number| (current.last_route_change..=current.number).contains(&number))
+}
+
+pub fn commit_probe_if_current<T>(
+    start: Option<u64>,
+    needs_global_selection: bool,
+    commit: impl FnOnce() -> T,
+) -> Option<T> {
+    let revision = REVISION.borrow();
+    (probe_revision_matches(*revision, start)
+        && (!needs_global_selection || revision.current() == start))
+        .then(commit)
+}
+
+/// Publish a selection while holding the same gate as delay results. The
+/// closure must acquire the group lock after entering this function.
+pub fn change_selection(change: impl FnOnce() -> bool) {
+    REVISION.send_if_modified(|revision| {
+        if !change() {
+            return false;
+        }
+        revision.number = revision
+            .number
+            .checked_add(1)
+            .expect("route revision exhausted");
+        true
+    });
+}
+
 /// Keep alive from before the first live write until after the last one.
 /// Installers may nest and must enter before acquiring their own locks.
 #[derive(Debug)]
@@ -52,6 +91,7 @@ pub fn publishing() -> Publication {
             .number
             .checked_add(1)
             .expect("route revision exhausted");
+        revision.last_route_change = revision.number;
         revision.publishers += 1;
     });
     Publication(())
@@ -73,4 +113,27 @@ pub async fn scope<F: Future>(future: F) -> F::Output {
 
 pub fn active() -> bool {
     ROUTE_CHECK.try_with(|()| ()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_revision_separates_selection_and_network_publication() {
+        let mut revision = Revision {
+            number: 5,
+            last_route_change: 3,
+            publishers: 0,
+        };
+        assert!(probe_revision_matches(revision, Some(4)));
+        assert!(!probe_revision_matches(revision, Some(2)));
+        assert!(!probe_revision_matches(revision, None));
+        revision.publishers = 1;
+        assert!(!probe_revision_matches(revision, Some(5)));
+        revision.publishers = 0;
+        revision.last_route_change = 5;
+        assert!(!probe_revision_matches(revision, Some(4)));
+        assert!(probe_revision_matches(revision, Some(5)));
+    }
 }

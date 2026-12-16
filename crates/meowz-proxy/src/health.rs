@@ -249,22 +249,97 @@ async fn probe_and_record_with(
         .acquire()
         .await
         .expect("global delay probe semaphore is never closed");
-    if revision.is_none() || route_check::current_revision() != revision {
+    if !route_check::probe_is_current(revision) {
         return Err(retired_probe());
     }
+    let path = ProbePath::capture(proxy, url);
     let adapter: &dyn ProxyAdapter = proxy.as_ref();
     let result = url_test_with(adapter, url, expected, timeout, unified).await;
-    publish_delay(proxy.health(), revision, result)
+    publish_delay(proxy.health(), revision, result, Some((proxy, url, &path)))
+}
+
+struct ProbePath {
+    members: Vec<(Arc<dyn Proxy>, u64, Option<u64>)>,
+    needs_global_selection: bool,
+}
+
+impl ProbePath {
+    fn capture(root: &Arc<dyn Proxy>, url: &str) -> Self {
+        let mut path = Self {
+            members: Vec::new(),
+            needs_global_selection: false,
+        };
+        let Some(url) = ParsedUrl::parse(url) else {
+            return path;
+        };
+        let metadata = Metadata {
+            network: meowz_common::Network::Tcp,
+            conn_type: meowz_common::ConnType::Tunnel,
+            host: url.host.as_str().into(),
+            dst_port: url.port,
+            ..Default::default()
+        };
+        let mut pending = vec![Arc::clone(root)];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(proxy) = pending.pop() {
+            if !seen.insert(Arc::as_ptr(&proxy).cast::<()>()) {
+                continue;
+            }
+            // A chained dial may resolve its front for a different target
+            // than the URL. Preserve the full selection fence for it.
+            path.needs_global_selection |= proxy.has_configured_dialer();
+            let kind = proxy.adapter_type();
+            let selection = proxy.health().selection_revision();
+            if matches!(kind, AdapterType::Fallback | AdapterType::UrlTest) {
+                // Automatic picks can switch away and back while a probe
+                // is pending. Retain the members' liveness transitions.
+                for member in proxy.member_proxies().unwrap_or_default() {
+                    let health = member.health();
+                    let stamp = (health.selection_revision(), health.liveness_revision());
+                    path.members.push((member, stamp.0, Some(stamp.1)));
+                }
+            }
+            if matches!(kind, AdapterType::Relay | AdapterType::LoadBalance) {
+                pending.extend(proxy.member_proxies().unwrap_or_default());
+            } else if let Some(member) = proxy.unwrap_proxy(&metadata, false) {
+                pending.push(member);
+            }
+            if let Some(front) = proxy.dialer_hop(&metadata) {
+                pending.push(front);
+            }
+            path.members.push((proxy, selection, None));
+        }
+        path
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.needs_global_selection == other.needs_global_selection
+            && self.members.len() == other.members.len()
+            && self.members.iter().zip(&other.members).all(
+                |((proxy, selection, live), (other_proxy, other_selection, other_live))| {
+                    Arc::ptr_eq(proxy, other_proxy)
+                        && selection == other_selection
+                        && live == other_live
+                },
+            )
+    }
 }
 
 fn publish_delay(
     health: &ProxyHealth,
     revision: Option<u64>,
     result: Result<u16, UrlTestError>,
+    path: Option<(&Arc<dyn Proxy>, &str, &ProbePath)>,
 ) -> Result<u16, UrlTestError> {
-    if route_check::commit_if_current(revision, || {
+    let global_selection = path.is_none_or(|(_, _, path)| path.needs_global_selection);
+    if route_check::commit_probe_if_current(revision, global_selection, || {
+        if path.is_some_and(|(proxy, url, path)| !path.matches(&ProbePath::capture(proxy, url))) {
+            return false;
+        }
         health.record_delay(result.as_ref().copied().unwrap_or(0));
-    }) {
+        true
+    }) == Some(true)
+    {
         result
     } else {
         Err(retired_probe())
@@ -813,29 +888,36 @@ async fn sweep_member(
     unified: bool,
     revision: Option<u64>,
 ) -> Option<SweptMember> {
-    let (result, front_pick) = {
+    let ((result, front_pick), path) = {
         let _permit = global_delay_probe_limiter()
             .acquire()
             .await
             .expect("global delay probe semaphore is never closed");
-        if revision.is_none() || route_check::current_revision() != revision {
+        if !route_check::probe_is_current(revision) {
             return None;
         }
-        crate::group::watch_member_dial(url_test_with(
+        let path = ProbePath::capture(&proxy, url);
+        let probe = crate::group::watch_member_dial(url_test_with(
             proxy.as_ref(),
             url,
             expected,
             timeout,
             unified,
         ))
-        .await
+        .await;
+        (probe, path)
     };
+    if !path.matches(&ProbePath::capture(&proxy, url)) {
+        return None;
+    }
+    let mut needs_global_selection = path.needs_global_selection;
     let delay = match result {
         Ok(delay) => delay,
         Err(error) => {
             let reason = url_test_reason(&error);
             match chain_of(fronts, &name) {
                 Some((front, target)) => {
+                    needs_global_selection = true;
                     let round = ChainRound {
                         group: front,
                         target: &target,
@@ -854,13 +936,17 @@ async fn sweep_member(
             }
         }
     };
-    route_check::commit_if_current(revision, || {
+    route_check::commit_probe_if_current(revision, needs_global_selection, || {
+        if !path.matches(&ProbePath::capture(&proxy, url)) {
+            return None;
+        }
         proxy.health().record_delay(delay);
         if delay > 0 {
             record_passing(&name, None);
         }
+        Some(SweptMember { name, delay })
     })
-    .then_some(SweptMember { name, delay })
+    .flatten()
 }
 
 /// The automatic group among `fronts` that `owner` dials through, with the
@@ -1528,20 +1614,23 @@ mod tests {
         let old = route_check::current_revision();
         {
             let _publication = route_check::publishing();
-            assert!(publish_delay(&health, old, Ok(5)).is_err());
+            assert!(publish_delay(&health, old, Ok(5), None).is_err());
         }
         let current = route_check::current_revision();
-        assert!(matches!(publish_delay(&health, current, Ok(7)), Ok(7)));
-        assert!(publish_delay(&health, old, Err(UrlTestError::Timeout)).is_err());
+        assert!(matches!(
+            publish_delay(&health, current, Ok(7), None),
+            Ok(7)
+        ));
+        assert!(publish_delay(&health, old, Err(UrlTestError::Timeout), None).is_err());
         assert!(health.alive());
         assert_eq!(health.last_delay(), 7);
         assert_eq!(health.delay_history().len(), 1);
 
         assert!(matches!(
-            publish_delay(&health, current, Err(UrlTestError::Timeout)),
+            publish_delay(&health, current, Err(UrlTestError::Timeout), None),
             Err(UrlTestError::Timeout)
         ));
-        assert!(publish_delay(&health, old, Ok(3)).is_err());
+        assert!(publish_delay(&health, old, Ok(3), None).is_err());
         assert!(!health.alive());
         assert_eq!(health.last_delay(), 0);
         assert_eq!(health.delay_history().len(), 2);

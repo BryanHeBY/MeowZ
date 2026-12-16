@@ -12,6 +12,21 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
+fn due(source: &RawSubscription) -> bool {
+    match (source.interval, source.last_updated) {
+        (_, None) => true,
+        (Some(interval), Some(last)) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            // Clamp before the cast so an excessive interval cannot wrap.
+            now.saturating_sub(last) >= interval.min(meowz_common::MAX_DURATION_SECS) as i64
+        }
+        (None, Some(_)) => false,
+    }
+}
+
 /// Poll subscriptions in `raw_config` every 60s; for each subscription whose
 /// `interval` has elapsed (or which has never been fetched), download the
 /// remote config, merge its proxies/groups/rules contribution (issue #640 —
@@ -119,33 +134,63 @@ pub async fn run_loop_with_revision(
             return;
         };
         let tunnel = Tunnel::from_inner(inner);
-        let subs_to_refresh: Vec<RawSubscription> = {
+        let subs_to_refresh: Vec<_> = {
+            let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
             let raw = raw_config.read();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
             raw.subscriptions
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
-                .filter(|s| match (s.interval, s.last_updated) {
-                    (_, None) => true,
-                    // Clamp before the i64 cast: `u64::MAX as i64` wraps
-                    // negative, which would retrigger a refresh every poll
-                    // (issue #648 review).
-                    (Some(interval), Some(last)) => {
-                        now.saturating_sub(last)
-                            >= interval.min(meowz_common::MAX_DURATION_SECS) as i64
-                    }
-                    (None, Some(_)) => false,
+                .filter(|source| due(source))
+                .map(|source| {
+                    (
+                        source.name.clone(),
+                        tunnel.subscription_instance(&source.name),
+                    )
                 })
-                .cloned()
                 .collect()
         };
 
-        for source in subs_to_refresh {
-            let (name, url, proxy_name) = (&source.name, &source.url, &source.proxy);
+        for (queued_name, queued_instance) in subs_to_refresh {
+            // The preceding fetch may have yielded long enough for a
+            // deletion, replacement, or manual refresh to commit.
+            let (source, strict, route, refresh, download_proxy, lane) = {
+                let lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
+                let raw = raw_config.read();
+                let Some(source) = raw
+                    .subscriptions
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|source| source.name == queued_name && due(source))
+                else {
+                    continue;
+                };
+                let instance = tunnel.subscription_instance(&queued_name);
+                if !Arc::ptr_eq(&instance, &queued_instance) {
+                    continue;
+                }
+                let download_proxy = match meowz_config::internal_http::resolve_download_proxy(
+                    &provider_dialer_registry,
+                    source.proxy.as_deref(),
+                ) {
+                    Ok(proxy) => proxy,
+                    Err(error) => {
+                        warn!(subscription = %queued_name, %error, "Subscription proxy unavailable");
+                        meowz_api::routes::subscription_failed(&queued_name, &format!("{error:#}"));
+                        continue;
+                    }
+                };
+                (
+                    source.clone(),
+                    raw.strict.unwrap_or(false),
+                    tunnel.route_snapshot(),
+                    instance.begin(),
+                    download_proxy,
+                    lane,
+                )
+            };
+            let (name, url) = (&source.name, &source.url);
             let matches_source = |current: &&mut RawSubscription| {
                 current.name == source.name
                     && current.url == source.url
@@ -153,10 +198,8 @@ pub async fn run_loop_with_revision(
                     && current.interval == source.interval
                     && current.last_updated == source.last_updated
             };
-            // A removed and re-added identical feed can still be a new
-            // incarnation. Runtime routing commits replace this snapshot.
-            let route = tunnel.route_snapshot();
-            let route_is_current = || Arc::ptr_eq(&route, &tunnel.route_snapshot());
+            let refresh_is_current =
+                || refresh.is_current() && Arc::ptr_eq(&route, &tunnel.route_snapshot());
             info!("Auto-refreshing subscription '{}'", name);
             // `strict` is a property of the daemon's live config, not the
             // fetched subscription payload — it gates both payload shape
@@ -165,30 +208,16 @@ pub async fn run_loop_with_revision(
             // stamps `last_updated`, retains the previously applied
             // contribution, and retries at `interval` — never a
             // daemon-wide kill switch over third-party bytes.
-            let strict = raw_config.read().strict.unwrap_or(false);
-            // `proxy:` resolves against the route map published into the
-            // provider dialer registry — a name a rebuild removed stays
-            // unresolvable until the next pass (treated like a transport
-            // failure: `last_updated` is not stamped, so the retry honors
-            // the loop cadence, issue #625).
-            let download_proxy = match meowz_config::internal_http::resolve_download_proxy(
-                &provider_dialer_registry,
-                proxy_name.as_deref(),
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!("subscription '{name}': {e:#}");
-                    meowz_api::routes::subscription_failed(name, &format!("{e:#}"));
-                    continue;
-                }
-            };
-            match meowz_config::subscription::fetch_subscription(
-                url,
-                strict,
-                download_proxy.as_ref(),
+            let fetched = meowz_api::routes::dispatch_subscription_fetch(
+                lane,
+                meowz_config::subscription::fetch_subscription(
+                    url,
+                    strict,
+                    download_proxy.as_ref(),
+                ),
             )
-            .await
-            {
+            .await;
+            match fetched {
                 Ok(mut fetched) => {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -201,6 +230,10 @@ pub async fn run_loop_with_revision(
                     if let Err(e) =
                         meowz_config::ech_dns::preresolve_ech(&mut fetched.proxies, strict).await
                     {
+                        let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
+                        if !refresh_is_current() {
+                            continue;
+                        }
                         warn!(
                             "subscription '{}': ECH pre-resolution failed (strict mode): {}; \
                              skipping refresh",
@@ -215,10 +248,6 @@ pub async fn run_loop_with_revision(
                         // re-download every 60 s either (issue #533 review).
                         // In-lane so a sibling commit's clone→write can't
                         // silently drop the stamp.
-                        let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
-                        if !route_is_current() {
-                            continue;
-                        }
                         let mut live = raw_config.write();
                         if let Some(sub) = live
                             .subscriptions
@@ -239,7 +268,7 @@ pub async fn run_loop_with_revision(
                     // next cold start carrying a rejected config while the
                     // running routing stayed old.
                     let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
-                    if !route_is_current() {
+                    if !refresh_is_current() {
                         continue;
                     }
                     let candidate = {
@@ -634,6 +663,10 @@ pub async fn run_loop_with_revision(
                     }
                 }
                 Err(e) => {
+                    let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
+                    if !refresh_is_current() {
+                        continue;
+                    }
                     error!("Failed to refresh subscription '{}': {}", name, e);
                     meowz_api::routes::subscription_failed(name, &format!("{e:#}"));
                     // A payload defect is permanent until the publisher fixes
@@ -648,12 +681,6 @@ pub async fn run_loop_with_revision(
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs() as i64;
-                        // In-lane so a sibling commit's clone→write can't
-                        // silently drop the stamp.
-                        let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
-                        if !route_is_current() {
-                            continue;
-                        }
                         let mut live = raw_config.write();
                         if let Some(sub) = live
                             .subscriptions

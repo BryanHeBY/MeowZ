@@ -219,7 +219,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
         // the probes must still trigger the next tick).  Consuming it
         // earlier would let a tick with zero resolved members starve a
         // lazy group of its next probe.
-        if revision.is_none() || meowz_common::route_check::current_revision() != revision {
+        if !meowz_common::route_check::probe_is_current(revision) {
             continue;
         }
         if total_count > 0 {

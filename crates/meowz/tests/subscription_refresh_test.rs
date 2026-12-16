@@ -348,6 +348,15 @@ async fn delete_during_in_flight_refresh_discards_payload() {
     )
     .await;
     let fx = fixture_at(sub_addr).await;
+    let deleted_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    {
+        let mut raw = fx.raw_config.write();
+        let subscriptions = raw.subscriptions.as_mut().unwrap();
+        let mut queued = subscriptions[0].clone();
+        queued.name = "deleted-while-queued".into();
+        queued.url = format!("http://{}/sub", deleted_origin.local_addr().unwrap());
+        subscriptions.push(queued);
+    }
 
     // Marker subscription iterated AFTER `s` in the same pass (the loop
     // walks `subscriptions` in order and each entry's fetch → in-lane
@@ -404,8 +413,10 @@ async fn delete_during_in_flight_refresh_discards_payload() {
     {
         let mut live = fx.raw_config.write();
         if let Some(subs) = live.subscriptions.as_mut() {
-            subs.retain(|s| s.name != "s");
+            subs.retain(|s| s.name == "marker");
         }
+        fx.tunnel
+            .retain_subscription_instances(|name| name == "marker");
         live.proxies = None;
         live.proxy_groups = None;
         live.rules = None;
@@ -424,6 +435,15 @@ async fn delete_during_in_flight_refresh_discards_payload() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            deleted_origin.accept()
+        )
+        .await
+        .is_err(),
+        "a deleted queued subscription must never dial its origin"
+    );
     assert!(
         fx.tunnel.proxy("resurrected").is_none(),
         "a deleted subscription's fetched payload must not be committed"

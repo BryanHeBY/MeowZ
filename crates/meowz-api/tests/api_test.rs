@@ -4320,7 +4320,21 @@ async fn delete_subscription_clears_data() {
 /// fetching must surface 404: the endpoint re-verifies the subscription
 /// inside the `CONFIG_MUTATION` lane before committing (issue #543).
 #[tokio::test]
-async fn refresh_subscription_deleted_mid_fetch_returns_404() {
+async fn stale_subscription_refresh_cannot_override_newer_routes() {
+    for (recreate, newer_refresh, expected_status) in [
+        (false, false, StatusCode::NOT_FOUND),
+        (true, false, StatusCode::CONFLICT),
+        (false, true, StatusCode::CONFLICT),
+    ] {
+        assert_retired_subscription_refresh(recreate, newer_refresh, expected_status).await;
+    }
+}
+
+async fn assert_retired_subscription_refresh(
+    recreate: bool,
+    newer_refresh: bool,
+    expected_status: StatusCode,
+) {
     let _globals_lane = process_globals_lane().await;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -4331,27 +4345,19 @@ async fn refresh_subscription_deleted_mid_fetch_returns_404() {
     let addr = listener.local_addr().unwrap();
     let (got_tx, got_rx) = tokio::sync::oneshot::channel();
     let (go_tx, go_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let Ok((mut sock, _)) = listener.accept().await else {
-            return;
-        };
+    async fn read_request(sock: &mut tokio::net::TcpStream) {
         let mut buf = [0u8; 4096];
         let mut head = Vec::new();
         loop {
-            match sock.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => {
-                    head.extend_from_slice(&buf[..n]);
-                    if head.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
+            let count = sock.read(&mut buf).await.unwrap();
+            assert!(count > 0);
+            head.extend_from_slice(&buf[..count]);
+            if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                return;
             }
         }
-        let _ = got_tx.send(());
-        let _ = go_rx.await;
-        let body =
-            "proxies:\n  - name: resurrected\n    type: http\n    server: 127.0.0.1\n    port: 9\n";
+    }
+    async fn write_response(mut sock: tokio::net::TcpStream, body: &str) {
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
@@ -4359,12 +4365,29 @@ async fn refresh_subscription_deleted_mid_fetch_returns_404() {
         );
         let _ = sock.write_all(resp.as_bytes()).await;
         let _ = sock.shutdown().await;
+    }
+    let origin = tokio::spawn(async move {
+        let (mut old, _) = listener.accept().await.unwrap();
+        read_request(&mut old).await;
+        got_tx.send(()).unwrap();
+        if recreate || newer_refresh {
+            let (mut new, _) = listener.accept().await.unwrap();
+            read_request(&mut new).await;
+            write_response(new, "proxies: []\nrules: ['DOMAIN,fresh.test,DIRECT']\n").await;
+        }
+        go_rx.await.unwrap();
+        write_response(
+            old,
+            "proxies: [{name: resurrected, type: http, server: 127.0.0.1, port: 9}]\nrules: ['DOMAIN,fresh.test,REJECT']\n",
+        )
+        .await;
     });
 
     let mut raw = test_raw_config();
+    let url = format!("http://{addr}/sub.yaml");
     raw.subscriptions = Some(vec![RawSubscription {
         name: "s".into(),
-        url: format!("http://{addr}/sub.yaml"),
+        url: url.clone(),
         interval: None,
         last_updated: None,
         proxy: None,
@@ -4395,21 +4418,66 @@ async fn refresh_subscription_deleted_mid_fetch_returns_404() {
         .await
         .expect("origin must see the request within 10s")
         .expect("origin must see the request");
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri("/api/subscriptions/s")
+    if !newer_refresh {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/subscriptions/s")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+    if recreate || newer_refresh {
+        let request = if recreate {
+            Request::post("/api/subscriptions")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"name": "s", "url": url}).to_string(),
+                ))
+                .unwrap()
+        } else {
+            Request::post("/api/subscriptions/s/refresh")
                 .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+                .unwrap()
+        };
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt: serde_json::Value = body_json(response).await;
+        assert_eq!(receipt["persisted"], true);
+    }
 
-    let _ = go_tx.send(());
+    go_tx.send(()).unwrap();
+    let file = state.config_path.as_deref().unwrap();
+    let before = std::fs::read(file).unwrap();
     let resp = refresh.await.unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    origin.await.unwrap();
+    assert_eq!(resp.status(), expected_status);
+    assert_eq!(std::fs::read(file).unwrap(), before);
+    if recreate || newer_refresh {
+        let metadata = meowz_common::Metadata {
+            host: "fresh.test".into(),
+            ..Default::default()
+        };
+        let first_match = |rules: &[Box<dyn meowz_common::Rule>]| {
+            rules
+                .iter()
+                .find(|rule| rule.match_metadata(&metadata, &meowz_common::RuleMatchHelper))
+                .map(|rule| rule.adapter().to_owned())
+        };
+        let live = state.tunnel.route_snapshot();
+        assert_eq!(first_match(&live.rules).as_deref(), Some("DIRECT"));
+        let cold = meowz_config::load_raw_config_with_revision(file)
+            .await
+            .unwrap()
+            .0;
+        let rebuilt = meowz_config::rebuild_from_raw(&cold).unwrap();
+        assert_eq!(first_match(&rebuilt.rules).as_deref(), Some("DIRECT"));
+    }
     assert!(
         state
             .raw_config
@@ -6212,13 +6280,23 @@ async fn delay_probe_survives_unrelated_patch_but_cannot_publish_after_selection
         "G",
         vec![a, Arc::clone(&b)],
     ));
-    let app = create_router(state_with_proxies(vec![(
-        "G",
-        Arc::<meowz_proxy::SelectorGroup>::clone(&group),
-    )]));
+    let free = TestAdapter::new(
+        "free",
+        DialBehavior::SleepThenOk(Duration::from_millis(100)),
+    );
+    let free_dials = Arc::clone(&free.dial_starts);
+    let free = free.into_proxy();
+    let app = create_router(state_with_proxies(vec![
+        ("G", Arc::<meowz_proxy::SelectorGroup>::clone(&group)),
+        ("free", Arc::clone(&free)),
+    ]));
     let uri = format!("/proxies/G/delay?url={}&timeout=500", url_q());
     let old = tokio::spawn(delay_req(app.clone(), uri.clone()));
-    while a_dials.lock().unwrap().is_empty() {
+    let independent = tokio::spawn(delay_req(
+        app.clone(),
+        format!("/proxies/free/delay?url=%20{}%20&timeout=500", url_q()),
+    ));
+    while a_dials.lock().unwrap().is_empty() || free_dials.lock().unwrap().is_empty() {
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(!old.is_finished());
     }
@@ -6244,10 +6322,47 @@ async fn delay_probe_survives_unrelated_patch_but_cannot_publish_after_selection
         assert_eq!(patched.status(), StatusCode::NO_CONTENT);
     }
     assert_eq!(fresh.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(independent.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(free.delay_history().len(), 1);
     assert_eq!(old.await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(group.health().delay_history().len(), 1);
     assert!(group.alive());
     assert!(b.alive());
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_probe_cannot_publish_after_automatic_handoff() {
+    use std::time::Duration;
+    let _globals_lane = process_globals_lane().await;
+    for returned_to_first in [false, true] {
+        let first = TestAdapter::new(
+            "first",
+            DialBehavior::SleepThenError(Duration::from_millis(200)),
+        );
+        let first_dials = Arc::clone(&first.dial_starts);
+        let first = first.into_proxy();
+        let second = TestAdapter::new("second", DialBehavior::InstantOk).into_proxy();
+        let group = fallback_group("fallback", vec![Arc::clone(&first), Arc::clone(&second)]);
+        let app = create_router(state_with_proxies(vec![("fallback", Arc::clone(&group))]));
+        let uri = format!("/proxies/fallback/delay?url={}&timeout=500", url_q());
+        let old = tokio::spawn(delay_req(app.clone(), uri.clone()));
+        while first_dials.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(!old.is_finished());
+        }
+
+        first.health().record_delay(0);
+        assert_eq!(group.current().as_deref(), Some("second"));
+        assert_eq!(delay_req(app, uri).await.status(), StatusCode::OK);
+        if returned_to_first {
+            first.health().record_delay(10);
+            assert_eq!(group.current().as_deref(), Some("first"));
+        }
+        assert_eq!(old.await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(group.health().delay_history().len(), 1);
+        assert!(group.alive());
+        assert!(second.alive());
+    }
 }
 
 // ── A: single-proxy happy path ───────────────────────────────────────
