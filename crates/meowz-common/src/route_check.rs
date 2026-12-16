@@ -58,10 +58,18 @@ pub fn commit_probe_if_current<T>(
     needs_global_selection: bool,
     commit: impl FnOnce() -> T,
 ) -> Option<T> {
-    let revision = REVISION.borrow();
-    (probe_revision_matches(*revision, start)
-        && (!needs_global_selection || revision.current() == start))
-        .then(commit)
+    // Serialize a probe's dependency check and health write with other
+    // completions, so a later result cannot land between those steps.
+    let mut result = None;
+    REVISION.send_if_modified(|revision| {
+        if probe_revision_matches(*revision, start)
+            && (!needs_global_selection || revision.current() == start)
+        {
+            result = Some(commit());
+        }
+        false
+    });
+    result
 }
 
 /// Publish a selection while holding the same gate as delay results. The
