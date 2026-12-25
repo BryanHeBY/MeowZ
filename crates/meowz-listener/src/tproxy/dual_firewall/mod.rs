@@ -17,10 +17,8 @@ pub use plan::{
     UidFilter,
 };
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-use super::firewall::managed_suffix;
 #[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
-use super::firewall::{pid_alive, pid_is_meowz};
+use super::firewall::{managed_suffix, pid_alive, pid_is_meowz};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::firewall::{INSTANCE_SEQ, SETUP_LOCK};
 

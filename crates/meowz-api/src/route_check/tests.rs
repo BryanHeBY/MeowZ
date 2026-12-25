@@ -14,7 +14,6 @@ use meowz_tunnel::Tunnel;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::future::IntoFuture as _;
 use std::pin::Pin;
 use std::task::Context;
 use tokio::io::{duplex, DuplexStream, ReadBuf};
@@ -749,8 +748,10 @@ async fn route_check_does_not_reenter_a_proxy_for_dns() {
 #[tokio::test]
 async fn trusted_local_router_serves_unix_socket_and_enforces_origin_and_secret() {
     use futures::StreamExt as _;
+    use std::future::IntoFuture as _;
 
     let _config_lane = crate::routes::CONFIG_MUTATION.lock().await;
+    let _route_guard = meowz_common::route_check::test_isolate();
     let dir = tempfile::tempdir().unwrap();
     let sock_path = dir.path().join("controller.sock");
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();

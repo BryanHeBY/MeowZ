@@ -264,6 +264,7 @@ impl TproxyFirewallPlan {
 }
 
 /// Sort and merge overlapping or adjacent inclusive UID ranges (`end + 1 >= next_start`).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn coalesce_uid_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
     if ranges.is_empty() {
         return Vec::new();
@@ -285,11 +286,13 @@ pub(crate) fn coalesce_uid_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
 }
 
 /// Iterate over interface patterns excluding exact `"lo"` (which is handled explicitly at step 6).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn non_loopback_ifaces(ifaces: &[String]) -> impl Iterator<Item = &str> {
     ifaces.iter().map(String::as_str).filter(|s| *s != "lo")
 }
 
 /// Normalize an interface pattern for nftables (trailing `+` becomes `*`).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn nft_iface_pattern(s: &str) -> String {
     match s.strip_suffix('+') {
         Some(stem) => format!("{stem}*"),
@@ -298,6 +301,7 @@ pub(crate) fn nft_iface_pattern(s: &str) -> String {
 }
 
 /// Normalize an interface pattern for iptables (trailing `*` becomes `+`).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn iptables_iface_pattern(s: &str) -> String {
     match s.strip_suffix('*') {
         Some(stem) => format!("{stem}+"),
