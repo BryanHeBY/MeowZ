@@ -1,6 +1,12 @@
+mod dual_firewall;
 mod firewall;
 mod orig_dest;
 mod udp;
+
+pub use dual_firewall::{
+    FirewallBackend, FirewallBackendPreference, L4Proto, TproxyCapabilities, TproxyFirewall,
+    TproxyFirewallPlan, UidFilter,
+};
 
 use crate::sniffer::SnifferRuntime;
 use firewall::FirewallGuard;
@@ -14,10 +20,22 @@ use meowz_tunnel::{
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
+
+/// Forwarding flag bit: intercept TCP/UDP port 53 in-process.
+pub const DNS_HIJACK: u32 = 1;
+/// Forwarding flag bit: drop redirected UDP port 443 datagrams (QUIC block).
+pub const BLOCK_UDP_443: u32 = 2;
+
+/// Embedder callback invoked on a socket fd strictly before `bind()` (e.g.
+/// Android `VpnService.protect`).
+#[cfg(unix)]
+pub type SocketProtectFn = Arc<dyn Fn(std::os::fd::RawFd) -> std::io::Result<()> + Send + Sync>;
 
 /// Default cap on in-flight inbound connections per listener when the
 /// listener config doesn't set `max-connections` (mirrors
@@ -58,14 +76,21 @@ pub struct TProxyListener {
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UDP TPROXY).
     route_override: Option<InboundRouteOverride>,
+    /// Shared runtime flags (`DNS_HIJACK`, `BLOCK_UDP_443`) read per flow/packet.
+    forwarding_flags: Option<Arc<AtomicU32>>,
+    /// Set `IPV6_V6ONLY = 1` even on wildcard `[::]` binds when `true`.
+    v6_only: bool,
+    /// Optional pre-bind socket protector (e.g. Android `VpnService.protect`).
+    #[cfg(unix)]
+    socket_protect: Option<SocketProtectFn>,
 }
 
 /// Abort the UDP multiplexer if the TCP listener frame exits or is
 /// cancelled; otherwise the detached spawn would outlive its listener.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct AbortUdpTaskOnDrop(tokio::task::AbortHandle);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for AbortUdpTaskOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -86,9 +111,9 @@ struct Prepared {
     /// self-target half of [`is_safe_orig_dst`]; `None` keeps the
     /// conservative same-port rule (interface enumeration unavailable).
     local_addrs: Option<Arc<HashSet<IpAddr>>>,
-    /// Bound transparent UDP ingress socket(s) (Linux `udp: true` only).
+    /// Bound transparent UDP ingress socket(s) (Linux/Android `udp: true` only).
     /// The family fan-out is atomic at prepare time.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     udp_ingresses: Option<udp::UdpIngresses>,
 }
 
@@ -132,6 +157,10 @@ impl TProxyListener {
             transparent: false,
             prepared: None,
             route_override: None,
+            forwarding_flags: None,
+            v6_only: false,
+            #[cfg(unix)]
+            socket_protect: None,
         }
     }
 
@@ -203,6 +232,33 @@ impl TProxyListener {
         self
     }
 
+    /// Attach live forwarding flags ([`DNS_HIJACK`], [`BLOCK_UDP_443`]) read
+    /// per accepted flow and datagram without rebinding sockets.
+    pub fn with_forwarding_flags(mut self, flags: Arc<AtomicU32>) -> Self {
+        self.forwarding_flags = Some(flags);
+        self
+    }
+
+    /// When `true`, set `IPV6_V6ONLY = 1` even on wildcard `[::]` binds so
+    /// separate IPv4 and IPv6 listeners can share a port.
+    pub fn with_v6_only(mut self, v6_only: bool) -> Self {
+        self.v6_only = v6_only;
+        self
+    }
+
+    /// Install a callback invoked on each listener/reply socket fd strictly
+    /// before `bind()`.
+    #[cfg(unix)]
+    pub fn with_socket_protect(mut self, protect: SocketProtectFn) -> Self {
+        self.socket_protect = Some(protect);
+        self
+    }
+
+    /// Resolved listen address recorded by [`Self::prepare`], if prepared.
+    pub fn bound_addr(&self) -> Option<SocketAddr> {
+        self.prepared.as_ref().map(|p| p.bound_addr)
+    }
+
     /// Bind on `listen_addr` and serve — performs the fallible firewall/
     /// UDP setup internally via [`Self::prepare`]. Callers that spawn
     /// this in a detached task should instead bind the socket, call
@@ -211,6 +267,14 @@ impl TProxyListener {
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Bind first so a port-0 listen can resolve to the OS-assigned port
         // before firewall rules are installed against it.
+        #[cfg(unix)]
+        let listener = bind_tcp_with_options(
+            self.listen_addr,
+            self.transparent,
+            self.v6_only,
+            self.socket_protect.as_ref(),
+        )?;
+        #[cfg(not(unix))]
         let listener = bind_tcp(self.listen_addr, self.transparent)?;
         self.run_on(listener).await
     }
@@ -237,7 +301,7 @@ impl TProxyListener {
         // `FirewallGuard::setup` doubles as the unsupported-platform gate —
         // `firewall: false` must not smuggle a dead listener onto a platform
         // where orig-dest recovery cannot work, so keep the gate explicit.
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
         if !self.firewall {
             return Err("transparent proxy is not supported on this platform".into());
         }
@@ -260,49 +324,60 @@ impl TProxyListener {
         }
 
         let firewall = if self.firewall {
-            // `collect_proxy_server_ips` does blocking `getaddrinfo` per
-            // domain-shaped upstream and `FirewallGuard::setup` shells out
-            // to nft/pfctl — keep both off the async startup path's worker
-            // so a slow resolver doesn't serialize the listener loop.
-            let tunnel = self.tunnel.clone();
-            let port = bound_addr.port();
-            let routing_mark = self.routing_mark;
-            let guard = tokio::task::spawn_blocking(move || {
-                let bypass_ips = collect_proxy_server_ips(&tunnel);
-                FirewallGuard::setup(port, routing_mark, &bypass_ips)
-            })
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("firewall setup task: {e}").into()
-            })?
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                // `firewall: false` is only a remedy where orig-dest
-                // recovery can work — on other platforms the external
-                // gate above refuses too, so don't send users down a
-                // dead end.
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                let e = format!(
-                    "{e} — to manage firewall rules externally (no nft/pfctl \
-                     required), declare this listener under `listeners:` \
-                     with `firewall: false`"
+            #[cfg(target_os = "android")]
+            {
+                return Err(
+                    "managed legacy REDIRECT firewall is not supported on Android; \
+                     use `firewall: false` or `TproxyFirewall`"
+                        .into(),
                 );
-                e.into()
-            })?;
-            Some(guard)
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                // `collect_proxy_server_ips` does blocking `getaddrinfo` per
+                // domain-shaped upstream and `FirewallGuard::setup` shells out
+                // to nft/pfctl — keep both off the async startup path's worker
+                // so a slow resolver doesn't serialize the listener loop.
+                let tunnel = self.tunnel.clone();
+                let port = bound_addr.port();
+                let routing_mark = self.routing_mark;
+                let guard = tokio::task::spawn_blocking(move || {
+                    let bypass_ips = collect_proxy_server_ips(&tunnel);
+                    FirewallGuard::setup(port, routing_mark, &bypass_ips)
+                })
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    format!("firewall setup task: {e}").into()
+                })?
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    // `firewall: false` is only a remedy where orig-dest
+                    // recovery can work — on other platforms the external
+                    // gate above refuses too, so don't send users down a
+                    // dead end.
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    let e = format!(
+                        "{e} — to manage firewall rules externally (no nft/pfctl \
+                         required), declare this listener under `listeners:` \
+                         with `firewall: false`"
+                    );
+                    e.into()
+                })?;
+                Some(guard)
+            }
         } else {
             None
         };
 
-        // #564/#1017: opt-in Linux UDP TPROXY datagram path on the same
+        // #564/#1017: opt-in Linux/Android UDP TPROXY datagram path on the same
         // bound port. Both invariants are re-enforced here even though
         // config parsing already rejects `udp` + managed firewall and the
         // unsupported IPv6 listen shapes — programmatic constructors get
         // the same contract. Binding is atomic: when `[::]` needs both
         // families and one fails, the other socket is dropped with the
         // error return rather than publishing a half-dual-stack listener.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let udp_ingresses = if self.udp {
-            let sockets = udp::bind_transparent(bound_addr).map_err(
+            let sockets = udp::bind_transparent(bound_addr, self.socket_protect.as_ref()).map_err(
                 |e| -> Box<dyn std::error::Error + Send + Sync> {
                     format!(
                         "tproxy `udp` transparent socket on {bound_addr} failed \
@@ -315,13 +390,13 @@ impl TProxyListener {
         } else {
             None
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if self.udp {
-            return Err("tproxy `udp: true` is Linux-only in this release".into());
+            return Err("tproxy `udp: true` is Linux/Android-only in this release".into());
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if self.transparent {
-            return Err("tproxy `transparent: true` (TPROXY) is Linux-only".into());
+            return Err("tproxy `transparent: true` (TPROXY) is Linux/Android-only".into());
         }
 
         // Snapshot the host's interface addresses for the self-target
@@ -335,7 +410,7 @@ impl TProxyListener {
             bound_addr,
             firewall,
             local_addrs,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             udp_ingresses,
         });
         Ok(self)
@@ -350,8 +425,26 @@ impl TProxyListener {
     /// spawn time. Errors when a caller-`prepare`d listener is served a
     /// socket whose `local_addr()` differs from the prepared address.
     pub async fn run_on(
+        self,
+        listener: TcpListener,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.serve(listener, None).await
+    }
+
+    /// Serve an attachment-owned socket. Dropping the serve future closes the
+    /// listener, aborts the UDP multiplexer (if enabled), and cancels all
+    /// accepted TCP handler tasks.
+    pub async fn run_on_scoped(
+        self,
+        listener: TcpListener,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.serve(listener, Some(JoinSet::new())).await
+    }
+
+    async fn serve(
         mut self,
         listener: TcpListener,
+        connections: Option<JoinSet<()>>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound_addr = listener.local_addr().unwrap_or(self.listen_addr);
         if self.prepared.is_none() {
@@ -369,10 +462,13 @@ impl TProxyListener {
         // The guard keeps the managed ruleset alive for the loop's lifetime.
         let _firewall = prepared.firewall;
         let local_addrs = prepared.local_addrs;
+        let forwarding_flags = self.forwarding_flags;
+        #[cfg(unix)]
+        let socket_protect = self.socket_protect;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let mut _udp_task = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(udp_ingresses) = prepared.udp_ingresses {
             let udp_tunnel = self.tunnel.clone();
             let udp_timeout = self.udp_timeout;
@@ -381,6 +477,8 @@ impl TProxyListener {
             let udp_port = bound_addr.port();
             let udp_addrs = local_addrs.clone();
             let udp_override = self.route_override.clone();
+            let udp_flags = forwarding_flags.clone();
+            let udp_protect = socket_protect.clone();
             // `run_udp` retries socket errors internally and only ends via
             // abort. Keep an abort handle scoped to this frame so both
             // ingress sockets and their reply dispatcher die with the TCP
@@ -395,6 +493,8 @@ impl TProxyListener {
                     udp_port,
                     udp_addrs,
                     udp_override,
+                    udp_flags,
+                    udp_protect,
                 )
                 .await;
             });
@@ -456,13 +556,16 @@ impl TProxyListener {
         let tcp_keepalive = self.tcp_keepalive;
         let transparent = self.transparent;
         let route_override = self.route_override;
-        bounded_accept_loop(listener, max_connections, name.clone(), {
+        let tcp_dns_budget = Arc::new(Semaphore::new(64));
+        bounded_accept_loop(listener, max_connections, name.clone(), connections, {
             move |stream, src_addr| {
                 let tunnel = tunnel.clone();
                 let sniffer = sniffer.clone();
                 let name = name.clone();
                 let local_addrs = local_addrs.clone();
                 let route_override = route_override.clone();
+                let forwarding_flags = forwarding_flags.clone();
+                let dns_budget = Arc::clone(&tcp_dns_budget);
                 // First thing on the accepted socket — before orig-dest
                 // recovery, sniffer peek, or relay, and in the accept loop
                 // itself rather than the spawned task (matching mixed and
@@ -480,6 +583,8 @@ impl TProxyListener {
                         sniffer,
                         name,
                         route_override,
+                        forwarding_flags,
+                        dns_budget,
                     )
                     .await
                     {
@@ -506,6 +611,7 @@ async fn bounded_accept_loop<F, Fut>(
     listener: TcpListener,
     max_connections: usize,
     name: String,
+    mut connections: Option<JoinSet<()>>,
     mut handle: F,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
@@ -523,6 +629,13 @@ where
     let mut accept_backoff = meowz_common::ErrorBackoff::new();
 
     loop {
+        if let Some(connections) = connections.as_mut() {
+            while let Some(result) = connections.try_join_next() {
+                if let Err(error) = result {
+                    warn!("TProxy listener '{}' connection task ended: {error}", name);
+                }
+            }
+        }
         let permit = if let Some(sem) = &conn_limit {
             let sem = Arc::clone(sem);
             if sem.available_permits() == 0 && !warned_saturated {
@@ -569,15 +682,21 @@ where
         };
 
         let fut = handle(stream, src_addr);
-        tokio::spawn(async move {
+        let task = async move {
             fut.await;
             drop(permit);
-        });
+        };
+        if let Some(connections) = connections.as_mut() {
+            connections.spawn(task);
+        } else {
+            tokio::spawn(task);
+        }
     }
 }
 
 /// Collect all upstream proxy server IPs from the tunnel's proxy map.
 /// These IPs must be excluded from firewall redirection to prevent loops.
+#[cfg(not(target_os = "android"))]
 fn collect_proxy_server_ips(tunnel: &Tunnel) -> Vec<IpAddr> {
     let route = tunnel.route_snapshot();
     let proxies = &route.proxies;
@@ -620,19 +739,70 @@ fn collect_proxy_server_ips(tunnel: &Tunnel) -> Vec<IpAddr> {
 
 /// Bind the TCP socket of a tproxy listener. `transparent` sets
 /// `IP_TRANSPARENT` (`IPV6_TRANSPARENT`) so the socket accepts connections
-/// steered to it by an nftables/iptables `TPROXY` rule (Linux, needs
+/// steered to it by an nftables/iptables `TPROXY` rule (Linux/Android, needs
 /// `CAP_NET_ADMIN`); otherwise a plain listener for REDIRECT'd traffic.
 pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListener> {
+    #[cfg(unix)]
+    {
+        bind_tcp_with_options(addr, transparent, false, None)
+    }
+    #[cfg(not(unix))]
+    {
+        let socket = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        socket.set_reuseaddr(true)?;
+        if transparent {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "transparent (TPROXY) tcp is Linux/Android-only",
+            ));
+        }
+        socket.bind(addr)?;
+        socket.listen(1024)
+    }
+}
+
+/// Bind a tproxy TCP listener socket with optional `IPV6_V6ONLY` and a
+/// pre-bind `protect` callback invoked strictly before `bind()`.
+///
+/// Leaving `v6_only = false` preserves Linux dual-stack behavior on `[::]`;
+/// non-unspecified IPv6 addresses always set `IPV6_V6ONLY = 1`.
+#[cfg(unix)]
+pub fn bind_tcp_with_options(
+    addr: SocketAddr,
+    transparent: bool,
+    v6_only: bool,
+    protect: Option<&SocketProtectFn>,
+) -> std::io::Result<TcpListener> {
+    use std::os::fd::AsRawFd;
     let socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
         tokio::net::TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
+    if addr.is_ipv6() && (v6_only || !addr.ip().is_unspecified()) {
+        let one: libc::c_int = 1;
+        // SAFETY: valid fd owned by `socket`; `one` outlives the call.
+        let ret = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                std::ptr::from_ref(&one).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     if transparent {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use std::os::unix::io::AsRawFd;
             let (level, name) = if addr.is_ipv4() {
                 (libc::SOL_IP, libc::IP_TRANSPARENT)
             } else {
@@ -660,11 +830,14 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
                 return Err(e);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "transparent (TPROXY) tcp is Linux-only",
+            "transparent (TPROXY) tcp is Linux/Android-only",
         ));
+    }
+    if let Some(protect) = protect {
+        protect(socket.as_raw_fd())?;
     }
     socket.bind(addr)?;
     socket.listen(1024)
@@ -766,10 +939,23 @@ fn local_interface_addrs() -> Option<HashSet<IpAddr>> {
 /// the conservative rule: any same-port destination on a wildcard bind
 /// is self. Port 0, unspecified, loopback, multicast, and broadcast can
 /// never be a real LAN-client destination either.
+#[cfg(test)]
 pub(super) fn is_safe_orig_dst(
     orig_dst: SocketAddr,
     local_addr: SocketAddr,
     local_addrs: Option<&HashSet<IpAddr>>,
+) -> bool {
+    is_safe_orig_dst_for_flow(orig_dst, local_addr, local_addrs, false)
+}
+
+/// Variant of [`is_safe_orig_dst`] that permits loopback destinations on port
+/// 53 when in-process `DNS_HIJACK` is active. Self-targeting, port 0,
+/// unspecified, multicast, and broadcast are always rejected.
+pub(super) fn is_safe_orig_dst_for_flow(
+    orig_dst: SocketAddr,
+    local_addr: SocketAddr,
+    local_addrs: Option<&HashSet<IpAddr>>,
+    allow_loopback_dns: bool,
 ) -> bool {
     // Canonicalize so an IPv4-mapped `::ffff:a.b.c.d` — a `[::]`-bound
     // listener's view of a v4 endpoint — hits the same checks as its v4
@@ -780,10 +966,12 @@ pub(super) fn is_safe_orig_dst(
     let self_target = orig_dst.port() == local_addr.port()
         && (dst_ip == local_ip
             || (local_ip.is_unspecified() && local_addrs.is_none_or(|set| set.contains(&dst_ip))));
+    let loopback_disallowed =
+        dst_ip.is_loopback() && !(allow_loopback_dns && orig_dst.port() == 53);
     !(orig_dst.port() == 0
         || self_target
         || dst_ip.is_unspecified()
-        || dst_ip.is_loopback()
+        || loopback_disallowed
         || dst_ip.is_multicast()
         || dst_ip == IpAddr::V4(std::net::Ipv4Addr::BROADCAST))
 }
@@ -803,6 +991,8 @@ async fn handle_tproxy_conn(
     sniffer: Option<Arc<SnifferRuntime>>,
     name: String,
     route_override: Option<InboundRouteOverride>,
+    forwarding_flags: Option<Arc<AtomicU32>>,
+    dns_budget: Arc<Semaphore>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Recover the original destination address: under TPROXY the kernel
     // hands over the connection with its original destination as the local
@@ -812,6 +1002,40 @@ async fn handle_tproxy_conn(
     } else {
         orig_dest::get_original_dst(&stream, listen_addr)?
     };
+    handle_tproxy_conn_with_orig_dst(
+        tunnel,
+        stream,
+        src_addr,
+        orig_dst,
+        listen_addr,
+        local_addrs,
+        sniffer,
+        name,
+        route_override,
+        forwarding_flags,
+        dns_budget,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is per-listener state the accept loop snapshots \
+              once; a struct would only rename the list it already threads"
+)]
+async fn handle_tproxy_conn_with_orig_dst(
+    tunnel: Tunnel,
+    stream: tokio::net::TcpStream,
+    src_addr: SocketAddr,
+    orig_dst: SocketAddr,
+    listen_addr: SocketAddr,
+    local_addrs: Option<Arc<HashSet<IpAddr>>>,
+    sniffer: Option<Arc<SnifferRuntime>>,
+    name: String,
+    route_override: Option<InboundRouteOverride>,
+    forwarding_flags: Option<Arc<AtomicU32>>,
+    dns_budget: Arc<Semaphore>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // A `[::]`-bound listener reports v4 endpoints IPv4-mapped
     // (`::ffff:a.b.c.d`) — canonicalize both addrs so the safety check's
     // family-specific arms and the downstream rule matching see the real
@@ -819,11 +1043,32 @@ async fn handle_tproxy_conn(
     let orig_dst = SocketAddr::new(orig_dst.ip().to_canonical(), orig_dst.port());
     let src_addr = SocketAddr::new(src_addr.ip().to_canonical(), src_addr.port());
 
+    let hijack_dns = orig_dst.port() == 53
+        && forwarding_flags
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire) & DNS_HIJACK != 0);
+
     // Self-connection and junk destinations, as on the UDP path: a
     // stray connect to the listener's own endpoint would otherwise dial
     // back in and loop until the connection cap.
-    if !is_safe_orig_dst(orig_dst, listen_addr, local_addrs.as_deref()) {
+    if !is_safe_orig_dst_for_flow(orig_dst, listen_addr, local_addrs.as_deref(), hijack_dns) {
         return Err(format!("original destination {orig_dst} is not routable (loop guard)").into());
+    }
+
+    if hijack_dns {
+        let (query, enabled, epoch) = {
+            let slot = tunnel.resolver_slot();
+            let current = slot.read();
+            (
+                current.snapshot_query(),
+                current.enabled,
+                current.resolver.reply_epoch(),
+            )
+        };
+        let _ =
+            meowz_dns::server::serve_embedded_tcp(stream, query, enabled, epoch, dns_budget, None)
+                .await;
+        return Ok(());
     }
 
     handle_tproxy_flow(
@@ -874,6 +1119,9 @@ async fn handle_tproxy_flow(
     if let Some(ov) = &route_override {
         ov.apply(&mut metadata);
     }
+    tunnel
+        .apply_connection_owner(&mut metadata, src_addr, orig_dst)
+        .await;
 
     // Recover hostname:
     // 1. SnifferRuntime (TLS SNI or HTTP Host) — replaces the old enable_sni path
@@ -1038,6 +1286,7 @@ mod tests {
                 listener,
                 CAP,
                 "test-tproxy".to_string(),
+                None,
                 move |stream, _src| {
                     let in_flight = Arc::clone(&in_flight_h);
                     let max_observed = Arc::clone(&max_observed_h);
@@ -1139,6 +1388,7 @@ mod tests {
                 listener,
                 0, // unlimited sentinel
                 "test-tproxy-unbounded".to_string(),
+                None,
                 move |stream, _src| {
                     let in_flight = Arc::clone(&in_flight_h);
                     let max_observed = Arc::clone(&max_observed_h);
@@ -1203,9 +1453,15 @@ mod tests {
     /// contract: no early error return from `FirewallGuard::setup`, and
     /// client connects still reach the accept loop.
     ///
+    /// Serializes tests that invoke `TProxyListener::serve` so a concurrent
+    /// `NoSubscriber` thread cannot lazily register `serve`'s `info!` callsites
+    /// as `Interest::never()` while `with_default(...)` is active.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    static TPROXY_SERVE_LOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Also pins the startup-log disclosure ("external firewall management")
     /// that the Docker harness greps for (`tests/tproxy-docker/guest-init.sh`).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[test]
     fn run_on_external_firewall_accepts_without_setup() {
         #[derive(Clone)]
@@ -1238,6 +1494,8 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(async {
+                    let _serve_guard = TPROXY_SERVE_LOG_LOCK.lock().await;
+                    tracing::callsite::rebuild_interest_cache();
                     let resolver = std::sync::Arc::new(meowz_dns::Resolver::new(
                         vec![],
                         vec![],
@@ -1288,7 +1546,7 @@ mod tests {
     /// `prepare(A)` then `run_on(socket bound to B)` must hard-error —
     /// the prepared firewall/UDP artifacts would otherwise silently
     /// target a port nothing accepts on (#641 review follow-up).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[test]
     fn run_on_rejects_prepared_addr_mismatch() {
         tokio::runtime::Builder::new_current_thread()
@@ -1330,7 +1588,7 @@ mod tests {
     /// The inverse contract on platforms without orig-dest recovery:
     /// `firewall: false` must not smuggle a dead listener up — `run_on`
     /// refuses before accepting (issue #563).
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     #[tokio::test]
     async fn run_on_external_firewall_errors_on_unsupported_platform() {
         let resolver = std::sync::Arc::new(meowz_dns::Resolver::new(
@@ -1365,7 +1623,7 @@ mod tests {
     /// listener must fail at startup, never silently degrade to TCP-only.
     /// The positive path (transparent socket + flow dispatch) is exercised
     /// by the Docker suite, which requires a Linux container.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[tokio::test]
     async fn run_on_udp_rejected_off_linux() {
         let resolver = std::sync::Arc::new(meowz_dns::Resolver::new(
@@ -1516,5 +1774,447 @@ mod tests {
         // but they must stay numerically in sync with the config default of
         // 256 (`meowz_config`'s `raw.max_connections.unwrap_or(256)`).
         assert_eq!(DEFAULT_MAX_CONNECTIONS, 256);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_tcp_with_options_protects_before_bind_and_supports_v6_only() {
+        use std::sync::atomic::AtomicBool;
+
+        fn bound_port(fd: std::os::fd::RawFd) -> u16 {
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockname(
+                    fd,
+                    (&mut storage as *mut libc::sockaddr_storage).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "getsockname failed: {}",
+                std::io::Error::last_os_error()
+            );
+            match i32::from(storage.ss_family) {
+                libc::AF_INET => {
+                    let sa = unsafe { *(&storage as *const _ as *const libc::sockaddr_in) };
+                    u16::from_be(sa.sin_port)
+                }
+                libc::AF_INET6 => {
+                    let sa = unsafe { *(&storage as *const _ as *const libc::sockaddr_in6) };
+                    u16::from_be(sa.sin6_port)
+                }
+                other => panic!("unexpected family {other}"),
+            }
+        }
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_ref = Arc::clone(&called);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mark_applied = Arc::new(AtomicBool::new(false));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mark_applied_ref = Arc::clone(&mark_applied);
+        let protect: SocketProtectFn = Arc::new(move |fd| {
+            assert_eq!(
+                bound_port(fd),
+                0,
+                "protect callback must execute before bind()"
+            );
+            called_ref.store(true, Ordering::SeqCst);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let mark: libc::c_uint = 0x1a2b;
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_MARK,
+                        std::ptr::from_ref(&mark).cast(),
+                        std::mem::size_of_val(&mark) as libc::socklen_t,
+                    )
+                };
+                if rc == 0 {
+                    mark_applied_ref.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        });
+
+        let v4_lo =
+            bind_tcp_with_options("127.0.0.1:0".parse().unwrap(), false, false, Some(&protect))
+                .unwrap();
+        assert!(called.swap(false, Ordering::SeqCst));
+        let v4_addr = v4_lo.local_addr().unwrap();
+        assert_ne!(v4_addr.port(), 0);
+
+        // Verify accepted socket retains SO_MARK unchanged across tcp_posture::apply
+        // when CAP_NET_ADMIN/root allowed setting it in `protect`.
+        let client = TcpStream::connect(v4_addr).await.unwrap();
+        let (accepted, _) = v4_lo.accept().await.unwrap();
+        crate::tcp_posture::apply(&accepted, TcpKeepaliveConfig::default(), "mark-test");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if mark_applied.load(Ordering::SeqCst) {
+            use std::os::fd::AsRawFd;
+            let mut got: libc::c_uint = 0;
+            let mut len = std::mem::size_of_val(&got) as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    accepted.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_MARK,
+                    (&mut got as *mut libc::c_uint).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(got, 0x1a2b);
+        }
+        drop((client, accepted, v4_lo));
+
+        if let Ok(v6_lo) =
+            bind_tcp_with_options("[::1]:0".parse().unwrap(), false, true, Some(&protect))
+        {
+            assert!(called.swap(false, Ordering::SeqCst));
+            assert_ne!(v6_lo.local_addr().unwrap().port(), 0);
+        }
+
+        let wild_v4 =
+            bind_tcp_with_options("0.0.0.0:0".parse().unwrap(), false, false, Some(&protect))
+                .unwrap();
+        let port = wild_v4.local_addr().unwrap().port();
+        if let Ok(wild_v6) = bind_tcp_with_options(
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port),
+            false,
+            true,
+            Some(&protect),
+        ) {
+            use std::os::fd::AsRawFd;
+            let mut v6only: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&v6only) as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    wild_v6.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&mut v6only as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(v6only, 1);
+        }
+
+        let fail_protect: SocketProtectFn = Arc::new(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        });
+        let err = bind_tcp_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            false,
+            Some(&fail_protect),
+        )
+        .expect_err("protect failure must fail bind");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[tokio::test]
+    async fn prepared_bound_addr_and_scoped_accept_aborts_active_handler() {
+        use std::sync::atomic::AtomicBool;
+        let _serve_guard = TPROXY_SERVE_LOG_LOCK.lock().await;
+
+        let resolver = Arc::new(meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::Normal,
+            meowz_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let listener = TProxyListener::new(tunnel, addr, false, None, "scoped-test".into())
+            .with_firewall(false)
+            .prepare(addr)
+            .await
+            .unwrap();
+        assert_eq!(listener.bound_addr(), Some(addr));
+        let scoped_task = tokio::spawn(listener.run_on_scoped(socket));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        scoped_task.abort();
+        let _ = scoped_task.await;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let entered = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let entered_h = Arc::clone(&entered);
+        let dropped_h = Arc::clone(&dropped);
+        let mut loop_fut = Box::pin(bounded_accept_loop(
+            listener,
+            0,
+            "scoped-abort".into(),
+            Some(JoinSet::new()),
+            move |_stream, _src| {
+                let entered = Arc::clone(&entered_h);
+                let dropped = Arc::clone(&dropped_h);
+                async move {
+                    let _flag = DropFlag(dropped);
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            },
+        ));
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await });
+        tokio::select! {
+            _ = &mut loop_fut => panic!("accept loop exited early"),
+            res = tokio::time::timeout(Duration::from_secs(2), entered.notified()) => {
+                res.expect("scoped handler did not start");
+            }
+        }
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(loop_fut);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping scoped accept loop must abort active handlers");
+        let _ = client.await;
+    }
+
+    #[test]
+    fn is_safe_orig_dst_for_flow_loopback_dns_policy() {
+        let listen = "0.0.0.0:7893".parse::<SocketAddr>().unwrap();
+        let none: Option<&HashSet<IpAddr>> = None;
+        let lo_dns = "127.0.0.1:53".parse::<SocketAddr>().unwrap();
+        let lo6_dns = "[::1]:53".parse::<SocketAddr>().unwrap();
+        let mapped_dns = "[::ffff:127.0.0.1]:53".parse::<SocketAddr>().unwrap();
+        let lo_https = "127.0.0.1:443".parse::<SocketAddr>().unwrap();
+
+        assert!(!is_safe_orig_dst_for_flow(lo_dns, listen, none, false));
+        assert!(!is_safe_orig_dst_for_flow(lo6_dns, listen, none, false));
+        assert!(!is_safe_orig_dst_for_flow(mapped_dns, listen, none, false));
+        assert!(!is_safe_orig_dst_for_flow(lo_https, listen, none, false));
+
+        assert!(is_safe_orig_dst_for_flow(lo_dns, listen, none, true));
+        assert!(is_safe_orig_dst_for_flow(lo6_dns, listen, none, true));
+        assert!(is_safe_orig_dst_for_flow(mapped_dns, listen, none, true));
+        assert!(!is_safe_orig_dst_for_flow(lo_https, listen, none, true));
+
+        // Self-target and non-unicast targets stay rejected even with DNS hijack.
+        assert!(!is_safe_orig_dst_for_flow(
+            lo_dns,
+            "127.0.0.1:53".parse().unwrap(),
+            none,
+            true
+        ));
+        assert!(!is_safe_orig_dst_for_flow(
+            lo_dns,
+            "0.0.0.0:53".parse().unwrap(),
+            none,
+            true
+        ));
+        for bad in [
+            "127.0.0.1:0",
+            "0.0.0.0:53",
+            "224.0.0.1:53",
+            "255.255.255.255:53",
+        ] {
+            assert!(
+                !is_safe_orig_dst_for_flow(bad.parse().unwrap(), listen, none, true),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_tproxy_flow_applies_connection_owner_before_routing() {
+        struct FixedOwner;
+
+        #[async_trait::async_trait]
+        impl meowz_tunnel::ConnectionOwnerLookup for FixedOwner {
+            async fn lookup(
+                &self,
+                _network: Network,
+                _source: SocketAddr,
+                _destination: SocketAddr,
+            ) -> Option<meowz_common::ProcessInfo> {
+                Some(meowz_common::ProcessInfo {
+                    name: "com.example.bypass".into(),
+                    path: "/app".into(),
+                    uid: Some(10042),
+                })
+            }
+        }
+
+        let resolver = Arc::new(meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::Normal,
+            meowz_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let tunnel = Tunnel::new_with_connection_owner(
+            meowz_dns::server::new_resolver_slot(resolver),
+            Some(Arc::new(FixedOwner)),
+        );
+        let res = meowz_config::rebuild_from_raw(&Default::default()).unwrap();
+        tunnel.update_proxies(res.proxies, res.dialer_registry);
+        tunnel.update_rules(vec![Box::new(meowz_rules::final_rule::FinalRule::new(
+            "REJECT",
+        ))]);
+        tunnel.set_process_lookup_mode(meowz_common::ProcessLookupMode::Off);
+        tunnel.set_direct_bypass_predicate(Some(Arc::new(|md| md.uid == Some(10042))));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(listen_addr).await.unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        let stats = Arc::clone(tunnel.statistics());
+
+        let task = tokio::spawn(handle_tproxy_flow(
+            tunnel,
+            server,
+            peer,
+            "127.0.0.1:1".parse().unwrap(),
+            listen_addr,
+            None,
+            "tproxy".into(),
+            None,
+        ));
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("flow timed out")
+            .unwrap();
+        let snap = stats.rule_match.snapshot();
+        assert!(
+            snap.contains(&(("DirectBypass", "DIRECT"), 1)),
+            "expected DirectBypass match after owner lookup, got {snap:?}"
+        );
+    }
+
+    fn fake_ip_resolver(cidr: &str) -> Arc<meowz_dns::Resolver> {
+        let mut resolver = meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::FakeIp,
+            meowz_trie::DomainTrie::new(),
+            false,
+            true,
+        );
+        let net: ipnet::IpNet = cidr.parse().unwrap();
+        resolver.set_fakeip_v4(Arc::new(
+            meowz_dns::fakeip::Pool::new(net, Arc::new(meowz_dns::fakeip::MemoryStore::new(64)))
+                .unwrap(),
+        ));
+        Arc::new(resolver)
+    }
+
+    fn dns_a_query(name: &str) -> Vec<u8> {
+        let mut pkt = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+        pkt
+    }
+
+    fn parse_last_a_ipv4(resp: &[u8]) -> std::net::Ipv4Addr {
+        let n = resp.len();
+        assert!(n >= 16, "short DNS response: {n}");
+        std::net::Ipv4Addr::new(resp[n - 4], resp[n - 3], resp[n - 2], resp[n - 1])
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_hijack_serves_fake_ip_hotswaps_and_respects_flag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tunnel = Tunnel::new(fake_ip_resolver("198.18.0.0/16"));
+        let flags = Arc::new(AtomicU32::new(DNS_HIJACK));
+        let budget = Arc::new(Semaphore::new(64));
+
+        async fn exchange(
+            tunnel: &Tunnel,
+            flags: &Arc<AtomicU32>,
+            budget: &Arc<Semaphore>,
+            orig_dst: SocketAddr,
+        ) -> Result<std::net::Ipv4Addr, Box<dyn std::error::Error + Send + Sync>> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let listen_addr = listener.local_addr()?;
+            let mut client = TcpStream::connect(listen_addr).await?;
+            let (server, peer) = listener.accept().await?;
+            let task = tokio::spawn(handle_tproxy_conn_with_orig_dst(
+                tunnel.clone(),
+                server,
+                peer,
+                orig_dst,
+                listen_addr,
+                None,
+                None,
+                "tproxy".into(),
+                None,
+                Some(Arc::clone(flags)),
+                Arc::clone(budget),
+            ));
+            let query = dns_a_query("hijack.test");
+            let mut frame = (query.len() as u16).to_be_bytes().to_vec();
+            frame.extend_from_slice(&query);
+            let mut len_buf = [0u8; 2];
+            let got_reply = if client.write_all(&frame).await.is_ok() {
+                let _ = client.shutdown().await;
+                client.read_exact(&mut len_buf).await.is_ok()
+            } else {
+                false
+            };
+            if !got_reply {
+                drop(client);
+                return match task.await? {
+                    Err(e) => Err(e),
+                    Ok(()) => Err("empty DNS reply".into()),
+                };
+            }
+            let mut resp = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+            client.read_exact(&mut resp).await?;
+            drop(client);
+            task.await??;
+            Ok(parse_last_a_ipv4(&resp))
+        }
+
+        let lo_dns = "127.0.0.1:53".parse().unwrap();
+        let ip1 = exchange(&tunnel, &flags, &budget, lo_dns).await.unwrap();
+        assert_eq!(&ip1.octets()[..2], &[198, 18]);
+
+        // Hot-swap resolver_slot and confirm subsequent query uses the new pool.
+        *tunnel.resolver_slot().write() = meowz_dns::server::ResolverGen {
+            resolver: fake_ip_resolver("198.19.0.0/16"),
+            enabled: true,
+        };
+        let ip2 = exchange(&tunnel, &flags, &budget, lo_dns).await.unwrap();
+        assert_eq!(&ip2.octets()[..2], &[198, 19]);
+
+        // Clearing DNS_HIJACK restores loopback rejection on :53.
+        flags.store(0, Ordering::Release);
+        let err = exchange(&tunnel, &flags, &budget, lo_dns)
+            .await
+            .expect_err("loopback :53 must fail loop guard once DNS_HIJACK is cleared");
+        assert!(err.to_string().contains("loop guard"), "got: {err}");
     }
 }

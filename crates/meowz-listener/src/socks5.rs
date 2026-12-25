@@ -266,6 +266,9 @@ async fn handle_socks5_inner(
     if let Some(ov) = route_override {
         ov.apply(&mut metadata);
     }
+    if let Ok(local_addr) = stream.local_addr() {
+        crate::apply_loopback_owner(tunnel, &mut metadata, src_addr, local_addr).await;
+    }
 
     // Sniff TLS SNI or HTTP Host header from the initial payload bytes.
     if let Some(rt) = sniffer {

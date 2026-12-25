@@ -54,11 +54,29 @@ pub mod shadowsocks;
 pub mod socks5;
 #[cfg(feature = "listener-socks5")]
 mod socks5_udp;
+#[cfg(any(feature = "listener-http", feature = "listener-socks5"))]
+pub(crate) async fn apply_loopback_owner(
+    tunnel: &meowz_tunnel::Tunnel,
+    metadata: &mut meowz_common::Metadata,
+    peer: std::net::SocketAddr,
+    local: std::net::SocketAddr,
+) {
+    let peer = std::net::SocketAddr::new(peer.ip().to_canonical(), peer.port());
+    let local = std::net::SocketAddr::new(local.ip().to_canonical(), local.port());
+    if peer.ip().is_loopback() {
+        tunnel.apply_connection_owner(metadata, peer, local).await;
+    }
+}
+
 #[cfg(feature = "listener-tproxy")]
 pub mod tproxy;
-#[cfg(feature = "listener-tun")]
+#[cfg(feature = "listener-tun-embedded")]
 pub mod tun;
-#[cfg(any(feature = "listener-socks5", feature = "listener-tun"))]
+#[cfg(any(
+    feature = "listener-socks5",
+    feature = "listener-tun-embedded",
+    feature = "listener-tproxy"
+))]
 mod udp_route;
 #[cfg(feature = "listener-vless")]
 pub mod vless;
@@ -72,7 +90,7 @@ pub mod wireguard;
 /// First-payload sniff window shared by the userspace-stack inbounds
 /// (TUN lwIP, WireGuard smoltcp): the client's opening bytes double as
 /// the relay prefix after a TLS/HTTP sniff pass.
-#[cfg(any(feature = "listener-tun", feature = "listener-wireguard"))]
+#[cfg(any(feature = "listener-tun-embedded", feature = "listener-wireguard"))]
 pub(crate) mod stream_sniff;
 
 #[cfg(feature = "listener-anytls")]
@@ -82,12 +100,14 @@ pub use mixed::MixedListener;
 #[cfg(feature = "listener-shadowsocks")]
 pub use shadowsocks::{validate_listener_material, ShadowsocksListener, SsObfsMode};
 pub use sniffer::SnifferRuntime;
-#[cfg(feature = "listener-tun")]
+#[cfg(feature = "listener-tun-embedded")]
 pub(crate) mod sniffer_quic;
 #[cfg(feature = "listener-tproxy")]
 pub use tproxy::TProxyListener;
 #[cfg(feature = "listener-tun")]
-pub use tun::{OutboundBinding, TunListener, TunListenerConfig, TunReady, TunRouteScope, TunStack};
+pub use tun::{OutboundBinding, TunListener, TunReady};
+#[cfg(feature = "listener-tun-embedded")]
+pub use tun::{TunListenerConfig, TunRouteScope, TunStack};
 #[cfg(feature = "listener-vless")]
 pub use vless::{
     validate_security_spec as validate_vless_security_spec, VlessFallbackLimit, VlessListener,
@@ -103,7 +123,8 @@ pub use wireguard::{WgListenerSpec, WgPeerSpec, WireGuardListener, WireGuardList
     test,
     any(
         feature = "listener-socks5",
-        feature = "listener-tun",
+        feature = "listener-tun-embedded",
+        feature = "listener-tproxy",
         feature = "listener-shadowsocks"
     )
 ))]

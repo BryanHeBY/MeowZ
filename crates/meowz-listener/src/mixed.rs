@@ -404,4 +404,303 @@ mod tests {
         drop(client);
         server.abort();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_mixed_listener_starts_and_stops_independently() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = socket.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let accepted_tx = Arc::new(std::sync::Mutex::new(Some(accepted_tx)));
+        let inspector: AcceptedSocketInspector = Arc::new(move |_stream| {
+            if let Some(tx) = accepted_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        });
+        let listener = MixedListener::new(test_tunnel(), bound, "scoped-mixed".into())
+            .with_accepted_socket_inspector(inspector);
+        let server = tokio::spawn(async move {
+            let _ = listener.run_on_scoped(socket).await;
+        });
+
+        let mut client = TcpStream::connect(bound).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("scoped mixed listener did not accept client")
+            .unwrap();
+
+        server.abort();
+        let _ = server.await;
+
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 1];
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("accepted connection was not closed when scoped listener stopped");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        assert!(
+            TcpStream::connect(bound).await.is_err(),
+            "listener port must be closed once scoped server stops"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_loopback_owner_canonicalizes_mapped_v4_and_skips_non_loopback() {
+        type Calls = Arc<std::sync::Mutex<Vec<(meowz_common::Network, SocketAddr, SocketAddr)>>>;
+        struct RecordingOwner(Calls);
+
+        #[async_trait::async_trait]
+        impl meowz_tunnel::ConnectionOwnerLookup for RecordingOwner {
+            async fn lookup(
+                &self,
+                network: meowz_common::Network,
+                source: SocketAddr,
+                destination: SocketAddr,
+            ) -> Option<meowz_common::ProcessInfo> {
+                self.0.lock().unwrap().push((network, source, destination));
+                Some(meowz_common::ProcessInfo {
+                    name: "mapped-app".into(),
+                    path: "/bin/mapped-app".into(),
+                    uid: Some(10077),
+                })
+            }
+        }
+
+        let calls: Calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolver = Arc::new(meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::Normal,
+            meowz_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let tunnel = Tunnel::new_with_connection_owner(
+            meowz_dns::server::new_resolver_slot(resolver),
+            Some(Arc::new(RecordingOwner(Arc::clone(&calls)))),
+        );
+        tunnel.set_process_lookup_mode(meowz_common::ProcessLookupMode::Always);
+
+        let mut md_mapped = meowz_common::Metadata {
+            network: meowz_common::Network::Tcp,
+            ..Default::default()
+        };
+        crate::apply_loopback_owner(
+            &tunnel,
+            &mut md_mapped,
+            "[::ffff:127.0.0.1]:40000".parse().unwrap(),
+            "[::ffff:127.0.0.1]:7890".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(md_mapped.uid, Some(10077));
+        assert_eq!(md_mapped.process.as_str(), "mapped-app");
+
+        let mut md_lan = meowz_common::Metadata {
+            network: meowz_common::Network::Tcp,
+            ..Default::default()
+        };
+        crate::apply_loopback_owner(
+            &tunnel,
+            &mut md_lan,
+            "192.0.2.5:40000".parse().unwrap(),
+            "192.0.2.1:7890".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(md_lan.uid, None);
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1, "127.0.0.1:40000".parse().unwrap());
+        assert_eq!(recorded[0].2, "127.0.0.1:7890".parse().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_owner_attributed_for_http_socks5_and_udp_associate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        type Calls = Arc<std::sync::Mutex<Vec<(meowz_common::Network, SocketAddr, SocketAddr)>>>;
+        struct SelectiveOwner {
+            calls: Calls,
+            answer_udp: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl meowz_tunnel::ConnectionOwnerLookup for SelectiveOwner {
+            async fn lookup(
+                &self,
+                network: meowz_common::Network,
+                source: SocketAddr,
+                destination: SocketAddr,
+            ) -> Option<meowz_common::ProcessInfo> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((network, source, destination));
+                if network == meowz_common::Network::Udp && !self.answer_udp {
+                    return None;
+                }
+                Some(meowz_common::ProcessInfo {
+                    name: "com.example.client".into(),
+                    path: "/app/client".into(),
+                    uid: Some(10088),
+                })
+            }
+        }
+
+        fn make_tunnel(answer_udp: bool) -> (Tunnel, Calls) {
+            let calls: Calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let resolver = Arc::new(meowz_dns::Resolver::new(
+                vec![],
+                vec![],
+                meowz_common::DnsMode::Normal,
+                meowz_trie::DomainTrie::new(),
+                false,
+                true,
+            ));
+            let tunnel = Tunnel::new_with_connection_owner(
+                meowz_dns::server::new_resolver_slot(resolver),
+                Some(Arc::new(SelectiveOwner {
+                    calls: Arc::clone(&calls),
+                    answer_udp,
+                })),
+            );
+            let res = meowz_config::rebuild_from_raw(&Default::default()).unwrap();
+            tunnel.update_proxies(res.proxies, res.dialer_registry);
+            tunnel.update_rules(vec![Box::new(meowz_rules::final_rule::FinalRule::new(
+                "REJECT",
+            ))]);
+            tunnel.set_process_lookup_mode(meowz_common::ProcessLookupMode::Off);
+            tunnel.set_direct_bypass_predicate(Some(Arc::new(|md| md.uid == Some(10088))));
+            (tunnel, calls)
+        }
+
+        // TCP echo server so bypassed DIRECT flows succeed cleanly.
+        let echo_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_tcp.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo_tcp.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        if buf.starts_with(b"GET ") {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .await;
+                        } else if n > 0 {
+                            let _ = s.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (tunnel, calls) = make_tunnel(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let mixed = MixedListener::new(tunnel, bound, "owner-mixed".into());
+        let server = tokio::spawn(async move {
+            let _ = mixed.run_on_scoped(listener).await;
+        });
+
+        // 1. HTTP CONNECT
+        let mut c = TcpStream::connect(bound).await.unwrap();
+        c.write_all(
+            format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 64];
+        let n = c.read(&mut resp).await.unwrap();
+        assert!(std::str::from_utf8(&resp[..n]).unwrap().contains("200"));
+        c.write_all(b"ping").await.unwrap();
+        let n = c.read(&mut resp).await.unwrap();
+        assert_eq!(&resp[..n], b"ping");
+        drop(c);
+
+        // 2. Plain HTTP
+        let mut c = TcpStream::connect(bound).await.unwrap();
+        c.write_all(
+            format!("GET http://{echo_addr}/ HTTP/1.1\r\nHost: {echo_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut http_resp = Vec::new();
+        c.read_to_end(&mut http_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&http_resp).contains("200 OK"));
+        drop(c);
+
+        // 3. SOCKS5 CONNECT
+        let mut c = TcpStream::connect(bound).await.unwrap();
+        c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut buf = [0u8; 2];
+        c.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, [0x05, 0x00]);
+        let port_be = echo_addr.port().to_be_bytes();
+        c.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, port_be[0], port_be[1]])
+            .await
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+        c.write_all(b"pong").await.unwrap();
+        let n = c.read(&mut resp).await.unwrap();
+        assert_eq!(&resp[..n], b"pong");
+        drop(c);
+
+        // 4. SOCKS5 UDP ASSOCIATE with UDP owner lookup returning None —
+        //    must fall back to the control TCP connection's attributed owner.
+        let echo_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_udp_addr = echo_udp.local_addr().unwrap();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let (n, peer) = echo_udp.recv_from(&mut buf).await.unwrap();
+            echo_udp.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        let mut c = TcpStream::connect(bound).await.unwrap();
+        c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        c.read_exact(&mut buf).await.unwrap();
+        c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+        let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+        let relay_addr: SocketAddr = ([rep[4], rep[5], rep[6], rep[7]], relay_port).into();
+
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let uport = echo_udp_addr.port().to_be_bytes();
+        let mut dgram = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1, uport[0], uport[1]];
+        dgram.extend_from_slice(b"udp-ok");
+        client_udp.send_to(&dgram, relay_addr).await.unwrap();
+        let mut ubuf = [0u8; 128];
+        let (un, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client_udp.recv_from(&mut ubuf),
+        )
+        .await
+        .expect("UDP associate must bypass REJECT via control-socket owner fallback")
+        .unwrap();
+        assert_eq!(&ubuf[10..un], b"udp-ok");
+        udp_task.await.unwrap();
+        drop(c);
+
+        let recorded = calls.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|(n, _, _)| *n == meowz_common::Network::Tcp));
+        assert!(recorded
+            .iter()
+            .any(|(n, _, _)| *n == meowz_common::Network::Udp));
+        assert!(recorded
+            .iter()
+            .all(|(_, src, dst)| src.is_ipv4() && dst.is_ipv4()));
+
+        server.abort();
+        echo_task.abort();
+    }
 }

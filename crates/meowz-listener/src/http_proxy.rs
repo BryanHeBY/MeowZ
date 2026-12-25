@@ -211,6 +211,9 @@ async fn handle_http_inner(
         if let Some(ov) = route_override {
             ov.apply(&mut metadata);
         }
+        if let Ok(local_addr) = stream.local_addr() {
+            crate::apply_loopback_owner(tunnel, &mut metadata, src_addr, local_addr).await;
+        }
 
         debug!("HTTP CONNECT to {}:{}", host, port);
 
@@ -295,6 +298,9 @@ async fn handle_http_inner(
         // sniff and the route scan (upstream Additions order).
         if let Some(ov) = route_override {
             ov.apply(&mut metadata);
+        }
+        if let Ok(local_addr) = stream.local_addr() {
+            crate::apply_loopback_owner(tunnel, &mut metadata, src_addr, local_addr).await;
         }
 
         // For plain HTTP, sniff_http on the already-read buffer so IP-literal

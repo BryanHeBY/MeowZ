@@ -68,42 +68,101 @@
 //! binary is written out. The process must run elevated. On Linux/macOS
 //! creating the device requires root (CAP_NET_ADMIN).
 
+#[cfg(feature = "listener-tun")]
 mod device;
 mod direct_udp;
+#[cfg(feature = "listener-tun")]
 mod dns;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
 mod linux_cleanup;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(all(feature = "listener-tun", any(target_os = "windows", test)))]
 mod local_dns;
+#[cfg(feature = "listener-tun")]
 mod outbound_binding;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
 mod policy_route;
+#[cfg(feature = "listener-tun")]
 mod route;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
 mod startup_host;
+#[cfg_attr(not(feature = "listener-tun"), allow(dead_code))]
 mod system;
 mod udp;
+#[cfg(feature = "listener-tun")]
 mod vnet;
-#[cfg(target_os = "windows")]
+#[cfg(not(feature = "listener-tun"))]
+mod vnet {
+    pub(super) const HDR_LEN: usize = 10;
+
+    pub(super) fn encode_partial_udp(hdr: &mut [u8], ip_len: usize) {
+        hdr.fill(0);
+        hdr[0] = 1;
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "an IP header is 20 or 40 bytes"
+        )]
+        hdr[6..8].copy_from_slice(&(ip_len as u16).to_ne_bytes());
+        hdr[8..10].copy_from_slice(&6u16.to_ne_bytes());
+    }
+
+    #[cfg(test)]
+    pub(super) fn needs_csum(hdr: &[u8]) -> bool {
+        hdr.first().is_some_and(|f| f & 1 != 0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn complete_checksum_for_test(pkt: &mut [u8], csum_start: u16, csum_offset: u16) {
+        let start = usize::from(csum_start);
+        let at = start + usize::from(csum_offset);
+        if at + 2 > pkt.len() {
+            return;
+        }
+        let mut sum = u64::from(u16::from_be_bytes([pkt[at], pkt[at + 1]]));
+        pkt[at] = 0;
+        pkt[at + 1] = 0;
+        for w in pkt[start..].chunks(2) {
+            sum += u64::from(u16::from_be_bytes([w[0], w.get(1).copied().unwrap_or(0)]));
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "folded to 16 bits above")]
+        let mut check = !(sum as u16);
+        if check == 0 && csum_offset == 6 {
+            check = 0xffff;
+        }
+        pkt[at..at + 2].copy_from_slice(&check.to_be_bytes());
+    }
+}
+#[cfg(all(feature = "listener-tun", target_os = "windows"))]
 mod windows_device;
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(all(feature = "listener-tun", any(test, target_os = "windows")))]
 mod wintun;
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(feature = "listener-tun")]
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::pin::Pin;
+#[cfg(feature = "listener-tun")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "listener-tun")]
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "listener-tun")]
+use std::time::Instant;
 
+#[cfg(feature = "listener-tun")]
 use futures::StreamExt;
 use ipnet::{Ipv4Net, Ipv6Net};
 use meowz_common::{ConnType, Metadata, Network, ProxyConn};
 use meowz_tunnel::Tunnel;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+#[cfg(feature = "listener-tun")]
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+#[cfg(feature = "listener-tun")]
 use tracing::{debug, info, warn};
 
 // The sniff window/read helpers moved to `crate::stream_sniff`, shared
@@ -128,12 +187,15 @@ const TUN_SNIFF_GATHER_MAX: usize = crate::stream_sniff::STREAM_SNIFF_GATHER_MAX
 /// for a flow the tunnel cannot name (an unmapped fake IP):
 /// `meowz_tunnel::tcp::handle_tcp` sniffs its SNI / `Host`, through the
 /// replayed prefix or its own short wait.
+#[cfg(feature = "listener-tun")]
 const TUN_SNIFF_WINDOW: Duration = crate::stream_sniff::STREAM_SNIFF_WINDOW;
 
+#[cfg(feature = "listener-tun")]
 use route::RouteGuard;
 
+#[cfg(feature = "listener-tun")]
 pub use outbound_binding::OutboundBinding;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
 pub use outbound_binding::{StartupRoutePending, StartupRouteWait};
 
 /// Process-global serialization point for lwIP generations (issue #514).
@@ -213,6 +275,7 @@ pub mod embedded;
 /// resources are fully released even when the parent task is externally
 /// aborted. `shutdown()` additionally awaits the owned children so a
 /// natural exit leaves nothing still touching the old stack's channels.
+#[cfg(feature = "listener-tun")]
 struct TaskGroup {
     /// Children this group can join (uniform `()` output): per-flow TCP
     /// handlers, the UDP dispatcher, the Windows local-DNS task.
@@ -222,6 +285,7 @@ struct TaskGroup {
     tracked: Vec<tokio::task::AbortHandle>,
 }
 
+#[cfg(feature = "listener-tun")]
 impl TaskGroup {
     fn new() -> Self {
         Self {
@@ -263,6 +327,7 @@ impl TaskGroup {
     }
 }
 
+#[cfg(feature = "listener-tun")]
 impl Drop for TaskGroup {
     fn drop(&mut self) {
         for a in &self.tracked {
@@ -333,16 +398,17 @@ pub enum TunRouteScope {
     Global,
 }
 
+#[cfg(feature = "listener-tun")]
 use meowz_tunnel::tun_retirement::{wait_for_stop, InstalledTunRetirement, TunCleanupWorker};
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
 use meowz_tunnel::tun_retirement::{LinuxTunAdmission, LinuxTunPermit};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
 static LINUX_TUN_ADMISSION: LinuxTunAdmission = LinuxTunAdmission::new();
 
 /// Advisory preflight only; the listener acquires the definitive reserve
 /// before beginning any setup. A poisoned reserve remains unavailable.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
 #[doc(hidden)]
 pub fn linux_tun_admission_available() -> bool {
     LINUX_TUN_ADMISSION.available()
@@ -350,7 +416,7 @@ pub fn linux_tun_admission_available() -> bool {
 
 /// Native CLI process exit: refuse every subsequent reservation even if
 /// an existing owner acknowledges cleanup concurrently.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "listener-tun", target_os = "linux"))]
 #[doc(hidden)]
 pub fn begin_linux_tun_process_shutdown() -> bool {
     LINUX_TUN_ADMISSION.begin_final_shutdown()
@@ -359,6 +425,7 @@ pub fn begin_linux_tun_process_shutdown() -> bool {
 /// Outcome of TUN listener startup, sent through the readiness channel.
 /// Allows callers to distinguish immediate setup failure from a timeout
 /// without waiting for the full `TUN_STARTUP_TIMEOUT`.
+#[cfg(feature = "listener-tun")]
 pub enum TunReady {
     /// Device + stack + child tasks are fully initialized.
     Ready {
@@ -385,10 +452,12 @@ pub enum TunReady {
 /// local variable goes out of scope — the sender fires
 /// `TunReady::Failed(...)` so the caller gets an immediate,
 /// descriptive error instead of a bare `RecvError`.
+#[cfg(feature = "listener-tun")]
 struct ReadyNotifier {
     tx: Option<tokio::sync::oneshot::Sender<TunReady>>,
 }
 
+#[cfg(feature = "listener-tun")]
 impl ReadyNotifier {
     fn new(tx: tokio::sync::oneshot::Sender<TunReady>) -> Self {
         Self { tx: Some(tx) }
@@ -425,6 +494,7 @@ impl ReadyNotifier {
     }
 }
 
+#[cfg(feature = "listener-tun")]
 impl Drop for ReadyNotifier {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
@@ -441,6 +511,7 @@ impl Drop for ReadyNotifier {
 /// **before** `device` (adapter destroyed) when the last `Arc` clone goes
 /// away — ensuring route deletion always succeeds because the adapter is
 /// still alive.
+#[cfg(feature = "listener-tun")]
 struct TunDevice {
     /// Global scope's policy routing on Linux, removed first: while its
     /// rules stand, the outbound binding (`iface_guard`) must hold.
@@ -459,6 +530,7 @@ struct TunDevice {
     pub(super) device: tun_rs::AsyncDevice,
 }
 
+#[cfg(feature = "listener-tun")]
 pub struct TunListener {
     tunnel: Tunnel,
     cfg: TunListenerConfig,
@@ -497,6 +569,7 @@ pub struct TunListener {
     setup_geometry: Option<FakeIpGeometry>,
 }
 
+#[cfg(feature = "listener-tun")]
 impl TunListener {
     pub fn new(tunnel: Tunnel, cfg: TunListenerConfig, name: String) -> Self {
         Self {
@@ -1609,6 +1682,7 @@ impl TunListener {
 /// Retain one accepted stream while waiting for a slot. The caller pins this
 /// future alongside system admission and both pumps, preserving FIFO progress.
 /// Return the listener so the next future can own it without overlapping borrows.
+#[cfg(feature = "listener-tun")]
 async fn accept_lwip<S: futures::Stream + Unpin>(
     mut listener: S,
     sem: Option<Arc<Semaphore>>,
@@ -1628,6 +1702,7 @@ async fn accept_lwip<S: futures::Stream + Unpin>(
 }
 
 /// What one completed kernel accept hands the select arm.
+#[cfg(feature = "listener-tun")]
 struct AcceptedSystem {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     stream: tokio::net::TcpStream,
@@ -1650,6 +1725,7 @@ struct AcceptedSystem {
 /// The `ErrorBackoff` travels by value (the future is rebuilt per flow,
 /// so it cannot borrow one). `None` only when the limit is gone with the
 /// listener.
+#[cfg(feature = "listener-tun")]
 async fn accept_system(
     system: Option<&system::SystemStack>,
     sem: Option<Arc<Semaphore>>,
@@ -1690,6 +1766,7 @@ async fn accept_system(
 /// A `max-connections` slot for an accepted flow (`Ok(None)`
 /// when unlimited; `Err` when the limit is gone with the listener). Warns
 /// once per saturation episode.
+#[cfg(feature = "listener-tun")]
 async fn flow_slot(
     sem: Option<Arc<Semaphore>>,
     warned: &AtomicBool,
@@ -1714,6 +1791,7 @@ async fn flow_slot(
 /// The fake-IP geometry a TUN setup needs, snapshotted from the resolver
 /// generation being committed — so the listener never retains the
 /// resolver itself for its whole life.
+#[cfg(feature = "listener-tun")]
 #[derive(Debug, Clone, Copy)]
 struct FakeIpGeometry {
     v4_gateway: Option<std::net::IpAddr>,
@@ -1721,6 +1799,7 @@ struct FakeIpGeometry {
     v6_net: Option<ipnet::IpNet>,
 }
 
+#[cfg(feature = "listener-tun")]
 impl FakeIpGeometry {
     fn extract(resolver: &meowz_dns::Resolver) -> Self {
         Self {
@@ -1733,6 +1812,7 @@ impl FakeIpGeometry {
 
 /// Main-table fake-IP routes also capture forwarded LAN/container traffic,
 /// which Linux's host-originated policy rules deliberately leave untouched.
+#[cfg(feature = "listener-tun")]
 fn fake_ip_route_nets(geometry: &FakeIpGeometry, ipv6: bool) -> Vec<ipnet::IpNet> {
     [geometry.v4_net, ipv6.then_some(geometry.v6_net).flatten()]
         .into_iter()
@@ -1744,6 +1824,7 @@ fn fake_ip_route_nets(geometry: &FakeIpGeometry, ipv6: bool) -> Vec<ipnet::IpNet
 /// than the physical default so it is never touched. IPv6 is included only
 /// when the device carries an IPv6 address — routes into a device that
 /// cannot source IPv6 would blackhole that traffic.
+#[cfg(feature = "listener-tun")]
 fn global_route_nets(ipv6: bool) -> Vec<ipnet::IpNet> {
     global_route_nets_for(ipv6, cfg!(target_os = "macos"))
 }
@@ -1772,6 +1853,7 @@ fn global_route_nets(ipv6: bool) -> Vec<ipnet::IpNet> {
 /// skipped `::/8` holds the unspecified/loopback addresses and the
 /// IPv4-mapped and NAT64 (`64:ff9b::/96`) ranges, which therefore bypass
 /// the device on macOS.
+#[cfg(feature = "listener-tun")]
 fn global_route_nets_for(ipv6: bool, zero_key_shadows_default: bool) -> Vec<ipnet::IpNet> {
     const V4: &[&str] = &["0.0.0.0/1", "128.0.0.0/1"];
     const V6: &[&str] = &["::/1", "8000::/1"];
@@ -1806,6 +1888,7 @@ fn global_route_nets_for(ipv6: bool, zero_key_shadows_default: bool) -> Vec<ipne
 /// unchanged (suffix rotation would produce an invalid `utunN-1`). Elsewhere
 /// default to "meowz-tun" and rotate a numeric suffix to sidestep stale
 /// adapters from unclean shutdowns (common with wintun).
+#[cfg(feature = "listener-tun")]
 fn device_name_for_attempt(configured: Option<&str>, attempt: u32) -> Option<String> {
     if cfg!(target_os = "macos") {
         configured.map(str::to_string)
@@ -1826,6 +1909,7 @@ fn device_name_for_attempt(configured: Option<&str>, attempt: u32) -> Option<Str
 /// gateway) moves to the block's other host: the next /30 holds fake IPs
 /// the pool hands out, and a device owning one would make it local.
 /// Elsewhere each /30 subnet spans 4 addresses, so it steps to the next.
+#[cfg(feature = "listener-tun")]
 fn rotate_v4(base: Ipv4Addr, attempt: u32, fake_ip_gateway: Option<Ipv4Addr>) -> Ipv4Addr {
     if attempt < 2 {
         return base;
@@ -1848,6 +1932,7 @@ fn rotate_v4(base: Ipv4Addr, attempt: u32, fake_ip_gateway: Option<Ipv4Addr>) ->
 /// IPv4 rotation above does. An all-zero interface identifier is skipped
 /// (RFC 7136 reserves it for the subnet-router anycast on a /64); a
 /// subnet with fewer than two host bits has nothing to rotate.
+#[cfg(feature = "listener-tun")]
 fn rotate_v6(net: Ipv6Net, attempt: u32) -> Ipv6Net {
     if attempt < 2 {
         return net;
@@ -1885,6 +1970,7 @@ fn rotate_v6(net: Ipv6Net, attempt: u32) -> Ipv6Net {
     )
 }
 
+#[cfg(feature = "listener-tun")]
 fn pump_error(direction: &str, joined: Result<io::Result<()>, tokio::task::JoinError>) -> String {
     match joined {
         Ok(Ok(())) => format!("tun {direction} pump exited"),
@@ -2043,11 +2129,14 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + Unpin> ProxyConn for TunTcpConn<S
 
 #[cfg(test)]
 mod tests {
+    use super::TunTcpConn;
+    #[cfg(feature = "listener-tun")]
     use super::{
         device_name_for_attempt, global_route_nets, global_route_nets_for, rotate_v4, rotate_v6,
-        sniff_first_payload, Ipv4Addr, Ipv6Net, TunTcpConn, TUN_SNIFF_WINDOW,
+        timeout, Arc, AtomicBool, Ipv4Addr, Ipv6Net, Semaphore, TUN_SNIFF_WINDOW,
     };
-    use super::{timeout, Arc, AtomicBool, Semaphore};
+    #[cfg(feature = "listener-tun")]
+    use crate::stream_sniff::sniff_first_payload;
     use crate::stream_sniff::sniff_first_payload_within;
     use std::io;
     use std::pin::Pin;
@@ -2055,6 +2144,7 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
+    #[cfg(feature = "listener-tun")]
     #[test]
     fn forwarded_fake_ip_routes_include_the_configured_ipv6_pool() {
         let mut resolver = meowz_dns::Resolver::new(
@@ -2090,6 +2180,7 @@ mod tests {
     /// the resolver: a listener that outlives a DNS-only reload would
     /// otherwise pin the retired resolver (caches, FileStore flush tasks)
     /// for its whole lifetime (Codex review).
+    #[cfg(feature = "listener-tun")]
     #[test]
     fn setup_geometry_does_not_retain_the_resolver() {
         let resolver = Arc::new(meowz_dns::Resolver::new(
@@ -2127,6 +2218,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "listener-tun")]
     #[tokio::test]
     async fn lwip_admission_cancel_closes_waiting_stream() {
         let sem = Arc::new(Semaphore::new(1));
@@ -2155,6 +2247,7 @@ mod tests {
         assert_eq!(sem.available_permits(), 1);
     }
 
+    #[cfg(feature = "listener-tun")]
     #[tokio::test]
     async fn lwip_admission_progresses_behind_system_waiter() {
         for system_first in [false, true] {
@@ -2199,6 +2292,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "listener-tun")]
     #[tokio::test]
     async fn lwip_admission_observes_either_pump_exit_while_saturated() {
         for failed_input in [false, true] {
@@ -2268,7 +2362,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "listener-tun", target_os = "macos"))]
     #[test]
     fn macos_never_invents_a_device_name() {
         // Regression: passing a non-`utun` name to tun-rs fails device
@@ -2284,7 +2378,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(feature = "listener-tun", not(target_os = "macos")))]
     #[test]
     fn default_name_rotates_suffix_on_retries() {
         assert_eq!(
@@ -2301,6 +2395,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "listener-tun")]
     #[test]
     fn ipv4_address_steps_to_the_next_subnet_from_the_third_attempt() {
         let ip = |s: &str| -> Ipv4Addr { s.parse().unwrap() };
@@ -2314,6 +2409,7 @@ mod tests {
         assert_eq!(rotate_v4(ip("198.18.0.1"), 2, None), ip("198.18.0.5"));
     }
 
+    #[cfg(feature = "listener-tun")]
     #[test]
     fn ipv4_address_stays_in_the_fake_ip_reserved_block() {
         let ip = |s: &str| -> Ipv4Addr { s.parse().unwrap() };
@@ -2328,6 +2424,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "listener-tun")]
     #[test]
     fn ipv6_address_rotates_inside_the_configured_subnet_from_the_third_attempt() {
         let net = |s: &str| -> Ipv6Net { s.parse().unwrap() };
@@ -2372,6 +2469,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "listener-tun")]
     #[test]
     fn global_routes_cover_ipv6_only_for_a_dual_stack_device() {
         let nets = |ipv6| -> Vec<String> {
@@ -2399,6 +2497,7 @@ mod tests {
     /// physical default in the scoped lookup an `IP_BOUND_IF` socket gets,
     /// so the set must cover everything from the second `/8` up without
     /// ever using that key.
+    #[cfg(feature = "listener-tun")]
     #[test]
     fn macos_global_routes_never_use_the_all_zero_destination() {
         let nets = global_route_nets_for(true, true);
@@ -2436,6 +2535,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "listener-tun")]
     #[test]
     fn sniff_window_is_short_enough_for_server_first_banners() {
         // #695: a server-first client (SMTP/IMAP/FTP/MySQL/SSH) waits this
@@ -2446,6 +2546,7 @@ mod tests {
         assert!(TUN_SNIFF_WINDOW < crate::DEFAULT_HANDSHAKE_TIMEOUT);
     }
 
+    #[cfg(feature = "listener-tun")]
     #[tokio::test(start_paused = true)]
     async fn sniff_returns_client_first_payload_inside_window() {
         let (mut client, mut server) = tokio::io::duplex(64);
@@ -2460,6 +2561,7 @@ mod tests {
         assert_eq!(got, b"GET /");
     }
 
+    #[cfg(feature = "listener-tun")]
     #[tokio::test(start_paused = true)]
     async fn sniff_window_expiry_dials_with_empty_prefix() {
         // Server-first flow (#695): the client stays silent until it sees

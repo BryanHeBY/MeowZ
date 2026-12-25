@@ -61,8 +61,11 @@ pub async fn run(
     run_with_scope(tunnel, config, forwarding, device, stop, ready, None).await
 }
 
-/// A scoped attachment owns its stack, queues and streams for one epoch.
-#[doc(hidden)]
+/// Run the embedded lwIP forwarding loop scoped to a single optional
+/// [`PacketEpoch`]. When `scope` is `Some`, all packet I/O, DNS replies, and
+/// TCP streams are gated on that epoch and shut down cleanly once it retires,
+/// waiting for the lwIP core's teardown signal before returning so an embedder
+/// can safely attach a successor generation.
 pub async fn run_with_scope(
     tunnel: Tunnel,
     config: TunListenerConfig,

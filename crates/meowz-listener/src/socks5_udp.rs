@@ -111,14 +111,18 @@ pub async fn handle_udp_associate(
 ) -> io::Result<()> {
     // Bind the relay on the same local IP the client reached us on, so the
     // address we hand back is reachable by the client.
-    let local_ip = control.local_addr()?.ip();
+    let control_local = control.local_addr()?;
+    let local_ip = control_local.ip();
     let relay = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?);
     // `listeners[].routing-mark` — the relay binds per association, so the
     // listen socket's mark cannot reach it; apply before the reply goes
     // out so every relayed datagram carries it. Same failure contract as
     // the listen-socket mark: an association that would silently evade
     // the declared policy routing must not run.
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "android"
+    ))]
     if let Some(mark) = routing_mark {
         use std::os::fd::AsRawFd;
         meowz_common::set_listener_socket_mark(relay.as_raw_fd(), mark).map_err(|e| {
@@ -128,12 +132,51 @@ pub async fn handle_udp_associate(
             )
         })?;
     }
-    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "android"
+    )))]
     let _ = routing_mark;
     let bnd = relay.local_addr()?;
 
     write_associate_reply(&mut control, bnd).await?;
     debug!("SOCKS5 UDP ASSOCIATE from {src_addr}: relay bound on {bnd}");
+
+    // Attribute the control TCP socket once for loopback clients so UDP
+    // clients binding wildcard source sockets still inherit owner identity
+    // without memoizing a miss on each flow's metadata.
+    let control_owner = if src_addr.ip().to_canonical().is_loopback() {
+        let mut ctrl_meta = Metadata {
+            network: Network::Tcp,
+            conn_type: ConnType::Socks5,
+            src_ip: Some(src_addr.ip().to_canonical()),
+            src_port: src_addr.port(),
+            dst_ip: Some(control_local.ip().to_canonical()),
+            dst_port: control_local.port(),
+            in_name: inbound.in_name.clone(),
+            in_port: inbound.in_port,
+            in_user: inbound.in_user.clone(),
+            ..Default::default()
+        };
+        crate::apply_loopback_owner(tunnel, &mut ctrl_meta, src_addr, control_local).await;
+        (ctrl_meta.uid.is_some()
+            || !ctrl_meta.process.is_empty()
+            || !ctrl_meta.process_path.is_empty())
+        .then(|| {
+            Arc::new(meowz_common::ProcessInfo {
+                name: ctrl_meta.process.to_string(),
+                path: ctrl_meta.process_path.to_string(),
+                uid: ctrl_meta.uid,
+            })
+        })
+    } else {
+        None
+    };
+    let owner_ctx = SessionOwnerCtx {
+        tunnel: tunnel.clone(),
+        relay_local: bnd,
+        control_owner,
+    };
 
     let inner = Arc::clone(tunnel.inner());
     let mut nat: HashMap<SessionKey, Session> = HashMap::new();
@@ -202,9 +245,15 @@ pub async fn handle_udp_associate(
                 // → `dial_udp`) runs inside the per-destination session task,
                 // so one slow or black-holed destination cannot head-of-line
                 // block the rest of the association (issue #515).
-                if let Err(e) =
-                    handle_client_datagram(&inner, &relay, &mut nat, &buf[..n], client, inbound)
-                {
+                if let Err(e) = handle_client_datagram_with_owner(
+                    &inner,
+                    &relay,
+                    &mut nat,
+                    &buf[..n],
+                    client,
+                    inbound,
+                    Some(&owner_ctx),
+                ) {
                     debug!("SOCKS5 UDP datagram from {client}: {e}");
                 }
             }
@@ -237,11 +286,20 @@ pub async fn handle_udp_associate(
     Ok(())
 }
 
+/// Loopback owner-attribution context carried into each new UDP session.
+#[derive(Clone)]
+struct SessionOwnerCtx {
+    tunnel: Tunnel,
+    relay_local: SocketAddr,
+    control_owner: Option<Arc<meowz_common::ProcessInfo>>,
+}
+
 /// Parse one inbound datagram and hand its payload to the per-destination
 /// session — creating that session's task on first use. Runs synchronously
 /// on the read loop: it never awaits resolution, routing, or `dial_udp`
 /// (issue #515). Per-destination ordering is preserved because every
 /// payload for a destination travels the same FIFO queue.
+#[cfg_attr(not(test), allow(dead_code))]
 fn handle_client_datagram(
     inner: &Arc<TunnelInner>,
     relay: &Arc<UdpSocket>,
@@ -249,6 +307,18 @@ fn handle_client_datagram(
     datagram: &[u8],
     client: SocketAddr,
     inbound: &Metadata,
+) -> Result<(), String> {
+    handle_client_datagram_with_owner(inner, relay, nat, datagram, client, inbound, None)
+}
+
+fn handle_client_datagram_with_owner(
+    inner: &Arc<TunnelInner>,
+    relay: &Arc<UdpSocket>,
+    nat: &mut HashMap<SessionKey, Session>,
+    datagram: &[u8],
+    client: SocketAddr,
+    inbound: &Metadata,
+    owner_ctx: Option<&SessionOwnerCtx>,
 ) -> Result<(), String> {
     let (dst_ip, host, dst_port, data_off) = parse_udp_request(datagram)?;
     if dst_ip.is_none() && host.is_empty() {
@@ -358,7 +428,7 @@ fn handle_client_datagram(
         }
     }
 
-    start_session(
+    start_session_with_owner(
         inner,
         relay,
         nat,
@@ -367,6 +437,7 @@ fn handle_client_datagram(
         metadata,
         claimed,
         SmallVec::from_slice(payload),
+        owner_ctx.cloned(),
     )
 }
 
@@ -441,6 +512,7 @@ fn deliver_to_existing(
     clippy::too_many_arguments,
     reason = "moved state: session identity, the client endpoint and the claimed destination are all computed on the loop where the NAT table lives"
 )]
+#[cfg_attr(not(test), allow(dead_code))]
 fn start_session(
     inner: &Arc<TunnelInner>,
     relay: &Arc<UdpSocket>,
@@ -450,6 +522,26 @@ fn start_session(
     metadata: Metadata,
     claimed: Option<SocketAddr>,
     first: SmallVec<[u8; 1500]>,
+) -> Result<(), String> {
+    start_session_with_owner(
+        inner, relay, nat, key, client, metadata, claimed, first, None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "moved state: session identity, the client endpoint and the claimed destination are all computed on the loop where the NAT table lives"
+)]
+fn start_session_with_owner(
+    inner: &Arc<TunnelInner>,
+    relay: &Arc<UdpSocket>,
+    nat: &mut HashMap<SessionKey, Session>,
+    key: SessionKey,
+    client: SocketAddr,
+    metadata: Metadata,
+    claimed: Option<SocketAddr>,
+    first: SmallVec<[u8; 1500]>,
+    owner_ctx: Option<SessionOwnerCtx>,
 ) -> Result<(), String> {
     // Capacity bound: a unique-destination flood must not grow the table
     // without bound.
@@ -473,6 +565,7 @@ fn start_session(
         metadata,
         claimed,
         fake_ip,
+        owner_ctx,
         inner.udp_flush_watch(),
         client,
         rx,
@@ -531,6 +624,7 @@ async fn run_session(
     mut metadata: Metadata,
     claimed: Option<SocketAddr>,
     fake_ip: Option<IpAddr>,
+    owner_ctx: Option<SessionOwnerCtx>,
     mut flush: meowz_tunnel::udp::UdpFlushWatch,
     client: SocketAddr,
     mut rx: mpsc::Receiver<SmallVec<[u8; 1500]>>,
@@ -549,6 +643,20 @@ async fn run_session(
     // This watch was taken at admission, so queued work is covered even
     // when an outbound-interface change precedes the task's first poll.
     let establish = async {
+        if let Some(ctx) = &owner_ctx {
+            crate::apply_loopback_owner(&ctx.tunnel, &mut metadata, client, ctx.relay_local).await;
+            if metadata.uid.is_none() && metadata.process.is_empty() {
+                if let Some(owner) = ctx.control_owner.as_deref() {
+                    if !owner.name.is_empty() {
+                        metadata.process = owner.name.as_str().into();
+                    }
+                    if metadata.process_path.is_empty() && !owner.path.is_empty() {
+                        metadata.process_path = owner.path.as_str().into();
+                    }
+                    metadata.uid = owner.uid;
+                }
+            }
+        }
         if matches!(
             inner.pre_handle_metadata(&mut metadata),
             meowz_tunnel::PreHandleVerdict::Drop

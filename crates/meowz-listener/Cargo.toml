@@ -13,22 +13,32 @@ readme = "README.md"
 default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tproxy"]
 listener-http = []
 listener-socks5 = []
-listener-tproxy = []
+listener-tproxy = [
+    "dep:meowz-dns",
+    "dep:ipnet",
+    "dep:netlink-packet-core",
+    "dep:netlink-packet-route",
+    "dep:netlink-sys",
+]
 listener-mixed = ["listener-http", "listener-socks5"]
 # lwIP from libc malloc instead of static pools (meowz-lwip `libc-malloc`).
-# Weak dep — silently inert unless `listener-tun` also pulls lwip in.
+# Weak dep — silently inert unless `listener-tun-embedded` also pulls lwip in.
 lwip-libc-malloc = ["meowz-lwip?/libc-malloc"]
+# Embedder-supplied L3 packet device over lwIP (no tun-rs/route/OS setup).
+listener-tun-embedded = [
+    "dep:boring",
+    "dep:meowz-lwip",
+    "dep:futures",
+    "dep:meowz-dns",
+    "dep:ipnet",
+]
 # TUN inbound (issue #326) — transparent proxy on platforms without a
 # tproxy/REDIRECT firewall (Windows). Off by default: pulls in the device,
 # userspace-stack, and route-control deps below.
 listener-tun = [
+    "listener-tun-embedded",
     "dep:tun-rs",
-    "dep:boring",
-    "dep:meowz-lwip",
-    "dep:futures",
     "dep:route_manager",
-    "dep:meowz-dns",
-    "dep:ipnet",
     "dep:windows-sys",
     "dep:netlink-packet-core",
     "dep:netlink-packet-route",
@@ -194,9 +204,9 @@ windows-sys = { version = "0.60", optional = true, features = [
     "Win32_Networking_WinSock",
 ] }
 
-# listener-tun: global auto-route installs policy rules and a routing table
-# of its own over rtnetlink (`tun/policy_route.rs`).
-[target.'cfg(target_os = "linux")'.dependencies]
+# listener-tun / listener-tproxy: global auto-route and dual-stack firewall
+# policy rules talk to rtnetlink.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 netlink-packet-core = { version = "0.9", optional = true }
 netlink-packet-route = { version = "0.33", optional = true }
 netlink-sys = { version = "0.8", optional = true }

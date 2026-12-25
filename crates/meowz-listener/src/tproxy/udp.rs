@@ -32,12 +32,12 @@
 //! them is genuinely addressed to that destination).
 //!
 //! Flow machinery (`relay_udp_flow`, queue bounds) is platform-neutral and
-//! unit-tested on every OS; the socket/`recvmsg` layer is `cfg(linux)`.
+//! unit-tested on every OS; the socket/`recvmsg` layer is `cfg(linux/android)`.
 
 /// Per-flow routing/relay machinery — platform-neutral so the unit tests
 /// below exercise it on every OS. In production it is only reachable from
-/// the Linux socket layer.
-#[cfg(any(target_os = "linux", test))]
+/// the Linux/Android socket layer.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(super) mod flow {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -115,6 +115,9 @@ pub(super) mod flow {
         // the fake-IP guard and the route scan (upstream Additions order)
         // — shared, not cloned: the ctx Arc is dead after this point.
         metadata.special_route = route_override;
+        tunnel
+            .apply_connection_owner(&mut metadata, client, orig_dst)
+            .await;
 
         let inner = tunnel.inner();
         if matches!(
@@ -123,74 +126,118 @@ pub(super) mod flow {
         ) {
             return Err("unmapped fake-ip destination".into());
         }
-        // UDP keeps the eager pre_resolve (no lazy enrichment): transports
-        // dial `dst_ip` regardless of what the rules demand — including
-        // after a fake-IP was rewritten back to a hostname.
-        inner.pre_resolve(&mut metadata).await;
-        let probed = inner.resolve_udp_dst(&mut metadata).await;
 
-        // Port 53 follows ordinary routing — no implicit DNS hijack here
-        // (external rules feed queries to the standalone DNS server if
-        // wanted). A `REJECT` verdict resolves to the REJECT adapter, whose
-        // `dial_udp` succeeds with a conn that errors on first read — the
-        // flow dies and the datagrams drop; a UDP-incapable outbound errors
-        // at dial. Either way datagrams are never silently diverted to
-        // DIRECT.
-        // When `resolve_udp_dst` probed it produced the committed
-        // decision — use it so the direct-nameserver verdict and the
-        // route agree (issue #974).
-        let resolved = match probed {
-            Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
-        };
-        let Some(meowz_tunnel::ResolvedTarget {
-            adapter: proxy,
-            rule_name,
-            rule_payload,
-            route: _route,
-        }) = resolved
-        else {
-            return Err(format!(
-                "no matching rule for {}",
-                metadata.remote_address()
-            ));
-        };
-        // A `type: dns` leaf never contacts the destination — its conn only
-        // echoes this addr back as the reply source, so mandatory
-        // pre-resolution must not gate it and the ORIGINAL destination is
-        // what gets stamped (issue #974 review). Transports keep requiring
-        // `dst_ip` — they actually dial it.
-        let dst_addr = if proxy.adapter_type() == meowz_common::AdapterType::Dns {
-            metadata.dns_udp_dst(Some(orig_dst))
-        } else {
-            let Some(dst_ip) = metadata.dst_ip else {
+        // Per-app direct bypass (e.g. Android excluded apps) resolves lazily
+        // so restored Fake-IP domains dial DIRECT via `direct-nameserver`
+        // instead of stalling on the main nameserver.
+        let (conn, dst_addr, mut flush): (
+            Arc<dyn meowz_common::ProxyPacketConn>,
+            SocketAddr,
+            meowz_tunnel::udp::UdpFlushWatch,
+        ) = if inner.should_direct_bypass(&metadata) {
+            let hosts_override = crate::udp_route::resolve_hosts_override(inner, &mut metadata)
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some(meowz_tunnel::ResolvedTarget {
+                adapter: proxy,
+                rule_name,
+                rule_payload,
+                route: _route,
+            }) = inner.resolve_proxy_lazy(&mut metadata).await
+            else {
                 return Err(format!(
-                    "dst_ip not resolved for {}",
+                    "no matching rule for {}",
                     metadata.remote_address()
                 ));
             };
-            SocketAddr::new(dst_ip, metadata.dst_port)
-        };
-        info!(
-            "UDP {client} --> {orig_dst} match {} using {}",
-            MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
-            UsingProxy::new(proxy.as_ref(), &metadata)
-        );
+            info!(
+                "UDP {client} --> {orig_dst} match {} using {}",
+                MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
+                UsingProxy::new(proxy.as_ref(), &metadata)
+            );
+            let flush = inner.udp_flush_watch();
+            let (conn, dst_addr) = crate::udp_route::dial(
+                inner,
+                &proxy,
+                &mut metadata,
+                Some(orig_dst),
+                hosts_override,
+            )
+            .await
+            .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?;
+            drop(_route);
+            (Arc::from(conn), dst_addr, flush)
+        } else {
+            // UDP keeps the eager pre_resolve (no lazy enrichment): transports
+            // dial `dst_ip` regardless of what the rules demand — including
+            // after a fake-IP was rewritten back to a hostname.
+            inner.pre_resolve(&mut metadata).await;
+            let probed = inner.resolve_udp_dst(&mut metadata).await;
 
-        // Taken before the dial so a flush landing mid-dial still ends the
-        // flow (issue #695): its socket may predate the new outbound binding.
-        let mut flush = inner.udp_flush_watch();
-        let conn: Arc<dyn meowz_common::ProxyPacketConn> = Arc::from(
-            inner
-                .dial_udp(proxy.as_ref(), &metadata)
-                .await
-                .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
-        );
-        // `_route` exists to pin the route-table generation across the
-        // dial only — a long-lived flow must not keep its dial-time
-        // generation alive across config reloads (same contract as the
-        // TCP path).
-        drop(_route);
+            // Port 53 follows ordinary routing — no implicit DNS hijack here
+            // (external rules feed queries to the standalone DNS server if
+            // wanted). A `REJECT` verdict resolves to the REJECT adapter, whose
+            // `dial_udp` succeeds with a conn that errors on first read — the
+            // flow dies and the datagrams drop; a UDP-incapable outbound errors
+            // at dial. Either way datagrams are never silently diverted to
+            // DIRECT.
+            // When `resolve_udp_dst` probed it produced the committed
+            // decision — use it so the direct-nameserver verdict and the
+            // route agree (issue #974).
+            let resolved = match probed {
+                Some(target) => Some(target),
+                None => inner.resolve_proxy_flow(&mut metadata).await,
+            };
+            let Some(meowz_tunnel::ResolvedTarget {
+                adapter: proxy,
+                rule_name,
+                rule_payload,
+                route: _route,
+            }) = resolved
+            else {
+                return Err(format!(
+                    "no matching rule for {}",
+                    metadata.remote_address()
+                ));
+            };
+            // A `type: dns` leaf never contacts the destination — its conn only
+            // echoes this addr back as the reply source, so mandatory
+            // pre-resolution must not gate it and the ORIGINAL destination is
+            // what gets stamped (issue #974 review). Transports keep requiring
+            // `dst_ip` — they actually dial it.
+            let dst_addr = if proxy.adapter_type() == meowz_common::AdapterType::Dns {
+                metadata.dns_udp_dst(Some(orig_dst))
+            } else {
+                let Some(dst_ip) = metadata.dst_ip else {
+                    return Err(format!(
+                        "dst_ip not resolved for {}",
+                        metadata.remote_address()
+                    ));
+                };
+                SocketAddr::new(dst_ip, metadata.dst_port)
+            };
+            info!(
+                "UDP {client} --> {orig_dst} match {} using {}",
+                MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
+                UsingProxy::new(proxy.as_ref(), &metadata)
+            );
+
+            // Taken before the dial so a flush landing mid-dial still ends the
+            // flow (issue #695): its socket may predate the new outbound binding.
+            let flush = inner.udp_flush_watch();
+            let conn: Arc<dyn meowz_common::ProxyPacketConn> = Arc::from(
+                inner
+                    .dial_udp(proxy.as_ref(), &metadata)
+                    .await
+                    .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
+            );
+            // `_route` exists to pin the route-table generation across the
+            // dial only — a long-lived flow must not keep its dial-time
+            // generation alive across config reloads (same contract as the
+            // TCP path).
+            drop(_route);
+            (conn, dst_addr, flush)
+        };
 
         // Dedicated reader task holding one persistent buffer — reads are
         // never cancelled, so a stream-framed conn (e.g. Trojan UoT) cannot
@@ -297,24 +344,35 @@ pub(super) mod flow {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use super::flow::{self, ReplyMsg, DATAGRAM_BUF, FLOW_QUEUE};
     use meowz_common::{Metadata, Network};
+    use meowz_dns::server::{
+        disabled_answer, fit_udp_reply_for_transport, DnsServer, LocalAnswer, LocalResponse,
+    };
     use meowz_tunnel::Tunnel;
     use std::collections::{HashMap, HashSet};
     use std::io;
     use std::mem;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, Semaphore};
+    use tokio::task::JoinSet;
     use tokio::time::Instant;
     use tracing::{debug, warn};
+
+    /// Max concurrent upstream DNS queries dispatched by UDP `DNS_HIJACK`.
+    const HIJACK_IN_FLIGHT: usize = 64;
+    /// Unfragmented UDP DNS reply payload ceilings (MTU minus IP + UDP header).
+    const DNS_UDP_CEILING_V4: usize = 1472;
+    const DNS_UDP_CEILING_V6: usize = 1232;
 
     /// First socket-level receive retry delay; doubles to one second. This
     /// mirrors `ErrorBackoff`'s curve, but the multiplexer stores absolute
@@ -539,7 +597,10 @@ mod linux {
     /// Dispatch client-bound replies through the transparent-reply socket
     /// cache — one `IP_TRANSPARENT` socket per distinct original
     /// destination, shared across clients. Owned by this task.
-    async fn reply_dispatch(mut rx: mpsc::Receiver<ReplyMsg>) {
+    async fn reply_dispatch(
+        mut rx: mpsc::Receiver<ReplyMsg>,
+        socket_protect: Option<SocketProtectFn>,
+    ) {
         // (socket, last_used) — idle entries are evicted so a long-running
         // gateway doesn't pin one FD per historical destination forever.
         let mut sockets: HashMap<SocketAddr, (Arc<UdpSocket>, Instant)> = HashMap::new();
@@ -579,7 +640,7 @@ mod linux {
                             );
                             None
                         } else {
-                            match bind_reply_socket(orig_dst) {
+                            match bind_reply_socket(orig_dst, socket_protect.as_ref()) {
                                 Ok(s) => {
                                     let s = Arc::new(s);
                                     sockets.insert(orig_dst, (Arc::clone(&s), Instant::now()));
@@ -642,20 +703,26 @@ mod linux {
     ///
     /// Transparency requires `CAP_NET_ADMIN`/`CAP_NET_RAW` — a failure here
     /// is the explicit permission diagnostic the issue asks for.
-    pub fn bind_transparent(addr: SocketAddr) -> io::Result<UdpIngresses> {
+    pub fn bind_transparent(
+        addr: SocketAddr,
+        protect: Option<&SocketProtectFn>,
+    ) -> io::Result<UdpIngresses> {
         // Validate before any branch rebuilds the address: `SocketAddr::new`
         // drops a v6 scope id, and the programmatic contract must reject it.
         validate_udp_socket_addr(addr)?;
         match addr.ip() {
             IpAddr::V4(ip) => Ok(UdpIngresses {
-                v4: Some(bind_ingress(SocketAddr::new(IpAddr::V4(ip), addr.port()))?),
+                v4: Some(bind_ingress(
+                    SocketAddr::new(IpAddr::V4(ip), addr.port()),
+                    protect,
+                )?),
                 v6: None,
             }),
             IpAddr::V6(ip) if ip.is_unspecified() => {
-                let v6 = bind_ingress(SocketAddr::new(
-                    IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                    addr.port(),
-                ))?;
+                let v6 = bind_ingress(
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port()),
+                    protect,
+                )?;
                 // `prepare` normally passes the TCP socket's resolved port.
                 // For a programmatic port-0 caller, keep the pair on the
                 // port the first bind actually received instead of letting
@@ -665,7 +732,10 @@ mod linux {
                 } else {
                     addr.port()
                 };
-                let v4 = bind_ingress(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))?;
+                let v4 = bind_ingress(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                    protect,
+                )?;
                 Ok(UdpIngresses {
                     v4: Some(v4),
                     v6: Some(v6),
@@ -673,13 +743,16 @@ mod linux {
             }
             IpAddr::V6(ip) => Ok(UdpIngresses {
                 v4: None,
-                v6: Some(bind_ingress(SocketAddr::new(IpAddr::V6(ip), addr.port()))?),
+                v6: Some(bind_ingress(
+                    SocketAddr::new(IpAddr::V6(ip), addr.port()),
+                    protect,
+                )?),
             }),
         }
     }
 
-    fn bind_ingress(addr: SocketAddr) -> io::Result<UdpIngress> {
-        let std_sock = transparent_udp_socket(addr, true)?;
+    fn bind_ingress(addr: SocketAddr, protect: Option<&SocketProtectFn>) -> io::Result<UdpIngress> {
+        let std_sock = transparent_udp_socket(addr, true, protect)?;
         let local_addr = std_sock.local_addr().map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -700,8 +773,11 @@ mod linux {
     /// `SO_REUSEADDR` is deliberately absent — a genuine bind conflict
     /// (local service on that address:port) must surface as an error, not
     /// silently share the endpoint.
-    pub fn bind_reply_socket(orig_dst: SocketAddr) -> io::Result<UdpSocket> {
-        let std_sock = transparent_udp_socket(orig_dst, false)?;
+    pub fn bind_reply_socket(
+        orig_dst: SocketAddr,
+        protect: Option<&SocketProtectFn>,
+    ) -> io::Result<UdpSocket> {
+        let std_sock = transparent_udp_socket(orig_dst, false, protect)?;
         UdpSocket::from_std(std_sock)
     }
 
@@ -739,9 +815,69 @@ mod linux {
         ip.segments()[0] & 0xffc0 == 0xfe80
     }
 
+    /// Invoke `protect` (when installed) strictly before `libc::bind`.
+    fn apply_protect_and_bind(
+        fd: RawFd,
+        addr: SocketAddr,
+        family: &str,
+        protect: Option<&SocketProtectFn>,
+    ) -> io::Result<()> {
+        if let Some(protect) = protect {
+            protect(fd)?;
+        }
+        // SAFETY: `fd` is a valid socket fd matching `addr`'s family.
+        let bind_result = unsafe {
+            match addr {
+                SocketAddr::V4(v4) => {
+                    let sa = libc::sockaddr_in {
+                        sin_family: libc::AF_INET as libc::sa_family_t,
+                        sin_port: addr.port().to_be(),
+                        sin_addr: libc::in_addr {
+                            s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                        },
+                        sin_zero: [0; 8],
+                    };
+                    libc::bind(
+                        fd,
+                        &sa as *const _ as *const libc::sockaddr,
+                        mem::size_of_val(&sa) as libc::socklen_t,
+                    )
+                }
+                SocketAddr::V6(v6) => {
+                    let sa = libc::sockaddr_in6 {
+                        sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                        sin6_port: addr.port().to_be(),
+                        sin6_flowinfo: 0,
+                        sin6_addr: libc::in6_addr {
+                            s6_addr: v6.ip().octets(),
+                        },
+                        // Zero today by the validation above; propagate the
+                        // field rather than baking that assumption into the
+                        // sockaddr construction.
+                        sin6_scope_id: v6.scope_id(),
+                    };
+                    libc::bind(
+                        fd,
+                        &sa as *const _ as *const libc::sockaddr,
+                        mem::size_of_val(&sa) as libc::socklen_t,
+                    )
+                }
+            }
+        };
+        if bind_result != 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::new(
+                e.kind(),
+                format!("bind UDP transparent {family} socket {addr}: {e}"),
+            ));
+        }
+        Ok(())
+    }
+
     fn transparent_udp_socket(
         addr: SocketAddr,
         recv_orig_dst: bool,
+        protect: Option<&SocketProtectFn>,
     ) -> io::Result<std::net::UdpSocket> {
         validate_udp_socket_addr(addr)?;
         unsafe {
@@ -814,49 +950,7 @@ mod linux {
                 )?;
             }
 
-            let bind_result = match addr {
-                SocketAddr::V4(v4) => {
-                    let sa = libc::sockaddr_in {
-                        sin_family: libc::AF_INET as libc::sa_family_t,
-                        sin_port: addr.port().to_be(),
-                        sin_addr: libc::in_addr {
-                            s_addr: u32::from_ne_bytes(v4.ip().octets()),
-                        },
-                        sin_zero: [0; 8],
-                    };
-                    libc::bind(
-                        fd,
-                        &sa as *const _ as *const libc::sockaddr,
-                        mem::size_of_val(&sa) as libc::socklen_t,
-                    )
-                }
-                SocketAddr::V6(v6) => {
-                    let sa = libc::sockaddr_in6 {
-                        sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                        sin6_port: addr.port().to_be(),
-                        sin6_flowinfo: 0,
-                        sin6_addr: libc::in6_addr {
-                            s6_addr: v6.ip().octets(),
-                        },
-                        // Zero today by the validation above; propagate the
-                        // field rather than baking that assumption into the
-                        // sockaddr construction.
-                        sin6_scope_id: v6.scope_id(),
-                    };
-                    libc::bind(
-                        fd,
-                        &sa as *const _ as *const libc::sockaddr,
-                        mem::size_of_val(&sa) as libc::socklen_t,
-                    )
-                }
-            };
-            if bind_result != 0 {
-                let e = io::Error::last_os_error();
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("bind UDP transparent {family} socket {addr}: {e}"),
-                ));
-            }
+            apply_protect_and_bind(fd, addr, family, protect)?;
             Ok(sock)
         }
     }
@@ -1125,7 +1219,9 @@ mod linux {
         }
     }
 
+    #[cfg(test)]
     use super::super::is_safe_orig_dst;
+    use super::super::{is_safe_orig_dst_for_flow, SocketProtectFn, BLOCK_UDP_443, DNS_HIJACK};
 
     /// Binds a spawned task's lifetime to a scope: when the owning task's
     /// frame is dropped (abort/cancellation — `run_udp` itself never
@@ -1281,6 +1377,133 @@ mod linux {
         .await;
     }
 
+    enum IngressPacket {
+        Flow(Vec<u8>, SocketAddr, SocketAddr),
+        DnsHijack(Vec<u8>, SocketAddr, SocketAddr),
+    }
+
+    struct DnsHijackCtx {
+        reply_tx: mpsc::Sender<ReplyMsg>,
+        permits: Arc<Semaphore>,
+        tasks: JoinSet<()>,
+    }
+
+    impl DnsHijackCtx {
+        fn new(reply_tx: mpsc::Sender<ReplyMsg>) -> Self {
+            Self {
+                reply_tx,
+                permits: Arc::new(Semaphore::new(HIJACK_IN_FLIGHT)),
+                tasks: JoinSet::new(),
+            }
+        }
+
+        fn reap(&mut self) {
+            while self.tasks.try_join_next().is_some() {}
+        }
+    }
+
+    fn handle_dns_hijack(
+        tunnel: &Tunnel,
+        hijack: &mut DnsHijackCtx,
+        data: Vec<u8>,
+        client: SocketAddr,
+        orig_dst: SocketAddr,
+    ) {
+        hijack.reap();
+        let (query, enabled, epoch) = {
+            let slot = tunnel.resolver_slot();
+            let current = slot.read();
+            (
+                current.snapshot_query(),
+                current.enabled,
+                current.resolver.reply_epoch(),
+            )
+        };
+        let ceiling = if client.is_ipv4() {
+            DNS_UDP_CEILING_V4
+        } else {
+            DNS_UDP_CEILING_V6
+        };
+        let local = if enabled {
+            DnsServer::try_answer_local(&data, &query)
+        } else {
+            match disabled_answer(&data) {
+                Some(response) => LocalAnswer::Answer(LocalResponse {
+                    response,
+                    hook: None,
+                }),
+                None => LocalAnswer::Drop,
+            }
+        };
+        match local {
+            LocalAnswer::Answer(LocalResponse { response, hook }) => {
+                let Some(response) = fit_udp_reply_for_transport(&data, response, ceiling) else {
+                    return;
+                };
+                match hook {
+                    Some(work) => {
+                        let reply_tx = hijack.reply_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            work.run();
+                            if epoch.is_current() {
+                                let _ = reply_tx.try_send((response, orig_dst, client));
+                            }
+                        });
+                    }
+                    None => {
+                        let _ = hijack.reply_tx.try_send((response, orig_dst, client));
+                    }
+                }
+            }
+            LocalAnswer::Drop => {}
+            LocalAnswer::Upstream => {
+                let Ok(permit) = Arc::clone(&hijack.permits).try_acquire_owned() else {
+                    debug!("tproxy UDP dns-hijack saturated; dropping query from {client}");
+                    return;
+                };
+                let reply_tx = hijack.reply_tx.clone();
+                hijack.tasks.spawn(async move {
+                    let _permit = permit;
+                    // Catch panics without depending on `futures` so standalone
+                    // `listener-tproxy` builds keep their minimal dependency graph.
+                    let mut query_fut = std::pin::pin!(DnsServer::handle_query(&data, &query));
+                    let answer = std::future::poll_fn(|cx| {
+                        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            std::future::Future::poll(query_fut.as_mut(), cx)
+                        })) {
+                            Ok(std::task::Poll::Ready(res)) => std::task::Poll::Ready(Ok(res)),
+                            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+                            Err(_) => std::task::Poll::Ready(Err(())),
+                        }
+                    });
+                    let outcome = tokio::select! {
+                        biased;
+                        () = epoch.retired() => return,
+                        result = answer => result,
+                    };
+                    match outcome {
+                        Ok(Ok(response)) => {
+                            if !epoch.is_current() {
+                                return;
+                            }
+                            if let Some(response) =
+                                fit_udp_reply_for_transport(&data, response, ceiling)
+                            {
+                                let _ = reply_tx.try_send((response, orig_dst, client));
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            debug!("tproxy UDP dns-hijack: unanswerable query from {client}: {e}");
+                        }
+                        Err(_) => {
+                            warn!("tproxy UDP dns-hijack: query task survived a panic");
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     /// Receive and validate at most one datagram from one ingress. Even a
     /// filtered datagram completes the selectable branch (`None`), so a
     /// malformed-packet flood cannot keep this future permanently ready and
@@ -1292,7 +1515,8 @@ mod linux {
         state: Option<&mut IngressState>,
         in_name: &str,
         local_addrs: Option<&HashSet<IpAddr>>,
-    ) -> Option<(Vec<u8>, SocketAddr, SocketAddr)> {
+        forwarding_flags: Option<&AtomicU32>,
+    ) -> Option<IngressPacket> {
         let state = state.expect("recv branch polled while disabled");
         let local_addr = state.local_addr;
         let ingress_is_v4 = local_addr.is_ipv4();
@@ -1335,23 +1559,41 @@ mod linux {
                 orig_dst,
             }) => {
                 state.backoff.succeeded();
+                let flags = forwarding_flags.map_or(0, |f| f.load(Ordering::Acquire));
+                let hijack_dns = orig_dst.port() == 53 && flags & DNS_HIJACK != 0;
                 if !ingress_family_consistent(ingress_is_v4, client, orig_dst) {
                     debug!(
                         "tproxy UDP '{in_name}' {family}: dropping family-inconsistent \
                          datagram {client} -> {orig_dst}"
                     );
                     None
-                } else if !is_safe_orig_dst(orig_dst, local_addr, local_addrs) {
+                } else if !is_safe_orig_dst_for_flow(orig_dst, local_addr, local_addrs, hijack_dns)
+                {
                     // Sanity-guard the recovered destination before it ever
-                    // reaches a flow — see `is_safe_orig_dst`.
+                    // reaches a flow — see `is_safe_orig_dst_for_flow`.
                     debug!(
                         "tproxy UDP '{in_name}' {family}: dropping datagram to unsafe orig_dst {orig_dst}"
                     );
                     None
+                } else if orig_dst.port() == 443 && flags & BLOCK_UDP_443 != 0 {
+                    debug!(
+                        "tproxy UDP '{in_name}' {family}: dropping QUIC UDP/443 {client} -> {orig_dst}"
+                    );
+                    None
+                } else if hijack_dns {
+                    Some(IngressPacket::DnsHijack(
+                        state.buf[..len].to_vec(),
+                        client,
+                        orig_dst,
+                    ))
                 } else {
                     // Zero-length datagrams are legal UDP — copied and forwarded
                     // like any other.
-                    Some((state.buf[..len].to_vec(), client, orig_dst))
+                    Some(IngressPacket::Flow(
+                        state.buf[..len].to_vec(),
+                        client,
+                        orig_dst,
+                    ))
                 }
             }
         };
@@ -1367,27 +1609,37 @@ mod linux {
     fn dispatch_received(
         tunnel: &Tunnel,
         dispatch: &mut FlowDispatch,
-        received: Option<(Vec<u8>, SocketAddr, SocketAddr)>,
+        hijack: &mut DnsHijackCtx,
+        received: Option<IngressPacket>,
     ) {
-        if let Some((data, client, orig_dst)) = received {
-            if !dispatch.dispatch(tunnel, data, client, orig_dst) {
-                debug!("tproxy UDP: dropped {client} -> {orig_dst} (flow/queue bound)");
+        match received {
+            Some(IngressPacket::Flow(data, client, orig_dst)) => {
+                if !dispatch.dispatch(tunnel, data, client, orig_dst) {
+                    debug!("tproxy UDP: dropped {client} -> {orig_dst} (flow/queue bound)");
+                }
             }
+            Some(IngressPacket::DnsHijack(data, client, orig_dst)) => {
+                handle_dns_hijack(tunnel, hijack, data, client, orig_dst);
+            }
+            None => {}
         }
     }
 
     /// Single-family listeners keep the pre-dual-stack receive shape: no
-    /// select branches or sibling backoff bookkeeping in the hot loop. The
+    /// sibling backoff bookkeeping in the hot loop. The
     /// receive/validate/dispatch steps are the same helpers the dual-path
     /// uses, so filtering semantics cannot drift apart.
     async fn run_single_ingress(
         tunnel: &Tunnel,
         state: &mut IngressState,
         dispatch: &mut FlowDispatch,
+        hijack: &mut DnsHijackCtx,
         in_name: &str,
         local_addrs: Option<&HashSet<IpAddr>>,
+        forwarding_flags: Option<&AtomicU32>,
     ) {
         loop {
+            hijack.reap();
             // `retry_at` is empty on the hot path; only a socket-error backoff
             // pays for the clock read.
             if let Some(deadline) = state
@@ -1398,8 +1650,11 @@ mod linux {
                 wait_retry(deadline).await;
                 continue;
             }
-            let received = recv_ingress(Some(&mut *state), in_name, local_addrs).await;
-            dispatch_received(tunnel, dispatch, received);
+            let received = tokio::select! {
+                received = recv_ingress(Some(&mut *state), in_name, local_addrs, forwarding_flags) => received,
+                Some(_) = hijack.tasks.join_next(), if !hijack.tasks.is_empty() => None,
+            };
+            dispatch_received(tunnel, dispatch, hijack, received);
         }
     }
 
@@ -1412,7 +1667,7 @@ mod linux {
     /// next datagram, or the periodic sweep).
     ///
     /// `local_addrs` is the listener's interface-address snapshot — the
-    /// self-target half of `is_safe_orig_dst`; `None` keeps the
+    /// self-target half of `is_safe_orig_dst_for_flow`; `None` keeps the
     /// conservative same-port rule.
     #[allow(
         clippy::too_many_arguments,
@@ -1427,10 +1682,14 @@ mod linux {
         in_port: u16,
         local_addrs: Option<Arc<HashSet<IpAddr>>>,
         route_override: Option<meowz_common::InboundRouteOverride>,
+        forwarding_flags: Option<Arc<AtomicU32>>,
+        socket_protect: Option<SocketProtectFn>,
     ) {
         let (reply_tx, reply_rx) = mpsc::channel::<ReplyMsg>(REPLY_QUEUE);
-        let _dispatcher = AbortOnDrop(tokio::spawn(reply_dispatch(reply_rx)).abort_handle());
+        let _dispatcher =
+            AbortOnDrop(tokio::spawn(reply_dispatch(reply_rx, socket_protect)).abort_handle());
 
+        let mut hijack = DnsHijackCtx::new(reply_tx.clone());
         let mut dispatch = FlowDispatch::new(
             reply_tx,
             max_flows,
@@ -1446,16 +1705,27 @@ mod linux {
             return;
         }
         let local_addrs = local_addrs.as_deref();
+        let flags_ref = forwarding_flags.as_deref();
 
         if v4.is_some() != v6.is_some() {
             let ((Some(state), None) | (None, Some(state))) = (v4.as_mut(), v6.as_mut()) else {
                 unreachable!("exactly one ingress checked above");
             };
-            run_single_ingress(&tunnel, state, &mut dispatch, &in_name, local_addrs).await;
+            run_single_ingress(
+                &tunnel,
+                state,
+                &mut dispatch,
+                &mut hijack,
+                &in_name,
+                local_addrs,
+                flags_ref,
+            )
+            .await;
             return;
         }
 
         loop {
+            hijack.reap();
             let now = Instant::now();
             let v4_wait = v4
                 .as_ref()
@@ -1467,12 +1737,13 @@ mod linux {
             let v6_active = v6.is_some() && v6_wait.is_none();
 
             tokio::select! {
-                received = recv_ingress(v4.as_mut(), &in_name, local_addrs), if v4_active => {
-                    dispatch_received(&tunnel, &mut dispatch, received);
+                received = recv_ingress(v4.as_mut(), &in_name, local_addrs, flags_ref), if v4_active => {
+                    dispatch_received(&tunnel, &mut dispatch, &mut hijack, received);
                 }
-                received = recv_ingress(v6.as_mut(), &in_name, local_addrs), if v6_active => {
-                    dispatch_received(&tunnel, &mut dispatch, received);
+                received = recv_ingress(v6.as_mut(), &in_name, local_addrs, flags_ref), if v6_active => {
+                    dispatch_received(&tunnel, &mut dispatch, &mut hijack, received);
                 }
+                Some(_) = hijack.tasks.join_next(), if !hijack.tasks.is_empty() => {}
                 // The deadline is already persisted in `IngressState`; when
                 // a sibling datagram cancels this sleep nothing is lost.
                 () = wait_retry(v4_wait.unwrap_or(now)), if v4_wait.is_some() => {}
@@ -1537,7 +1808,7 @@ mod linux {
         fn bind_transparent_rejects_scoped_v6_before_reconstruction() {
             let ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
             let addr = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 7893, 0, 7));
-            let Err(err) = bind_transparent(addr) else {
+            let Err(err) = bind_transparent(addr, None) else {
                 panic!("scoped v6 bind must be rejected");
             };
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -1559,7 +1830,7 @@ mod linux {
             let mut state = IngressState::new(ingress);
             let received = tokio::time::timeout(
                 Duration::from_millis(100),
-                recv_ingress(Some(&mut state), "t", None),
+                recv_ingress(Some(&mut state), "t", None, None),
             )
             .await
             .expect("filtered datagram did not complete the receive branch");
@@ -1745,6 +2016,8 @@ mod linux {
                 7893,
                 None,
                 None,
+                None,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(2), async {
                 while proxy.dial_count() == 0 {
@@ -1787,6 +2060,8 @@ mod linux {
                 7893,
                 None,
                 None,
+                None,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(2), async {
                 while proxy.dial_count() == 0 {
@@ -1796,6 +2071,225 @@ mod linux {
             .await
             .expect("valid sibling datagram starved behind filtered flood");
             task.abort();
+        }
+
+        #[test]
+        fn apply_protect_and_bind_invokes_protect_before_bind() {
+            use std::sync::atomic::AtomicBool;
+
+            fn unbound_port(fd: RawFd) -> u16 {
+                let mut sa: libc::sockaddr_in = unsafe { mem::zeroed() };
+                let mut len = mem::size_of_val(&sa) as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockname(fd, (&mut sa as *mut libc::sockaddr_in).cast(), &mut len)
+                };
+                assert_eq!(rc, 0);
+                u16::from_be(sa.sin_port)
+            }
+
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_INET,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(fd >= 0);
+            let sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+            let called = Arc::new(AtomicBool::new(false));
+            let called_ref = Arc::clone(&called);
+            let protect: SocketProtectFn = Arc::new(move |raw| {
+                assert_eq!(unbound_port(raw), 0, "protect must run before bind()");
+                called_ref.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            apply_protect_and_bind(fd, "127.0.0.1:0".parse().unwrap(), "ipv4", Some(&protect))
+                .unwrap();
+            assert!(called.load(Ordering::SeqCst));
+            assert_ne!(sock.local_addr().unwrap().port(), 0);
+
+            let fd2 = unsafe {
+                libc::socket(
+                    libc::AF_INET,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(fd2 >= 0);
+            let sock2 = unsafe { std::net::UdpSocket::from_raw_fd(fd2) };
+            let fail: SocketProtectFn =
+                Arc::new(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")));
+            let err =
+                apply_protect_and_bind(fd2, "127.0.0.1:0".parse().unwrap(), "ipv4", Some(&fail))
+                    .expect_err("protect error must prevent bind");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(sock2.local_addr().unwrap().port(), 0);
+        }
+
+        fn fake_ip_resolver(cidr: &str) -> Arc<meowz_dns::Resolver> {
+            let mut resolver = meowz_dns::Resolver::new(
+                vec![],
+                vec![],
+                meowz_common::DnsMode::FakeIp,
+                meowz_trie::DomainTrie::new(),
+                false,
+                true,
+            );
+            let net: ipnet::IpNet = cidr.parse().unwrap();
+            resolver.set_fakeip_v4(Arc::new(
+                meowz_dns::fakeip::Pool::new(
+                    net,
+                    Arc::new(meowz_dns::fakeip::MemoryStore::new(64)),
+                )
+                .unwrap(),
+            ));
+            Arc::new(resolver)
+        }
+
+        fn dns_a_query(name: &str) -> Vec<u8> {
+            let mut pkt = vec![0x42, 0x24, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                pkt.push(label.len() as u8);
+                pkt.extend_from_slice(label.as_bytes());
+            }
+            pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+            pkt
+        }
+
+        #[tokio::test]
+        async fn udp_dns_hijack_local_upstream_hotswap_and_block_udp_443() {
+            let tunnel = Tunnel::new(fake_ip_resolver("198.18.0.0/16"));
+            let flags = AtomicU32::new(0);
+            let lo_dns = v4(127, 0, 0, 1, 53);
+            let quic_dst = v4(203, 0, 113, 9, 443);
+            let query = dns_a_query("udp-hijack.test");
+
+            let (reply_tx, mut reply_rx) = mpsc::channel(8);
+            let mut hijack = DnsHijackCtx::new(reply_tx);
+            let (mut dispatch, _d_rx) = dispatch_with(8);
+
+            // With flags=0, loopback :53 is rejected by recv_ingress.
+            let mut state = IngressState::new(scripted_ingress(
+                v4(0, 0, 0, 0, 7893),
+                vec![RecvOutcome::Datagram {
+                    len: query.len(),
+                    client: CLIENT,
+                    orig_dst: lo_dns,
+                }],
+            ));
+            state.buf[..query.len()].copy_from_slice(&query);
+            assert!(recv_ingress(Some(&mut state), "t", None, Some(&flags))
+                .await
+                .is_none());
+
+            // Enable DNS_HIJACK: local Fake-IP reply without creating a flow.
+            flags.store(DNS_HIJACK, Ordering::Release);
+            let mut state = IngressState::new(scripted_ingress(
+                v4(0, 0, 0, 0, 7893),
+                vec![RecvOutcome::Datagram {
+                    len: query.len(),
+                    client: CLIENT,
+                    orig_dst: lo_dns,
+                }],
+            ));
+            state.buf[..query.len()].copy_from_slice(&query);
+            let pkt = recv_ingress(Some(&mut state), "t", None, Some(&flags))
+                .await
+                .expect("hijacked loopback :53 must pass");
+            assert!(matches!(pkt, IngressPacket::DnsHijack(_, _, _)));
+            dispatch_received(&tunnel, &mut dispatch, &mut hijack, Some(pkt));
+            assert!(dispatch.flows.is_empty());
+            let (resp, src, dst) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(src, lo_dns);
+            assert_eq!(dst, CLIENT);
+            assert_eq!(&resp[resp.len() - 4..resp.len() - 2], &[198, 18]);
+
+            // Hot-swap resolver_slot to a second Fake-IP range.
+            *tunnel.resolver_slot().write() = meowz_dns::server::ResolverGen {
+                resolver: fake_ip_resolver("198.19.0.0/16"),
+                enabled: true,
+            };
+            handle_dns_hijack(&tunnel, &mut hijack, query.clone(), CLIENT, lo_dns);
+            let (resp2, _, _) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&resp2[resp2.len() - 4..resp2.len() - 2], &[198, 19]);
+
+            // Hot-swap to Normal mode with a mock upstream DNS server to cover
+            // the bounded upstream path.
+            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let raw = meowz_config::parse_raw_yaml(&format!(
+                "dns:\n  enable: true\n  use-system-hosts: false\n  nameserver: ['{}']\n",
+                upstream.local_addr().unwrap()
+            ))
+            .unwrap();
+            let dns_cfg = meowz_config::parse_dns_from_raw(
+                &raw,
+                None,
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            *tunnel.resolver_slot().write() = meowz_dns::server::ResolverGen {
+                resolver: dns_cfg.resolver,
+                enabled: true,
+            };
+            let upstream_task = tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+                let mut resp = buf[..n].to_vec();
+                resp[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                resp.extend_from_slice(&[
+                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 55,
+                ]);
+                upstream.send_to(&resp, peer).await.unwrap();
+            });
+            handle_dns_hijack(&tunnel, &mut hijack, query, CLIENT, lo_dns);
+            let (resp3, src3, dst3) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(src3, lo_dns);
+            assert_eq!(dst3, CLIENT);
+            assert_eq!(&resp3[resp3.len() - 4..], &[203, 0, 113, 55]);
+            assert!(dispatch.flows.is_empty());
+            upstream_task.await.unwrap();
+
+            // BLOCK_UDP_443 drops UDP/443 before FlowDispatch; clearing it restores flow.
+            flags.store(BLOCK_UDP_443, Ordering::Release);
+            let mut state = IngressState::new(scripted_ingress(
+                v4(0, 0, 0, 0, 7893),
+                vec![RecvOutcome::Datagram {
+                    len: 4,
+                    client: CLIENT,
+                    orig_dst: quic_dst,
+                }],
+            ));
+            assert!(recv_ingress(Some(&mut state), "t", None, Some(&flags))
+                .await
+                .is_none());
+
+            flags.store(0, Ordering::Release);
+            let mut state = IngressState::new(scripted_ingress(
+                v4(0, 0, 0, 0, 7893),
+                vec![RecvOutcome::Datagram {
+                    len: 4,
+                    client: CLIENT,
+                    orig_dst: quic_dst,
+                }],
+            ));
+            assert!(matches!(
+                recv_ingress(Some(&mut state), "t", None, Some(&flags)).await,
+                Some(IngressPacket::Flow(_, _, _))
+            ));
         }
 
         /// The flow key is `(client, orig_dst)` — the same client port
@@ -2281,7 +2775,7 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) use linux::{bind_transparent, run_udp, UdpIngresses};
 
 #[cfg(test)]
@@ -2407,7 +2901,7 @@ mod tests {
             })
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         pub(super) fn dial_count(&self) -> usize {
             self.dials.load(Ordering::SeqCst)
         }
@@ -3032,5 +3526,122 @@ mod tests {
             .expect_err("a dead reader must surface as an error");
         assert!(err.contains("downstream read"), "unexpected: {err}");
         assert!(conn.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn flow_direct_bypass_skips_main_nameserver_and_dials_restored_fake_ip() {
+        struct BypassOwner;
+
+        #[async_trait]
+        impl meowz_tunnel::ConnectionOwnerLookup for BypassOwner {
+            async fn lookup(
+                &self,
+                _network: meowz_common::Network,
+                _source: SocketAddr,
+                _destination: SocketAddr,
+            ) -> Option<meowz_common::ProcessInfo> {
+                Some(meowz_common::ProcessInfo {
+                    name: "com.example.bypass".into(),
+                    path: "/app".into(),
+                    uid: Some(10042),
+                })
+            }
+        }
+
+        let main_dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw = meowz_config::parse_raw_yaml(&format!(
+            "ipv6: false\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  use-system-hosts: false\n  nameserver: ['{}']\n  fake-ip-range: 198.18.0.1/16\n",
+            main_dns.local_addr().unwrap()
+        ))
+        .unwrap();
+        let dns_cfg =
+            meowz_config::parse_dns_from_raw(&raw, None, &HashMap::new(), None, None, None, None)
+                .await
+                .unwrap();
+        let fake_ip = dns_cfg
+            .resolver
+            .lookup_ipv4("bypass.example")
+            .await
+            .unwrap();
+        assert!(dns_cfg.resolver.is_fake_ip(fake_ip));
+
+        let tunnel = Tunnel::new_with_connection_owner(
+            meowz_dns::server::new_resolver_slot(dns_cfg.resolver),
+            Some(Arc::new(BypassOwner)),
+        );
+        let direct = RecordingProxy::new(false);
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("DIRECT".into(), Arc::clone(&direct) as Arc<dyn Proxy>);
+        let res = meowz_config::rebuild_from_raw(&Default::default()).unwrap();
+        tunnel.update_proxies(proxies, res.dialer_registry);
+        tunnel.update_rules(vec![
+            meowz_rules::parse_rule("IP-CIDR,203.0.113.0/24,REJECT", &Default::default()).unwrap(),
+            Box::new(meowz_rules::final_rule::FinalRule::new("REJECT")),
+        ]);
+        tunnel.set_process_lookup_mode(meowz_common::ProcessLookupMode::Off);
+        tunnel.set_direct_bypass_predicate(Some(Arc::new(|md| md.uid == Some(10042))));
+
+        let fake_dst = SocketAddr::new(fake_ip, 443);
+        let (flow_tx, flow_rx) = mpsc::channel::<Vec<u8>>(flow::FLOW_QUEUE);
+        let (reply_tx, mut reply_rx) = mpsc::channel::<flow::ReplyMsg>(8);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(flow::relay_udp_flow(
+            tunnel,
+            flow_rx,
+            Arc::clone(&queued),
+            reply_tx,
+            flow::FlowCtx {
+                client: CLIENT,
+                orig_dst: fake_dst,
+                udp_timeout: Duration::from_secs(60),
+                in_name: "tproxy-bypass".into(),
+                in_port: 7895,
+                route_override: None,
+            },
+        ));
+
+        queued.fetch_add(5, Ordering::SeqCst);
+        flow_tx.send(b"hello".to_vec()).await.unwrap();
+        let conn = loop {
+            if let Some(c) = direct.conns.lock().unwrap().first() {
+                break ConnHandle {
+                    writes: Arc::clone(&c.writes),
+                    wrote: Arc::clone(&c.wrote),
+                    closed: Arc::clone(&c.closed),
+                    reply_tx: c.reply_tx.clone(),
+                };
+            }
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
+                .await
+                .expect("dial_udp never ran");
+        };
+        tokio::time::timeout(Duration::from_secs(2), conn.wrote.notified())
+            .await
+            .expect("write_packet never saw datagram");
+        assert_eq!(direct.meta_log.lock().unwrap()[0], "bypass.example:443");
+        let mut dns_buf = [0u8; 512];
+        assert!(
+            matches!(
+                main_dns.try_recv_from(&mut dns_buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "DirectBypass lazy dialing must not query the main nameserver"
+        );
+
+        conn.reply_tx.send(b"world".to_vec()).await.unwrap();
+        let (data, src, dst) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(data, b"world");
+        assert_eq!(src, fake_dst);
+        assert_eq!(dst, CLIENT);
+
+        drop(flow_tx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

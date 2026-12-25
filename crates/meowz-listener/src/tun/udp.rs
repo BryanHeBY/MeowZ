@@ -80,6 +80,7 @@ pub(super) struct DnsCapture {
 }
 
 impl DnsCapture {
+    #[cfg(any(feature = "listener-tun", test))]
     pub(super) fn fixed(enabled: bool) -> Self {
         Self {
             initial: enabled,
@@ -157,6 +158,7 @@ pub(super) enum UdpIo {
     /// Straight from and to the device pumps (`tun.stack: system`): the
     /// inbound pump parses each datagram off the device, the outbound pump
     /// builds the reply packets — no netstack in between.
+    #[cfg(any(feature = "listener-tun", test))]
     Direct {
         incoming: mpsc::Receiver<UdpPkt>,
         replies: mpsc::Sender<ReplyMsg>,
@@ -166,6 +168,7 @@ pub(super) enum UdpIo {
 /// The datagram source of [`run_udp`].
 enum Incoming {
     Lwip(meowz_lwip::UdpRecvHalf),
+    #[cfg(any(feature = "listener-tun", test))]
     Direct(mpsc::Receiver<UdpPkt>),
 }
 
@@ -173,6 +176,7 @@ impl Incoming {
     async fn next(&mut self) -> Option<UdpPkt> {
         match self {
             Self::Lwip(r) => r.next().await,
+            #[cfg(any(feature = "listener-tun", test))]
             Self::Direct(r) => r.recv().await,
         }
     }
@@ -180,8 +184,10 @@ impl Incoming {
 
 /// Capacity of the pump → [`run_udp`] datagram queue (system stack); a
 /// full queue drops the datagram, as a socket buffer would.
+#[cfg(feature = "listener-tun")]
 pub(super) const DIRECT_QUEUE: usize = 1024;
 /// Capacity of the [`run_udp`] → pump reply queue (system stack).
+#[cfg(feature = "listener-tun")]
 pub(super) const DIRECT_REPLY_QUEUE: usize = REPLY_QUEUE;
 
 /// `(client source, packet destination)` — the flow-table key.
@@ -363,6 +369,7 @@ pub(super) async fn run_udp(
             });
             (reply_tx, Incoming::Lwip(read_half))
         }
+        #[cfg(any(feature = "listener-tun", test))]
         UdpIo::Direct { incoming, replies } => (replies, Incoming::Direct(incoming)),
     };
 

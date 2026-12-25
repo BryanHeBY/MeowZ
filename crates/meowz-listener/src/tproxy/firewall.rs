@@ -1,7 +1,9 @@
 use std::io;
 use std::net::IpAddr;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+use std::sync::atomic::AtomicU32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{info, warn};
 
 // Needed by `writeln!` in the `build_*` functions which are compiled under
@@ -17,8 +19,8 @@ use std::process::Command;
 /// processes) never share kernel state, teardown removes only what the
 /// instance created, and a dead owner's leftovers are identifiable for
 /// the startup sweep (issue #621).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-static INSTANCE_SEQ: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+pub(super) static INSTANCE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Serializes reserve+sweep+create inside `PlatformGuard::setup`.
 /// Without it, two listeners starting together can interleave
@@ -28,8 +30,8 @@ static INSTANCE_SEQ: AtomicU32 = AtomicU32::new(0);
 /// prior-boot leftover (issue #621 review). Under the lock the
 /// lock-holder's seq always exceeds every seq created this boot, so
 /// `seq >= reserved` only matches pre-boot debris.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-static SETUP_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+pub(super) static SETUP_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Live managed firewalls in this process. A second one warns: two
 /// output-chain redirects for the same traffic can't both be satisfied —
@@ -40,8 +42,13 @@ static LIVE_MANAGED: AtomicUsize = AtomicUsize::new(0);
 /// Whether `pid` names a live process — `kill(pid, 0)` succeeds, or fails
 /// EPERM for a live pid owned by another user; ESRCH means the owner is
 /// gone and any firewall state it left is stale.
-#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
-fn pid_alive(pid: u32) -> bool {
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    all(test, unix)
+))]
+pub(super) fn pid_alive(pid: u32) -> bool {
     // pid 0 is not a real owner: `kill(0, 0)` targets our own process
     // group and always succeeds, so it must not count as "alive".
     if pid == 0 || pid > i32::MAX as u32 {
@@ -57,12 +64,12 @@ fn pid_alive(pid: u32) -> bool {
 /// ownership check. `kill(pid, 0)` alone is fooled by pid reuse: a dead
 /// meowz's `meowz_tproxy_<pid>_<seq>` survives forever if some unrelated
 /// process took the pid (its stale redirect keeps black-holing traffic).
-/// Comparing `/proc/<pid>/exe` (linux) / `proc_pidpath` (macOS) with our
-/// own executable distinguishes "live meowz sibling" (keep) from
+/// Comparing `/proc/<pid>/exe` (linux/android) / `proc_pidpath` (macOS) with
+/// our own executable distinguishes "live meowz sibling" (keep) from
 /// "recycled foreign pid" (stale). Unverifiable → keep: never delete
 /// what we can't reason about.
-#[cfg(target_os = "linux")]
-fn pid_is_meowz(pid: u32) -> bool {
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn pid_is_meowz(pid: u32) -> bool {
     match (
         std::fs::read_link(format!("/proc/{pid}/exe")),
         std::env::current_exe(),
@@ -74,7 +81,7 @@ fn pid_is_meowz(pid: u32) -> bool {
 
 /// macOS variant of the linux `/proc/<pid>/exe` check above.
 #[cfg(target_os = "macos")]
-fn pid_is_meowz(pid: u32) -> bool {
+pub(super) fn pid_is_meowz(pid: u32) -> bool {
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if n <= 0 {
@@ -97,8 +104,12 @@ fn pid_is_meowz(pid: u32) -> bool {
 /// Other unixes: no procfs equivalent wired up — test builds only
 /// (the classifiers compile under `all(test, unix)`), fall back to
 /// "can't verify → keep".
-#[cfg(all(test, unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn pid_is_meowz(_pid: u32) -> bool {
+#[cfg(all(
+    test,
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "android"))
+))]
+pub(super) fn pid_is_meowz(_pid: u32) -> bool {
     true
 }
 
@@ -106,8 +117,8 @@ fn pid_is_meowz(_pid: u32) -> bool {
 /// `<pid><sep><seq>` suffix (`_` for nftables `meowz_tproxy_*`, `.` for
 /// pf `com.meowz.tproxy.*`). Both halves must be all digits — a plain
 /// `u32::parse` would accept a leading `+`.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn managed_suffix(rest: &str, sep: char) -> Option<(u32, u32)> {
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
+pub(super) fn managed_suffix(rest: &str, sep: char) -> Option<(u32, u32)> {
     let (pid, seq) = rest.split_once(sep)?;
     if pid.is_empty()
         || !pid.bytes().all(|b| b.is_ascii_digit())

@@ -5,18 +5,18 @@ use tokio::net::TcpStream;
 /// Recover the original destination address from a redirected TCP connection.
 ///
 /// On macOS, queries the pf NAT state table via DIOCNATLOOK.
-/// On Linux, uses SO_ORIGINAL_DST getsockopt.
+/// On Linux/Android, uses SO_ORIGINAL_DST getsockopt.
 pub fn get_original_dst(stream: &TcpStream, listen_addr: SocketAddr) -> io::Result<SocketAddr> {
     #[cfg(target_os = "macos")]
     {
         macos::get_original_dst(stream, listen_addr)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let _ = listen_addr;
         linux::get_original_dst(stream)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     {
         let _ = (stream, listen_addr);
         Err(io::Error::new(
@@ -256,7 +256,7 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use std::io;
     use std::mem;

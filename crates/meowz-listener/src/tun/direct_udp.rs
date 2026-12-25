@@ -5,12 +5,17 @@
 //! netstack task hop, two channel crossings and its own copies per packet
 //! each way.
 
+#[cfg(any(feature = "listener-tun", test))]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(not(any(feature = "listener-tun", test)))]
+use std::net::{IpAddr, SocketAddr};
 
+#[cfg(any(feature = "listener-tun", test))]
 use super::udp::UdpPkt;
 use super::vnet;
 
 /// What [`parse`] made of a plain IP packet.
+#[cfg(any(feature = "listener-tun", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Parsed {
     Udp(UdpPkt),
@@ -24,6 +29,7 @@ pub(super) enum Parsed {
 /// Parse a plain (non-aggregate) IP packet read from the device. The UDP
 /// checksum is not verified: the kernel handed the packet over, and the
 /// payload is relayed under a new checksum anyway.
+#[cfg(any(feature = "listener-tun", test))]
 pub(super) fn parse(pkt: &[u8]) -> Parsed {
     match pkt.first().map(|b| b >> 4) {
         Some(4) => parse_v4(pkt),
@@ -32,6 +38,7 @@ pub(super) fn parse(pkt: &[u8]) -> Parsed {
     }
 }
 
+#[cfg(any(feature = "listener-tun", test))]
 fn parse_v4(pkt: &[u8]) -> Parsed {
     if pkt.len() < 20 || pkt[9] != 17 {
         return Parsed::Other;
@@ -49,6 +56,7 @@ fn parse_v4(pkt: &[u8]) -> Parsed {
     datagram(&pkt[ihl..total], src, dst)
 }
 
+#[cfg(any(feature = "listener-tun", test))]
 fn parse_v6(pkt: &[u8]) -> Parsed {
     if pkt.len() < 40 || pkt[6] != 17 {
         return Parsed::Other;
@@ -65,6 +73,7 @@ fn parse_v6(pkt: &[u8]) -> Parsed {
     datagram(&pkt[40..40 + payload_len], src, dst)
 }
 
+#[cfg(any(feature = "listener-tun", test))]
 fn datagram(udp: &[u8], src: IpAddr, dst: IpAddr) -> Parsed {
     if udp.len() < 8 {
         return Parsed::Drop;
@@ -83,6 +92,7 @@ fn datagram(udp: &[u8], src: IpAddr, dst: IpAddr) -> Parsed {
 }
 
 /// Whether a packet carries UDP (an aggregate is split before [`parse`]).
+#[cfg(any(feature = "listener-tun", test))]
 pub(super) fn is_udp(pkt: &[u8]) -> bool {
     match pkt.first().map(|b| b >> 4) {
         // A fragment goes to lwIP, which reassembles it.
