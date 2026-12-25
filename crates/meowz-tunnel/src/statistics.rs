@@ -745,8 +745,11 @@ impl Statistics {
     }
 
     /// `(upload_rate, download_rate, upload_total, download_total)` as of the
-    /// last `sample_traffic` tick. Totals lag the live counters by up to one
-    /// tick, in exchange for being consistent with the rates.
+    /// last [`Self::sample_traffic`] tick. Totals lag the live counters by up
+    /// to one tick in exchange for being consistent with the rates, and stay
+    /// frozen when no `/traffic` subscriber ticks `sample_traffic()`.
+    /// Background readers that only need cumulative totals should call
+    /// [`Self::snapshot`] instead of invoking `sample_traffic()`.
     pub fn traffic_snapshot(&self) -> (Int, Int, Int, Int) {
         let snap = *self.traffic.lock();
         (
@@ -930,6 +933,10 @@ impl Statistics {
     /// hot-path counters. Each counter is a single monotonic atomic — no
     /// lock, no split between sampled and unsampled parts — so the values are
     /// exact and monotonic per direction.
+    ///
+    /// This is the stable public API for background/daemon polling of
+    /// cumulative byte totals: it never touches the `/traffic` rate window or
+    /// perturbs [`Self::sample_traffic`] / [`Self::traffic_snapshot`].
     pub fn snapshot(&self) -> (Int, Int) {
         (
             self.upload_total.load(Ordering::Relaxed),
@@ -1654,5 +1661,42 @@ mod ledger_tests {
             [("org.example.app".to_owned(), 5, 0)]
         );
         traffic_ledger::uninstall();
+    }
+}
+
+#[cfg(test)]
+mod traffic_snapshot_tests {
+    use super::Statistics;
+
+    #[test]
+    fn snapshot_tracks_live_totals_without_disturbing_traffic_rate_window() {
+        let stats = Statistics::new();
+        assert_eq!(stats.snapshot(), (0, 0));
+        assert_eq!(stats.traffic_snapshot(), (0, 0, 0, 0));
+
+        stats.add_upload(120);
+        stats.add_download(340);
+
+        // Live cumulative totals advance immediately even without sample ticks.
+        assert_eq!(stats.snapshot(), (120, 340));
+        assert_eq!(stats.traffic_snapshot(), (0, 0, 0, 0));
+
+        // Repeated polling of snapshot() does not advance or reset the rate window.
+        stats.add_upload(80);
+        stats.add_download(60);
+        assert_eq!(stats.snapshot(), (200, 400));
+        assert_eq!(stats.snapshot(), (200, 400));
+        assert_eq!(stats.traffic_snapshot(), (0, 0, 0, 0));
+
+        stats.sample_traffic();
+        assert_eq!(stats.traffic_snapshot(), (200, 400, 200, 400));
+
+        stats.add_upload(50);
+        stats.add_download(25);
+        assert_eq!(stats.snapshot(), (250, 425));
+        assert_eq!(stats.traffic_snapshot(), (200, 400, 200, 400));
+
+        stats.sample_traffic();
+        assert_eq!(stats.traffic_snapshot(), (50, 25, 250, 425));
     }
 }
