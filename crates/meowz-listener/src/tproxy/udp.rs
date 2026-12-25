@@ -768,11 +768,14 @@ mod linux {
         })
     }
 
-    /// Bind the client-facing reply socket to `orig_dst` so replies leave
-    /// with the original destination as source address AND port.
-    /// `SO_REUSEADDR` is deliberately absent — a genuine bind conflict
-    /// (local service on that address:port) must surface as an error, not
-    /// silently share the endpoint.
+    /// Bind the client-facing write-only reply socket to `orig_dst` so replies
+    /// leave with the original destination as source address AND port.
+    ///
+    /// Sets `SO_REUSEADDR` (unlike the TPROXY ingress listener) because local
+    /// services such as Android Wi-Fi hotspot `dnsmasq` (`0.0.0.0:53`) or Linux
+    /// `systemd-resolved` (`127.0.0.53:53`) also bind `:53` with `SO_REUSEADDR`;
+    /// without it, `udp_v4_get_port` returns `EADDRINUSE` and drops all hijacked
+    /// UDP `:53` replies.
     pub fn bind_reply_socket(
         orig_dst: SocketAddr,
         protect: Option<&SocketProtectFn>,
@@ -874,6 +877,38 @@ mod linux {
         Ok(())
     }
 
+    /// Enable `SO_REUSEADDR` on write-only transparent reply sockets
+    /// (`recv_orig_dst == false`) before `bind()` so UDP `:53` hijack replies
+    /// can coexist with local wildcard/stub DNS services (`dnsmasq` on
+    /// `0.0.0.0:53`, `systemd-resolved` on `127.0.0.53:53`). Ingress sockets
+    /// (`recv_orig_dst == true`) keep `SO_REUSEADDR` off so port conflicts fail
+    /// loudly at startup.
+    fn configure_reply_reuseaddr(fd: RawFd, family: &str, recv_orig_dst: bool) -> io::Result<()> {
+        if recv_orig_dst {
+            return Ok(());
+        }
+        let one: libc::c_int = 1;
+        // SAFETY: `fd` is a live UDP socket fd and `one` is a valid `c_int`.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                mem::size_of_val(&one) as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let e = io::Error::last_os_error();
+            Err(io::Error::new(
+                e.kind(),
+                format!("setsockopt {family}/SO_REUSEADDR: {e}"),
+            ))
+        }
+    }
+
     fn transparent_udp_socket(
         addr: SocketAddr,
         recv_orig_dst: bool,
@@ -949,6 +984,7 @@ mod linux {
                     },
                 )?;
             }
+            configure_reply_reuseaddr(fd, family, recv_orig_dst)?;
 
             apply_protect_and_bind(fd, addr, family, protect)?;
             Ok(sock)
@@ -2124,6 +2160,84 @@ mod linux {
                     .expect_err("protect error must prevent bind");
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(sock2.local_addr().unwrap().port(), 0);
+        }
+
+        #[test]
+        fn reply_socket_enables_reuseaddr_to_coexist_with_wildcard_listener() {
+            fn get_reuseaddr(fd: RawFd) -> libc::c_int {
+                let mut val: libc::c_int = 0;
+                let mut len = mem::size_of_val(&val) as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEADDR,
+                        (&mut val as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                val
+            }
+
+            // Simulate a local service (e.g. Android hotspot dnsmasq) bound to
+            // 0.0.0.0:<port> with SO_REUSEADDR=1.
+            let wild_fd = unsafe {
+                libc::socket(
+                    libc::AF_INET,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(wild_fd >= 0);
+            let wild_sock = unsafe { std::net::UdpSocket::from_raw_fd(wild_fd) };
+            configure_reply_reuseaddr(wild_fd, "ipv4", false).unwrap();
+            assert_ne!(get_reuseaddr(wild_fd), 0);
+            apply_protect_and_bind(wild_fd, "0.0.0.0:0".parse().unwrap(), "ipv4", None).unwrap();
+            let port = wild_sock.local_addr().unwrap().port();
+
+            // Ingress path (`recv_orig_dst == true`) keeps SO_REUSEADDR off.
+            let ingress_fd = unsafe {
+                libc::socket(
+                    libc::AF_INET,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(ingress_fd >= 0);
+            let _ingress_sock = unsafe { std::net::UdpSocket::from_raw_fd(ingress_fd) };
+            configure_reply_reuseaddr(ingress_fd, "ipv4", true).unwrap();
+            assert_eq!(get_reuseaddr(ingress_fd), 0);
+            let conflict = apply_protect_and_bind(
+                ingress_fd,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                "ipv4",
+                None,
+            )
+            .expect_err("ingress without SO_REUSEADDR must conflict with wildcard bind");
+            assert_eq!(conflict.kind(), io::ErrorKind::AddrInUse);
+
+            // Write-only reply path (`recv_orig_dst == false`) enables SO_REUSEADDR
+            // and binds the specific endpoint alongside 0.0.0.0:<port>.
+            let reply_fd = unsafe {
+                libc::socket(
+                    libc::AF_INET,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(reply_fd >= 0);
+            let reply_sock = unsafe { std::net::UdpSocket::from_raw_fd(reply_fd) };
+            configure_reply_reuseaddr(reply_fd, "ipv4", false).unwrap();
+            assert_ne!(get_reuseaddr(reply_fd), 0);
+            apply_protect_and_bind(
+                reply_fd,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                "ipv4",
+                None,
+            )
+            .expect("reply socket with SO_REUSEADDR must coexist with 0.0.0.0:<port>");
+            assert_eq!(reply_sock.local_addr().unwrap().port(), port);
         }
 
         fn fake_ip_resolver(cidr: &str) -> Arc<meowz_dns::Resolver> {

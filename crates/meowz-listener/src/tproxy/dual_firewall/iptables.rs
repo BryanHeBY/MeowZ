@@ -24,7 +24,7 @@ use super::plan::{
 #[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 use super::{managed_suffix, pid_alive, pid_is_meowz};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use super::{INSTANCE_SEQ, SETUP_LOCK};
+use super::{run_cmd_with_android_fallback, INSTANCE_SEQ, SETUP_LOCK};
 
 #[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 const MANAGED_PREFIXES: &[&str] = &[
@@ -207,7 +207,17 @@ pub(crate) fn build_iptables_restore(
             );
         }
     }
-    // 6. loopback
+    // 6. loopback: clear intercept_mask on `oif lo` before returning so
+    // kernel-reflected replies (Android `fwmark_reflect=1` / `tcp_fwmark_accept=1`
+    // RST, TIME_WAIT ACK, or unmarked SYN-ACK) do not re-enter PREROUTING with
+    // `intercept_mark` and get NF_DROP'd by xt_TPROXY. Steps 4 (fake-IP) and 5
+    // (`:53` hijack) have already exited; clearing only `in_mask` preserves
+    // Android `netd`'s low-20-bit fwmark.
+    let _ = writeln!(
+        s,
+        "-A {} -o lo -m mark --mark 0x{in_val:x}/0x{in_mask:x} -j MARK --set-xmark 0x0/0x{in_mask:x}",
+        chains.out
+    );
     let _ = writeln!(s, "-A {} -o lo -j RETURN", chains.out);
     let _ = writeln!(s, "-A {} -d {} -j RETURN", chains.out, loopback_cidr(v6));
     // 7. bypass_cidrs
@@ -487,9 +497,10 @@ const fn ipt_save_cmd(v6: bool) -> &'static str {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn run_ipt_cli(v6: bool, args: &[&str]) -> io::Result<std::process::Output> {
     let cmd = ipt_cmd(v6);
-    let out = Command::new(cmd).arg("-w").args(args).output()?;
+    let out =
+        run_cmd_with_android_fallback(cmd, |bin| Command::new(bin).arg("-w").args(args).output())?;
     if !out.status.success() && stderr_rejects_wait_flag(&String::from_utf8_lossy(&out.stderr)) {
-        return Command::new(cmd).args(args).output();
+        return run_cmd_with_android_fallback(cmd, |bin| Command::new(bin).args(args).output());
     }
     Ok(out)
 }
@@ -500,12 +511,14 @@ fn run_ipt_restore_once(
     args: &[&str],
     script: &str,
 ) -> io::Result<std::process::Output> {
-    let mut child = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = run_cmd_with_android_fallback(cmd, |bin| {
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(e) = stdin.write_all(script.as_bytes()) {
             if e.kind() != io::ErrorKind::BrokenPipe {
@@ -526,19 +539,33 @@ fn run_ipt_restore(v6: bool, script: &str) -> io::Result<std::process::Output> {
     Ok(out)
 }
 
+/// Build the `-A` jump arguments for linking a managed subchain into `mangle`.
+///
+/// Appending (`-A`) instead of inserting at position 1 (`-I <hook> 1`) is
+/// required because `MZ_TPM_*` / `MZ_TPD_*` terminate with `-j ACCEPT`, which
+/// exits the entire built-in `mangle/OUTPUT` (or `mangle/PREROUTING`) chain.
+/// Appending guarantees Android `netd` chains (`routectrl_mangle_OUTPUT`,
+/// `oem_out`, `bw_mangle_OUTPUT`, etc.) execute first and stamp low-20-bit
+/// fwmarks before MeowZ overlays its high bit.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+const fn jump_append_args<'a>(hook: &'a str, chain: &'a str) -> [&'a str; 6] {
+    ["-t", "mangle", "-A", hook, "-j", chain]
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn ensure_jump(v6: bool, hook: &str, chain: &str) -> io::Result<()> {
     let check = run_ipt_cli(v6, &["-t", "mangle", "-C", hook, "-j", chain])?;
     if check.status.success() {
         return Ok(());
     }
-    let ins = run_ipt_cli(v6, &["-t", "mangle", "-I", hook, "1", "-j", chain])?;
+    let append_args = jump_append_args(hook, chain);
+    let ins = run_ipt_cli(v6, &append_args)?;
     if ins.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&ins.stderr);
         Err(io::Error::other(format!(
-            "{} -t mangle -I {hook} 1 -j {chain} failed: {stderr}",
+            "{} -t mangle -A {hook} -j {chain} failed: {stderr}",
             ipt_cmd(v6)
         )))
     }
@@ -597,10 +624,10 @@ fn flush_and_delete_chains(v6: bool, chains: &[String]) -> Vec<String> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn sweep_stale_chains(v6: bool, reserved_seq: u32) {
-    let dump_out = Command::new(ipt_save_cmd(v6))
-        .args(["-t", "mangle"])
-        .output()
-        .or_else(|_| run_ipt_cli(v6, &["-t", "mangle", "-S"]));
+    let dump_out = run_cmd_with_android_fallback(ipt_save_cmd(v6), |bin| {
+        Command::new(bin).args(["-t", "mangle"]).output()
+    })
+    .or_else(|_| run_ipt_cli(v6, &["-t", "mangle", "-S"]));
     let Ok(out) = dump_out else {
         return;
     };
@@ -853,6 +880,10 @@ mod tests {
             &rs,
             "-A MZ_TPO_42_0 -p tcp -m tcp --dport 53 -j MZ_TPD_42_0",
         );
+        let p_lo_clear = idx(
+            &rs,
+            "-A MZ_TPO_42_0 -o lo -m mark --mark 0x20000000/0x20000000 -j MARK --set-xmark 0x0/0x20000000",
+        );
         let p_lo = idx(&rs, "-A MZ_TPO_42_0 -o lo -j RETURN");
         let p_lo_cidr = idx(&rs, "-A MZ_TPO_42_0 -d 127.0.0.0/8 -j RETURN");
         let p_bypass_cidr = idx(&rs, "-A MZ_TPO_42_0 -d 10.0.0.0/8 -j RETURN");
@@ -867,14 +898,23 @@ mod tests {
         assert!(p_mark < p_iface);
         assert!(p_iface < p_fake);
         assert!(p_fake < p_dns);
-        assert!(p_dns < p_lo);
+        assert!(p_dns < p_lo_clear);
+        assert!(p_lo_clear < p_lo);
         assert!(p_lo < p_lo_cidr);
         assert!(p_lo_cidr < p_bypass_cidr);
         assert!(p_bypass_cidr < p_block);
         assert!(p_block < p_root);
         assert!(p_root < p_excl);
         assert!(p_excl < p_default);
-        assert!(!rs[..p_dns].contains("-A MZ_TPO_42_0 -o lo -j RETURN"));
+        assert!(!rs[..p_dns].contains("-A MZ_TPO_42_0 -o lo"));
+        assert_eq!(
+            jump_append_args("OUTPUT", "MZ_TPO_42_0"),
+            ["-t", "mangle", "-A", "OUTPUT", "-j", "MZ_TPO_42_0"]
+        );
+        assert_eq!(
+            jump_append_args("PREROUTING", "MZ_TPP_42_0"),
+            ["-t", "mangle", "-A", "PREROUTING", "-j", "MZ_TPP_42_0"]
+        );
     }
 
     #[test]
@@ -885,6 +925,9 @@ mod tests {
         assert!(rs.contains("-A MZ_TPD_42_1 -d ff00::/8 -j ACCEPT"));
         assert!(rs.contains("-A MZ_TPD_42_1 -d fe80::/10 -j ACCEPT"));
         assert!(rs.contains("-d fc00::/18 -j MZ_TPM_42_1"));
+        assert!(rs.contains(
+            "-A MZ_TPO_42_1 -o lo -m mark --mark 0x20000000/0x20000000 -j MARK --set-xmark 0x0/0x20000000"
+        ));
         assert!(rs.contains("-d ::1/128 -j RETURN"));
         assert!(rs.contains("--on-ip ::1 --on-port 7893 --tproxy-mark 0x20000000/0x20000000"));
         assert!(!rs.contains("[::1]"));

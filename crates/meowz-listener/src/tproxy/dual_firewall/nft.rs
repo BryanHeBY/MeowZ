@@ -24,7 +24,7 @@ use super::plan::{
 #[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 use super::{managed_suffix, pid_alive, pid_is_meowz};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use super::{INSTANCE_SEQ, SETUP_LOCK};
+use super::{run_cmd_with_android_fallback, INSTANCE_SEQ, SETUP_LOCK};
 
 #[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 const NFT_TABLE_V4_PREFIX: &str = "meowz_tproxy4";
@@ -152,7 +152,17 @@ pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan
         let _ = writeln!(s, "    tcp dport 53 jump dns_out");
         let _ = writeln!(s, "    udp dport 53 jump dns_out");
     }
-    // 6. loopback
+    // 6. loopback: clear intercept_mask on `oif lo` before accepting so
+    // kernel-reflected replies (Android `fwmark_reflect=1` / `tcp_fwmark_accept=1`
+    // RST, TIME_WAIT ACK, or unmarked SYN-ACK) do not re-enter PREROUTING with
+    // `intercept_mark` and get NF_DROP'd by TPROXY. Steps 4 (fake-IP) and 5
+    // (`:53` hijack) have already exited; clearing only `in_mask` preserves
+    // Android `netd`'s low-20-bit fwmark.
+    let inv_in_mask = !in_mask;
+    let _ = writeln!(
+        s,
+        "    oifname \"lo\" {in_match} meta mark set meta mark & 0x{inv_in_mask:x} accept"
+    );
     let _ = writeln!(s, "    oifname \"lo\" accept");
     let _ = writeln!(s, "    {daddr} {} accept", loopback_cidr(v6));
     // 7. bypass_cidrs
@@ -354,13 +364,20 @@ fn stale_nft_table(name: &str, v6: bool, own_pid: u32, reserved_seq: u32) -> boo
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn run_nft_output(args: &[&str]) -> io::Result<std::process::Output> {
+    run_cmd_with_android_fallback("nft", |bin| Command::new(bin).args(args).output())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn run_nft_stdin(args: &[&str], script: &str) -> io::Result<std::process::Output> {
-    let mut child = Command::new("nft")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = run_cmd_with_android_fallback("nft", |bin| {
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(e) = stdin.write_all(script.as_bytes()) {
             if e.kind() != io::ErrorKind::BrokenPipe {
@@ -376,7 +393,7 @@ fn sweep_stale_tables(v6: bool, reserved_seq: u32) {
     let fam = nft_family(v6);
     let list_prefix = if v6 { "table ip6 " } else { "table ip " };
     let own_pid = std::process::id();
-    let Ok(out) = Command::new("nft").args(["list", "tables"]).output() else {
+    let Ok(out) = run_nft_output(&["list", "tables"]) else {
         return;
     };
     if !out.status.success() {
@@ -389,10 +406,7 @@ fn sweep_stale_tables(v6: bool, reserved_seq: u32) {
         if !stale_nft_table(name, v6, own_pid, reserved_seq) {
             continue;
         }
-        match Command::new("nft")
-            .args(["delete", "table", fam, name])
-            .output()
-        {
+        match run_nft_output(&["delete", "table", fam, name]) {
             Ok(o) if o.status.success() => {
                 info!("swept stale nftables table '{fam} {name}'");
             }
@@ -460,9 +474,7 @@ impl NftFamilyGuard {
             return Ok(());
         }
         let fam = nft_family(self.v6);
-        let output = Command::new("nft")
-            .args(["delete", "table", fam, &self.table])
-            .output()?;
+        let output = run_nft_output(&["delete", "table", fam, &self.table])?;
         if output.status.success() {
             self.torn_down = true;
             info!("nftables table '{fam} {}' deleted", self.table);
@@ -507,9 +519,7 @@ pub(super) fn probe(v6: bool) -> io::Result<()> {
     // Older nft binary lacks `-c`; install a non-intercepting probe table and delete it immediately.
     let live_script = build_nft_probe_ruleset(&table, v6, true);
     let apply_res = run_nft_stdin(&["-f", "-"], &live_script);
-    let del_res = Command::new("nft")
-        .args(["delete", "table", fam, &table])
-        .output();
+    let del_res = run_nft_output(&["delete", "table", fam, &table]);
     if let Ok(ref out) = del_res {
         if !out.status.success() && apply_res.as_ref().is_ok_and(|o| o.status.success()) {
             warn!(
@@ -603,6 +613,10 @@ mod tests {
             "ip daddr 198.18.0.0/15 meta mark set meta mark & 0xdfffffff | 0x20000000 accept",
         );
         let p_dns = idx(out_section, "tcp dport 53 jump dns_out");
+        let p_lo_clear = idx(
+            out_section,
+            "oifname \"lo\" meta mark & 0x20000000 == 0x20000000 meta mark set meta mark & 0xdfffffff accept",
+        );
         let p_lo = idx(out_section, "oifname \"lo\" accept");
         let p_lo_cidr = idx(out_section, "ip daddr 127.0.0.0/8 accept");
         let p_bypass_cidr = idx(out_section, "ip daddr 10.0.0.0/8 accept");
@@ -617,7 +631,8 @@ mod tests {
         assert!(p_l4 < p_iface);
         assert!(p_iface < p_fake);
         assert!(p_fake < p_dns);
-        assert!(p_dns < p_lo);
+        assert!(p_dns < p_lo_clear);
+        assert!(p_lo_clear < p_lo);
         assert!(p_lo < p_lo_cidr);
         assert!(p_lo_cidr < p_bypass_cidr);
         assert!(p_bypass_cidr < p_block);
@@ -640,6 +655,9 @@ mod tests {
         assert!(rs.contains("ip6 daddr ff00::/8 accept"));
         assert!(rs.contains("ip6 daddr fe80::/10 accept"));
         assert!(rs.contains("ip6 daddr fc00::/18 meta mark set"));
+        assert!(rs.contains(
+            "oifname \"lo\" meta mark & 0x20000000 == 0x20000000 meta mark set meta mark & 0xdfffffff accept"
+        ));
         assert!(rs.contains("ip6 daddr ::1/128 accept"));
         assert!(rs.contains("ip6 daddr fd00::/8 accept"));
         assert!(rs.contains("tproxy to [::1]:7893 accept"));

@@ -24,6 +24,38 @@ use super::firewall::{pid_alive, pid_is_meowz};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::firewall::{INSTANCE_SEQ, SETUP_LOCK};
 
+/// Shared implementation behind [`run_cmd_with_android_fallback`] so fallback
+/// behavior can be unit-tested on non-Android hosts.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn run_cmd_with_fallback<T>(
+    cmd: &str,
+    allow_system_bin_fallback: bool,
+    mut run: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    match run(cmd) {
+        Err(e)
+            if allow_system_bin_fallback
+                && e.kind() == io::ErrorKind::NotFound
+                && !cmd.contains('/') =>
+        {
+            let fallback = format!("/system/bin/{cmd}");
+            run(&fallback)
+        }
+        other => other,
+    }
+}
+
+/// Run a firewall CLI (`iptables*` / `nft`), falling back to `/system/bin/<cmd>`
+/// on Android when `PATH` lookup fails with `NotFound` (e.g. minimal KernelSU
+/// daemon environments).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn run_cmd_with_android_fallback<T>(
+    cmd: &str,
+    run: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    run_cmd_with_fallback(cmd, cfg!(target_os = "android"), run)
+}
+
 enum FamilyGuard {
     Nft(NftFamilyGuard),
     Iptables(IptablesFamilyGuard),
@@ -317,5 +349,50 @@ mod tests {
             backend_order(FirewallBackendPreference::NftablesOnly),
             &[FirewallBackend::Nftables]
         );
+    }
+
+    #[test]
+    fn android_system_bin_fallback_retries_only_bare_not_found() {
+        let mut tried = Vec::new();
+        let res = run_cmd_with_fallback("iptables", true, |bin| {
+            tried.push(bin.to_owned());
+            if bin == "iptables" {
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            } else {
+                Ok(bin.to_owned())
+            }
+        })
+        .unwrap();
+        assert_eq!(res, "/system/bin/iptables");
+        assert_eq!(tried, vec!["iptables", "/system/bin/iptables"]);
+
+        // Disabled (non-Android): no retry.
+        let mut tried = Vec::new();
+        let err = run_cmd_with_fallback("iptables", false, |bin| {
+            tried.push(bin.to_owned());
+            Err::<(), _>(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(tried, vec!["iptables"]);
+
+        // Non-NotFound error or path with '/': no retry.
+        let mut tried = Vec::new();
+        let err = run_cmd_with_fallback("nft", true, |bin| {
+            tried.push(bin.to_owned());
+            Err::<(), _>(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(tried, vec!["nft"]);
+
+        let mut tried = Vec::new();
+        let err = run_cmd_with_fallback("/custom/nft", true, |bin| {
+            tried.push(bin.to_owned());
+            Err::<(), _>(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(tried, vec!["/custom/nft"]);
     }
 }
