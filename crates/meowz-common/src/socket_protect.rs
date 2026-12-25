@@ -986,32 +986,58 @@ pub use android::{
 /// TPROXY/REDIRECT rules can exempt meowz's own traffic. `0` = unset.
 /// OpenHarmony is `target_os = "linux"` too, but its dials go through the
 /// VPN protector — every mark consumer below is `not(target_env = "ohos")`,
-/// so the state itself is excluded there as well.
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+/// so the state itself is excluded there as well. Android is included so
+/// the host can store/query the mark state and call [`set_listener_socket_mark`],
+/// though outbound protected dials still ignore YAML `routing-mark` (see below).
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "android"
+))]
 static ROUTING_MARK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Install (or clear with `None` / `Some(0)`) the global routing mark.
 /// Setting `SO_MARK` needs `CAP_NET_ADMIN`; without it outbound sockets
-/// fail to open, as in mihomo. Linux only; a no-op elsewhere.
+/// fail to open, as in mihomo. Linux and Android (excluding OpenHarmony);
+/// a no-op elsewhere.
+///
+/// On Android, outbound dials that go through an installed
+/// [`SocketProtector`] do not apply this mark: the host owns outbound
+/// `SO_MARK` (preserving `netd`'s low-20-bit fwmark via
+/// `getsockopt(SO_MARK) | HIGH_BIT_MASK`) so user YAML `routing-mark`
+/// cannot overwrite it.
 pub fn set_routing_mark(mark: Option<u32>) {
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "android"
+    ))]
     ROUTING_MARK.store(mark.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "android"
+    )))]
     if mark.is_some_and(|m| m != 0) {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            tracing::warn!("routing-mark (SO_MARK) is Linux-only; ignored on this platform");
+            tracing::warn!(
+                "routing-mark (SO_MARK) is Linux/Android-only; ignored on this platform"
+            );
         });
     }
 }
 
-/// The live routing mark (`0` = unset; always `0` off Linux).
+/// The live routing mark (`0` = unset; always `0` off Linux/Android and on OpenHarmony).
 pub fn routing_mark() -> u32 {
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "android"
+    ))]
     {
         ROUTING_MARK.load(std::sync::atomic::Ordering::Relaxed)
     }
-    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "android"
+    )))]
     {
         0
     }
@@ -1025,9 +1051,14 @@ pub fn routing_mark() -> u32 {
 /// dials and feeds the TProxy firewall exemption — this one never
 /// touches `ROUTING_MARK`.
 ///
-/// Linux only; callers warn and skip elsewhere. `CAP_NET_ADMIN` is
-/// required, same as the outbound mark.
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+/// Linux and Android (excluding OpenHarmony); callers warn and skip
+/// elsewhere. `CAP_NET_ADMIN` is required, same as the outbound mark.
+/// Android callers that mark host-owned sockets must preserve `netd`'s
+/// low-20-bit fwmark (e.g. `getsockopt(SO_MARK) | HIGH_BIT_MASK`).
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "android"
+))]
 pub fn set_listener_socket_mark(fd: std::os::fd::RawFd, mark: u32) -> std::io::Result<()> {
     // SAFETY: `fd` is owned by the caller for the call's duration and
     // `mark` is a live `u32` of the size `SO_MARK` expects.
@@ -1204,6 +1235,10 @@ async fn connect_tcp_dial(addr: SocketAddr) -> io::Result<TcpStream> {
         not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
     ))]
     reject_unsupported_dialer_opts(&dialer_opts())?;
+    // On Android, when `SocketProtector` is installed, outbound dials MUST
+    // keep taking this protector path without applying YAML `routing-mark`:
+    // the host owns outbound `SO_MARK` (preserving `netd`'s low-20-bit fwmark
+    // via `getsockopt(SO_MARK) | HIGH_BIT_MASK`).
     #[cfg(any(target_os = "android", target_env = "ohos", all(test, unix)))]
     {
         if let Some(p) = android::socket_protector() {
@@ -2112,6 +2147,10 @@ async fn bind_udp_with_peer<A: ToSocketAddrs>(
         not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
     ))]
     reject_unsupported_dialer_opts(&dialer_opts())?;
+    // On Android, when `SocketProtector` is installed, outbound UDP binds MUST
+    // keep taking this protector path without applying YAML `routing-mark`:
+    // the host owns outbound `SO_MARK` (preserving `netd`'s low-20-bit fwmark
+    // via `getsockopt(SO_MARK) | HIGH_BIT_MASK`).
     #[cfg(any(target_os = "android", target_env = "ohos", all(test, unix)))]
     {
         if let Some(p) = android::socket_protector() {

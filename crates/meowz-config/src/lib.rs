@@ -1294,7 +1294,7 @@ pub struct NamedListener {
     #[serde(default)]
     pub route_override: Option<meowz_common::InboundRouteOverride>,
     /// `listeners[].routing-mark` — `SO_MARK` on the listener socket at
-    /// bind; Linux only (warned and ignored elsewhere).
+    /// bind; Linux/Android only (warned and ignored elsewhere).
     #[serde(default)]
     pub routing_mark: Option<u32>,
 }
@@ -7139,9 +7139,9 @@ fn parse_listener_spec(
                     raw_l.name
                 );
             }
-            if transparent && !cfg!(target_os = "linux") {
+            if transparent && !cfg!(any(target_os = "linux", target_os = "android")) {
                 anyhow::bail!(
-                    "listeners[{}]: `transparent: true` (TPROXY) is Linux-only",
+                    "listeners[{}]: `transparent: true` (TPROXY) is Linux/Android-only",
                     raw_l.name
                 );
             }
@@ -10572,7 +10572,7 @@ fn build_named_listeners(
             meowz_common::InboundRouteOverride::new(raw_l.proxy.as_deref(), raw_l.rule.as_deref());
         // `listeners[].routing-mark` marks the LISTENER socket at bind
         // (ingress SO_MARK, upstream `InboundOption.RoutingMark`) —
-        // Linux-only; the top-level `routing-mark` outbound key is a
+        // Linux/Android-only; the top-level `routing-mark` outbound key is a
         // different consumer and is not altered. `0` normalizes to
         // "unset" like the top-level key — a literal mark-0 `setsockopt`
         // would tag the socket 0, the firewall-exempt wildcard.
@@ -10599,13 +10599,17 @@ fn build_named_listeners(
             _ => raw_l.routing_mark.filter(|m| *m != 0),
         };
         // Same predicate the mark impls use (`SO_MARK` is set only under
-        // `all(linux, not(ohos))`): OHOS reports `target_os = "linux"` but
-        // its impl is cfg'd out, so a plain `not(linux)` guard would let an
-        // OHOS mark pass silently instead of warning like other platforms.
-        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+        // `any(all(linux, not(ohos)), android)`): OHOS reports
+        // `target_os = "linux"` but its impl is cfg'd out, so a plain
+        // `not(linux)` guard would let an OHOS mark pass silently instead
+        // of warning like other platforms.
+        #[cfg(not(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "android"
+        )))]
         if routing_mark.is_some() {
             warn!(
-                "listeners[{}].routing-mark: SO_MARK is Linux-only — ignored \
+                "listeners[{}].routing-mark: SO_MARK is Linux/Android-only — ignored \
                  on this platform; remove it to suppress this warning",
                 raw_l.name
             );

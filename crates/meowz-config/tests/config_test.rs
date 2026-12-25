@@ -3994,7 +3994,7 @@ async fn test_redir_port_is_mihomo_redirect() {
 async fn test_listener_transparent_tproxy() {
     let yaml = "listeners:\n  - name: tp\n    type: tproxy\n    port: 7893\n    listen: 0.0.0.0\n    firewall: false\n    udp: true\n    transparent: true\n";
     let result = load_config_from_str(yaml).await;
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
         let config = result.unwrap();
         let tp = &config.listeners.named[0];
         assert!(matches!(
@@ -4007,7 +4007,7 @@ async fn test_listener_transparent_tproxy() {
             }
         ));
     } else {
-        assert!(result.is_err(), "transparent is Linux-only");
+        assert!(result.is_err(), "transparent is Linux/Android-only");
     }
     let managed =
         "listeners:\n  - name: tp\n    type: tproxy\n    port: 7893\n    transparent: true\n";

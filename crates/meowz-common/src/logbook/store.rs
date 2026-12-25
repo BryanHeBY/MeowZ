@@ -1086,6 +1086,60 @@ pub fn read(dir: &Path, query: &Query) -> io::Result<Page> {
     read_at(dir, query, SystemTime::now())
 }
 
+/// Empty the logbook in `dir` from another process (see [`super::clear_at`]).
+pub fn clear_at(dir: &Path) -> io::Result<()> {
+    let path = dir.join(DB_FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    // Probe read-only first so a database from a newer meowz is refused
+    // without opening a writer (which could checkpoint its WAL on close).
+    let probe = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(io::Error::other)?;
+    probe.busy_timeout(BUSY_TIMEOUT).map_err(io::Error::other)?;
+    if schema_version(&probe).map_err(Unusable::into_io)? == 0 {
+        return Ok(());
+    }
+    drop(probe);
+
+    let mut conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(io::Error::other)?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(io::Error::other)?;
+    if schema_version(&conn).map_err(Unusable::into_io)? == 0 {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    tx.execute("DELETE FROM entries", [])
+        .map_err(io::Error::other)?;
+    tx.commit().map_err(io::Error::other)?;
+    // Deleted entries leave the write-ahead log too, matching `Writer`.
+    let result = vacuum(&conn).and_then(|()| {
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    });
+    match result {
+        Ok(0) => {}
+        Ok(_) => warn!(
+            "logbook: wal checkpoint busy after clearing {}",
+            path.display()
+        ),
+        Err(e) => warn!(
+            "logbook: cannot compact {} after clear: {e}",
+            path.display()
+        ),
+    }
+    Ok(())
+}
+
 pub(super) fn read_at(dir: &Path, query: &Query, now: SystemTime) -> io::Result<Page> {
     let path = dir.join(DB_FILE);
     if !path.exists() {

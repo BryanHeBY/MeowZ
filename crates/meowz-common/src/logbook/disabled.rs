@@ -21,6 +21,10 @@ pub fn read(_dir: &Path, _query: &Query) -> io::Result<Page> {
     Err(unsupported())
 }
 
+pub fn clear_at(_dir: &Path) -> io::Result<()> {
+    Err(unsupported())
+}
+
 impl Logbook {
     pub fn open(_dir: &Path, _options: Options) -> io::Result<Self> {
         Err(unsupported())
@@ -84,6 +88,8 @@ mod tests {
         assert!(logbook::query(&Query::default()).is_none());
         assert!(!logbook::failing(kind::CONFIG_RELOAD, ""));
         let error = logbook::read(&dir, &Query::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let error = logbook::clear_at(&dir).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         logbook::clear();
         logbook::engine_started("config.yaml");

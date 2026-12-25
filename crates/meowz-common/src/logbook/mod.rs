@@ -402,6 +402,15 @@ pub fn read(dir: &Path, query: &Query) -> io::Result<Page> {
     store::read(dir, query)
 }
 
+/// Delete every entry in the logbook in `dir` from a process that does not
+/// write it (for example, while the engine is stopped). Keeps the schema
+/// and `sqlite_sequence` intact so ids keep increasing. A missing database
+/// returns `Ok(())`. Fails with [`io::ErrorKind::Unsupported`] when built
+/// without the `logbook` feature.
+pub fn clear_at(dir: &Path) -> io::Result<()> {
+    store::clear_at(dir)
+}
+
 /// The level of the latest entry of `kind` for `subject` in the installed
 /// logbook, while it is among the newest [`RECENT`]. A producer that
 /// records only changes asks it whether a success ends a failure the

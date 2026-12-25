@@ -643,6 +643,47 @@ fn clearing_deletes_everything_but_ids_keep_increasing() {
     );
 }
 
+#[test]
+fn clear_at_on_missing_directory_or_database_is_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist");
+    clear_at(&missing).unwrap();
+    assert!(!missing.exists(), "must not create missing directory");
+    clear_at(dir.path()).unwrap();
+    assert!(
+        !dir.path().join("logbook.db").exists(),
+        "must not create missing database"
+    );
+}
+
+#[test]
+fn clear_at_removes_all_entries_and_preserves_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let book = open(dir.path(), t0());
+        for i in 1..=3 {
+            book.record_at(info(&format!("entry {i}")), at(i));
+        }
+    }
+    assert_eq!(
+        read(dir.path(), &Query::default()).unwrap().entries.len(),
+        3
+    );
+    clear_at(dir.path()).unwrap();
+    let page = read(dir.path(), &Query::default()).unwrap();
+    assert!(page.entries.is_empty());
+    assert_eq!(page.rev, 0);
+    assert!(!page.more);
+    assert_eq!(rows(dir.path()), 0);
+    let book = open(dir.path(), at(10));
+    assert!(all(&book, at(10)).is_empty());
+    assert_eq!(
+        book.record_at(info("after clear"), at(11)).id,
+        4,
+        "ids keep increasing after offline clear"
+    );
+}
+
 /// Another process holding the database's write lock, as a reader that
 /// opened it for writing could.
 fn lock_database(dir: &Path) -> rusqlite::Connection {
