@@ -6,9 +6,13 @@
 #[cfg(feature = "adaptive")]
 mod adaptive;
 pub mod cors;
+#[cfg(feature = "embedded-runtime")]
+pub mod embedded_runtime;
 pub mod endpoint;
 pub mod log_stream;
 mod logbook;
+#[cfg(feature = "probe")]
+pub mod probe;
 mod route_check;
 pub mod routes;
 mod storage;
@@ -489,6 +493,7 @@ impl ApiServer {
                 managed_fallback_geoip: None,
                 listener_gate: None,
                 cors,
+                shutdown: tokio_util::sync::CancellationToken::new(),
             }),
         }
     }
@@ -501,6 +506,28 @@ impl ApiServer {
             .expect("managed configuration must be installed before constructing the API router")
             .managed_effective_config = true;
         self
+    }
+
+    /// Replace the shutdown cancellation token watched by streaming handlers
+    /// and the traffic sampler.
+    #[must_use]
+    pub fn with_shutdown_token(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("shutdown token must be installed before constructing the API router")
+            .shutdown = token;
+        self
+    }
+
+    /// Clone the shutdown cancellation token watched by streaming handlers
+    /// and the traffic sampler.
+    pub fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.state.shutdown.clone()
+    }
+
+    /// Cancel the shutdown token so active streaming handlers and the traffic
+    /// sampler exit promptly.
+    pub fn shutdown(&self) {
+        self.state.shutdown.cancel();
     }
 
     /// Keep the embedder's private prepared Country reader authoritative on
@@ -547,6 +574,23 @@ impl ApiServer {
             Some(status) => router.layer(axum::Extension(Arc::clone(status))),
             None => router,
         }
+    }
+
+    /// Router for host-authenticated local IPC (for example, a Unix domain
+    /// socket whose peer has been verified with `SO_PEERCRED`).
+    ///
+    /// Installs the route-check controller marker without requiring TCP
+    /// `ConnectInfo<SocketAddr>`. Browser origin checks
+    /// (`require_controller_origin`) remain active when no secret is set, and
+    /// Bearer auth remains enforced when a secret is configured.
+    ///
+    /// **Never mount this router on a TCP listener.**
+    pub fn trusted_local_router(&self) -> axum::Router {
+        self.router()
+            .layer(axum::Extension(Arc::new(
+                route_check::LoopbackController::new(),
+            )))
+            .layer(axum::Extension(route_check::TrustedLocalPeer))
     }
 
     /// Bind and serve the plain `external-controller` TCP listener in one

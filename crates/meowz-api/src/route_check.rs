@@ -28,7 +28,14 @@ pub(crate) fn is_loopback(addr: SocketAddr) -> bool {
     addr.ip().to_canonical().is_loopback()
 }
 
-/// Installed only on the dedicated plain TCP router after verifying its bind.
+/// Marker installed exclusively by [`crate::ApiServer::trusted_local_router`]
+/// for host-authenticated local IPC (e.g., Unix socket verified with
+/// `SO_PEERCRED`). Never attach to a TCP listener.
+#[derive(Clone, Copy)]
+pub(crate) struct TrustedLocalPeer;
+
+/// Installed only on the dedicated plain TCP router after verifying its bind,
+/// or on [`crate::ApiServer::trusted_local_router`] alongside [`TrustedLocalPeer`].
 pub(crate) struct LoopbackController {
     session: u64,
     admitted: Semaphore,
@@ -57,6 +64,12 @@ impl LoopbackController {
     ) -> Result<&'a Arc<Self>, StatusCode> {
         let extensions = req.extensions();
         let controller = extensions.get::<Arc<Self>>().ok_or(StatusCode::NOT_FOUND)?;
+        if extensions.get::<TrustedLocalPeer>().is_some() {
+            if !state.auth_required() {
+                return Ok(controller);
+            }
+            return check_bearer(state, req).map(|()| controller);
+        }
         if !extensions
             .get::<ConnectInfo<SocketAddr>>()
             .is_some_and(|peer| is_loopback(peer.0))
@@ -64,19 +77,7 @@ impl LoopbackController {
         {
             return Err(StatusCode::NOT_FOUND);
         }
-        let mut authorization = req.headers().get_all(header::AUTHORIZATION).iter();
-        let bearer = authorization
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        if authorization.next().is_some()
-            || !bearer
-                .zip(state.secret.as_deref())
-                .is_some_and(|(token, secret)| token_matches(token, secret))
-        {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok(controller)
+        check_bearer(state, req).map(|()| controller)
     }
 
     fn generation(&self, revision: route_check::Revision) -> Option<u64> {
@@ -192,6 +193,22 @@ pub(crate) async fn check(
         Json(reply),
     )
         .into_response())
+}
+
+fn check_bearer(state: &AppState, req: &Request) -> Result<(), StatusCode> {
+    let mut authorization = req.headers().get_all(header::AUTHORIZATION).iter();
+    let bearer = authorization
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if authorization.next().is_some()
+        || !bearer
+            .zip(state.secret.as_deref())
+            .is_some_and(|(token, secret)| token_matches(token, secret))
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
 }
 
 fn valid_label(label: &str) -> bool {

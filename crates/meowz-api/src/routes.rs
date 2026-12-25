@@ -155,6 +155,9 @@ pub struct AppState {
     /// embedder; tests can scope a missing-feature gate to one router
     /// instead of poisoning the process-global `OnceLock` for siblings.
     pub listener_gate: Option<crate::ListenerGate>,
+    /// Cancelled when the embedder shuts down the API server so streaming
+    /// handlers and the traffic sampler exit promptly.
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 /// Handle to the running standalone DNS server (config `dns.listen`).
@@ -1154,18 +1157,24 @@ async fn get_connections(
     };
 
     if let Some(ws) = ws {
+        let shutdown = state.shutdown.clone();
         return ws.on_upgrade(move |mut socket| async move {
-            if socket
-                .send(Message::Text(connections_json(&state).await.into()))
-                .await
-                .is_err()
+            if shutdown.is_cancelled()
+                || socket
+                    .send(Message::Text(connections_json(&state).await.into()))
+                    .await
+                    .is_err()
             {
                 return;
             }
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
             ticker.tick().await;
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
                 if socket
                     .send(Message::Text(connections_json(&state).await.into()))
                     .await
@@ -1936,6 +1945,11 @@ fn subscribe_traffic_feed(state: &Arc<AppState>) -> broadcast::Receiver<Arc<str>
         .sender
         .lock()
         .expect("traffic feed lock poisoned");
+    if state.shutdown.is_cancelled() {
+        *guard = None;
+        let (_, rx) = broadcast::channel(1);
+        return rx;
+    }
     if let Some(tx) = guard.as_ref() {
         return tx.subscribe();
     }
@@ -1950,12 +1964,25 @@ fn subscribe_traffic_feed(state: &Arc<AppState>) -> broadcast::Receiver<Arc<str>
     state.tunnel.statistics().sample_traffic();
 
     let state = Arc::clone(state);
+    let shutdown = state.shutdown.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    let mut guard = state
+                        .traffic_feed
+                        .sender
+                        .lock()
+                        .expect("traffic feed lock poisoned");
+                    *guard = None;
+                    break;
+                }
+                _ = ticker.tick() => {}
+            }
             if tx.receiver_count() == 0 {
                 let mut guard = state
                     .traffic_feed
@@ -1979,15 +2006,20 @@ async fn get_traffic(
     State(state): State<Arc<AppState>>,
     MaybeWebSocket(ws): MaybeWebSocket,
 ) -> Response {
+    let shutdown = state.shutdown.clone();
     let feed = subscribe_traffic_feed(&state);
     if let Some(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
             let mut feed = feed;
             loop {
-                let frame = match feed.recv().await {
-                    Ok(frame) => frame,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                let frame = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    received = feed.recv() => match received {
+                        Ok(frame) => frame,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
                 };
                 if socket
                     .send(Message::Text(frame.as_ref().into()))
@@ -2000,17 +2032,21 @@ async fn get_traffic(
         });
     }
 
-    let stream = futures::stream::unfold(feed, |mut feed| async move {
+    let stream = futures::stream::unfold((feed, shutdown), |(mut feed, shutdown)| async move {
         loop {
-            match feed.recv().await {
-                Ok(frame) => {
-                    return Some((
-                        Ok::<String, std::convert::Infallible>(format!("{frame}\n")),
-                        feed,
-                    ));
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return None,
+                received = feed.recv() => match received {
+                    Ok(frame) => {
+                        return Some((
+                            Ok::<String, std::convert::Infallible>(format!("{frame}\n")),
+                            (feed, shutdown),
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
             }
         }
     });
@@ -7065,41 +7101,50 @@ async fn get_logs(
         Err(response) => return *response,
     };
     let structured = params.format.as_deref() == Some("structured");
+    let shutdown = state.shutdown.clone();
     let mut rx = state.log_tx.subscribe();
     if let Some(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
             loop {
-                match rx.recv().await {
-                    Ok(msg) if msg.level >= level => {
-                        if socket
-                            .send(Message::Text(log_json(&msg, structured).into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    received = rx.recv() => match received {
+                        Ok(msg) if msg.level >= level => {
+                            if socket
+                                .send(Message::Text(log_json(&msg, structured).into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
                 }
             }
         });
     }
 
-    let stream = futures::stream::unfold(rx, move |mut rx| async move {
+    let stream = futures::stream::unfold((rx, shutdown), move |(mut rx, shutdown)| async move {
         loop {
-            match rx.recv().await {
-                Ok(msg) if msg.level >= level => {
-                    return Some((
-                        Ok::<String, std::convert::Infallible>(format!(
-                            "{}\n",
-                            log_json(&msg, structured)
-                        )),
-                        rx,
-                    ));
-                }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return None,
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return None,
+                received = rx.recv() => match received {
+                    Ok(msg) if msg.level >= level => {
+                        return Some((
+                            Ok::<String, std::convert::Infallible>(format!(
+                                "{}\n",
+                                log_json(&msg, structured)
+                            )),
+                            (rx, shutdown),
+                        ));
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
             }
         }
     });
@@ -7154,25 +7199,31 @@ fn subscribe_memory_feed() -> broadcast::Receiver<Arc<str>> {
 }
 
 async fn get_memory(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     MaybeWebSocket(ws): MaybeWebSocket,
 ) -> Response {
+    let shutdown = state.shutdown.clone();
     let first: Arc<str> = Arc::from("{\"inuse\":0,\"oslimit\":0}");
     if let Some(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
-            if socket
-                .send(Message::Text(first.as_ref().into()))
-                .await
-                .is_err()
+            if shutdown.is_cancelled()
+                || socket
+                    .send(Message::Text(first.as_ref().into()))
+                    .await
+                    .is_err()
             {
                 return;
             }
             let mut feed = subscribe_memory_feed();
             loop {
-                let msg = match feed.recv().await {
-                    Ok(msg) => msg,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                let msg = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    received = feed.recv() => match received {
+                        Ok(msg) => msg,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
                 };
                 if socket
                     .send(Message::Text(msg.as_ref().into()))
@@ -7186,26 +7237,36 @@ async fn get_memory(
     }
 
     let feed = subscribe_memory_feed();
-    let stream = futures::stream::unfold((Some(first), feed), |(first, mut feed)| async move {
-        if let Some(first) = first {
-            return Some((
-                Ok::<String, std::convert::Infallible>(format!("{first}\n")),
-                (None, feed),
-            ));
-        }
-        loop {
-            match feed.recv().await {
-                Ok(msg) => {
-                    return Some((
-                        Ok::<String, std::convert::Infallible>(format!("{msg}\n")),
-                        (None, feed),
-                    ));
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+    let stream = futures::stream::unfold(
+        (Some(first), feed, shutdown),
+        |(first, mut feed, shutdown)| async move {
+            if shutdown.is_cancelled() {
+                return None;
             }
-        }
-    });
+            if let Some(first) = first {
+                return Some((
+                    Ok::<String, std::convert::Infallible>(format!("{first}\n")),
+                    (None, feed, shutdown),
+                ));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return None,
+                    received = feed.recv() => match received {
+                        Ok(msg) => {
+                            return Some((
+                                Ok::<String, std::convert::Infallible>(format!("{msg}\n")),
+                                (None, feed, shutdown),
+                            ));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    },
+                }
+            }
+        },
+    );
     Response::builder()
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from_stream(stream))
@@ -7214,7 +7275,7 @@ async fn get_memory(
 
 /// Parse the `VmRSS:` value (KiB, per procfs) out of a `/proc/self/status`
 /// payload and return it in bytes. `None` if the line is missing/malformed.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_vmrss_bytes(status: &str) -> Option<u64> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
@@ -7228,7 +7289,7 @@ fn parse_vmrss_bytes(status: &str) -> Option<u64> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn read_rss_bytes() -> u64 {
     // VmRSS is the same kernel counter sysinfo's Process::memory() exposes;
     // reading /proc directly keeps sysinfo (and its rayon/disk/network
@@ -7241,7 +7302,7 @@ async fn read_rss_bytes() -> u64 {
     parse_vmrss_bytes(&status).unwrap_or(0)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 async fn read_rss_bytes() -> u64 {
     tokio::task::spawn_blocking(|| {
         use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -7255,17 +7316,17 @@ async fn read_rss_bytes() -> u64 {
 }
 
 async fn read_os_memory_limit() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         read_os_memory_limit_linux().await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         0
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn read_os_memory_limit_linux() -> u64 {
     // Try cgroup v2 memory limit first, fall back to rlimit.
     if let Ok(s) = tokio::fs::read_to_string("/sys/fs/cgroup/memory.max").await {
@@ -8461,6 +8522,7 @@ mod outbound_flush_tests {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -8822,6 +8884,7 @@ mod global_route_binding_tests {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -9275,6 +9338,7 @@ mod listener_dead_target_tests {
             cors: Default::default(),
             managed_effective_config: false,
             managed_fallback_geoip: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -9500,6 +9564,7 @@ mod anytls_listeners_api_tests {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -9940,5 +10005,147 @@ mod managed_fallback_geoip_tests {
         );
         primary_task.abort();
         fallback_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use futures::StreamExt as _;
+    use std::future::IntoFuture as _;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn open_http_stream(addr: SocketAddr, path: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(n, 0, "unexpected EOF before headers on {path}");
+            buf.push(byte[0]);
+            assert!(buf.len() < 4096, "oversized response headers on {path}");
+        }
+        let head = String::from_utf8_lossy(&buf);
+        assert!(
+            head.starts_with("HTTP/1.1 200 "),
+            "bad status on {path}: {head}"
+        );
+        stream
+    }
+
+    async fn wait_http_eof(mut stream: TcpStream, path: &str) {
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+            .await
+            .unwrap_or_else(|_| panic!("HTTP stream {path} did not end after shutdown"))
+            .unwrap();
+    }
+
+    async fn wait_ws_closed(
+        mut ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        path: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(frame)) = ws.next().await {
+                if matches!(frame, tokio_tungstenite::tungstenite::Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("WS stream {path} did not close after shutdown"));
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_terminates_streams_and_clears_traffic_feed() {
+        let resolver = Arc::new(meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::Normal,
+            meowz_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let server = crate::ApiServer::new(
+            Tunnel::new(resolver),
+            None,
+            None,
+            Default::default(),
+            None,
+            Arc::new(RwLock::new(RawConfig::default())),
+            broadcast::channel(16).0,
+            Arc::new(DashMap::new()),
+            Arc::new(RwLock::new(HashMap::new())),
+            Default::default(),
+            Default::default(),
+            vec![],
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+        );
+        let state = Arc::clone(&server.state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(axum::serve(listener, server.router()).into_future());
+
+        let (traffic_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/traffic"))
+            .await
+            .unwrap();
+        let (logs_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/logs"))
+            .await
+            .unwrap();
+        let (conns_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/connections"))
+            .await
+            .unwrap();
+        let (mem_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/memory"))
+            .await
+            .unwrap();
+
+        let traffic_http = open_http_stream(addr, "/traffic").await;
+        let logs_http = open_http_stream(addr, "/logs").await;
+        let mem_http = open_http_stream(addr, "/memory").await;
+
+        assert!(
+            state.traffic_feed.sender.lock().unwrap().is_some(),
+            "traffic feed sender should be active while subscribers are connected"
+        );
+
+        server.shutdown();
+
+        tokio::join!(
+            wait_ws_closed(traffic_ws, "/traffic"),
+            wait_ws_closed(logs_ws, "/logs"),
+            wait_ws_closed(conns_ws, "/connections"),
+            wait_ws_closed(mem_ws, "/memory"),
+            wait_http_eof(traffic_http, "/traffic"),
+            wait_http_eof(logs_http, "/logs"),
+            wait_http_eof(mem_http, "/memory"),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.traffic_feed.sender.lock().unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("traffic_feed.sender was not cleared after shutdown");
+
+        let mut after_shutdown = subscribe_traffic_feed(&state);
+        assert!(matches!(
+            after_shutdown.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        assert!(state.traffic_feed.sender.lock().unwrap().is_none());
+
+        server_task.abort();
     }
 }

@@ -14,6 +14,7 @@ use meowz_tunnel::Tunnel;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::future::IntoFuture as _;
 use std::pin::Pin;
 use std::task::Context;
 use tokio::io::{duplex, DuplexStream, ReadBuf};
@@ -182,6 +183,7 @@ fn fixture_state(secret: Option<&str>) -> AppState {
         managed_fallback_geoip: None,
         listener_gate: None,
         cors: Default::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
     }
 }
 
@@ -318,6 +320,7 @@ fn attach_tls(
 #[tokio::test(start_paused = true)]
 async fn paw_route_check_contract() {
     let _config_lane = crate::routes::CONFIG_MUTATION.lock().await;
+    let _route_guard = meowz_common::route_check::test_isolate();
     let (root, tls) = certificate();
     let controller = Arc::new(LoopbackController {
         test_root: Some(root),
@@ -740,4 +743,208 @@ async fn route_check_does_not_reenter_a_proxy_for_dns() {
         std::io::ErrorKind::Unsupported
     );
     assert!(dials.try_recv().is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trusted_local_router_serves_unix_socket_and_enforces_origin_and_secret() {
+    use futures::StreamExt as _;
+
+    let _config_lane = crate::routes::CONFIG_MUTATION.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("controller.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    let (local, mut local_dials) = MockProxy::new("Local", AdapterType::Socks5, false);
+    let resolver = meowz_dns::Resolver::new(
+        vec![],
+        vec![],
+        meowz_common::DnsMode::Normal,
+        meowz_trie::DomainTrie::new(),
+        true,
+        false,
+    );
+    let tunnel = Tunnel::new(Arc::new(resolver));
+    let mut proxies: std::collections::HashMap<smol_str::SmolStr, Arc<dyn Proxy>> =
+        std::collections::HashMap::new();
+    proxies.insert("Local".into(), Arc::<MockProxy>::clone(&local));
+    tunnel.update_proxies(proxies, Default::default());
+
+    let raw = Arc::new(RwLock::new(
+        meowz_config::parse_raw_yaml("proxies: [{name: Local}]").unwrap(),
+    ));
+    let (log_tx, _) = tokio::sync::broadcast::channel(16);
+    let server = crate::ApiServer::new(
+        tunnel,
+        None,
+        None,
+        Default::default(),
+        None,
+        raw,
+        log_tx.clone(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        vec![],
+        None,
+        Default::default(),
+        Default::default(),
+        None,
+    );
+    let task = tokio::spawn(axum::serve(listener, server.trusted_local_router()).into_future());
+
+    async fn unix_http(
+        path: &std::path::Path,
+        method: &str,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+        let mut req =
+            format!("{method} {uri} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        for (name, value) in extra_headers {
+            req.push_str(name);
+            req.push_str(": ");
+            req.push_str(value);
+            req.push_str("\r\n");
+        }
+        if !body.is_empty() {
+            use std::fmt::Write as _;
+            req.push_str("Content-Type: application/json\r\n");
+            write!(req, "Content-Length: {}\r\n", body.len()).unwrap();
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let status = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, body.to_owned())
+    }
+
+    let (status, _) = unix_http(&sock_path, "GET", "/proxies", &[], "").await;
+    assert_eq!(status, 200);
+
+    let (status, body) = unix_http(&sock_path, "GET", "/version", &[], "").await;
+    assert_eq!(status, 200);
+    let version: Value = serde_json::from_str(&body).unwrap();
+    let gen = version["capabilities"]["route-http-check-v1"]["generation"]
+        .as_u64()
+        .unwrap();
+
+    local.actions.lock().push_back(Action::Fail);
+    let check_body = payload(gen, "Local", None, "gstatic204").to_string();
+    let (status, _) = unix_http(&sock_path, "POST", ROUTE, &[], &check_body).await;
+    assert_eq!(status, 502);
+    assert_eq!(local_dials.try_recv().unwrap().host, "www.gstatic.com");
+
+    let (status, _) = unix_http(&sock_path, "GET", "/logbook", &[], "").await;
+    assert_eq!(status, 200);
+    let (status, _) = unix_http(&sock_path, "GET", "/traffic/ledger", &[], "").await;
+    assert_eq!(status, 200);
+
+    let ws_stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/logs", ws_stream)
+        .await
+        .unwrap();
+    log_tx
+        .send(crate::log_stream::LogMessage {
+            level: crate::log_stream::LogLevel::Info,
+            payload: "trusted-local-ws".into(),
+            time: time::OffsetDateTime::now_utc(),
+        })
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
+        panic!("expected text frame, got {frame:?}");
+    };
+    assert!(text.contains("trusted-local-ws"));
+    drop(ws);
+
+    let (status, _) = unix_http(
+        &sock_path,
+        "GET",
+        "/proxies",
+        &[("Origin", "https://evil.example")],
+        "",
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, _) = unix_http(
+        &sock_path,
+        "GET",
+        "/proxies",
+        &[("Sec-Fetch-Site", "cross-site")],
+        "",
+    )
+    .await;
+    assert_eq!(status, 403);
+    task.abort();
+
+    // With a secret configured, Bearer auth stays enforced on trusted_local_router.
+    let secret_sock = dir.path().join("controller-secret.sock");
+    let secret_listener = tokio::net::UnixListener::bind(&secret_sock).unwrap();
+    let secret_resolver = meowz_dns::Resolver::new(
+        vec![],
+        vec![],
+        meowz_common::DnsMode::Normal,
+        meowz_trie::DomainTrie::new(),
+        true,
+        false,
+    );
+    let secret_server = crate::ApiServer::new(
+        Tunnel::new(Arc::new(secret_resolver)),
+        None,
+        Some("local-test-secret".into()),
+        Default::default(),
+        None,
+        Arc::new(RwLock::new(
+            meowz_config::parse_raw_yaml("proxies: [{name: Local}]").unwrap(),
+        )),
+        tokio::sync::broadcast::channel(4).0,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        vec![],
+        None,
+        Default::default(),
+        Default::default(),
+        None,
+    );
+    let secret_task = tokio::spawn(
+        axum::serve(secret_listener, secret_server.trusted_local_router()).into_future(),
+    );
+    let (status, _) = unix_http(&secret_sock, "GET", "/version", &[], "").await;
+    assert_eq!(status, 401);
+    let (status, _) = unix_http(&secret_sock, "POST", ROUTE, &[], &check_body).await;
+    assert_eq!(status, 401);
+    let (status, body) = unix_http(
+        &secret_sock,
+        "GET",
+        "/version",
+        &[("Authorization", SECRET)],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let auth_version: Value = serde_json::from_str(&body).unwrap();
+    assert!(auth_version["capabilities"]["route-http-check-v1"]["generation"].is_u64());
+    secret_task.abort();
 }

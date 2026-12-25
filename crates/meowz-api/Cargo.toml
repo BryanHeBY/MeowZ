@@ -19,6 +19,8 @@ adaptive = ["meowz-proxy/adaptive", "meowz-config/adaptive", "meowz-tunnel/adapt
 # out (ADR-0007 caps) — a configured endpoint there parses fine and the
 # startup path warns that it is not compiled into this build.
 api-tls = ["dep:boring", "dep:tokio-boring", "dep:socket2", "axum/http2"]
+probe = ["dep:rand"]
+embedded-runtime = []
 listener-tun = ["meowz-listener/listener-tun"]
 
 [dependencies]
@@ -31,6 +33,8 @@ meowz-proxy = { workspace = true, default-features = false }
 meowz-rules = { workspace = true }
 meowz-listener = { workspace = true, default-features = false, optional = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+rand = { workspace = true, optional = true }
 axum = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
@@ -72,7 +76,7 @@ windows-sys = { version = "0.60", features = [
     "Win32_Security_Authorization",
 ] }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 
 [dev-dependencies]

@@ -101,6 +101,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -146,6 +147,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -198,6 +200,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -868,6 +871,7 @@ async fn external_ui_serves_static_directory() {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
     });
     let app = create_router(state);
 
@@ -1172,6 +1176,7 @@ async fn provider_members_carry_provider_name() {
 async fn provider_member_delay_resolves_through_proxies_route() {
     let nodes = socks5_nodes(&["hk-01"], spawn_socks5_relay().await);
     let state = state_with_file_providers(AIRPORT_CONFIG, &[("airport", nodes.as_str())]).await;
+    let _route_guard = meowz_common::route_check::test_isolate();
     let origin = spawn_sub_origin("").await;
     let url = format!("http://{origin}/generate_204");
 
@@ -1286,6 +1291,7 @@ rules: ['MATCH,PROXY']
         &[("disabled-hc", nodes.as_str()), ("no-url", nodes.as_str())],
     )
     .await;
+    let _route_guard = meowz_common::route_check::test_isolate();
     let node = |name: &str| {
         let provider = Arc::clone(state.proxy_providers.get(name).unwrap().value());
         provider
@@ -6148,6 +6154,7 @@ mod delay_support {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -6212,6 +6219,7 @@ mod delay_support {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 }
@@ -6281,6 +6289,7 @@ async fn subscription_add_distinguishes_early_conflict_from_applied_without_save
 #[tokio::test]
 async fn invalid_delay_query_does_not_unfix_or_update_member_health() {
     let _globals_lane = process_globals_lane().await;
+    let _route_guard = meowz_common::route_check::test_isolate();
     let a = TestAdapter::new("A", DialBehavior::InstantOk);
     let dials = Arc::clone(&a.dial_starts);
     let a = a.into_proxy();
@@ -6312,6 +6321,7 @@ async fn delay_probe_survives_unrelated_patch_but_cannot_publish_after_selection
     use meowz_common::ProxyAdapter as _;
     use std::time::Duration;
     let _globals_lane = process_globals_lane().await;
+    let _route_guard = meowz_common::route_check::test_isolate();
     let a = TestAdapter::new(
         "A",
         DialBehavior::SleepThenError(Duration::from_millis(200)),
@@ -6379,6 +6389,7 @@ async fn delay_probe_survives_unrelated_patch_but_cannot_publish_after_selection
 async fn fallback_probe_cannot_publish_after_automatic_handoff() {
     use std::time::Duration;
     let _globals_lane = process_globals_lane().await;
+    let _route_guard = meowz_common::route_check::test_isolate();
     for returned_to_first in [false, true] {
         let first = TestAdapter::new(
             "first",
@@ -6414,6 +6425,7 @@ async fn fallback_probe_cannot_publish_after_automatic_handoff() {
 
 #[tokio::test]
 async fn a1_get_proxy_delay_ok_records_delay() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let adapter = TestAdapter::new(
         "T",
         DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
@@ -6446,6 +6458,7 @@ async fn a1_get_proxy_delay_ok_records_delay() {
 /// an earlier one fails.
 #[tokio::test]
 async fn b_series_delay_error_table() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     struct Case {
         label: &'static str,
         path: String,
@@ -6526,6 +6539,7 @@ async fn b_series_delay_error_table() {
 
 #[tokio::test]
 async fn b6_immediate_error_is_503() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let adapter = TestAdapter::new("T", DialBehavior::ImmediateError).into_proxy();
     let state = state_with_proxies(vec![("T", adapter)]);
     let app = create_router(state);
@@ -6544,6 +6558,7 @@ async fn b6_immediate_error_is_503() {
 
 #[tokio::test]
 async fn b7_dial_exceeds_timeout_is_504() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // Post-M1.G-2b: `url_test` now distinguishes `UrlTestError::Timeout` from
     // transport errors, so a dial that overshoots the probe budget surfaces
     // as 504 "Timeout" — matching upstream `hub/route/proxies.go::getProxyDelay`
@@ -6565,6 +6580,7 @@ async fn b7_dial_exceeds_timeout_is_504() {
 
 #[tokio::test]
 async fn d1_group_delay_ok_all_members_reported() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let a = TestAdapter::new(
         "A",
         DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
@@ -6634,6 +6650,7 @@ async fn d2_d3_group_delay_404_table() {
 
 #[tokio::test]
 async fn d4_group_delay_timeout_hits_504() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // Every member sleeps past the group-wide deadline → 504 Timeout.
     let a = TestAdapter::new(
         "A",
@@ -6656,6 +6673,7 @@ async fn d4_group_delay_timeout_hits_504() {
 
 #[tokio::test]
 async fn d5_group_delay_records_into_each_member_history() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let a = TestAdapter::new(
         "A",
         DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
@@ -6684,6 +6702,7 @@ async fn d5_group_delay_records_into_each_member_history() {
 /// dropped from the probe and the response.
 #[tokio::test]
 async fn d6_group_delay_reports_provider_slot_members() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let a = TestAdapter::new(
         "A",
         DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
@@ -6726,6 +6745,7 @@ async fn d6_group_delay_reports_provider_slot_members() {
 /// their histories.
 #[tokio::test]
 async fn d7_group_delay_leaves_out_failed_members() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let ok = TestAdapter::new("ok", DialBehavior::InstantOk).into_proxy();
     let refused = TestAdapter::new("refused", DialBehavior::ImmediateError).into_proxy();
     let bad_status =
@@ -6766,6 +6786,7 @@ async fn d7_group_delay_leaves_out_failed_members() {
 /// left out, and the members that passed before it are the answer.
 #[tokio::test]
 async fn d8_group_delay_at_the_deadline_reports_the_members_that_passed() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let fast = TestAdapter::new(
         "fast",
         DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
@@ -6800,6 +6821,7 @@ async fn d8_group_delay_at_the_deadline_reports_the_members_that_passed() {
 /// or ran out of time, and an empty group has none that could.
 #[tokio::test]
 async fn d9_group_delay_is_504_when_no_member_passes() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     struct Case {
         label: &'static str,
         members: Vec<(&'static str, DialBehavior)>,
@@ -6899,6 +6921,7 @@ async fn c2_get_proxy_delay_wrong_auth_401() {
 
 #[tokio::test]
 async fn c3_get_proxy_delay_correct_auth_200() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let adapter = TestAdapter::new(
         "T",
         DialBehavior::SleepThenOk(std::time::Duration::from_millis(5)),
@@ -6943,6 +6966,7 @@ async fn c4_get_group_delay_missing_auth_401() {
 
 #[tokio::test]
 async fn e1_group_delay_dials_all_members_concurrently() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // 5 members, each sleeps 100ms. If dispatched in parallel the 5 dial
     // starts must cluster within a narrow window; serial dispatch would
     // space them ~100ms apart.
@@ -6988,6 +7012,7 @@ async fn e1_group_delay_dials_all_members_concurrently() {
 
 #[tokio::test]
 async fn e1b_group_delay_limits_large_group_inflight_probes() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // 17 members with the production group limit of 16. The first 16 may
     // start immediately, but the final member must wait for an earlier probe
     // to finish instead of creating an unbounded burst.
@@ -7031,6 +7056,7 @@ async fn e1b_group_delay_limits_large_group_inflight_probes() {
 
 #[tokio::test]
 async fn e2_group_delay_total_walltime_bounded_by_timeout() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // 3 instant-ok members with a generous budget; total wall time should
     // be well under 100ms. Guards against accidental serial dispatch (which
     // would still be fast here, but guards the floor).
@@ -7052,6 +7078,7 @@ async fn e2_group_delay_total_walltime_bounded_by_timeout() {
 
 #[tokio::test]
 async fn e5_group_delay_url_test_no_reselection() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // UrlTestGroup::current() is driven by pick_for_dial(), which is
     // called only from its own dial_tcp — not from the delay endpoint
     // (which walks members directly). Probing the group must NOT change
@@ -7086,6 +7113,7 @@ async fn e5_group_delay_url_test_no_reselection() {
 
 #[tokio::test]
 async fn g1_get_proxy_delay_route_is_under_proxies_tree() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // Regression guard: the handler must be reachable at /proxies/:name/delay,
     // NOT under /api/proxies/... (which was the wrong tree in an early draft).
     let adapter = TestAdapter::new(
@@ -7105,6 +7133,7 @@ async fn g1_get_proxy_delay_route_is_under_proxies_tree() {
 
 #[tokio::test]
 async fn g2_get_group_delay_route_is_singular_group_not_groups() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // Upstream mihomo uses singular `/group/:name/delay`, NOT `/groups/...`.
     // Dashboards expect this exact path — matching it byte-for-byte is the
     // whole point of this feature.
@@ -7130,6 +7159,7 @@ async fn g2_get_group_delay_route_is_singular_group_not_groups() {
 
 #[tokio::test]
 async fn g3_get_proxy_delay_url_encoded_name() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // Axum path decodes %20 → space before matching. Proxy name with a space
     // must round-trip.
     let adapter = TestAdapter::new(
@@ -7157,6 +7187,7 @@ async fn g3_get_proxy_delay_url_encoded_name() {
 
 #[tokio::test]
 async fn h_series_expected_status_table() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // Merge of h1..h4: identical setup (one `TestAdapter` whose canned HTTP
     // response carries a configurable status line, probed via
     // `/proxies/T/delay`), varying only the canned status, the `expected`
@@ -7260,6 +7291,7 @@ async fn h_series_expected_status_table() {
 
 #[tokio::test]
 async fn h5_group_member_bad_status_is_left_out() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // A group member whose HTTP response is 500 is missing from the map,
     // next to a successful member: a per-member failure is neither a
     // top-level error nor a `0` entry, as in mihomo.
@@ -7278,6 +7310,7 @@ async fn h5_group_member_bad_status_is_left_out() {
 
 #[tokio::test]
 async fn h6_sleep_then_transport_error_is_503() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     // Dial takes a real-but-bounded amount of time and then errors — tests
     // that a transport failure which does NOT overshoot the probe budget
     // still produces 503, not 504. Distinguishes the two error axes now
@@ -7372,6 +7405,7 @@ fn chain_health_path(name: &str, dialer: &str) -> String {
 /// and nothing is recorded: no delay, no chain verdict.
 #[tokio::test]
 async fn chain_health_gives_each_member_a_verdict() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let ChainHealthFixture {
         state,
         probed,
@@ -7415,6 +7449,7 @@ async fn chain_health_gives_each_member_a_verdict() {
 /// A single proxy serves as the dialer too.
 #[tokio::test]
 async fn chain_health_takes_a_single_proxy_as_the_dialer() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let state = chain_health_fixture().state;
     let resp = delay_req(create_router(state), chain_health_path("daniel", "SG")).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -7782,6 +7817,7 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -8029,6 +8065,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
     });
 
     let resp = create_router(state)
@@ -14229,6 +14266,7 @@ async fn rematch_name_rule_shows_on_rules() {
 /// effects. mihomo reports it as a generic delay-test error (503).
 #[tokio::test]
 async fn rematch_leaf_delay_fails_as_transport_error() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let state = rematch_state();
     let (status, _) = get_json(
         &state,
@@ -14750,6 +14788,7 @@ async fn get_proxy_reports_dns_leaf_shape() {
 /// runs for it.
 #[tokio::test]
 async fn rematch_member_group_delay_reports_failed_probe() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     let ok = TestAdapter::new("ok", DialBehavior::InstantOk).into_proxy();
     let rematch: Arc<dyn Proxy> =
         Arc::new(meowz_config::proxy_parser::WrappedProxy::new(Box::new(
@@ -14778,6 +14817,7 @@ async fn rematch_member_group_delay_reports_failed_probe() {
 #[cfg(feature = "adaptive")]
 #[tokio::test]
 async fn adaptive_speed_test_honors_cap_and_applies_eligible_samples_by_default() {
+    let _route_guard = meowz_common::route_check::test_isolate();
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
