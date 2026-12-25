@@ -1,5 +1,5 @@
 use dashmap::DashMap;
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use meowz_api::log_stream::{LogBroadcastLayer, LogLevel, LogMessage};
 use meowz_api::routes::{create_router, AppState};
 use meowz_common::DnsMode;
@@ -403,4 +403,145 @@ fn logs_registry_path_delivers_info_and_debug_to_broadcast_layer() {
         "debug payload mismatch: {}",
         msg2.payload
     );
+}
+
+// ── F. WebSocket heartbeat (Ping/Pong) & client Close handling ────
+
+async fn recv_pong_payload(ws: &mut WsStream, expected: &[u8], timeout: Duration) {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for Pong({expected:?})"
+        );
+        match tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("WS recv timed out waiting for Pong")
+            .expect("WS stream ended before Pong")
+            .expect("WS recv error waiting for Pong")
+        {
+            WsMessage::Pong(payload) => {
+                assert_eq!(payload.as_ref(), expected, "Pong payload mismatch");
+                return;
+            }
+            WsMessage::Text(_) | WsMessage::Binary(_) | WsMessage::Ping(_) => continue,
+            other => panic!("unexpected WS frame while waiting for Pong: {other:?}"),
+        }
+    }
+}
+
+async fn assert_ws_closes_cleanly(ws: &mut WsStream) {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    ws.send(WsMessage::Close(None))
+        .await
+        .expect("send Close frame");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "WS did not close cleanly within 1s");
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(WsMessage::Close(_))) | None) => return,
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(err))) => panic!("unexpected WS error during close: {err}"),
+            Err(_) => panic!("WS did not close cleanly within 1s"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn traffic_ws_replies_to_ping_with_matching_pong_and_honors_close() {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let (state, _) = make_state();
+    let (addr, server) = spawn_server(state).await;
+    let mut ws = ws_connect(&format!("ws://127.0.0.1:{}/traffic", addr.port())).await;
+
+    ws.send(WsMessage::Ping(b"traffic-1".as_slice().into()))
+        .await
+        .unwrap();
+    recv_pong_payload(&mut ws, b"traffic-1", Duration::from_millis(500)).await;
+
+    let sample_text = loop {
+        match tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("no /traffic text frame within 2s")
+            .expect("/traffic stream ended")
+            .expect("/traffic recv error")
+        {
+            WsMessage::Text(text) => break text.to_string(),
+            WsMessage::Pong(_) => panic!("received unexpected duplicate Pong"),
+            _ => continue,
+        }
+    };
+    let sample: serde_json::Value = serde_json::from_str(&sample_text).unwrap();
+    assert!(sample["up"].is_u64());
+    assert!(sample["down"].is_u64());
+
+    ws.send(WsMessage::Ping(b"traffic-2".as_slice().into()))
+        .await
+        .unwrap();
+    recv_pong_payload(&mut ws, b"traffic-2", Duration::from_millis(500)).await;
+
+    assert_ws_closes_cleanly(&mut ws).await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_ws_replies_to_ping_while_idle_and_honors_close() {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let (state, log_tx) = make_state();
+    let (addr, server) = spawn_server(state).await;
+    let mut ws = ws_connect(&format!("ws://127.0.0.1:{}/logs?level=info", addr.port())).await;
+
+    ws.send(WsMessage::Ping(b"logs-idle".as_slice().into()))
+        .await
+        .unwrap();
+    recv_pong_payload(&mut ws, b"logs-idle", Duration::from_millis(500)).await;
+
+    log_tx.send(log_msg(LogLevel::Info, "after-ping")).unwrap();
+    let text = recv_text(&mut ws).await;
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["payload"], "after-ping");
+
+    assert_ws_closes_cleanly(&mut ws).await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_and_memory_ws_reply_to_ping_and_honor_close() {
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let (state, _) = make_state();
+    let (addr, server) = spawn_server(state).await;
+
+    let mut conn_ws = ws_connect(&format!(
+        "ws://127.0.0.1:{}/connections?interval=60000",
+        addr.port()
+    ))
+    .await;
+    let initial_conn = recv_text(&mut conn_ws).await;
+    assert!(serde_json::from_str::<serde_json::Value>(&initial_conn).is_ok());
+    conn_ws
+        .send(WsMessage::Ping(b"conn-idle".as_slice().into()))
+        .await
+        .unwrap();
+    recv_pong_payload(&mut conn_ws, b"conn-idle", Duration::from_millis(500)).await;
+    assert_ws_closes_cleanly(&mut conn_ws).await;
+
+    let mut mem_ws = ws_connect(&format!("ws://127.0.0.1:{}/memory", addr.port())).await;
+    let initial_mem = recv_text(&mut mem_ws).await;
+    assert!(serde_json::from_str::<serde_json::Value>(&initial_mem).is_ok());
+    mem_ws
+        .send(WsMessage::Ping(b"mem-idle".as_slice().into()))
+        .await
+        .unwrap();
+    recv_pong_payload(&mut mem_ws, b"mem-idle", Duration::from_millis(500)).await;
+    assert_ws_closes_cleanly(&mut mem_ws).await;
+
+    server.abort();
 }

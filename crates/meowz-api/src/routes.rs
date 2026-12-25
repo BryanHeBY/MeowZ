@@ -1187,17 +1187,29 @@ async fn get_connections(
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
             ticker.tick().await;
             loop {
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => break,
-                    _ = ticker.tick() => {}
-                }
-                if socket
-                    .send(Message::Text(connections_json(&state).await.into()))
-                    .await
-                    .is_err()
-                {
+                if shutdown.is_cancelled() {
+                    close_ws_gracefully(&mut socket).await;
                     break;
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => {
+                        close_ws_gracefully(&mut socket).await;
+                        break;
+                    }
+                    incoming = socket.recv() => {
+                        if !handle_ws_incoming(&mut socket, incoming).await {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if socket
+                            .send(Message::Text(connections_json(&state).await.into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -2019,6 +2031,41 @@ fn subscribe_traffic_feed(state: &Arc<AppState>) -> broadcast::Receiver<Arc<str>
     rx
 }
 
+/// Bound flushing a WebSocket Pong/Close control frame so a wedged peer
+/// cannot pin the handler task indefinitely.
+const WS_CONTROL_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Drive one inbound frame on a server-push WebSocket (`/traffic`, `/logs`,
+/// `/memory`, `/connections`). Returns `true` while open, `false` on close/error.
+async fn handle_ws_incoming(
+    socket: &mut axum::extract::ws::WebSocket,
+    incoming: Option<Result<Message, axum::Error>>,
+) -> bool {
+    use futures::SinkExt;
+    match incoming {
+        Some(Ok(Message::Ping(_))) => {
+            // `tungstenite` automatically queues the matching Pong(payload)
+            // when `recv()` reads Ping; flushing pushes it out immediately
+            // even while the server-push feed is idle (no duplicate Pong).
+            matches!(
+                tokio::time::timeout(WS_CONTROL_FLUSH_TIMEOUT, socket.flush()).await,
+                Ok(Ok(()))
+            )
+        }
+        Some(Ok(Message::Close(_))) => {
+            let _ = tokio::time::timeout(WS_CONTROL_FLUSH_TIMEOUT, socket.flush()).await;
+            false
+        }
+        Some(Ok(Message::Pong(_) | Message::Text(_) | Message::Binary(_))) => true,
+        Some(Err(_)) | None => false,
+    }
+}
+
+async fn close_ws_gracefully(socket: &mut axum::extract::ws::WebSocket) {
+    use futures::SinkExt;
+    let _ = tokio::time::timeout(WS_CONTROL_FLUSH_TIMEOUT, socket.close()).await;
+}
+
 async fn get_traffic(
     State(state): State<Arc<AppState>>,
     MaybeWebSocket(ws): MaybeWebSocket,
@@ -2029,21 +2076,36 @@ async fn get_traffic(
         return ws.on_upgrade(move |mut socket| async move {
             let mut feed = feed;
             loop {
-                let frame = tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => break,
-                    received = feed.recv() => match received {
-                        Ok(frame) => frame,
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
-                };
-                if socket
-                    .send(Message::Text(frame.as_ref().into()))
-                    .await
-                    .is_err()
-                {
+                if shutdown.is_cancelled() {
+                    close_ws_gracefully(&mut socket).await;
                     break;
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => {
+                        close_ws_gracefully(&mut socket).await;
+                        break;
+                    }
+                    incoming = socket.recv() => {
+                        if !handle_ws_incoming(&mut socket, incoming).await {
+                            break;
+                        }
+                    }
+                    received = feed.recv() => match received {
+                        Ok(frame) => {
+                            if socket
+                                .send(Message::Text(frame.as_ref().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            close_ws_gracefully(&mut socket).await;
+                            break;
+                        }
+                    },
                 }
             }
         });
@@ -7123,9 +7185,20 @@ async fn get_logs(
     if let Some(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
             loop {
+                if shutdown.is_cancelled() {
+                    close_ws_gracefully(&mut socket).await;
+                    break;
+                }
                 tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => break,
+                    () = shutdown.cancelled() => {
+                        close_ws_gracefully(&mut socket).await;
+                        break;
+                    }
+                    incoming = socket.recv() => {
+                        if !handle_ws_incoming(&mut socket, incoming).await {
+                            break;
+                        }
+                    }
                     received = rx.recv() => match received {
                         Ok(msg) if msg.level >= level => {
                             if socket
@@ -7137,7 +7210,10 @@ async fn get_logs(
                             }
                         }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            close_ws_gracefully(&mut socket).await;
+                            break;
+                        }
                     },
                 }
             }
@@ -7233,21 +7309,36 @@ async fn get_memory(
             }
             let mut feed = subscribe_memory_feed();
             loop {
-                let msg = tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => break,
-                    received = feed.recv() => match received {
-                        Ok(msg) => msg,
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
-                };
-                if socket
-                    .send(Message::Text(msg.as_ref().into()))
-                    .await
-                    .is_err()
-                {
+                if shutdown.is_cancelled() {
+                    close_ws_gracefully(&mut socket).await;
                     break;
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => {
+                        close_ws_gracefully(&mut socket).await;
+                        break;
+                    }
+                    incoming = socket.recv() => {
+                        if !handle_ws_incoming(&mut socket, incoming).await {
+                            break;
+                        }
+                    }
+                    received = feed.recv() => match received {
+                        Ok(msg) => {
+                            if socket
+                                .send(Message::Text(msg.as_ref().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            close_ws_gracefully(&mut socket).await;
+                            break;
+                        }
+                    },
                 }
             }
         });
