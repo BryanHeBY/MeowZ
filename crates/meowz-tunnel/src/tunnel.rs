@@ -62,6 +62,10 @@ pub trait ConnectionOwnerLookup: Send + Sync {
     ) -> Option<ProcessInfo>;
 }
 
+/// Runtime pre-routing predicate that sends matching non-internal flows
+/// directly to `DIRECT` after owner attribution and Fake-IP restoration.
+pub type DirectBypassPredicate = Arc<dyn Fn(&Metadata) -> bool + Send + Sync>;
+
 pub struct RouteTable {
     pub rules: Arc<Vec<Box<dyn Rule>>>,
     pub domain_index: Arc<DomainIndex>,
@@ -270,6 +274,11 @@ pub struct TunnelInner {
     /// `off` suppresses queued ledger scans too.
     process_policy: Arc<ProcessLookupPolicy>,
     connection_owner_lookup: Option<Arc<dyn ConnectionOwnerLookup>>,
+    /// Hot-swappable pre-routing direct bypass hook (e.g. per-app exclusion).
+    /// When installed, `apply_connection_owner` still runs even under
+    /// `find-process-mode: off` (skipping internal flows) so the predicate
+    /// always sees the flow owner after Fake-IP restoration.
+    direct_bypass: RwLock<Option<DirectBypassPredicate>>,
     /// Test seam: a deterministic counted replacement for the platform
     /// socket-table scan in [`Self::flow_process`]. `None` in production.
     #[cfg(test)]
@@ -661,6 +670,63 @@ impl TunnelInner {
         unmapped && resolver.reverse_lookup(ip).is_none()
     }
 
+    pub fn has_direct_bypass_predicate(&self) -> bool {
+        self.direct_bypass.read().is_some()
+    }
+
+    pub fn should_direct_bypass(&self, metadata: &Metadata) -> bool {
+        if metadata.is_internal() {
+            return false;
+        }
+        let predicate = self.direct_bypass.read().as_ref().map(Arc::clone);
+        predicate.is_some_and(|predicate| predicate(metadata))
+    }
+
+    /// Evaluate the hot-updatable direct bypass predicate after Fake-IP
+    /// restoration and before `TunnelMode` (including `Global`), special
+    /// route overrides, and rule matching. Records the aggregate
+    /// `("DirectBypass", "DIRECT")` bucket in `stats.rule_match` while leaving
+    /// per-rule `route.rule_stats` counters untouched.
+    fn resolve_direct_bypass(
+        &self,
+        route: &Arc<RouteTable>,
+        metadata: &Metadata,
+        record_hit: bool,
+        deferred: Option<&mut DecisionHits>,
+    ) -> Option<ResolvedTarget> {
+        if !self.should_direct_bypass(metadata) {
+            return None;
+        }
+        let adapter = route.proxies.get("DIRECT").map_or_else(
+            || Arc::clone(&self.direct) as Arc<dyn ProxyAdapter>,
+            |p| Arc::clone(p) as Arc<dyn ProxyAdapter>,
+        );
+        if record_hit {
+            self.stats.rule_match.increment("DirectBypass", "DIRECT");
+        } else if let Some(hits) = deferred {
+            hits.outcome = Some(("DirectBypass", "DIRECT"));
+        }
+        conn_note!(Rule, "DirectBypass → DIRECT");
+        Some(ResolvedTarget {
+            adapter,
+            rule_name: SmolStr::new_static("DirectBypass"),
+            rule_payload: SmolStr::default(),
+            route: Arc::clone(route),
+        })
+    }
+
+    fn mark_direct_bypass_process_skipped(
+        &self,
+        metadata: &Metadata,
+        process_mode: ProcessLookupMode,
+    ) {
+        if process_mode == ProcessLookupMode::Always
+            && metadata.flow_lookup.process_outcome().is_none()
+        {
+            metadata.flow_lookup.record_process(None);
+        }
+    }
+
     /// Pre-process metadata before rule matching: if the rule set this
     /// flow will scan needs IP resolution and we don't yet have a
     /// destination IP, resolve `metadata.host` via the internal resolver
@@ -677,7 +743,10 @@ impl TunnelInner {
     /// overwriting `dst_ip` here does not change which destination the proxy
     /// adapter dials.
     pub async fn pre_resolve(&self, metadata: &mut Metadata) {
-        if metadata.host.is_empty() || metadata.dst_ip.is_some() {
+        if metadata.host.is_empty()
+            || metadata.dst_ip.is_some()
+            || self.should_direct_bypass(metadata)
+        {
             return;
         }
         let needed = if !metadata.special_proxy().is_empty() {
@@ -942,14 +1011,32 @@ impl TunnelInner {
         route: &Arc<RouteTable>,
         metadata: &mut Metadata,
         record_hit: bool,
-        deferred: Option<&mut DecisionHits>,
+        mut deferred: Option<&mut DecisionHits>,
     ) -> Option<ResolvedTarget> {
-        let mut scratch = DecisionHits::default();
-        let hits = deferred.unwrap_or(&mut scratch);
         // Sample the live `find-process-mode` once for the whole
         // resolution — a PATCH lands on the next flow, not mid-scan
         // (issue #974).
         let process_mode = self.process_policy.get();
+        if let Some(target) =
+            self.resolve_direct_bypass(route, metadata, record_hit, deferred.as_deref_mut())
+        {
+            self.mark_direct_bypass_process_skipped(metadata, process_mode);
+            return Some(target);
+        }
+        self.resolve_proxy_inner_after_bypass(route, metadata, record_hit, deferred, process_mode)
+            .await
+    }
+
+    async fn resolve_proxy_inner_after_bypass(
+        &self,
+        route: &Arc<RouteTable>,
+        metadata: &mut Metadata,
+        record_hit: bool,
+        deferred: Option<&mut DecisionHits>,
+        process_mode: ProcessLookupMode,
+    ) -> Option<ResolvedTarget> {
+        let mut scratch = DecisionHits::default();
+        let hits = deferred.unwrap_or(&mut scratch);
         // Upstream `resolveMetadata`: a nonempty `special_proxy` resolves
         // in the current proxy map BEFORE process lookup and before
         // direct/global/rule dispatch — it overrides every mode,
@@ -1020,16 +1107,23 @@ impl TunnelInner {
     /// needs it. UDP listeners that key flows by the original destination
     /// can use this path and pass a host-only association to the outbound.
     pub async fn resolve_proxy_lazy(&self, metadata: &mut Metadata) -> Option<ResolvedTarget> {
+        let route = self.route();
+        let process_mode = self.process_policy.get();
+        if let Some(target) = self.resolve_direct_bypass(&route, metadata, true, None) {
+            self.mark_direct_bypass_process_skipped(metadata, process_mode);
+            return Some(target);
+        }
         let mode = *self.mode.read();
         // A forced `proxy:` overrides every mode upstream — it must win
         // before this early-out; the special-proxy flow then resolves
-        // inside `resolve_proxy_inner` and never reaches lazy scanning.
+        // inside `resolve_proxy_inner_after_bypass` and never reaches lazy
+        // scanning.
         if mode != TunnelMode::Rule || !metadata.special_proxy().is_empty() {
-            return self.resolve_proxy_flow(metadata).await;
+            return self
+                .resolve_proxy_inner_after_bypass(&route, metadata, true, None, process_mode)
+                .await;
         }
-        let process_mode = self.process_policy.get();
         self.maybe_lookup_flow_process(metadata, process_mode).await;
-        let route = self.route();
         let mut hits = DecisionHits::default();
         Some(
             self.rule_route(&route, metadata, true, process_mode, true, &mut hits)
@@ -1954,6 +2048,7 @@ impl Tunnel {
                 needs_ip_resolution: AtomicBool::new(false),
                 process_policy,
                 connection_owner_lookup: lookup,
+                direct_bypass: RwLock::new(None),
                 #[cfg(test)]
                 process_lookup_hook: Mutex::new(None),
                 tun_handle: RwLock::new(None),
@@ -2007,7 +2102,13 @@ impl Tunnel {
         let Some(lookup) = &self.inner.connection_owner_lookup else {
             return;
         };
-        if self.process_lookup_mode() == ProcessLookupMode::Off || metadata.is_internal() {
+        // A user YAML's `find-process-mode: off` must not disable owner lookup
+        // while a `DirectBypassPredicate` depends on UID/process for per-app
+        // exclusion or Fake-IP blackhole prevention.
+        if metadata.is_internal()
+            || (self.process_lookup_mode() == ProcessLookupMode::Off
+                && !self.has_direct_bypass_predicate())
+        {
             return;
         }
         let network = metadata.network;
@@ -2105,6 +2206,14 @@ impl Tunnel {
 
     pub fn inner(&self) -> &Arc<TunnelInner> {
         &self.inner
+    }
+
+    pub fn set_direct_bypass_predicate(&self, predicate: Option<DirectBypassPredicate>) {
+        *self.inner.direct_bypass.write() = predicate;
+    }
+
+    pub fn has_direct_bypass_predicate(&self) -> bool {
+        self.inner.has_direct_bypass_predicate()
     }
 
     /// Install the live `find-process-mode` (issue #974): `always` runs the
@@ -5336,6 +5445,368 @@ mod tests {
         assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
         assert_eq!(metadata.uid, owner().uid);
         assert_eq!(clone.process.as_str(), owner().name);
+    }
+
+    #[tokio::test]
+    async fn direct_bypass_overrides_modes_uses_published_direct_and_skips_pre_resolve() {
+        use meowz_dns::HostEntry;
+        use meowz_rules::{
+            domain_suffix::DomainSuffixRule, final_rule::FinalRule, ipcidr::IpCidrRule,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        struct StubProxy {
+            name: &'static str,
+            adapter_type: AdapterType,
+            addr: &'static str,
+        }
+
+        #[async_trait::async_trait]
+        impl ProxyAdapter for StubProxy {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn adapter_type(&self) -> AdapterType {
+                self.adapter_type
+            }
+            fn addr(&self) -> &str {
+                self.addr
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(
+                &self,
+                _metadata: &Metadata,
+            ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
+                unimplemented!("routing test does not dial")
+            }
+            async fn dial_udp(
+                &self,
+                _metadata: &Metadata,
+            ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
+                unimplemented!("routing test does not dial")
+            }
+            fn health(&self) -> &meowz_common::ProxyHealth {
+                static H: std::sync::OnceLock<meowz_common::ProxyHealth> =
+                    std::sync::OnceLock::new();
+                H.get_or_init(meowz_common::ProxyHealth::new)
+            }
+        }
+
+        impl Proxy for StubProxy {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<meowz_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        let real_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        hosts.insert("bypass.example", vec![real_ip].into());
+        let mut resolver = Resolver::new(vec![], vec![], DnsMode::FakeIp, hosts, true, true);
+        let pool = Arc::new(
+            meowz_dns::fakeip::Pool::new(
+                "198.18.0.1/16".parse().unwrap(),
+                Arc::new(meowz_dns::fakeip::MemoryStore::new(64)),
+            )
+            .unwrap(),
+        );
+        let fake_ip = pool.lookup("bypass.example");
+        resolver.set_fakeip_v4(pool);
+        let tunnel = Tunnel::new(Arc::new(resolver));
+
+        let published_direct = Arc::new(StubProxy {
+            name: "DIRECT",
+            adapter_type: AdapterType::Direct,
+            addr: "published-direct",
+        });
+        let global_proxy = Arc::new(StubProxy {
+            name: "GLOBAL",
+            adapter_type: AdapterType::Socks5,
+            addr: "global-proxy",
+        });
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            "DIRECT".into(),
+            Arc::clone(&published_direct) as Arc<dyn Proxy>,
+        );
+        proxies.insert("GLOBAL".into(), Arc::clone(&global_proxy) as Arc<dyn Proxy>);
+        tunnel.update_routing(
+            proxies,
+            vec![
+                Box::new(DomainSuffixRule::new("bypass.example", "GLOBAL")),
+                Box::new(IpCidrRule::new("93.184.216.0/24", "GLOBAL", false, false).unwrap()),
+                Box::new(FinalRule::new("GLOBAL")),
+            ],
+            Default::default(),
+            Default::default(),
+        );
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Always);
+        let process_calls = counting_hook(&tunnel, Some(owner()));
+        tunnel.set_direct_bypass_predicate(Some(Arc::new(|md| {
+            md.host == "bypass.example" && md.uid == Some(4242)
+        })));
+        assert!(tunnel.has_direct_bypass_predicate());
+
+        let make_fake_flow = || Metadata {
+            network: Network::Tcp,
+            dst_ip: Some(fake_ip),
+            dst_port: 443,
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            src_port: 54321,
+            uid: Some(4242),
+            ..Default::default()
+        };
+
+        // Fake-IP restoration runs before pre_resolve and routing, so the
+        // predicate observes the restored hostname with dst_ip cleared.
+        let mut pre_resolve_md = make_fake_flow();
+        assert_eq!(
+            tunnel.inner().pre_handle_metadata(&mut pre_resolve_md),
+            PreHandleVerdict::Continue
+        );
+        assert_eq!(pre_resolve_md.host, "bypass.example");
+        assert_eq!(pre_resolve_md.dst_ip, None);
+        tunnel.inner().pre_resolve(&mut pre_resolve_md).await;
+        assert_eq!(
+            pre_resolve_md.dst_ip, None,
+            "direct bypass must skip eager pre_resolve"
+        );
+
+        for (mode, special_proxy) in [
+            (TunnelMode::Rule, None),
+            (TunnelMode::Global, None),
+            (TunnelMode::Rule, Some("GLOBAL")),
+        ] {
+            tunnel.set_mode(mode);
+            for lazy in [false, true] {
+                let mut md = make_fake_flow();
+                if let Some(target) = special_proxy {
+                    md.set_special_route(Some(target), None);
+                }
+                assert_eq!(
+                    tunnel.inner().pre_handle_metadata(&mut md),
+                    PreHandleVerdict::Continue
+                );
+                let resolved = if lazy {
+                    tunnel.inner().resolve_proxy_lazy(&mut md).await
+                } else {
+                    tunnel.inner().resolve_proxy_flow(&mut md).await
+                }
+                .expect("direct bypass resolves");
+                assert_eq!(resolved.adapter.name(), "DIRECT");
+                assert_eq!(resolved.adapter.addr(), "published-direct");
+                assert_eq!(resolved.rule_name, "DirectBypass");
+                assert_eq!(resolved.rule_payload, "");
+                assert!(
+                    md.flow_lookup.process_attempted(),
+                    "always-mode skip must be marked so ledger does not rescan"
+                );
+            }
+        }
+        assert_eq!(scan_count(&process_calls), 0);
+        assert_eq!(
+            tunnel.inner().stats.rule_match.snapshot(),
+            vec![(("DirectBypass", "DIRECT"), 6)],
+            "each direct bypass resolve must record the aggregate DirectBypass outcome"
+        );
+        let route = tunnel.route_snapshot();
+        assert_eq!(route.rule_stats.view(0).hits, 0);
+        assert_eq!(route.rule_stats.view(1).hits, 0);
+        assert_eq!(route.rule_stats.view(2).hits, 0);
+
+        // Hot-clearing takes effect on the next flow, including pre_resolve.
+        tunnel.set_mode(TunnelMode::Rule);
+        tunnel.set_direct_bypass_predicate(None);
+        assert!(!tunnel.has_direct_bypass_predicate());
+        let mut after_clear = make_fake_flow();
+        assert_eq!(
+            tunnel.inner().pre_handle_metadata(&mut after_clear),
+            PreHandleVerdict::Continue
+        );
+        tunnel.inner().pre_resolve(&mut after_clear).await;
+        assert_eq!(after_clear.dst_ip, Some(real_ip));
+        let resolved = tunnel
+            .inner()
+            .resolve_proxy_flow(&mut after_clear)
+            .await
+            .expect("rule resolves after clear");
+        assert_eq!(resolved.adapter.name(), "GLOBAL");
+        assert_eq!(tunnel.route_snapshot().rule_stats.view(0).hits, 1);
+
+        // Hot-updating swaps to the new predicate immediately.
+        tunnel.set_direct_bypass_predicate(Some(Arc::new(|md| md.uid == Some(9999))));
+        let mut updated = make_fake_flow();
+        updated.uid = Some(9999);
+        assert_eq!(
+            tunnel.inner().pre_handle_metadata(&mut updated),
+            PreHandleVerdict::Continue
+        );
+        let resolved = tunnel
+            .inner()
+            .resolve_proxy_lazy(&mut updated)
+            .await
+            .expect("updated predicate bypasses");
+        assert_eq!(resolved.rule_name, "DirectBypass");
+        assert_eq!(resolved.adapter.addr(), "published-direct");
+    }
+
+    #[tokio::test]
+    async fn direct_bypass_ignores_internal_flows_and_allows_reentrancy() {
+        use meowz_rules::{domain_suffix::DomainSuffixRule, final_rule::FinalRule};
+
+        let tunnel = Arc::new(rule_tunnel(vec![
+            Box::new(DomainSuffixRule::new("internal.example", "REJECT")),
+            Box::new(FinalRule::new("REJECT")),
+        ]));
+        let reentrant_tunnel = Arc::clone(&tunnel);
+        tunnel.set_direct_bypass_predicate(Some(Arc::new(move |_| {
+            assert!(reentrant_tunnel.has_direct_bypass_predicate());
+            true
+        })));
+
+        // Internal flows (both `internal` flag and `ConnType::Tunnel`) are
+        // never bypassed.
+        for conn_type in [
+            meowz_common::ConnType::Inner,
+            meowz_common::ConnType::Tunnel,
+        ] {
+            let mut md = Metadata {
+                network: Network::Tcp,
+                host: "internal.example".into(),
+                dst_port: 443,
+                conn_type,
+                internal: conn_type != meowz_common::ConnType::Tunnel,
+                ..Default::default()
+            };
+            assert!(md.is_internal());
+            assert!(!tunnel.inner().should_direct_bypass(&md));
+            let flow_resolved = tunnel
+                .inner()
+                .resolve_proxy_flow(&mut md)
+                .await
+                .expect("internal flow resolves");
+            assert_eq!(flow_resolved.adapter.name(), "REJECT");
+            assert_ne!(flow_resolved.rule_name, "DirectBypass");
+
+            let lazy_resolved = tunnel
+                .inner()
+                .resolve_proxy_lazy(&mut md)
+                .await
+                .expect("internal flow resolves lazily");
+            assert_eq!(lazy_resolved.adapter.name(), "REJECT");
+            assert_ne!(lazy_resolved.rule_name, "DirectBypass");
+        }
+
+        // Non-internal flows execute the re-entrant predicate without deadlock.
+        let mut external = Metadata {
+            network: Network::Tcp,
+            host: "external.example".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tunnel.inner().resolve_proxy_flow(&mut external),
+        )
+        .await
+        .expect("re-entrant predicate must not deadlock")
+        .expect("external flow bypasses");
+        assert_eq!(resolved.rule_name, "DirectBypass");
+
+        let mut external_lazy = Metadata {
+            network: Network::Tcp,
+            host: "external.example".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let resolved_lazy = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tunnel.inner().resolve_proxy_lazy(&mut external_lazy),
+        )
+        .await
+        .expect("re-entrant predicate must not deadlock in lazy path")
+        .expect("external flow bypasses lazily");
+        assert_eq!(resolved_lazy.rule_name, "DirectBypass");
+    }
+
+    #[tokio::test]
+    async fn apply_connection_owner_runs_when_off_only_with_direct_bypass_predicate() {
+        use std::{
+            net::SocketAddr,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingOwnerLookup(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl ConnectionOwnerLookup for CountingOwnerLookup {
+            async fn lookup(
+                &self,
+                _network: Network,
+                _source: SocketAddr,
+                _destination: SocketAddr,
+            ) -> Option<ProcessInfo> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(owner())
+            }
+        }
+
+        let lookup = Arc::new(CountingOwnerLookup(AtomicUsize::new(0)));
+        let tunnel = Tunnel::new_with_connection_owner(
+            test_tunnel().resolver_slot(),
+            Some(Arc::clone(&lookup) as Arc<dyn ConnectionOwnerLookup>),
+        );
+        let source = "127.0.0.1:53000".parse().unwrap();
+        let destination = "1.1.1.1:443".parse().unwrap();
+
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        tunnel.set_direct_bypass_predicate(Some(Arc::new(|md| md.uid == Some(1000))));
+        let mut with_predicate = Metadata {
+            network: Network::Tcp,
+            ..Default::default()
+        };
+        tunnel
+            .apply_connection_owner(&mut with_predicate, source, destination)
+            .await;
+        assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
+        assert_eq!(with_predicate.uid, owner().uid);
+        assert_eq!(with_predicate.process.as_str(), owner().name);
+
+        // Internal flows stay exempt even while the predicate is installed.
+        let mut internal = Metadata {
+            network: Network::Tcp,
+            internal: true,
+            ..Default::default()
+        };
+        tunnel
+            .apply_connection_owner(&mut internal, source, destination)
+            .await;
+        assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
+
+        // Clearing the predicate restores `find-process-mode: off`.
+        tunnel.set_direct_bypass_predicate(None);
+        let mut after_clear = Metadata {
+            network: Network::Tcp,
+            ..Default::default()
+        };
+        tunnel
+            .apply_connection_owner(&mut after_clear, source, destination)
+            .await;
+        assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
+        assert!(!after_clear.flow_lookup.process_attempted());
     }
 
     /// `always`: the pre-dispatch scan runs with NO process rule at all —

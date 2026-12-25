@@ -62,6 +62,14 @@ impl HealthCheckSupervisor {
     }
 }
 
+impl Drop for HealthCheckSupervisor {
+    fn drop(&mut self) {
+        for (_, (_, task)) in self.tasks.drain() {
+            task.abort();
+        }
+    }
+}
+
 fn should_probe(lazy: bool, generation: u64, last_probed_generation: u64) -> bool {
     !lazy || (generation != 0 && generation != last_probed_generation)
 }
@@ -583,6 +591,34 @@ mod tests {
         assert!(handle.is_finished(), "task exits after tunnel drop");
     }
 
+    #[tokio::test]
+    async fn drop_aborts_running_tasks() {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _guard = dropped_tx;
+            std::future::pending::<()>().await;
+        });
+        let mut sup = HealthCheckSupervisor::default();
+        sup.tasks.insert(
+            "a".into(),
+            (
+                HealthCheckSpec {
+                    group_name: "a".into(),
+                    url: "http://probe.test/204".into(),
+                    interval_secs: 3600,
+                    lazy: false,
+                },
+                task,
+            ),
+        );
+        assert_eq!(sup.task_count(), 1);
+        drop(sup);
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("dropping supervisor must abort tracked tasks immediately")
+            .expect_err("aborted task drops sender instead of sending");
+    }
+
     #[test]
     fn lazy_probe_requires_new_group_use() {
         assert!(!should_probe(true, 0, 0));
@@ -786,6 +822,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn lazy_loop_probes_only_after_new_group_use() {
+        let _route_guard = meowz_common::route_check::test_isolate();
         let resolver = std::sync::Arc::new(meowz_dns::Resolver::new(
             vec![],
             vec![],
@@ -883,6 +920,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn periodic_probe_discards_success_and_failure_across_network_change() {
+        let _route_guard = meowz_common::route_check::test_isolate();
         use meowz_common::ProxyAdapter as _;
         for old_succeeds in [false, true] {
             let tunnel = Tunnel::new(Arc::new(meowz_dns::Resolver::new(
@@ -931,6 +969,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn eager_loop_probes_without_use() {
+        let _route_guard = meowz_common::route_check::test_isolate();
         let resolver = std::sync::Arc::new(meowz_dns::Resolver::new(
             vec![],
             vec![],
@@ -987,6 +1026,7 @@ mod tests {
     /// stay alive, so this fails if the plumbing is reverted.
     #[tokio::test(start_paused = true)]
     async fn lb_expected_status_reaches_probe() {
+        let _route_guard = meowz_common::route_check::test_isolate();
         let tunnel = stub_tunnel();
         let a = ProbeMock::named("a");
         let group = std::sync::Arc::new(
@@ -1031,6 +1071,7 @@ mod tests {
     /// to probe nothing.
     #[tokio::test(start_paused = true)]
     async fn eager_loop_probes_provider_slot_members() {
+        let _route_guard = meowz_common::route_check::test_isolate();
         let tunnel = stub_tunnel();
         let static_member = ProbeMock::named("static");
         let provider_member = ProbeMock::named("from-provider");
