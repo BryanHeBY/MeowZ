@@ -626,14 +626,14 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
         "crates/meowz-listener/src/tproxy/mod.rs",
         "TcpSocket::new_v4(",
-        1,
-        "inbound tproxy listening socket (IP_TRANSPARENT before bind), never dials",
+        2,
+        "inbound tproxy listening sockets (Unix bind_tcp_with_options + non-Unix bind_tcp), never dials",
     ),
     (
         "crates/meowz-listener/src/tproxy/mod.rs",
         "TcpSocket::new_v6(",
-        1,
-        "inbound tproxy listening socket (IPV6_TRANSPARENT before bind), never dials",
+        2,
+        "inbound tproxy listening sockets (Unix bind_tcp_with_options + non-Unix bind_tcp), never dials",
     ),
     (
         "crates/meowz-listener/src/tproxy/udp.rs",
@@ -646,6 +646,12 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "Socket::new(",
         1,
         "NETLINK_ROUTE socket installing the TUN policy rules; not IP-routed",
+    ),
+    (
+        "crates/meowz-listener/src/tproxy/dual_firewall/route_policy.rs",
+        "Socket::new(",
+        1,
+        "NETLINK_ROUTE socket installing the TPROXY policy rules and local routes; not IP-routed",
     ),
     (
         "crates/meowz-common/src/nftset.rs",
