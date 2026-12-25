@@ -19,7 +19,9 @@ use meowz_tunnel::{
 };
 use std::collections::HashSet;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+#[cfg(not(target_os = "android"))]
+use std::net::ToSocketAddrs;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
@@ -48,6 +50,7 @@ pub struct TProxyListener {
     tunnel: Tunnel,
     listen_addr: SocketAddr,
     sniffer: Option<Arc<SnifferRuntime>>,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     routing_mark: Option<u32>,
     name: String,
     max_connections: usize,

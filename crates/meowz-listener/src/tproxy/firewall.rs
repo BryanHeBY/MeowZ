@@ -158,6 +158,7 @@ impl FirewallGuard {
     /// and first sweeps leftovers whose owning pid is dead — an uncleaned
     /// output-chain redirect otherwise keeps black-holing traffic after a
     /// crash (issue #621).
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn setup(
         listen_port: u16,
         routing_mark: Option<u32>,
@@ -762,6 +763,7 @@ struct PlatformGuard;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl PlatformGuard {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     fn setup(
         _listen_port: u16,
         _routing_mark: Option<u32>,
