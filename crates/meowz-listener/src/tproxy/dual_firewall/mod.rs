@@ -24,7 +24,7 @@ use super::firewall::{pid_alive, pid_is_meowz};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::firewall::{INSTANCE_SEQ, SETUP_LOCK};
 
-/// Shared implementation behind [`run_cmd_with_android_fallback`] so fallback
+/// Shared implementation behind `run_cmd_with_android_fallback` so fallback
 /// behavior can be unit-tested on non-Android hosts.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 fn run_cmd_with_fallback<T>(

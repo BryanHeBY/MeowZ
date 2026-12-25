@@ -1001,7 +1001,7 @@ static ROUTING_MARK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// a no-op elsewhere.
 ///
 /// On Android, outbound dials that go through an installed
-/// [`SocketProtector`] do not apply this mark: the host owns outbound
+/// `SocketProtector` do not apply this mark: the host owns outbound
 /// `SO_MARK` (preserving `netd`'s low-20-bit fwmark via
 /// `getsockopt(SO_MARK) | HIGH_BIT_MASK`) so user YAML `routing-mark`
 /// cannot overwrite it.
