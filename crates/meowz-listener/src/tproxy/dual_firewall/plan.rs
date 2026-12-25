@@ -80,7 +80,7 @@ const fn is_ipv6_unicast_link_local(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
-fn validate_mark(name: &str, (value, mask): (u32, u32)) -> io::Result<()> {
+pub(super) fn validate_mark(name: &str, (value, mask): (u32, u32)) -> io::Result<()> {
     if mask == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

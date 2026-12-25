@@ -389,7 +389,7 @@ fn run_nft_stdin(args: &[&str], script: &str) -> io::Result<std::process::Output
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn sweep_stale_tables(v6: bool, reserved_seq: u32) {
+pub(super) fn sweep_stale_tables(v6: bool, reserved_seq: u32) {
     let fam = nft_family(v6);
     let list_prefix = if v6 { "table ip6 " } else { "table ip " };
     let own_pid = std::process::id();

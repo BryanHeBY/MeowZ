@@ -164,6 +164,49 @@ impl TproxyFirewall {
         probe_families(pref, true, true)
     }
 
+    /// Remove stale managed TPROXY firewall chains/tables across both backends
+    /// and families, then remove matching policy-routing rules and `local`
+    /// default routes for `(route_table, route_rule_priority, intercept_mark)`.
+    ///
+    /// Intended for crash recovery, uninstall scripts, or switching to `idle` /
+    /// System Proxy mode without calling [`Self::apply`].
+    pub fn cleanup_stale(
+        route_table: u32,
+        route_rule_priority: u32,
+        intercept_mark: (u32, u32),
+    ) -> io::Result<()> {
+        if route_table == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "route_table must be non-zero",
+            ));
+        }
+        if route_rule_priority == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "route_rule_priority must be non-zero",
+            ));
+        }
+        plan::validate_mark("intercept_mark", intercept_mark)?;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let _setup = SETUP_LOCK.lock();
+            let seq = INSTANCE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+            // Sweep firewall jumps/chains/tables first so packets stop receiving
+            // intercept_mark before removing the local delivery routes.
+            iptables::sweep_stale_chains(false, seq);
+            iptables::sweep_stale_chains(true, seq);
+            nft::sweep_stale_tables(false, seq);
+            nft::sweep_stale_tables(true, seq);
+            RoutePolicyGuard::cleanup_stale(intercept_mark, route_table, route_rule_priority)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            RoutePolicyGuard::cleanup_stale(intercept_mark, route_table, route_rule_priority)
+        }
+    }
+
     /// Validate `plan`, select available backends per active family, install policy routing,
     /// and apply firewall rules atomically with rollback on partial failure.
     pub fn apply(plan: TproxyFirewallPlan, pref: FirewallBackendPreference) -> io::Result<Self> {
@@ -394,5 +437,39 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(tried, vec!["/custom/nft"]);
+    }
+
+    #[test]
+    fn cleanup_stale_validates_inputs() {
+        assert_eq!(
+            TproxyFirewall::cleanup_stale(0, 1000, (0x2000_0000, 0x2000_0000))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            TproxyFirewall::cleanup_stale(100, 0, (0x2000_0000, 0x2000_0000))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            TproxyFirewall::cleanup_stale(100, 1000, (0, 0x2000_0000))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            TproxyFirewall::cleanup_stale(100, 1000, (0x2000_0000, 0))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            TproxyFirewall::cleanup_stale(100, 1000, (0x3000_0000, 0x2000_0000))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

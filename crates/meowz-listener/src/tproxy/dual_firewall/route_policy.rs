@@ -169,8 +169,66 @@ pub(super) struct RoutePolicyGuard {
     routes: Vec<RouteMessage>,
 }
 
+/// Treat missing rules/routes as already cleaned on both families, and treat
+/// missing kernel IPv6 policy-routing support as a no-op during IPv6 cleanup.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn is_absent_or_unsupported_cleanup_err(is_v6: bool, raw_os_error: Option<i32>) -> bool {
+    match raw_os_error {
+        Some(libc::ENOENT | libc::ESRCH) => true,
+        Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP | libc::ENOPROTOOPT) => is_v6,
+        _ => false,
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl RoutePolicyGuard {
+    /// Best-effort removal of stale policy-routing rules and `local` default
+    /// routes matching `(intercept_mark, table_id, priority)` across IPv4/IPv6.
+    pub(super) fn cleanup_stale(
+        (intercept_val, intercept_mask): (u32, u32),
+        table_id: u32,
+        priority: u32,
+    ) -> io::Result<()> {
+        let lo_idx = lo_ifindex()?;
+        let mut nl = Netlink::open()?;
+        let mut first_error: Option<io::Error> = None;
+
+        for is_v6 in [false, true] {
+            let rule = build_rule_message(is_v6, priority, intercept_val, intercept_mask, table_id);
+            for _ in 0..16 {
+                match nl.request(RouteNetlinkMessage::DelRule(rule.clone()), NLM_F_ACK) {
+                    Ok(()) => {}
+                    Err(e) if is_absent_or_unsupported_cleanup_err(is_v6, e.raw_os_error()) => {
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "stale tproxy {} policy rule removal failed: {e}",
+                            if is_v6 { "ip6" } else { "ip" }
+                        );
+                        first_error.get_or_insert(e);
+                        break;
+                    }
+                }
+            }
+
+            let route = build_local_default_route(is_v6, table_id, lo_idx);
+            match nl.request(RouteNetlinkMessage::DelRoute(route), NLM_F_ACK) {
+                Ok(()) => {}
+                Err(e) if is_absent_or_unsupported_cleanup_err(is_v6, e.raw_os_error()) => {}
+                Err(e) => {
+                    warn!(
+                        "stale tproxy {} local route removal failed: {e}",
+                        if is_v6 { "ip6" } else { "ip" }
+                    );
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
+    }
+
     pub(super) fn install(
         v4: bool,
         v6: bool,
@@ -297,6 +355,17 @@ pub(super) struct RoutePolicyGuard;
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl RoutePolicyGuard {
+    pub(super) fn cleanup_stale(
+        _intercept_mark: (u32, u32),
+        _table_id: u32,
+        _priority: u32,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TPROXY policy routing is only supported on Linux/Android",
+        ))
+    }
+
     pub(super) fn install(
         _v4: bool,
         _v6: bool,
@@ -320,5 +389,43 @@ impl RoutePolicyGuard {
 
     pub(super) fn is_torn_down(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_error_classifier_handles_absent_and_v6_unsupported() {
+        assert!(is_absent_or_unsupported_cleanup_err(
+            false,
+            Some(libc::ENOENT)
+        ));
+        assert!(is_absent_or_unsupported_cleanup_err(
+            true,
+            Some(libc::ESRCH)
+        ));
+        assert!(is_absent_or_unsupported_cleanup_err(
+            true,
+            Some(libc::EAFNOSUPPORT)
+        ));
+        assert!(is_absent_or_unsupported_cleanup_err(
+            true,
+            Some(libc::EOPNOTSUPP)
+        ));
+        assert!(!is_absent_or_unsupported_cleanup_err(
+            false,
+            Some(libc::EAFNOSUPPORT)
+        ));
+        assert!(!is_absent_or_unsupported_cleanup_err(
+            false,
+            Some(libc::EOPNOTSUPP)
+        ));
+        assert!(!is_absent_or_unsupported_cleanup_err(
+            true,
+            Some(libc::EPERM)
+        ));
+        assert!(!is_absent_or_unsupported_cleanup_err(false, None));
     }
 }

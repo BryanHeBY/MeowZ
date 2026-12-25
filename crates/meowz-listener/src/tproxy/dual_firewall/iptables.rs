@@ -623,7 +623,7 @@ fn flush_and_delete_chains(v6: bool, chains: &[String]) -> Vec<String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn sweep_stale_chains(v6: bool, reserved_seq: u32) {
+pub(super) fn sweep_stale_chains(v6: bool, reserved_seq: u32) {
     let dump_out = run_cmd_with_android_fallback(ipt_save_cmd(v6), |bin| {
         Command::new(bin).args(["-t", "mangle"]).output()
     })
