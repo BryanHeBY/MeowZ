@@ -2,6 +2,10 @@
 
 use std::sync::{mpsc, Arc};
 
+use meowz_api::embedded_runtime::{
+    commit_dns_with_guard, dns_state_summary, prepare_dns_candidate, provider_states_summary,
+    try_lock_dns_commit, DnsCommitContext, DnsPrepareParams, DnsRuntimeError, PreparedDnsCandidate,
+};
 use meowz_config::{raw::RawDns, DnsConfig};
 
 use crate::{engine::Engine, Bytes, EngineHandle, Host, Status};
@@ -20,6 +24,20 @@ pub(crate) fn host_resolver(
             dns.proxy_resolver.clone(),
         )) as Arc<dyn meowz_common::HostResolver>
     })
+}
+
+fn runtime_status(error: &DnsRuntimeError) -> Status {
+    match error {
+        DnsRuntimeError::Invalid(_) => Status::Invalid,
+        DnsRuntimeError::Unsupported(_) => Status::Unsupported,
+        DnsRuntimeError::Expired(_) => Status::Expired,
+        DnsRuntimeError::RequiresReattach(_) => Status::RequiresReattach,
+        DnsRuntimeError::Busy(_) => Status::Busy,
+        DnsRuntimeError::GeoIpUnavailable(_) => Status::DnsGeoIpUnavailable,
+        DnsRuntimeError::ProxyUnavailable(_) => Status::DnsProxyUnavailable,
+        DnsRuntimeError::ProxyUdpUnsupported(_) => Status::DnsProxyUdpUnsupported,
+        DnsRuntimeError::PersistFailed => Status::Failed,
+    }
 }
 
 /// # Safety
@@ -106,15 +124,7 @@ pub unsafe extern "C" fn meowz_engine_get_dns_revision(
 
 pub struct DnsCandidate {
     engine: std::sync::Weak<Engine>,
-    revision: u64,
-    network_generation: u64,
-    route: std::sync::Weak<meowz_tunnel::tunnel::RouteTable>,
-    raw: RawDns,
-    dns: DnsConfig,
-    verified_geoip: Option<meowz_config::PreparedFallbackGeoIp>,
-    proxy_checks: meowz_config::DnsProxyChecks,
-    summary: serde_json::Value,
-    capture_changed: bool,
+    inner: PreparedDnsCandidate,
 }
 
 type PersistDns = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
@@ -143,41 +153,11 @@ pub unsafe extern "C" fn meowz_engine_get_provider_states(
         Ok(ready) => ready,
         Err(status) => return status,
     };
-    let (proxy_names, rule_names): (Vec<_>, Vec<_>) = {
-        let raw = ready.raw.read();
-        (
-            raw.proxy_providers
-                .iter()
-                .flat_map(|entries| entries.keys().cloned())
-                .collect(),
-            raw.rule_providers
-                .iter()
-                .flat_map(|entries| entries.keys().cloned())
-                .collect(),
-        )
-    };
-    let proxies = proxy_names
-        .into_iter()
-        .map(|name| {
-            let state = ready
-                .proxies
-                .get(&name)
-                .map_or("failed", |provider| provider.load_state());
-            (name, state)
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
+    let raw = ready.raw.read();
     let providers = ready.rule_providers.read();
-    let rules = rule_names
-        .into_iter()
-        .map(|name| {
-            let state = providers
-                .get(&name)
-                .map_or("failed", |provider| provider.load_state());
-            (name, state)
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let states = serde_json::json!({ "proxyProviders": proxies, "ruleProviders": rules });
+    let states = provider_states_summary(&raw, &ready.proxies, &providers);
     drop(providers);
+    drop(raw);
     unsafe { crate::history::write_result(Ok(states), buffer, capacity, required) }
 }
 
@@ -382,38 +362,18 @@ unsafe fn engine_dns_state(
     let raw = ready.raw.read();
     let slot = ready.tunnel.resolver_slot();
     let dns = slot.read();
-    let mut effective = dns_state(
+    let effective = dns_state_summary(
         &raw,
         &dns.resolver,
         dns.enabled,
         state.dns_revision,
         state.network_generation,
+        include_upstreams,
     );
-    if include_upstreams {
-        effective["upstreams"] = meowz_config::dns_upstream_summary(&raw);
-    }
     drop(dns);
     drop(raw);
     drop(state);
     unsafe { crate::history::write_result(Ok(effective), buffer, capacity, required) }
-}
-
-fn dns_state(
-    raw: &meowz_config::raw::RawConfig,
-    resolver: &meowz_dns::Resolver,
-    enabled: bool,
-    revision: u64,
-    network_generation: u64,
-) -> serde_json::Value {
-    serde_json::json!({
-        "revision": revision,
-        "networkGeneration": network_generation,
-        "enabled": enabled,
-        "mode": resolver.mode().to_string(),
-        "ipv6Lookups": raw.dns.as_ref().and_then(|dns| dns.ipv6).unwrap_or_else(|| meowz_config::effective_ipv6(raw.ipv6)),
-        "ipv6Explicit": raw.dns.as_ref().is_some_and(|dns| dns.ipv6.is_some()),
-        "fallbackGeoIp": resolver.fallback_geoip_reader().is_some(),
-    })
 }
 
 /// # Safety
@@ -429,7 +389,12 @@ pub unsafe extern "C" fn meowz_dns_candidate_get_details(
         return Status::Invalid;
     };
     unsafe {
-        crate::history::write_result(Ok(candidate.summary.clone()), buffer, capacity, required)
+        crate::history::write_result(
+            Ok(candidate.inner.details().clone()),
+            buffer,
+            capacity,
+            required,
+        )
     }
 }
 
@@ -473,98 +438,41 @@ async fn build_candidate(
             "restart the engine to change an active scoped DNS configuration".into(),
         ));
     }
-    let _lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
-    let (network_generation, attached) = {
+    let geoip = ready.fallback_geoip.lock().clone();
+    let (initial_generation, initial_attached) = {
         let state = engine.state.lock();
-        if state.dns_revision != revision {
-            return Err((Status::Expired, "DNS revision changed".into()));
-        }
         (state.network_generation, state.attachment.is_some())
     };
-    let mut candidate = ready.raw.read().clone();
-    let old = candidate.dns.as_ref();
-    if raw.listen.as_ref() != old.and_then(|dns| dns.listen.as_ref()) {
-        return Err((
-            Status::Unsupported,
-            "embedded DNS does not rebind a listener".into(),
-        ));
-    }
-    let capture_changed = raw.fake_ip_range.as_ref()
-        != old.and_then(|dns| dns.fake_ip_range.as_ref())
-        || raw.fake_ip_range6.as_ref() != old.and_then(|dns| dns.fake_ip_range6.as_ref())
-        || raw.store_fake_ip != old.and_then(|dns| dns.store_fake_ip);
-    if capture_changed && attached {
-        return Err((
-            Status::RequiresReattach,
-            "DNS pool change requires stopping the attachment".into(),
-        ));
-    }
-    candidate.dns = Some(raw.clone());
-    let previous = ready.tunnel.resolver();
-    let route = ready.tunnel.route_snapshot();
-    let rules = ready.rule_providers.read().clone();
-    let geoip = ready.fallback_geoip.lock().clone();
-    let invalid = |error| {
-        (
-            crate::diagnostics::config_status(&error),
-            format!("{error:#}"),
-        )
-    };
-    meowz_config::check_dns_proxy_capabilities(&candidate, &route.proxies, proxy_checks)
-        .map_err(invalid)?;
-    let verified_geoip = if ready.dns_checks.require_geoip {
-        tokio::task::block_in_place(|| {
-            meowz_config::prepare_required_fallback_geoip(
-                &candidate,
-                &ready.resources,
-                geoip.as_ref(),
-            )
-        })
-        .map_err(invalid)?
-    } else {
-        None
-    };
-    let dns = meowz_config::parse_dns_from_raw_with_fallback_geoip(
-        &candidate,
-        Some(&ready.resources),
-        &route.proxies,
-        Some(&rules),
-        None,
-        Some(&previous),
-        Some(&route.dialer_registry),
-        if ready.dns_checks.require_geoip {
-            verified_geoip.as_ref()
-        } else {
-            geoip.as_ref()
+    let inner = prepare_dns_candidate(
+        DnsPrepareParams {
+            tunnel: &ready.tunnel,
+            raw: &ready.raw,
+            rule_providers: &ready.rule_providers,
+            resources: &ready.resources,
+            fallback_geoip: geoip.as_ref(),
+            require_geoip: ready.dns_checks.require_geoip,
+            proxy_checks,
+            expected_revision: revision,
+            network_generation: initial_generation,
+            attached: initial_attached,
+            dns_yaml: raw,
+        },
+        || {
+            let state = engine.state.lock();
+            if state.dns_revision != revision {
+                return Err(DnsRuntimeError::Expired("DNS revision changed".into()));
+            }
+            Ok((state.network_generation, state.attachment.is_some()))
         },
     )
     .await
-    .map_err(invalid)?;
-    if !capture_changed && !dns.resolver.retain_fakeip_mappings(&previous) {
-        return Err((
-            Status::RequiresReattach,
-            "DNS candidate would replace a live fake-IP pool".into(),
-        ));
-    }
-    let mut summary = dns_state(
-        &candidate,
-        &dns.resolver,
-        dns.enabled,
-        revision,
-        network_generation,
-    );
-    summary["upstreams"] = meowz_config::dns_upstream_summary(&candidate);
+    .map_err(|error| {
+        let message = error.message().to_owned();
+        (runtime_status(&error), message)
+    })?;
     Ok(DnsCandidate {
         engine: Arc::downgrade(engine),
-        revision,
-        network_generation,
-        route: Arc::downgrade(&route),
-        raw,
-        dns,
-        verified_geoip,
-        proxy_checks,
-        summary,
-        capture_changed,
+        inner,
     })
 }
 
@@ -573,59 +481,36 @@ fn apply_candidate(
     candidate: &DnsCandidate,
     persist: impl FnOnce() -> bool,
 ) -> Result<u64, Status> {
-    use meowz_api::routes::{publish_respect_rules, CONFIG_MUTATION};
-
     if !candidate.engine.ptr_eq(&Arc::downgrade(engine)) {
         return Err(Status::Expired);
     }
-    let _lane = CONFIG_MUTATION.try_lock().map_err(|_| Status::Busy)?;
+    let guard = try_lock_dns_commit().map_err(|error| runtime_status(&error))?;
     let mut state = engine.state.lock();
     if engine.stop.is_cancelled() {
         return Err(Status::Closed);
     }
     let ready = state.ready.as_ref().ok_or(Status::Busy)?;
-    if state.dns_revision != candidate.revision
-        || state.network_generation != candidate.network_generation
-        || !candidate
-            .route
-            .ptr_eq(&Arc::downgrade(&ready.tunnel.route_snapshot()))
-    {
-        return Err(Status::Expired);
-    }
-    if candidate.capture_changed && state.attachment.is_some() {
-        return Err(Status::RequiresReattach);
-    }
-
-    if !persist() {
-        return Err(Status::Failed);
-    }
-
-    let _publication = meowz_common::route_check::publishing();
-    let next = &candidate.dns;
-    let previous = ready.tunnel.resolver();
-    next.resolver.clear_cache();
-    next.resolver
-        .restore_reverse_cache(previous.reverse_cache_snapshot());
-    publish_respect_rules(next, &ready.tunnel);
-    engine.host.dns.retire_queries();
-    ready
-        .tunnel
-        .set_resolver(Arc::clone(&next.resolver), next.enabled);
-    ready
-        .tunnel
-        .publish_host_resolver(host_resolver(&engine.host, next));
-    ready.tunnel.invalidate_owned_system_dns_cache();
-    *ready.tunnel.dns_outbound_cell().write() = Some(ready.tunnel.resolver_slot());
-    ready.raw.write().dns = Some(candidate.raw.clone());
-    ready.tunnel.set_dns_proxy_checks(candidate.proxy_checks);
-    let geoip = if ready.dns_checks.require_geoip {
-        candidate.verified_geoip.clone()
-    } else {
-        meowz_config::PreparedFallbackGeoIp::from_resolver(&next.resolver)
-    };
-    if let Some(geoip) = geoip {
-        *ready.fallback_geoip.lock() = Some(geoip);
-    }
-    state.dns_revision += 1;
-    Ok(state.dns_revision)
+    let revision = commit_dns_with_guard(
+        &guard,
+        DnsCommitContext {
+            tunnel: &ready.tunnel,
+            raw: &ready.raw,
+            fallback_geoip: &ready.fallback_geoip,
+            require_geoip: ready.dns_checks.require_geoip,
+            attached: state.attachment.is_some(),
+            current_revision: state.dns_revision,
+            network_generation: state.network_generation,
+            retire_queries: &|| engine.host.dns.retire_queries(),
+            publish_host_resolver: &|next| {
+                ready
+                    .tunnel
+                    .publish_host_resolver(host_resolver(&engine.host, next));
+            },
+        },
+        &candidate.inner,
+        persist,
+    )
+    .map_err(|error| runtime_status(&error))?;
+    state.dns_revision = revision;
+    Ok(revision)
 }

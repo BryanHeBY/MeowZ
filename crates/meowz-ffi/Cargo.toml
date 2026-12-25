@@ -11,7 +11,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
-full = ["dep:meowz", "meowz/full"]
+full = ["dep:meowz", "meowz/embedded-full"]
 zerotier = ["dep:meowz-overlay-policy"]
 scoped-dns-ffi = []
 
@@ -23,11 +23,11 @@ httparse = "1.10"
 ipnet.workspace = true
 libc = "0.2"
 meowz = { path = "../meowz", version = "1.4.2", default-features = false, optional = true }
-meowz-api.workspace = true
+meowz-api = { workspace = true, features = ["probe", "embedded-runtime"] }
 meowz-common.workspace = true
 meowz-config.workspace = true
 meowz-dns.workspace = true
-meowz-listener = { workspace = true, features = ["listener-tun"] }
+meowz-listener = { workspace = true, features = ["listener-tun-embedded"] }
 meowz-overlay-policy = { path = "../meowz-overlay-policy", version = "1.4.2", optional = true }
 meowz-proxy.workspace = true
 meowz-transport.workspace = true
