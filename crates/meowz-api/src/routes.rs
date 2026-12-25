@@ -457,8 +457,25 @@ fn controller_origin_allowed(req: &Request) -> bool {
         (None, None) => None,
     };
 
-    if authority.is_some_and(|authority| !allowed_controller_authority(authority)) {
-        return false;
+    let trusted_local_non_browser = req
+        .extensions()
+        .get::<crate::route_check::TrustedLocalPeer>()
+        .is_some()
+        && headers.get(header::ORIGIN).is_none();
+    if let Some(authority) = authority {
+        if trusted_local_non_browser {
+            // Host-authenticated Unix sockets (e.g. SO_PEERCRED) commonly carry
+            // synthetic non-browser Host headers like `Host: meowz.local`. Still
+            // reject malformed userinfo/port syntax and enforce full
+            // `allowed_controller_authority` whenever an `Origin` header is present.
+            if authority.as_str().contains('@')
+                || (authority.as_str() != authority.host() && authority.port_u16().is_none())
+            {
+                return false;
+            }
+        } else if !allowed_controller_authority(authority) {
+            return false;
+        }
     }
 
     let Some(origin) = headers.get(header::ORIGIN) else {

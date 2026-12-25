@@ -794,16 +794,16 @@ async fn trusted_local_router_serves_unix_socket_and_enforces_origin_and_secret(
     );
     let task = tokio::spawn(axum::serve(listener, server.trusted_local_router()).into_future());
 
-    async fn unix_http(
+    async fn unix_http_with_host(
         path: &std::path::Path,
+        host: &str,
         method: &str,
         uri: &str,
         extra_headers: &[(&str, &str)],
         body: &str,
     ) -> (u16, String) {
         let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
-        let mut req =
-            format!("{method} {uri} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        let mut req = format!("{method} {uri} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
         for (name, value) in extra_headers {
             req.push_str(name);
             req.push_str(": ");
@@ -832,6 +832,16 @@ async fn trusted_local_router_serves_unix_socket_and_enforces_origin_and_secret(
             .parse()
             .unwrap();
         (status, body.to_owned())
+    }
+
+    async fn unix_http(
+        path: &std::path::Path,
+        method: &str,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        unix_http_with_host(path, "localhost", method, uri, extra_headers, body).await
     }
 
     let (status, _) = unix_http(&sock_path, "GET", "/proxies", &[], "").await;
@@ -895,7 +905,68 @@ async fn trusted_local_router_serves_unix_socket_and_enforces_origin_and_secret(
     )
     .await;
     assert_eq!(status, 403);
+
+    // Non-browser requests on trusted_local_router may use synthetic Host names
+    // such as `meowz.local`, while browser Origin / cross-site headers and
+    // malformed authorities remain rejected.
+    let (status, _) =
+        unix_http_with_host(&sock_path, "meowz.local", "GET", "/proxies", &[], "").await;
+    assert_eq!(status, 200);
+    local.actions.lock().push_back(Action::Fail);
+    let (status, _) =
+        unix_http_with_host(&sock_path, "meowz.local", "POST", ROUTE, &[], &check_body).await;
+    assert_eq!(status, 502);
+    assert_eq!(local_dials.try_recv().unwrap().host, "www.gstatic.com");
+
+    let ws_stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://meowz.local/logs", ws_stream)
+        .await
+        .unwrap();
+    log_tx
+        .send(crate::log_stream::LogMessage {
+            level: crate::log_stream::LogLevel::Info,
+            payload: "trusted-local-synth-host-ws".into(),
+            time: time::OffsetDateTime::now_utc(),
+        })
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
+        panic!("expected text frame, got {frame:?}");
+    };
+    assert!(text.contains("trusted-local-synth-host-ws"));
+    drop(ws);
+
+    for (host, extra_headers) in [
+        ("meowz.local", [("Origin", "http://meowz.local")].as_slice()),
+        (
+            "meowz.local",
+            [("Origin", "https://evil.example")].as_slice(),
+        ),
+        ("meowz.local", [("Sec-Fetch-Site", "cross-site")].as_slice()),
+        ("user@meowz.local", [].as_slice()),
+    ] {
+        let (status, _) =
+            unix_http_with_host(&sock_path, host, "GET", "/proxies", extra_headers, "").await;
+        assert_eq!(
+            status, 403,
+            "expected 403 for host={host} headers={extra_headers:?}"
+        );
+    }
     task.abort();
+
+    // Plain router() (without TrustedLocalPeer) keeps rejecting synthetic Host
+    // headers even without Origin (DNS rebinding guard).
+    let plain_sock = dir.path().join("controller-plain.sock");
+    let plain_listener = tokio::net::UnixListener::bind(&plain_sock).unwrap();
+    let plain_task = tokio::spawn(axum::serve(plain_listener, server.router()).into_future());
+    let (status, _) =
+        unix_http_with_host(&plain_sock, "meowz.local", "GET", "/proxies", &[], "").await;
+    assert_eq!(status, 403);
+    plain_task.abort();
 
     // With a secret configured, Bearer auth stays enforced on trusted_local_router.
     let secret_sock = dir.path().join("controller-secret.sock");

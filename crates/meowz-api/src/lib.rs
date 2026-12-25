@@ -582,7 +582,10 @@ impl ApiServer {
     /// Installs the route-check controller marker without requiring TCP
     /// `ConnectInfo<SocketAddr>`. Browser origin checks
     /// (`require_controller_origin`) remain active when no secret is set, and
-    /// Bearer auth remains enforced when a secret is configured.
+    /// Bearer auth remains enforced when a secret is configured. Non-browser
+    /// requests on this router (no `Origin` and no cross-site `Sec-Fetch-Site`)
+    /// may use synthetic `Host` names such as `meowz.local`, while browser
+    /// `Origin` and cross-site `Sec-Fetch-Site` headers remain enforced.
     ///
     /// **Never mount this router on a TCP listener.**
     pub fn trusted_local_router(&self) -> axum::Router {
