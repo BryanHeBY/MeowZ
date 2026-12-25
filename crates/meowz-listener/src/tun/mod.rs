@@ -247,11 +247,14 @@ async fn acquire_lwip(
             // is a data race on C state, not a recoverable wait. Fail
             // the listener; the caller rolls `tun.enable` back.
             Err(_) => {
-                return Err(io::Error::other(format!(
-                    "previous lwIP core did not finish teardown within \
-                     {PREVIOUS_CORE_TEARDOWN_WAIT:?}; refusing to build \
-                     a second stack over live pcb globals"
-                )));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "previous lwIP core did not finish teardown within \
+                         {PREVIOUS_CORE_TEARDOWN_WAIT:?}; refusing to build \
+                         a second stack over live pcb globals"
+                    ),
+                ));
             }
         }
     }

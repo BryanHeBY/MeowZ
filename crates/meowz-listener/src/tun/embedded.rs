@@ -1,5 +1,7 @@
 //! Userspace forwarding over an L3 packet device owned by an embedder.
 
+use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -20,6 +22,69 @@ use crate::TunListenerConfig;
 
 pub const DNS_HIJACK: u32 = 1;
 pub const BLOCK_UDP_443: u32 = 2;
+
+/// Stage-classified error embedded inside the [`io::Error`] returned by
+/// [`run`] and [`run_with_scope`], preserving the original [`io::ErrorKind`]
+/// and error source without breaking the `io::Result<()>` signature.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum EmbeddedTunError {
+    /// lwIP initialization or waiting on the predecessor core failed.
+    LwipInit(io::Error),
+    /// Reading a packet from the embedder-supplied [`PacketDevice`] failed
+    /// (including EOF / out-of-range length reported by `recv`).
+    DeviceRecv(io::Error),
+    /// Writing a packet or DNS reply back to [`PacketDevice`] failed.
+    DeviceSend(io::Error),
+    /// The lwIP stack packet channel, TCP listener, UDP loop, or pump task
+    /// closed or failed unexpectedly.
+    StackIo(io::Error),
+    /// Waiting for scoped lwIP core teardown did not complete cleanly.
+    Teardown(io::Error),
+}
+
+impl EmbeddedTunError {
+    /// Returns the underlying [`io::Error`] for this failure stage.
+    pub fn inner(&self) -> &io::Error {
+        match self {
+            Self::LwipInit(err)
+            | Self::DeviceRecv(err)
+            | Self::DeviceSend(err)
+            | Self::StackIo(err)
+            | Self::Teardown(err) => err,
+        }
+    }
+
+    /// Wraps this error inside an [`io::Error`] while preserving the
+    /// underlying [`io::ErrorKind`].
+    pub fn into_io(self) -> io::Error {
+        io::Error::new(self.inner().kind(), self)
+    }
+
+    /// Extracts the [`EmbeddedTunError`] carried by an [`io::Error`] returned
+    /// from [`run`] or [`run_with_scope`], if present.
+    pub fn from_io(err: &io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+}
+
+impl fmt::Display for EmbeddedTunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LwipInit(err) => write!(f, "lwIP initialization failed: {err}"),
+            Self::DeviceRecv(err) => write!(f, "embedded TUN device receive failed: {err}"),
+            Self::DeviceSend(err) => write!(f, "embedded TUN device send failed: {err}"),
+            Self::StackIo(err) => write!(f, "embedded TUN lwIP stack I/O failed: {err}"),
+            Self::Teardown(err) => write!(f, "embedded TUN teardown failed: {err}"),
+        }
+    }
+}
+
+impl Error for EmbeddedTunError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.inner())
+    }
+}
 
 pub struct Forwarding {
     pub stub: Option<IpAddr>,
@@ -75,7 +140,9 @@ pub async fn run_with_scope(
     ready: oneshot::Sender<()>,
     scope: Option<PacketEpoch>,
 ) -> io::Result<()> {
-    let (stack, mut tcp, udp_socket) = acquire_lwip(config.mtu, scope.clone()).await?;
+    let (stack, mut tcp, udp_socket) = acquire_lwip(config.mtu, scope.clone())
+        .await
+        .map_err(|err| EmbeddedTunError::LwipInit(err).into_io())?;
     let mut core_done = stack.core_done();
     let (mut stack_tx, mut stack_rx) = stack.split_packets();
     let device = Arc::new(device);
@@ -97,15 +164,20 @@ pub async fn run_with_scope(
 
     let mut pumps = JoinSet::new();
     let input_scope = scope.clone();
+    let (input_err_tx, mut input_err_rx) = oneshot::channel::<io::Error>();
     pumps.spawn(async move {
         let mut packet = vec![0; 65535];
-        loop {
-            let size = recv_device.recv(&mut packet).await?;
+        let err = loop {
+            let size = match recv_device.recv(&mut packet).await {
+                Ok(size) => size,
+                Err(err) => break EmbeddedTunError::DeviceRecv(err).into_io(),
+            };
             if size == 0 || size > packet.len() {
-                return Err(io::Error::new(
+                break EmbeddedTunError::DeviceRecv(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "packet input closed",
-                ));
+                ))
+                .into_io();
             }
             if nets.v6.is_none() && packet[0] >> 4 == 6 {
                 continue;
@@ -116,11 +188,15 @@ pub async fn run_with_scope(
             {
                 return Ok(());
             }
-            stack_tx
-                .send(packet[..size].to_vec())
-                .await
-                .map_err(io::Error::other)?;
-        }
+            if let Err(err) = stack_tx.send(packet[..size].to_vec()).await {
+                break EmbeddedTunError::StackIo(io::Error::other(err)).into_io();
+            }
+        };
+        // Publish the input failure before dropping `stack_tx`, which triggers
+        // lwIP core exit and closes `tcp`, `stack_rx`, and `udp_socket`.
+        let _ = input_err_tx.send(err);
+        drop(stack_tx);
+        Ok(())
     });
     let output_scope = scope.clone();
     pumps.spawn(async move {
@@ -130,23 +206,33 @@ pub async fn run_with_scope(
             tokio::select! {
                 Some(((response, source, dest), epoch)) = dns_rx.recv() => {
                     if direct_udp::build(&mut dns_packet, false, &response, source, dest, &mut ip_id) {
-                        device.send_dns(&dns_packet, epoch).await?;
+                        device
+                            .send_dns(&dns_packet, epoch)
+                            .await
+                            .map_err(|err| EmbeddedTunError::DeviceSend(err).into_io())?;
                     }
                 }
                 packet = stack_rx.recv() => {
                     let Some(packet) = packet else { break };
                     if let Some(epoch) = output_scope.clone().or(packet.epoch) {
-                        device.send_dns(&packet.data, epoch).await?;
+                        device
+                            .send_dns(&packet.data, epoch)
+                            .await
+                            .map_err(|err| EmbeddedTunError::DeviceSend(err).into_io())?;
                     } else {
-                        device.send(&packet.data).await?;
+                        device
+                            .send(&packet.data)
+                            .await
+                            .map_err(|err| EmbeddedTunError::DeviceSend(err).into_io())?;
                     }
                 }
             }
         }
-        Err(io::Error::new(
+        Err(EmbeddedTunError::StackIo(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "lwIP output closed",
         ))
+        .into_io())
     });
     pumps.spawn({
         let tunnel = tunnel.clone();
@@ -164,10 +250,11 @@ pub async fn run_with_scope(
                 None,
             )
             .await;
-            Err(io::Error::new(
+            Err(EmbeddedTunError::StackIo(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "lwIP UDP closed",
             ))
+            .into_io())
         }
     });
 
@@ -191,11 +278,25 @@ pub async fn run_with_scope(
         tokio::select! {
             () = &mut stop => break Ok(()),
             () = &mut retired => break Ok(()),
-            Some(pump) = pumps.join_next() => break pump.unwrap_or_else(|err| Err(io::Error::other(err))),
+            Some(pump) = pumps.join_next() => {
+                let pump_res = pump.unwrap_or_else(|err| {
+                    Err(EmbeddedTunError::StackIo(io::Error::other(err)).into_io())
+                });
+                break match input_err_rx.try_recv() {
+                    Ok(err) => Err(err),
+                    Err(_) => pump_res,
+                };
+            }
             Some(_) = flows.join_next() => {},
             accepted = tcp.next(), if flows.len() < max_connections => {
                 let Some((mut stream, source, dest)) = accepted else {
-                    break Err(io::Error::new(io::ErrorKind::UnexpectedEof, "lwIP TCP closed"));
+                    break Err(input_err_rx.try_recv().unwrap_or_else(|_| {
+                        EmbeddedTunError::StackIo(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "lwIP TCP closed",
+                        ))
+                        .into_io()
+                    }));
                 };
                 let dns = capture.matches(dest);
                 if tcp_loop_guard(dest, dns, nets) {
@@ -237,11 +338,178 @@ pub async fn run_with_scope(
     // handle to retire before allowing the host to attach a successor.
     let cleared = core_done.wait_for(|done| *done).await.is_ok();
     if scope.is_some() && !cleared {
-        return Err(io::Error::other("scoped lwIP teardown did not complete"));
+        return Err(EmbeddedTunError::Teardown(io::Error::other(
+            "scoped lwIP teardown did not complete",
+        ))
+        .into_io());
     }
     if scope.as_ref().is_some_and(|scope| !scope.is_current()) {
         Ok(())
     } else {
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::io::{self, ErrorKind};
+    use std::sync::{atomic::AtomicU32, Arc, Mutex};
+    use std::time::Duration;
+
+    use meowz_tunnel::Tunnel;
+    use tokio::sync::{oneshot, Notify};
+
+    use super::{run_with_scope, EmbeddedTunError, Forwarding, PacketDevice};
+    use crate::tun::{TunListenerConfig, TunRouteScope, TunStack};
+
+    struct MockDevice {
+        start_recv: Arc<Notify>,
+        recv_result: Mutex<Option<io::Result<usize>>>,
+    }
+
+    impl PacketDevice for MockDevice {
+        async fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.start_recv.notified().await;
+            let result = self.recv_result.lock().unwrap().take();
+            match result {
+                Some(result) => result,
+                None => Ok(0),
+            }
+        }
+
+        async fn send(&self, _packet: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_tunnel() -> Tunnel {
+        let resolver = Arc::new(meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::Normal,
+            meowz_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        Tunnel::new(resolver)
+    }
+
+    fn test_config() -> TunListenerConfig {
+        TunListenerConfig {
+            device: None,
+            mtu: 1500,
+            inet4_address: "172.19.0.1/30".parse().unwrap(),
+            inet6_address: None,
+            auto_route: false,
+            route_scope: TunRouteScope::Global,
+            outbound_interface: None,
+            dns_hijack: false,
+            udp_timeout: Duration::from_secs(60),
+            max_connections: 0,
+            stack: TunStack::Lwip,
+        }
+    }
+
+    #[test]
+    fn embedded_tun_error_preserves_kind_display_and_source() {
+        let cases = [
+            (
+                EmbeddedTunError::LwipInit(io::Error::new(ErrorKind::TimedOut, "init timeout")),
+                ErrorKind::TimedOut,
+                "lwIP initialization failed: init timeout",
+                "init timeout",
+            ),
+            (
+                EmbeddedTunError::DeviceRecv(io::Error::new(ErrorKind::BrokenPipe, "recv broke")),
+                ErrorKind::BrokenPipe,
+                "embedded TUN device receive failed: recv broke",
+                "recv broke",
+            ),
+            (
+                EmbeddedTunError::DeviceSend(io::Error::new(ErrorKind::WriteZero, "send zero")),
+                ErrorKind::WriteZero,
+                "embedded TUN device send failed: send zero",
+                "send zero",
+            ),
+            (
+                EmbeddedTunError::StackIo(io::Error::new(ErrorKind::UnexpectedEof, "stack eof")),
+                ErrorKind::UnexpectedEof,
+                "embedded TUN lwIP stack I/O failed: stack eof",
+                "stack eof",
+            ),
+            (
+                EmbeddedTunError::Teardown(io::Error::other("teardown incomplete")),
+                ErrorKind::Other,
+                "embedded TUN teardown failed: teardown incomplete",
+                "teardown incomplete",
+            ),
+        ];
+
+        for (err, expected_kind, expected_display, expected_source) in cases {
+            let io_err = err.into_io();
+            assert_eq!(io_err.kind(), expected_kind);
+            let typed = EmbeddedTunError::from_io(&io_err).expect("typed error missing");
+            assert_eq!(typed.inner().kind(), expected_kind);
+            assert_eq!(typed.to_string(), expected_display);
+            assert_eq!(
+                typed.source().expect("source missing").to_string(),
+                expected_source
+            );
+        }
+
+        let plain = io::Error::new(ErrorKind::PermissionDenied, "plain");
+        assert!(EmbeddedTunError::from_io(&plain).is_none());
+    }
+
+    #[tokio::test]
+    async fn run_with_scope_classifies_device_recv_and_eof_errors() {
+        // Sequential because `PREVIOUS_CORE` in `tun/mod.rs` is process-global.
+        let scenarios = [
+            (
+                Err(io::Error::new(ErrorKind::BrokenPipe, "mock recv error")),
+                ErrorKind::BrokenPipe,
+            ),
+            (Ok(0), ErrorKind::UnexpectedEof),
+        ];
+
+        for (recv_result, expected_kind) in scenarios {
+            let start_recv = Arc::new(Notify::new());
+            let device = MockDevice {
+                start_recv: Arc::clone(&start_recv),
+                recv_result: Mutex::new(Some(recv_result)),
+            };
+            let forwarding = Forwarding {
+                stub: None,
+                flags: Arc::new(AtomicU32::new(0)),
+                wire_dns: None,
+            };
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let task = tokio::spawn(run_with_scope(
+                test_tunnel(),
+                test_config(),
+                forwarding,
+                device,
+                std::future::pending(),
+                ready_tx,
+                None,
+            ));
+
+            ready_rx.await.expect("embedded TUN should report ready");
+            start_recv.notify_one();
+
+            let err = task
+                .await
+                .expect("embedded TUN task should not panic")
+                .expect_err("device recv failure should return Err");
+            assert_eq!(err.kind(), expected_kind);
+            assert!(
+                matches!(
+                    EmbeddedTunError::from_io(&err),
+                    Some(EmbeddedTunError::DeviceRecv(inner)) if inner.kind() == expected_kind
+                ),
+                "unexpected error classification: {err:?}"
+            );
+        }
     }
 }
