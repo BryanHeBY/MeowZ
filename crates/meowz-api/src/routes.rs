@@ -84,7 +84,11 @@ where
 }
 #[derive(Default)]
 pub struct TrafficFeed {
-    sender: std::sync::Mutex<Option<broadcast::Sender<Arc<str>>>>,
+    // Keep stream lifecycle in the existing opaque field. This preserves
+    // AppState literals used by embedders before shutdown was introduced.
+    pub(crate) shutdown: tokio_util::sync::CancellationToken,
+    sender: std::sync::Mutex<Option<broadcast::WeakSender<Arc<str>>>>,
+    memory: std::sync::Mutex<Option<broadcast::WeakSender<Arc<str>>>>,
 }
 
 /// The commit lane's handle into the daemon's NTP supervisor: called
@@ -155,9 +159,6 @@ pub struct AppState {
     /// embedder; tests can scope a missing-feature gate to one router
     /// instead of poisoning the process-global `OnceLock` for siblings.
     pub listener_gate: Option<crate::ListenerGate>,
-    /// Cancelled when the embedder shuts down the API server so streaming
-    /// handlers and the traffic sampler exit promptly.
-    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 /// Handle to the running standalone DNS server (config `dns.listen`).
@@ -1174,7 +1175,7 @@ async fn get_connections(
     };
 
     if let Some(ws) = ws {
-        let shutdown = state.shutdown.clone();
+        let shutdown = state.traffic_feed.shutdown.clone();
         return ws.on_upgrade(move |mut socket| async move {
             if shutdown.is_cancelled()
                 || socket
@@ -1974,17 +1975,17 @@ fn subscribe_traffic_feed(state: &Arc<AppState>) -> broadcast::Receiver<Arc<str>
         .sender
         .lock()
         .expect("traffic feed lock poisoned");
-    if state.shutdown.is_cancelled() {
+    if state.traffic_feed.shutdown.is_cancelled() {
         *guard = None;
         let (_, rx) = broadcast::channel(1);
         return rx;
     }
-    if let Some(tx) = guard.as_ref() {
+    if let Some(tx) = guard.as_ref().and_then(broadcast::WeakSender::upgrade) {
         return tx.subscribe();
     }
 
     let (tx, rx) = broadcast::channel(2);
-    *guard = Some(tx.clone());
+    *guard = Some(tx.downgrade());
     drop(guard);
 
     // Establish a baseline before the first one-second window. Otherwise all
@@ -1993,7 +1994,7 @@ fn subscribe_traffic_feed(state: &Arc<AppState>) -> broadcast::Receiver<Arc<str>
     state.tunnel.statistics().sample_traffic();
 
     let state = Arc::clone(state);
-    let shutdown = state.shutdown.clone();
+    let shutdown = state.traffic_feed.shutdown.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2070,7 +2071,7 @@ async fn get_traffic(
     State(state): State<Arc<AppState>>,
     MaybeWebSocket(ws): MaybeWebSocket,
 ) -> Response {
-    let shutdown = state.shutdown.clone();
+    let shutdown = state.traffic_feed.shutdown.clone();
     let feed = subscribe_traffic_feed(&state);
     if let Some(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
@@ -7182,7 +7183,7 @@ async fn get_logs(
         Err(response) => return *response,
     };
     let structured = params.format.as_deref() == Some("structured");
-    let shutdown = state.shutdown.clone();
+    let shutdown = state.traffic_feed.shutdown.clone();
     let mut rx = state.log_tx.subscribe();
     if let Some(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
@@ -7253,32 +7254,41 @@ async fn get_logs(
 
 // upstream: hub/route/memory.go
 //
-// One process-wide sampler task reads RSS + limit and serialises the JSON
+// One sampler per server reads RSS + limit and serialises the JSON
 // frame once per tick; every connected socket forwards the shared string
 // (audit M8 — previously each socket sampled and serialised independently,
 // per-socket per-tick). The sampler starts with the first subscriber and
 // exits once the last socket disconnects, so an idle API server pays nothing.
 // Model: the log websocket's single-serialisation broadcast fan-out.
-static MEMORY_FEED: std::sync::Mutex<Option<broadcast::Sender<Arc<str>>>> =
-    std::sync::Mutex::new(None);
-
-fn subscribe_memory_feed() -> broadcast::Receiver<Arc<str>> {
-    let mut guard = MEMORY_FEED.lock().expect("memory feed lock poisoned");
-    if let Some(tx) = guard.as_ref() {
-        // Sampler still alive (it clears the slot under this lock on exit).
+fn subscribe_memory_feed(state: &Arc<AppState>) -> broadcast::Receiver<Arc<str>> {
+    let mut guard = state
+        .traffic_feed
+        .memory
+        .lock()
+        .expect("memory feed lock poisoned");
+    if let Some(tx) = guard.as_ref().and_then(broadcast::WeakSender::upgrade) {
         return tx.subscribe();
     }
     let (tx, rx) = broadcast::channel(2);
-    *guard = Some(tx.clone());
+    *guard = Some(tx.downgrade());
+    let state = Arc::clone(state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
-            interval.tick().await;
+            tokio::select! {
+                biased;
+                () = state.traffic_feed.shutdown.cancelled() => break,
+                _ = interval.tick() => {}
+            }
             if tx.receiver_count() == 0 {
                 // Re-check under the lock so a subscriber arriving right now
                 // either sees the live sender or a cleared slot — never a
                 // sender whose sampler has already exited.
-                let mut guard = MEMORY_FEED.lock().expect("memory feed lock poisoned");
+                let mut guard = state
+                    .traffic_feed
+                    .memory
+                    .lock()
+                    .expect("memory feed lock poisoned");
                 if tx.receiver_count() == 0 {
                     *guard = None;
                     break;
@@ -7297,7 +7307,7 @@ async fn get_memory(
     State(state): State<Arc<AppState>>,
     MaybeWebSocket(ws): MaybeWebSocket,
 ) -> Response {
-    let shutdown = state.shutdown.clone();
+    let shutdown = state.traffic_feed.shutdown.clone();
     let first: Arc<str> = Arc::from("{\"inuse\":0,\"oslimit\":0}");
     if let Some(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
@@ -7309,7 +7319,7 @@ async fn get_memory(
             {
                 return;
             }
-            let mut feed = subscribe_memory_feed();
+            let mut feed = subscribe_memory_feed(&state);
             loop {
                 if shutdown.is_cancelled() {
                     close_ws_gracefully(&mut socket).await;
@@ -7346,7 +7356,7 @@ async fn get_memory(
         });
     }
 
-    let feed = subscribe_memory_feed();
+    let feed = subscribe_memory_feed(&state);
     let stream = futures::stream::unfold(
         (Some(first), feed, shutdown),
         |(first, mut feed, shutdown)| async move {
@@ -8632,7 +8642,6 @@ mod outbound_flush_tests {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
-            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -8994,7 +9003,6 @@ mod global_route_binding_tests {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
-            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -9448,7 +9456,6 @@ mod listener_dead_target_tests {
             cors: Default::default(),
             managed_effective_config: false,
             managed_fallback_geoip: None,
-            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -9674,7 +9681,6 @@ mod anytls_listeners_api_tests {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
-            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 

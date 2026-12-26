@@ -101,7 +101,6 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -147,7 +146,6 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -200,7 +198,6 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -871,7 +868,6 @@ async fn external_ui_serves_static_directory() {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     });
     let app = create_router(state);
 
@@ -3591,6 +3587,39 @@ async fn get_connections_empty() {
 
 // ── Rules CRUD tests ─────────────────────────────────────────────
 
+#[test]
+fn memory_sampler_restarts_after_runtime_teardown() {
+    // An embedder can replace the runtime before the idle sampler ticks.
+    for _ in 0..2 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = create_router(test_state_ephemeral(test_raw_config()));
+                let response = app
+                    .oneshot(
+                        Request::get("/memory")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let mut body = response.into_body();
+                // The eager placeholder alone isn't evidence of a live sampler.
+                for _ in 0..2 {
+                    let frame =
+                        tokio::time::timeout(std::time::Duration::from_secs(3), body.frame())
+                            .await
+                            .expect("memory sampler stalled")
+                            .unwrap()
+                            .unwrap();
+                    assert!(frame.is_data());
+                }
+            });
+    }
+}
+
 #[tokio::test]
 async fn get_rules_returns_initial() {
     let state = test_state_default();
@@ -6196,7 +6225,6 @@ mod delay_support {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
-            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -6261,7 +6289,6 @@ mod delay_support {
             ui_storage: Default::default(),
             listener_gate: None,
             cors: Default::default(),
-            shutdown: tokio_util::sync::CancellationToken::new(),
         })
     }
 }
@@ -7859,7 +7886,6 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -8107,7 +8133,6 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     });
 
     let resp = create_router(state)

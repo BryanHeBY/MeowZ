@@ -493,7 +493,6 @@ impl ApiServer {
                 managed_fallback_geoip: None,
                 listener_gate: None,
                 cors,
-                shutdown: tokio_util::sync::CancellationToken::new(),
             }),
         }
     }
@@ -514,6 +513,7 @@ impl ApiServer {
     pub fn with_shutdown_token(mut self, token: tokio_util::sync::CancellationToken) -> Self {
         Arc::get_mut(&mut self.state)
             .expect("shutdown token must be installed before constructing the API router")
+            .traffic_feed
             .shutdown = token;
         self
     }
@@ -521,13 +521,13 @@ impl ApiServer {
     /// Clone the shutdown cancellation token watched by streaming handlers
     /// and the traffic sampler.
     pub fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
-        self.state.shutdown.clone()
+        self.state.traffic_feed.shutdown.clone()
     }
 
     /// Cancel the shutdown token so active streaming handlers and the traffic
     /// sampler exit promptly.
     pub fn shutdown(&self) {
-        self.state.shutdown.cancel();
+        self.state.traffic_feed.shutdown.cancel();
     }
 
     /// Keep the embedder's private prepared Country reader authoritative on

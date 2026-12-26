@@ -55,7 +55,6 @@ fn make_state_with_cap(cap: usize) -> (Arc<AppState>, broadcast::Sender<LogMessa
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     });
     (state, log_tx)
 }

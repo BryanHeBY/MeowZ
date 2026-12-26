@@ -67,7 +67,6 @@ fn test_state(cors: meowz_config::ApiCorsConfig, secret: Option<&str>) -> Arc<Ap
         ui_storage: Default::default(),
         listener_gate: None,
         cors,
-        shutdown: tokio_util::sync::CancellationToken::new(),
     })
 }
 
@@ -1389,7 +1388,6 @@ async fn get_configs_never_echoes_controller_tls_keys() {
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     });
     let resp = create_router(state)
         .oneshot(

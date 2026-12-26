@@ -182,7 +182,6 @@ fn fixture_state(secret: Option<&str>) -> AppState {
         managed_fallback_geoip: None,
         listener_gate: None,
         cors: Default::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
     }
 }
 
