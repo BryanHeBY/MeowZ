@@ -1669,6 +1669,53 @@ mod traffic_snapshot_tests {
     use super::Statistics;
 
     #[test]
+    fn concurrent_readers_and_engine_restart_keep_separate_rate_windows() {
+        let stats = Statistics::new();
+        stats.add_upload(7);
+        stats.add_download(13);
+        assert_eq!(stats.snapshot(), (7, 13));
+        assert_eq!(stats.traffic_snapshot(), (0, 0, 0, 0));
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..512 {
+                    stats.add_upload(3);
+                    stats.add_download(5);
+                }
+            });
+            let reader = scope.spawn(|| {
+                let mut last = (7, 13);
+                for _ in 0..1024 {
+                    let (up, down) = stats.snapshot();
+                    // The directions are independent atomics, not a frozen pair.
+                    assert!(up >= last.0 && down >= last.1);
+                    last = (up, down);
+                    let _ = stats.traffic_snapshot();
+                }
+            });
+            let mut previous = (0, 0);
+            for _ in 0..32 {
+                stats.sample_traffic();
+                let (up, down, total_up, total_down) = stats.traffic_snapshot();
+                assert_eq!((previous.0 + up, previous.1 + down), (total_up, total_down));
+                previous = (total_up, total_down);
+            }
+            writer.join().unwrap();
+            reader.join().unwrap();
+            stats.sample_traffic();
+            let (up, down, total_up, total_down) = stats.traffic_snapshot();
+            assert_eq!((previous.0 + up, previous.1 + down), (total_up, total_down));
+            assert_eq!((total_up, total_down), (1543, 2573));
+        });
+
+        // No sampler at shutdown. Take the last unsampled tail from snapshot().
+        stats.add_download(11);
+        let next = Statistics::new();
+        assert_eq!(next.snapshot(), (0, 0));
+        assert_eq!(next.traffic_snapshot(), (0, 0, 0, 0));
+        assert_eq!(stats.snapshot(), (1543, 2584));
+    }
+
+    #[test]
     fn snapshot_tracks_live_totals_without_disturbing_traffic_rate_window() {
         let stats = Statistics::new();
         assert_eq!(stats.snapshot(), (0, 0));
