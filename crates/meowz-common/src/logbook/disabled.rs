@@ -42,7 +42,7 @@ impl Logbook {
         match *self {}
     }
 
-    pub fn clear(&self) {
+    pub fn clear(&self) -> io::Result<()> {
         match *self {}
     }
 

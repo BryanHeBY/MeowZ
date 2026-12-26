@@ -91,7 +91,59 @@ pub(crate) async fn get_logbook(Query(params): Query<LogbookParams>) -> Response
 
 /// `DELETE /logbook`: delete every entry. One `logbook.cleared` entry
 /// remains; entries with a lower `id` are gone.
-pub(crate) async fn clear_logbook() -> StatusCode {
-    let _ = tokio::task::spawn_blocking(logbook::clear).await;
-    StatusCode::NO_CONTENT
+pub(crate) async fn clear_logbook() -> Response {
+    match tokio::task::spawn_blocking(logbook::try_clear).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(error)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "message": format!("logbook clear failed: {error}") })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "message": format!("logbook clear failed: {error}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn clear_after_init_failure_preserves_logbook_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let query = logbook::Query {
+            kind: Some("test.logbook-recovery".into()),
+            ..Default::default()
+        };
+        logbook::install(dir.path(), Default::default()).unwrap();
+        logbook::event("test.logbook-recovery", Level::Info, "preserve me").record();
+        logbook::uninstall();
+
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("logbook.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        logbook::apply_dir(dir.path(), true);
+        assert!(logbook::init_error().is_some());
+        assert_eq!(
+            clear_logbook().await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(logbook::read(dir.path(), &query).unwrap().entries.len(), 1);
+
+        drop(lock);
+        logbook::apply_dir(dir.path(), true);
+        assert!(logbook::init_error().is_none());
+        assert_eq!(logbook::query(&query).unwrap().unwrap().entries.len(), 1);
+        assert_eq!(clear_logbook().await.status(), StatusCode::NO_CONTENT);
+        logbook::uninstall();
+        assert!(logbook::read(dir.path(), &query)
+            .unwrap()
+            .entries
+            .is_empty());
+    }
 }

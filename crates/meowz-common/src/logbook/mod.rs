@@ -405,9 +405,21 @@ pub fn query(query: &Query) -> Option<io::Result<Page>> {
 /// Delete every entry of the installed logbook, then record that it was
 /// cleared ([`kind::LOGBOOK_CLEARED`]). Ids keep increasing, so a client
 /// drops whatever it holds below that entry. Waits on the disk.
+/// Use [`try_clear`] when the caller needs a persistence receipt.
 pub fn clear() {
-    if let Some(book) = current() {
-        book.clear();
+    let _ = try_clear();
+}
+
+/// As [`clear`], reporting initialization failures and unconfirmed deletes.
+/// A failed or delayed transaction may still be retried by the writer.
+/// Disabled logging remains a no-op.
+pub fn try_clear() -> io::Result<()> {
+    match current() {
+        Some(book) => book.clear(),
+        None => match init_error() {
+            Some(message) => Err(io::Error::other(message)),
+            None => Ok(()),
+        },
     }
 }
 
@@ -420,8 +432,9 @@ pub fn read(dir: &Path, query: &Query) -> io::Result<Page> {
     store::read(dir, query)
 }
 
-/// Delete every entry in the logbook in `dir` from a process that does not
-/// write it (for example, while the engine is stopped). Keeps the schema
+/// Delete every entry in the logbook in `dir` while the writer is stopped.
+/// Returns [`io::ErrorKind::WouldBlock`] while the logbook is in use;
+/// ask the writer to call [`try_clear`] instead. Keeps the schema
 /// and `sqlite_sequence` intact so ids keep increasing. A missing database
 /// returns `Ok(())`. Fails with [`io::ErrorKind::Unsupported`] when built
 /// without the `logbook` feature.

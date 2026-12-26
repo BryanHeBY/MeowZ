@@ -627,7 +627,7 @@ fn clearing_deletes_everything_but_ids_keep_increasing() {
         for i in 0..5 {
             book.record_at(info(&format!("e{i}")), at(i));
         }
-        book.clear();
+        book.clear().unwrap();
         // Recorded at the real time, not the test clock.
         let entries = all(&book, SystemTime::now());
         assert_eq!(entries.len(), 1);
@@ -654,6 +654,32 @@ fn clear_at_on_missing_directory_or_database_is_ok() {
         !dir.path().join("logbook.db").exists(),
         "must not create missing database"
     );
+}
+
+#[test]
+fn clear_at_refuses_a_live_writer_with_pending_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = open(dir.path(), t0());
+    book.record_at(failure("rules", "one"), at(1));
+    book.settle();
+    book.record_at(failure("rules", "repeat"), at(2));
+    assert_eq!(all(&book, at(2))[0].count, 2);
+    assert_eq!(on_disk(dir.path(), at(2))[0].count, 1);
+
+    // An independent handle must not report success while a folded repeat
+    // can still be written back over the deletion on shutdown.
+    assert_eq!(
+        clear_at(dir.path()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(rows(dir.path()), 1);
+    drop(book);
+    assert_eq!(on_disk(dir.path(), at(2))[0].count, 2);
+
+    clear_at(dir.path()).unwrap();
+    let reopened = open(dir.path(), at(3));
+    assert!(all(&reopened, at(3)).is_empty());
+    assert_eq!(rows(dir.path()), 0);
 }
 
 #[test]
@@ -725,7 +751,9 @@ fn a_clear_while_the_database_is_locked_still_clears() {
     book.settle();
     let lock = lock_database(dir.path());
     book.record(info("queued"));
-    book.clear();
+    // The live clear is pending, but the old rows have not been deleted yet.
+    assert!(book.clear().is_err());
+    assert_eq!(rows(dir.path()), 3);
     book.record(info("after"));
     drop(lock);
     book.settle();
@@ -794,7 +822,7 @@ fn a_clear_behind_a_full_queue_writes_its_entry_before_returning() {
     book.record(info("one"));
     book.settle();
     let release = release_soon(stall_writer(&book, dir.path()));
-    book.clear();
+    book.clear().unwrap();
     release.join().unwrap();
     assert_eq!(
         messages(&on_disk(dir.path(), SystemTime::now())),

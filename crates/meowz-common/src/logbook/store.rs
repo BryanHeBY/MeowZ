@@ -163,7 +163,8 @@ enum Op {
     /// A repeat was held back: look for when it is due.
     Wake,
     Select(Box<Select>),
-    Flush(SyncSender<()>),
+    // Acknowledge the last deletion actually committed, even on a retry.
+    Flush(SyncSender<u64>),
 }
 
 /// A read of the entries that left memory.
@@ -206,6 +207,24 @@ struct RunMarker {
     version: String,
 }
 
+/// An offline clear must exclude the writer until after the database is
+/// closed. SQLite alone cannot see the writer's held-back repeats.
+fn lock_directory(dir: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK_FILE))?;
+    match crate::fs_util::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "in use by another meowz process",
+        )),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
 impl Logbook {
     /// Open the logbook in `dir`, creating it if needed. Fails when another
     /// process holds it, or when a newer meowz wrote its database.
@@ -215,22 +234,7 @@ impl Logbook {
 
     pub(super) fn open_at(dir: &Path, options: Options, now: SystemTime) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(LOCK_FILE))?;
-        match crate::fs_util::try_lock_exclusive(&lock) {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "in use by another meowz process",
-                ));
-            }
-            Err(TryLockError::Error(e)) => return Err(e),
-        }
-
+        let lock = lock_directory(dir)?;
         let path = dir.join(DB_FILE);
         let horizon = horizon(now, options.retention);
         let (conn, loaded, reset) = match open_db(&path, &options, horizon) {
@@ -383,8 +387,8 @@ impl Logbook {
     /// Delete every entry, then record that the logbook was cleared, and
     /// wait (briefly) for the writer. Ids keep increasing, so a client drops
     /// whatever it holds below the `logbook.cleared` entry.
-    pub fn clear(&self) {
-        {
+    pub fn clear(&self) -> io::Result<()> {
+        let marker_id = {
             let mut state = self.state.lock();
             state.recent.clear();
             state.latest_by_subject.clear();
@@ -394,22 +398,35 @@ impl Logbook {
             // commit, so a clear is neither dropped nor stuck behind a full
             // queue.
             self.cleared.store(state.next_id, Ordering::Release);
-            state.write(
-                super::event(kind::LOGBOOK_CLEARED, Level::Info, "Cleared the logbook"),
-                to_millis(SystemTime::now()),
-                &self.options,
-            );
+            state
+                .write(
+                    super::event(kind::LOGBOOK_CLEARED, Level::Info, "Cleared the logbook"),
+                    to_millis(SystemTime::now()),
+                    &self.options,
+                )
+                .id
+        };
+        // A failed transaction is retried. Reaching the end of a batch
+        // does not prove the old entries have been removed from disk.
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        match self
+            .queue_pending(deadline)
+            .and_then(|tx| flush_queued(&tx, deadline))
+        {
+            Some(committed) if committed >= marker_id => Ok(()),
+            Some(_) => Err(io::Error::other("logbook clear pending a database retry")),
+            None => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "logbook clear not confirmed by writer",
+            )),
         }
-        // A full queue refuses the `logbook.cleared` entry; queue it before
-        // the wait, or the wait ends without it.
-        self.flush();
     }
 
     /// Write out pending repeats and wait (briefly) for the writer.
     pub fn flush(&self) {
         let deadline = Instant::now() + FLUSH_TIMEOUT;
         if let Some(tx) = self.queue_pending(deadline) {
-            flush_queued(&tx, deadline);
+            let _ = flush_queued(&tx, deadline);
         }
     }
 
@@ -435,7 +452,7 @@ impl Logbook {
     pub(super) fn settle(&self) {
         let tx = self.state.lock().queue.tx.clone();
         if let Some(tx) = tx {
-            flush_queued(&tx, Instant::now() + FLUSH_TIMEOUT);
+            let _ = flush_queued(&tx, Instant::now() + FLUSH_TIMEOUT);
         }
     }
 
@@ -628,11 +645,13 @@ fn send_by(tx: &SyncSender<Op>, mut op: Op, deadline: Instant) -> bool {
 }
 
 /// Wait, until `deadline`, for the writer to commit everything queued.
-fn flush_queued(tx: &SyncSender<Op>, deadline: Instant) {
+fn flush_queued(tx: &SyncSender<Op>, deadline: Instant) -> Option<u64> {
     let (ack, done) = mpsc::sync_channel(1);
-    if send_by(tx, Op::Flush(ack), deadline) {
-        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if !send_by(tx, Op::Flush(ack), deadline) {
+        return None;
     }
+    done.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
 }
 
 /// Read the database after everything queued.
@@ -1089,9 +1108,10 @@ pub fn read(dir: &Path, query: &Query) -> io::Result<Page> {
 /// Empty the logbook in `dir` from another process (see [`super::clear_at`]).
 pub fn clear_at(dir: &Path) -> io::Result<()> {
     let path = dir.join(DB_FILE);
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(());
     }
+    let _lock = lock_directory(dir)?;
     // Probe read-only first so a database from a newer meowz is refused
     // without opening a writer (which could checkpoint its WAL on close).
     let probe = Connection::open_with_flags(
@@ -1321,7 +1341,7 @@ impl Writer {
             }
         }
         for ack in flushes {
-            let _ = ack.send(());
+            let _ = ack.send(self.deleted_below);
         }
     }
 
