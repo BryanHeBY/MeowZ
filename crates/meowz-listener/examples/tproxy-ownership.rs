@@ -54,7 +54,10 @@ fn main() -> std::io::Result<()> {
         let _guard = Firewall::apply_with_journal(plan, pref, path)?;
         std::process::exit(0); // Simulate a dead owner: no Rust destructors.
     }
-    let dir = tempfile::tempdir()?;
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let journal = dir.path().join("ownership");
     ip(&["link", "set", "lo", "up"]);
     // Existing same-table route must survive an install attempt byte for byte.
@@ -83,9 +86,30 @@ fn main() -> std::io::Result<()> {
     ]);
 
     let snapshot = || ["-4", "-6"].map(|af| ip(&[af, "rule", "show"]));
+    let firewall_state = || {
+        let list = |cmd: &str, args: &[&str]| {
+            let result = Command::new(cmd).args(args).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{cmd} {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            result.stdout
+        };
+        match pref {
+            Pref::NftablesOnly => vec![list("nft", &["list", "tables"])],
+            Pref::IptablesOnly => ["iptables", "ip6tables"]
+                .iter()
+                .map(|cmd| list(cmd, &["-t", "mangle", "-S"]))
+                .collect(),
+            _ => unreachable!(),
+        }
+    };
     let original = snapshot();
+    let baseline = firewall_state();
     let mut owner = Firewall::apply_with_journal(plan.clone(), pref, &journal)?;
     let installed = snapshot();
+    assert_ne!(baseline, firewall_state());
     assert_ne!(original[0], installed[0]);
     assert_ne!(original[1], installed[1]);
     assert!(Firewall::apply(plan.clone(), pref).is_err());
@@ -96,6 +120,7 @@ fn main() -> std::io::Result<()> {
     owner.teardown()?;
     owner.teardown()?;
     assert_eq!(original, snapshot());
+    assert_eq!(baseline, firewall_state());
 
     assert!(Command::new(std::env::current_exe()?)
         .arg(&args[1])
@@ -107,6 +132,7 @@ fn main() -> std::io::Result<()> {
     Firewall::cleanup_stale_with_journal(&journal)?;
     Firewall::cleanup_stale_with_journal(&journal)?;
     assert_eq!(original, snapshot());
+    assert_eq!(baseline, firewall_state());
     for af in ["-4", "-6"] {
         assert!(
             !String::from_utf8_lossy(&ip(&[af, "route", "show", "table", "all"]))
