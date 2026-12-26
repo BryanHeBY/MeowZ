@@ -298,4 +298,7 @@ else:
 
 
 if __name__ == '__main__':
+    # The preflight job invokes this file directly, without test discovery.
+    from test_package_android_ffi import AndroidPackage
+
     unittest.main()
