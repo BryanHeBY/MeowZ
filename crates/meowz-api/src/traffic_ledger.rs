@@ -125,9 +125,66 @@ pub(crate) async fn clear_ledger() -> Response {
         )
             .into_response()
     };
+    // A failed initialization is distinct from an intentionally disabled
+    // ledger. Never fall through to the offline clear in that case.
+    if let Some(message) = traffic_ledger::init_error() {
+        return failed(&message);
+    }
     match tokio::task::spawn_blocking(traffic_ledger::clear).await {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(e)) => failed(&e),
         Err(e) => failed(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn clear_after_init_failure_preserves_ledger_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = traffic_ledger::today();
+        let query = traffic_ledger::Query {
+            from: today - 1,
+            to: today + 1,
+            policy: Some("test-ledger-recovery".into()),
+            ..Default::default()
+        };
+        traffic_ledger::install(dir.path(), Default::default()).unwrap();
+        traffic_ledger::add(
+            &"".into(),
+            &"".into(),
+            &traffic_ledger::Route::from("test-ledger-recovery"),
+            17,
+            51,
+            1,
+        );
+        traffic_ledger::uninstall();
+
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("traffic.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        traffic_ledger::apply_dir(dir.path(), true, Default::default());
+        assert!(traffic_ledger::init_error().is_some());
+        assert_eq!(
+            clear_ledger().await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let saved = traffic_ledger::read(dir.path(), &query).unwrap();
+        assert_eq!((saved.upload, saved.download), (17, 51));
+
+        drop(lock);
+        traffic_ledger::apply_dir(dir.path(), true, Default::default());
+        assert!(traffic_ledger::init_error().is_none());
+        assert_eq!(traffic_ledger::query(&query).unwrap().unwrap(), saved);
+        assert_eq!(clear_ledger().await.status(), StatusCode::NO_CONTENT);
+        traffic_ledger::uninstall();
+        assert!(traffic_ledger::read(dir.path(), &query)
+            .unwrap()
+            .rows
+            .is_empty());
     }
 }
