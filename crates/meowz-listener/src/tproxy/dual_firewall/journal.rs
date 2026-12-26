@@ -87,7 +87,9 @@ impl Journal {
         if !m.is_file() || m.uid() != uid || m.mode() & 0o077 != 0 {
             return Err(invalid());
         }
-        file.try_lock()?;
+        // The host's status probe and this lease must contend on the same
+        // inode even where Android's std File locking is unsupported.
+        meowz_common::fs_util::try_lock_exclusive(&file)?;
         Ok(Self {
             scope: scope(&file)?,
             file,
@@ -216,6 +218,35 @@ impl Journal {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn journal_and_host_probe_exclude_each_other_on_one_inode() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("owner");
+        let owner = Journal::acquire(&path).unwrap();
+        // The host opens a separate, read-only descriptor to probe status.
+        let probe = File::open(&path).unwrap();
+        let inode = probe.metadata().unwrap().ino();
+        assert!(matches!(
+            meowz_common::fs_util::try_lock_exclusive(&probe),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        meowz_common::fs_util::try_lock_exclusive(&probe).unwrap();
+        for result in [
+            Journal::acquire(&path).map(drop),
+            Journal::recover(&path).map(drop),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        drop(probe);
+        assert!(Journal::recover(&path).unwrap().is_none());
+        let next = Journal::acquire(&path).unwrap();
+        assert_eq!(next.file.metadata().unwrap().ino(), inode);
+    }
 
     #[test]
     fn receipts_are_private_and_bound_to_the_original_file() {

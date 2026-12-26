@@ -1,0 +1,4 @@
+# Android std can return Unsupported even when a native flock succeeds.
+disallowed-methods = [
+    { path = "std::fs::File::try_lock", reason = "Use meowz_common::fs_util::try_lock_exclusive for Android-compatible file locks" },
+]
