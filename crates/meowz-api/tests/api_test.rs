@@ -3784,59 +3784,64 @@ async fn replace_rules() {
 #[tokio::test]
 async fn visible_rule_edits_preserve_skipped_yaml_and_cold_order() {
     let _globals_lane = process_globals_lane().await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("rules.yaml");
-    let text =
-        "mode: rule\nrules: ['# note', 'DOMAIN,a.test,REJECT', '', 'BOGUS,skip', 'MATCH,DIRECT']\n";
-    std::fs::write(&path, text).unwrap();
-    let name = path.to_str().unwrap();
-    let state = test_state_with_backing(
-        meowz_config::load_raw_config(name).await.unwrap(),
-        Some(name.into()),
-    );
-    let app = create_router(Arc::clone(&state));
-    for (method, uri, body) in [
-        ("POST", "/rules/reorder", r#"{"from":1,"to":0}"#),
-        (
-            "PUT",
-            "/rules",
-            r#"{"index":1,"rule":"DOMAIN,b.test,REJECT"}"#,
-        ),
-        ("DELETE", "/rules/0", ""),
-    ] {
-        let res = app
-            .clone()
+    // A malformed line is skippable only if the operator opted out of strict rules.
+    // In default mode it must still block the initial load.
+    let invalid = meowz_config::parse_raw_yaml("rules: ['BOGUS,skip', 'MATCH,DIRECT']\n").unwrap();
+    assert!(meowz_config::rebuild_from_raw(&invalid).is_err());
+    for (policy, hidden) in [("", "# local"), ("strict: false\n", "BOGUS,skip")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.yaml");
+        let text = format!("{policy}mode: rule\nrules: ['# note', 'DOMAIN,a.test,REJECT', '', '{hidden}', 'MATCH,DIRECT']\n");
+        std::fs::write(&path, text).unwrap();
+        let name = path.to_str().unwrap();
+        let state = test_state_with_backing(
+            meowz_config::load_raw_config(name).await.unwrap(),
+            Some(name.into()),
+        );
+        let app = create_router(Arc::clone(&state));
+        for (method, uri, body) in [
+            ("POST", "/rules/reorder", r#"{"from":1,"to":0}"#),
+            (
+                "PUT",
+                "/rules",
+                r#"{"index":1,"rule":"DOMAIN,b.test,REJECT"}"#,
+            ),
+            ("DELETE", "/rules/0", ""),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        }
+        let saved = app
             .oneshot(
                 Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(body))
+                    .method("POST")
+                    .uri("/api/config/save")
+                    .body(axum::body::Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(saved.status(), StatusCode::OK);
+        let cold = meowz_config::load_raw_config(name).await.unwrap();
+        assert_eq!(
+            cold.rules.as_deref().unwrap(),
+            ["# note", "", hidden, "DOMAIN,b.test,REJECT"]
+        );
+        let built = meowz_config::rebuild_from_raw(&cold).unwrap();
+        assert_eq!(built.rules.len(), 1);
+        assert_eq!(built.rules[0].adapter(), "REJECT");
     }
-    let saved = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/config/save")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(saved.status(), StatusCode::OK);
-    let cold = meowz_config::load_raw_config(name).await.unwrap();
-    assert_eq!(
-        cold.rules.as_deref().unwrap(),
-        ["# note", "", "BOGUS,skip", "DOMAIN,b.test,REJECT"]
-    );
-    let built = meowz_config::rebuild_from_raw(&cold).unwrap();
-    assert_eq!(built.rules.len(), 1);
-    assert_eq!(built.rules[0].adapter(), "REJECT");
 }
 
 #[tokio::test]
