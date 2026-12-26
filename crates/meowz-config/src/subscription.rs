@@ -30,7 +30,9 @@ pub const RULE_PLACEMENT: &str = "x-meowz-rule-placement";
 const AMBIGUOUS_RULES: &str =
     "subscription rule ownership is ambiguous; configuration was not changed";
 
-fn rule_revision(rules: &[String]) -> String {
+/// Stable identity of the exact ordered list of rule strings. The byte
+/// length before each rule disambiguates boundaries, including empty rules.
+pub fn rule_revision(rules: &[String]) -> String {
     let mut digest = Sha256::new();
     for rule in rules {
         digest.update((rule.len() as u64).to_be_bytes());
@@ -39,12 +41,12 @@ fn rule_revision(rules: &[String]) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn rule_placements(
+fn recorded_placements(
     rules: &[String],
     subscriptions: &[RawSubscription],
+    occupied: &mut [bool],
 ) -> Result<Vec<Option<Range<usize>>>, &'static str> {
     let revision = rule_revision(rules);
-    let mut occupied = vec![false; rules.len()];
     let mut placements = vec![None; subscriptions.len()];
     for (subscription, placement) in subscriptions.iter().zip(&mut placements) {
         let Some((saved_revision, start)) = subscription
@@ -70,6 +72,15 @@ fn rule_placements(
         occupied[start..end].fill(true);
         *placement = Some(start..end);
     }
+    Ok(placements)
+}
+
+fn rule_placements(
+    rules: &[String],
+    subscriptions: &[RawSubscription],
+) -> Result<Vec<Option<Range<usize>>>, &'static str> {
+    let mut occupied = vec![false; rules.len()];
+    let mut placements = recorded_placements(rules, subscriptions, &mut occupied)?;
     // Legacy files have strings but no locations. Claim only an exact
     // contiguous occurrence that can be proven unique against other feeds.
     loop {
@@ -111,6 +122,13 @@ fn rule_placements(
     }
 }
 
+fn set_placement(subscription: &mut RawSubscription, revision: &str, offset: usize) {
+    subscription.extra.insert(
+        RULE_PLACEMENT.into(),
+        UnknownYamlValue(Value::String(format!("{revision}:{offset}"))),
+    );
+}
+
 fn replace_rules(
     raw: &mut RawConfig,
     subject: &str,
@@ -149,10 +167,7 @@ fn replace_rules(
             })
         };
         if let Some(offset) = offset {
-            subscription.extra.insert(
-                RULE_PLACEMENT.into(),
-                UnknownYamlValue(Value::String(format!("{revision}:{offset}"))),
-            );
+            set_placement(subscription, &revision, offset);
         } else {
             subscription.extra.remove(RULE_PLACEMENT);
         }
@@ -391,8 +406,20 @@ pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]
         .iter()
         .map(|g| g.name.as_str())
         .collect();
+    let rules = raw.rules.as_deref().unwrap_or_default();
+    let changed = rules != prior_rules;
+    // A tail append leaves every old offset intact. Only carry forward
+    // disjoint placements verified against the old bytes. A new local
+    // rule must never make a stale or out-of-range claim look valid.
+    let preserved = if changed && rules.starts_with(prior_rules) {
+        recorded_placements(prior_rules, subs, &mut vec![false; prior_rules.len()])
+            .ok()
+            .map(|placements| (rule_revision(rules), placements))
+    } else {
+        None
+    };
     let mut available_rules: HashMap<&str, usize> = HashMap::new();
-    for r in raw.rules.as_deref().unwrap_or(&[]) {
+    for r in rules {
         *available_rules.entry(r.as_str()).or_default() += 1;
     }
     // Conservative invalidation (see the doc comment): claims are
@@ -419,10 +446,7 @@ pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]
             invalidated.insert((*rule).to_string());
         }
     }
-    for s in subs.iter_mut() {
-        if raw.rules.as_deref().unwrap_or_default() != prior_rules {
-            s.extra.remove(RULE_PLACEMENT);
-        }
+    for (index, s) in subs.iter_mut().enumerate() {
         s.applied_proxies.retain(|n| present_proxies.contains(n));
         s.applied_groups
             .retain(|n| present_groups.contains(n.as_str()));
@@ -438,6 +462,18 @@ pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]
                 _ => false,
             }
         });
+        if !changed {
+            continue;
+        }
+        s.extra.remove(RULE_PLACEMENT);
+        let Some((revision, placements)) = &preserved else {
+            continue;
+        };
+        if let Some(range) = &placements[index] {
+            if range.len() == s.applied_rules.len() {
+                set_placement(s, revision, range.start);
+            }
+        }
     }
 }
 
@@ -993,6 +1029,54 @@ mod tests {
             }
             assert_eq!(reloaded.rules.unwrap(), [exact, broad, local]);
         }
+    }
+
+    #[test]
+    fn tail_append_preserves_recorded_ownership_but_reorder_does_not_guess() {
+        let shared = "DOMAIN,shared.test,DIRECT";
+        let unique = "DOMAIN,only-c.test,REJECT";
+        let local = "MATCH,REJECT";
+        let mut raw = raw_with_sub(sub("a"));
+        raw.subscriptions
+            .as_mut()
+            .unwrap()
+            .extend([sub("b"), sub("c")]);
+        for (name, rule) in [("a", shared), ("b", shared), ("c", unique)] {
+            try_apply_subscription(
+                &mut raw,
+                name,
+                SubscriptionData {
+                    proxies: Vec::new(),
+                    proxy_groups: Vec::new(),
+                    rules: vec![rule.into()],
+                },
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let prior = raw.rules.clone().unwrap();
+        assert_eq!(prior, [unique, shared, shared]);
+
+        let mut reordered = raw.clone();
+        reordered.rules.as_mut().unwrap().swap(0, 2);
+        reconcile_contribution_claims(&mut reordered, &prior);
+        let before = reordered.rules.clone();
+        assert!(try_remove_subscription_contribution(&mut reordered, "c").is_err());
+        assert_eq!(reordered.rules, before);
+
+        raw.rules.as_mut().unwrap().push(local.into());
+        reconcile_contribution_claims(&mut raw, &prior);
+        let bytes = serde_saphyr::to_string(&raw).unwrap();
+        let mut restored: RawConfig = serde_saphyr::from_str(&bytes).unwrap();
+        try_remove_subscription_contribution(&mut restored, "c").unwrap();
+        assert_eq!(
+            restored.rules.as_ref().unwrap().as_slice(),
+            [shared, shared, local]
+        );
+        try_remove_subscription_contribution(&mut restored, "a").unwrap();
+        assert_eq!(restored.rules.as_ref().unwrap().as_slice(), [shared, local]);
+        try_remove_subscription_contribution(&mut restored, "b").unwrap();
+        assert_eq!(restored.rules.unwrap(), [local]);
     }
 
     #[test]
