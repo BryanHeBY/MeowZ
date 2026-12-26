@@ -216,17 +216,21 @@ pub async fn prepare_dns_candidate(
     let rules = params.rule_providers.read().clone();
     meowz_config::check_dns_proxy_capabilities(&candidate, &route.proxies, params.proxy_checks)
         .map_err(|error| DnsRuntimeError::from_config_error(&error))?;
-    let verified_geoip = if params.require_geoip {
-        tokio::task::block_in_place(|| {
-            meowz_config::prepare_required_fallback_geoip(
-                &candidate,
-                params.resources,
-                params.fallback_geoip,
-            )
+    // Hosts may supply a current-thread runtime. Move the owned candidate
+    // to the blocking pool rather than blocking the runtime (or cloning the
+    // whole config). The commit still checks the captured network and route.
+    let (candidate, verified_geoip) = if params.require_geoip {
+        let resources = params.resources.to_path_buf();
+        let fallback = params.fallback_geoip.cloned();
+        tokio::task::spawn_blocking(move || {
+            meowz_config::prepare_required_fallback_geoip(&candidate, &resources, fallback.as_ref())
+                .map(|verified| (candidate, verified))
         })
+        .await
+        .map_err(|_| DnsRuntimeError::GeoIpUnavailable("GeoIP preparation task failed".into()))?
         .map_err(|error| DnsRuntimeError::from_config_error(&error))?
     } else {
-        None
+        (candidate, None)
     };
     let dns = meowz_config::parse_dns_from_raw_with_fallback_geoip(
         &candidate,
@@ -317,6 +321,10 @@ pub fn commit_dns_with_guard(
             "DNS pool change requires stopping the attachment".into(),
         ));
     }
+    let next_revision = ctx
+        .current_revision
+        .checked_add(1)
+        .ok_or_else(|| DnsRuntimeError::Expired("DNS revision exhausted".into()))?;
     if !persist() {
         return Err(DnsRuntimeError::PersistFailed);
     }
@@ -344,7 +352,7 @@ pub fn commit_dns_with_guard(
     if let Some(geoip) = geoip {
         *ctx.fallback_geoip.lock() = Some(geoip);
     }
-    Ok(ctx.current_revision + 1)
+    Ok(next_revision)
 }
 
 /// Non-blocking transactional commit of a prepared DNS candidate.
@@ -570,15 +578,43 @@ nameserver:
             Err(DnsRuntimeError::RequiresReattach(_))
         ));
 
-        // Detached prepare succeeds and exposes candidate metadata.
-        let candidate = prepare_dns_candidate(
+        // A missing mandatory database is a typed error even on this
+        // current-thread runtime. It cannot retire the active resolver.
+        let needs_database = meowz_config::parse_dns_yaml(
+            "enable: true\nnameserver: [127.0.0.1]\nfallback: [127.0.0.2]\nfallback-filter: {geoip: true, geoip-code: US}\n",
+        ).unwrap();
+        let unavailable = prepare_dns_candidate(
             DnsPrepareParams {
                 tunnel: &tunnel,
                 raw: &raw,
                 rule_providers: &rule_providers,
                 resources: dir.path(),
                 fallback_geoip: None,
-                require_geoip: false,
+                require_geoip: true,
+                proxy_checks: DnsProxyChecks::None,
+                expected_revision: 1,
+                network_generation: 2,
+                attached: false,
+                dns_yaml: needs_database,
+            },
+            || Ok((2, false)),
+        )
+        .await;
+        assert!(matches!(
+            unavailable,
+            Err(DnsRuntimeError::GeoIpUnavailable(_))
+        ));
+        assert!(Arc::ptr_eq(&tunnel.resolver(), &initial_resolver));
+
+        // Detached prepare succeeds and exposes candidate metadata.
+        let mut candidate = prepare_dns_candidate(
+            DnsPrepareParams {
+                tunnel: &tunnel,
+                raw: &raw,
+                rule_providers: &rule_providers,
+                resources: dir.path(),
+                fallback_geoip: None,
+                require_geoip: true,
                 proxy_checks: DnsProxyChecks::None,
                 expected_revision: 1,
                 network_generation: 2,
@@ -599,45 +635,60 @@ nameserver:
         let retired = AtomicBool::new(false);
         let published = AtomicBool::new(false);
 
-        // Stale revision on commit returns Expired.
-        let err = commit_dns_candidate(
+        // The host must not persist anything if the mutation lane is busy
+        // or either component of the prepared identity has expired.
+        let ctx = DnsCommitContext {
+            tunnel: &tunnel,
+            raw: &raw,
+            fallback_geoip: &fallback_geoip,
+            require_geoip: true,
+            attached: false,
+            current_revision: 1,
+            network_generation: 2,
+            retire_queries: &|| retired.store(true, Ordering::SeqCst),
+            publish_host_resolver: &|_| published.store(true, Ordering::SeqCst),
+        };
+        let lane = try_lock_dns_commit().unwrap();
+        assert!(matches!(
+            commit_dns_candidate(ctx, &candidate, || unreachable!()),
+            Err(DnsRuntimeError::Busy(_))
+        ));
+        drop(lane);
+        for stale in [
             DnsCommitContext {
-                tunnel: &tunnel,
-                raw: &raw,
-                fallback_geoip: &fallback_geoip,
-                require_geoip: false,
-                attached: false,
                 current_revision: 99,
-                network_generation: 2,
-                retire_queries: &|| retired.store(true, Ordering::SeqCst),
-                publish_host_resolver: &|_| published.store(true, Ordering::SeqCst),
+                ..ctx
             },
-            &candidate,
-            || true,
-        )
-        .unwrap_err();
-        assert!(matches!(err, DnsRuntimeError::Expired(_)));
+            DnsCommitContext {
+                network_generation: 3,
+                ..ctx
+            },
+        ] {
+            assert!(matches!(
+                commit_dns_candidate(stale, &candidate, || unreachable!()),
+                Err(DnsRuntimeError::Expired(_))
+            ));
+            assert!(Arc::ptr_eq(&tunnel.resolver(), &initial_resolver));
+        }
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!published.load(Ordering::SeqCst));
-        assert_eq!(tunnel.resolver().mode(), DnsMode::Normal);
+
+        candidate.revision = u64::MAX;
+        assert!(matches!(
+            commit_dns_candidate(
+                DnsCommitContext {
+                    current_revision: u64::MAX,
+                    ..ctx
+                },
+                &candidate,
+                || unreachable!()
+            ),
+            Err(DnsRuntimeError::Expired(_))
+        ));
+        candidate.revision = 1;
 
         // Failed persist leaves live resolver and raw config untouched.
-        let err = commit_dns_candidate(
-            DnsCommitContext {
-                tunnel: &tunnel,
-                raw: &raw,
-                fallback_geoip: &fallback_geoip,
-                require_geoip: false,
-                attached: false,
-                current_revision: 1,
-                network_generation: 2,
-                retire_queries: &|| retired.store(true, Ordering::SeqCst),
-                publish_host_resolver: &|_| published.store(true, Ordering::SeqCst),
-            },
-            &candidate,
-            || false,
-        )
-        .unwrap_err();
+        let err = commit_dns_candidate(ctx, &candidate, || false).unwrap_err();
         assert_eq!(err, DnsRuntimeError::PersistFailed);
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!published.load(Ordering::SeqCst));
@@ -651,22 +702,7 @@ nameserver:
         );
 
         // Successful commit swaps resolver, invokes hooks, and advances revision.
-        let next_revision = commit_dns_candidate(
-            DnsCommitContext {
-                tunnel: &tunnel,
-                raw: &raw,
-                fallback_geoip: &fallback_geoip,
-                require_geoip: false,
-                attached: false,
-                current_revision: 1,
-                network_generation: 2,
-                retire_queries: &|| retired.store(true, Ordering::SeqCst),
-                publish_host_resolver: &|_| published.store(true, Ordering::SeqCst),
-            },
-            &candidate,
-            || true,
-        )
-        .unwrap();
+        let next_revision = commit_dns_candidate(ctx, &candidate, || true).unwrap();
         assert_eq!(next_revision, 2);
         assert!(retired.load(Ordering::SeqCst));
         assert!(published.load(Ordering::SeqCst));
