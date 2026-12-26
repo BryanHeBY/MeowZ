@@ -31,7 +31,7 @@ function dashboard(protocol = 'http:', hash = '') {
     constructor(url) { this.url = new URL(url); sockets.push(this); }
     close() { this.closed = true; if (this.onclose) this.onclose(); }
   }
-  vm.runInNewContext(script, {
+  const context = {
     window: { location, addEventListener: (name, callback) => { events[name] = callback; } },
     location,
     history: { replaceState: (state, title, url) => history.push(url) },
@@ -49,8 +49,9 @@ function dashboard(protocol = 'http:', hash = '') {
     setInterval: callback => { events.poll = callback; },
     setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
     clearTimeout: id => timers.delete(id),
-  });
-  return { element, events, sockets, requests, timers, storage, history };
+  };
+  vm.runInNewContext(script, context);
+  return { element, events, sockets, requests, timers, storage, history, context };
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -118,4 +119,30 @@ test('without a fragment the stored secret is kept and the URL is untouched', ()
   const ui = dashboard();
   assert.equal(ui.storage.has('meowz-secret'), false);
   assert.deepEqual(ui.history, []);
+});
+
+test('rule edits send the displayed revision without replacing authentication', async () => {
+  const { context, storage, element } = dashboard();
+  element('rules-empty').classList.toggle = () => {};
+  element('rule-target').appendChild = () => {};
+  context.document.createElement = () => ({});
+  await settle();
+  storage.set('meowz-secret', 'test-token');
+  const calls = [];
+  context.fetch = async (url, { headers }) => {
+    calls.push([new URL(url).pathname, headers['x-meowz-rules-revision'], headers.Authorization]);
+    return { ok: true, headers: { get: name => name === 'x-meowz-rules-revision' ? 'saved-revision' : null },
+      json: async () => ({ rules: [], proxies: {} }) };
+  };
+  await context.loadRules();
+  await context.api('/rules/reorder', { method: 'POST' });
+  await context.api('/rules/0', { method: 'DELETE' });
+  await context.api('/configs');
+  assert.deepEqual(calls, [
+    ['/rules', 'read', 'Bearer test-token'],
+    ['/proxies', undefined, 'Bearer test-token'],
+    ['/rules/reorder', 'saved-revision', 'Bearer test-token'],
+    ['/rules/0', 'saved-revision', 'Bearer test-token'],
+    ['/configs', undefined, 'Bearer test-token'],
+  ]);
 });
