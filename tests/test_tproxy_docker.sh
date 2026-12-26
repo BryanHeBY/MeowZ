@@ -165,6 +165,7 @@ done < <(grep "^TEST_FAIL:" "$CONTAINER_LOG" 2>/dev/null || true)
 REQUIRED_V6_TESTS="
 dual_stack_ownership_nft
 dual_stack_ownership_iptables
+dual_stack_udp_prepare
 udp6_kernel_support
 udp6_nft_installed
 udp_dual_listener_sockets

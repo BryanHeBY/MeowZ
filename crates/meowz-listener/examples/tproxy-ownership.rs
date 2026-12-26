@@ -1,6 +1,10 @@
 //! CI helper for tests/tproxy-docker. Run only in a disposable, empty
 //! network namespace nested inside the existing isolated test container.
 #[cfg(all(target_os = "linux", feature = "listener-tproxy"))]
+#[path = "tproxy-ownership/udp_prepare.rs"]
+mod udp_prepare;
+
+#[cfg(all(target_os = "linux", feature = "listener-tproxy"))]
 fn main() -> std::io::Result<()> {
     use meowz_listener::tproxy::{
         FirewallBackendPreference as Pref, TproxyFirewall as Firewall, TproxyFirewallPlan,
@@ -28,9 +32,16 @@ fn main() -> std::io::Result<()> {
     };
     let args: Vec<_> = std::env::args().collect();
     let pref = match args.get(1).map(String::as_str) {
+        Some("udp-prepare") => {
+            ip(&["link", "set", "lo", "up"]);
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(udp_prepare::check());
+        }
         Some("nft") => Pref::NftablesOnly,
         Some("iptables") => Pref::IptablesOnly,
-        _ => panic!("expected nft or iptables"),
+        _ => panic!("expected nft, iptables or udp-prepare"),
     };
     let mut plan = TproxyFirewallPlan {
         v4_listen: Some("127.0.0.1:12345".parse().unwrap()),

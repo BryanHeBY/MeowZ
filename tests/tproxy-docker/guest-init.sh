@@ -40,6 +40,13 @@ for backend in nft iptables; do
     fi
 done
 
+# Only binds in a separate empty namespace. No traffic or firewall setup.
+if unshare --net -- /usr/local/bin/tproxy-ownership udp-prepare; then
+    pass dual_stack_udp_prepare
+else
+    fail dual_stack_udp_prepare
+fi
+
 # --- Setup networking ---
 ip link set lo up 2>/dev/null || true
 # Add a non-loopback IP on lo for testing — traffic to this IP will be
