@@ -56,9 +56,14 @@ pub(super) mod flow {
     /// is routing/dialing; overflow is dropped (UDP semantics).
     pub(super) const FLOW_QUEUE: usize = 64;
 
-    /// `(payload, original_dst, client)` — a reply is sent to `client`
-    /// with `original_dst` as its source identity.
-    pub(super) type ReplyMsg = (Vec<u8>, SocketAddr, SocketAddr);
+    /// Ordinary flow replies have no resolver epoch. DNS answers carry the
+    /// query's epoch through both queueing and final nonblocking delivery.
+    pub(super) type ReplyMsg = (
+        Vec<u8>,
+        SocketAddr,
+        SocketAddr,
+        Option<meowz_common::packet_epoch::PacketEpoch>,
+    );
 
     /// Everything a flow needs that is not the channels — the tuple key,
     /// its idle timeout, and the listener identity for metadata.
@@ -309,7 +314,7 @@ pub(super) mod flow {
                         // UDP drop semantics on backpressure: a full reply
                         // queue drops the datagram rather than stalling the
                         // flow (and its idle timer) on a slow dispatcher.
-                        match reply_tx.try_send((data, orig_dst, client)) {
+                        match reply_tx.try_send((data, orig_dst, client, None)) {
                             Ok(()) => idle.as_mut().reset(next_deadline(udp_timeout)),
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 debug!("tproxy UDP reply queue full: dropping reply to {client}");
@@ -347,6 +352,7 @@ pub(super) mod flow {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use super::flow::{self, ReplyMsg, DATAGRAM_BUF, FLOW_QUEUE};
+    use meowz_common::packet_epoch::PacketEpoch;
     use meowz_common::{Metadata, Network};
     use meowz_dns::server::{
         disabled_answer, fit_udp_reply_for_transport, DnsServer, LocalAnswer, LocalResponse,
@@ -360,6 +366,7 @@ mod linux {
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
@@ -594,6 +601,24 @@ mod linux {
         });
     }
 
+    // A pending write must not block retirement. Reacquire on each poll
+    // so retirement also wins between a writable wakeup and the syscall.
+    async fn send_dns_reply(
+        epoch: &PacketEpoch,
+        mut poll_send: impl FnMut(&mut Context<'_>) -> Poll<io::Result<usize>>,
+    ) -> io::Result<()> {
+        tokio::select! {
+            biased;
+            () = epoch.retired() => Ok(()),
+            result = std::future::poll_fn(|cx| {
+                let Some(_delivery) = epoch.acquire() else {
+                    return Poll::Ready(Ok(()));
+                };
+                poll_send(cx).map_ok(|_| ())
+            }) => result,
+        }
+    }
+
     /// Dispatch client-bound replies through the transparent-reply socket
     /// cache — one `IP_TRANSPARENT` socket per distinct original
     /// destination, shared across clients. Owned by this task.
@@ -606,7 +631,10 @@ mod linux {
         let mut sockets: HashMap<SocketAddr, (Arc<UdpSocket>, Instant)> = HashMap::new();
         let mut failed: HashMap<SocketAddr, Instant> = HashMap::new();
         let mut sweep_countdown = REPLY_SWEEP_INTERVAL;
-        while let Some((data, orig_dst, client)) = rx.recv().await {
+        while let Some((data, orig_dst, client, epoch)) = rx.recv().await {
+            if epoch.as_ref().is_some_and(|epoch| !epoch.is_current()) {
+                continue;
+            }
             // Periodic idle sweep — otherwise a gateway that never reaches
             // the socket cap would pin every FD it ever bound forever.
             sweep_countdown -= 1;
@@ -666,7 +694,13 @@ mod linux {
                 }
             };
             if let Some(sock) = sock {
-                if let Err(e) = sock.send_to(&data, client).await {
+                let result = match epoch {
+                    Some(epoch) => {
+                        send_dns_reply(&epoch, |cx| sock.poll_send_to(cx, &data, client)).await
+                    }
+                    None => sock.send_to(&data, client).await.map(|_| ()),
+                };
+                if let Err(e) = result {
                     debug!("tproxy UDP reply {orig_dst} -> {client}: {e}");
                 }
             }
@@ -1438,6 +1472,18 @@ mod linux {
         }
     }
 
+    fn queue_dns_reply(
+        tx: &mpsc::Sender<ReplyMsg>,
+        response: Vec<u8>,
+        orig_dst: SocketAddr,
+        client: SocketAddr,
+        epoch: PacketEpoch,
+    ) {
+        if epoch.is_current() {
+            let _ = tx.try_send((response, orig_dst, client, Some(epoch)));
+        }
+    }
+
     fn handle_dns_hijack(
         tunnel: &Tunnel,
         hijack: &mut DnsHijackCtx,
@@ -1481,14 +1527,10 @@ mod linux {
                         let reply_tx = hijack.reply_tx.clone();
                         tokio::task::spawn_blocking(move || {
                             work.run();
-                            if epoch.is_current() {
-                                let _ = reply_tx.try_send((response, orig_dst, client));
-                            }
+                            queue_dns_reply(&reply_tx, response, orig_dst, client, epoch);
                         });
                     }
-                    None => {
-                        let _ = hijack.reply_tx.try_send((response, orig_dst, client));
-                    }
+                    None => queue_dns_reply(&hijack.reply_tx, response, orig_dst, client, epoch),
                 }
             }
             LocalAnswer::Drop => {}
@@ -1519,13 +1561,10 @@ mod linux {
                     };
                     match outcome {
                         Ok(Ok(response)) => {
-                            if !epoch.is_current() {
-                                return;
-                            }
                             if let Some(response) =
                                 fit_udp_reply_for_transport(&data, response, ceiling)
                             {
-                                let _ = reply_tx.try_send((response, orig_dst, client));
+                                queue_dns_reply(&reply_tx, response, orig_dst, client, epoch);
                             }
                         }
                         Ok(Err(e)) => {
@@ -2271,6 +2310,64 @@ mod linux {
         }
 
         #[tokio::test]
+        async fn dns_reply_generation_is_carried_through_the_queue() {
+            let tunnel = Tunnel::new(fake_ip_resolver("198.18.0.0/16"));
+            let dst = v4(192, 0, 2, 53, 53);
+            let query = dns_a_query("queued-answer.test");
+            let (tx, mut rx) = mpsc::channel(2);
+            let mut hijack = DnsHijackCtx::new(tx);
+
+            // A local SERVFAIL is queued without an asynchronous hook.
+            tunnel.set_resolver(tunnel.resolver(), false);
+            handle_dns_hijack(&tunnel, &mut hijack, query.clone(), CLIENT, dst);
+            assert_eq!(rx.len(), 1);
+            tunnel.set_resolver(fake_ip_resolver("198.19.0.0/16"), true);
+            handle_dns_hijack(&tunnel, &mut hijack, query, CLIENT, dst);
+
+            let mut delivered = Vec::new();
+            for _ in 0..2 {
+                let (data, source, client, epoch) =
+                    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!((source, client), (dst, CLIENT));
+                send_dns_reply(&epoch.expect("DNS answer needs a lease"), |_| {
+                    delivered.push(data.clone());
+                    Poll::Ready(Ok(data.len()))
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(delivered.len(), 1);
+            let answer = &delivered[0];
+            assert_eq!(&answer[answer.len() - 4..answer.len() - 2], &[198, 19]);
+        }
+
+        #[tokio::test]
+        async fn dns_reply_generation_retirement_interrupts_a_pending_write() {
+            let epoch = PacketEpoch::default();
+            let mut polls = 0;
+            {
+                let mut sending = std::pin::pin!(send_dns_reply(&epoch, |_| {
+                    polls += 1;
+                    Poll::Pending
+                }));
+                tokio::select! {
+                    biased;
+                    _ = &mut sending => panic!("write should be pending"),
+                    () = std::future::ready(()) => {}
+                }
+                epoch.retire();
+                tokio::time::timeout(Duration::from_secs(1), sending)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(polls, 1, "retired DNS write must not be retried");
+        }
+
+        #[tokio::test]
         async fn udp_dns_hijack_local_upstream_hotswap_and_block_udp_443() {
             let tunnel = Tunnel::new(fake_ip_resolver("198.18.0.0/16"));
             let flags = AtomicU32::new(0);
@@ -2313,10 +2410,12 @@ mod linux {
             assert!(matches!(pkt, IngressPacket::DnsHijack(_, _, _)));
             dispatch_received(&tunnel, &mut dispatch, &mut hijack, Some(pkt));
             assert!(dispatch.flows.is_empty());
-            let (resp, src, dst) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let (resp, src, dst, epoch) =
+                tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(epoch.unwrap().is_current());
             assert_eq!(src, lo_dns);
             assert_eq!(dst, CLIENT);
             assert_eq!(&resp[resp.len() - 4..resp.len() - 2], &[198, 18]);
@@ -2327,10 +2426,12 @@ mod linux {
                 enabled: true,
             };
             handle_dns_hijack(&tunnel, &mut hijack, query.clone(), CLIENT, lo_dns);
-            let (resp2, _, _) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let (resp2, _, _, epoch) =
+                tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(epoch.unwrap().is_current());
             assert_eq!(&resp2[resp2.len() - 4..resp2.len() - 2], &[198, 19]);
 
             // Hot-swap to Normal mode with a mock upstream DNS server to cover
@@ -2367,10 +2468,12 @@ mod linux {
                 upstream.send_to(&resp, peer).await.unwrap();
             });
             handle_dns_hijack(&tunnel, &mut hijack, query, CLIENT, lo_dns);
-            let (resp3, src3, dst3) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let (resp3, src3, dst3, epoch) =
+                tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(epoch.unwrap().is_current());
             assert_eq!(src3, lo_dns);
             assert_eq!(dst3, CLIENT);
             assert_eq!(&resp3[resp3.len() - 4..], &[203, 0, 113, 55]);
@@ -3183,10 +3286,11 @@ mod tests {
         // destination — the dispatcher, not the flow, decides how that
         // identity materialises on the wire.
         conn.reply_tx.send(b"world".to_vec()).await.unwrap();
-        let (data, src, dst) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        let (data, src, dst, epoch) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
             .await
             .expect("reply never arrived")
             .expect("reply channel closed");
+        assert!(epoch.is_none());
         assert_eq!(data, b"world");
         assert_eq!(src, ORIG_DST);
         assert_eq!(dst, CLIENT);
@@ -3290,10 +3394,11 @@ mod tests {
         // keying flows on orig_dst: the client believes it talks to the
         // address it originally sent to.
         conn.reply_tx.send(b"world".to_vec()).await.unwrap();
-        let (data, src, dst) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        let (data, src, dst, epoch) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
             .await
             .expect("reply never arrived")
             .expect("reply channel closed");
+        assert!(epoch.is_none());
         assert_eq!(data, b"world");
         assert_eq!(src, fake_dst);
         assert_eq!(dst, CLIENT);
@@ -3389,10 +3494,11 @@ mod tests {
         }
 
         conn.reply_tx.send(b"world6".to_vec()).await.unwrap();
-        let (data, src, dst) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        let (data, src, dst, epoch) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
             .await
             .expect("reply never arrived")
             .expect("reply channel closed");
+        assert!(epoch.is_none());
         assert_eq!(data, b"world6");
         assert_eq!(src, fake_dst);
         assert_eq!(dst, client);
@@ -3743,10 +3849,11 @@ mod tests {
         );
 
         conn.reply_tx.send(b"world".to_vec()).await.unwrap();
-        let (data, src, dst) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
+        let (data, src, dst, epoch) = tokio::time::timeout(Duration::from_secs(2), reply_rx.recv())
             .await
             .unwrap()
             .unwrap();
+        assert!(epoch.is_none());
         assert_eq!(data, b"world");
         assert_eq!(src, fake_dst);
         assert_eq!(dst, CLIENT);
