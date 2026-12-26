@@ -326,6 +326,9 @@ impl Event {
 }
 
 static CURRENT: RwLock<Option<Arc<Logbook>>> = RwLock::new(None);
+/// Last initialization failure observed by [`apply`], cleared on successful
+/// [`install`] or [`uninstall`].
+static LAST_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// When the running engine started, between [`engine_started`] and
 /// [`engine_stopped`].
@@ -337,6 +340,20 @@ fn current() -> Option<Arc<Logbook>> {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
+}
+
+/// Last initialization failure from [`apply`], if the logbook failed to open.
+pub fn init_error() -> Option<String> {
+    LAST_INIT_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn set_init_error(error: Option<String>) {
+    *LAST_INIT_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = error;
 }
 
 /// Whether events are being recorded. Check it before building an
@@ -372,6 +389,7 @@ pub fn install(dir: &Path, options: Options) -> io::Result<()> {
     if let Some(started) = run {
         book.track_run(started, SystemTime::now());
     }
+    set_init_error(None);
     Ok(())
 }
 
@@ -436,6 +454,11 @@ static MANAGED: AtomicBool = AtomicBool::new(false);
 /// a library path, so a test never opens a logbook under the real home.
 pub fn apply(enable: bool) {
     MANAGED.store(true, Ordering::Relaxed);
+    apply_dir(&crate::resolved_home_dir().join(DIR_NAME), enable);
+}
+
+#[doc(hidden)]
+pub fn apply_dir(dir: &Path, enable: bool) {
     if !enable {
         uninstall();
         return;
@@ -443,15 +466,19 @@ pub fn apply(enable: bool) {
     if enabled() {
         return;
     }
-    let dir = crate::resolved_home_dir().join(DIR_NAME);
-    match install(&dir, Options::default()) {
-        Ok(()) => {}
+    match install(dir, Options::default()) {
+        Ok(()) => set_init_error(None),
         // `logbook.enable` defaults to true, so a `minimal` build would warn
         // at every start.
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+        Err(e) if !cfg!(feature = "logbook") && e.kind() == io::ErrorKind::Unsupported => {
+            set_init_error(None);
             tracing::debug!("logbook: {e}; not recording");
         }
-        Err(e) => tracing::warn!("logbook: cannot open {}: {e}; not recording", dir.display()),
+        Err(e) => {
+            let message = format!("logbook failed to initialize at {}: {e}", dir.display());
+            tracing::warn!("{message}; not recording");
+            set_init_error(Some(message));
+        }
     }
 }
 
@@ -465,6 +492,7 @@ pub fn reconfigure(enable: bool) {
 
 /// Stop recording, after writing out what is pending.
 pub fn uninstall() {
+    set_init_error(None);
     let previous = CURRENT
         .write()
         .unwrap_or_else(PoisonError::into_inner)

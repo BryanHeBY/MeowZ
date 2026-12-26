@@ -60,11 +60,20 @@ pub(crate) async fn get_logbook(Query(params): Query<LogbookParams>) -> Response
             page,
         })
         .into_response(),
-        Ok(None) => Json(LogbookResponse {
-            enabled: false,
-            page: Page::default(),
-        })
-        .into_response(),
+        Ok(None) => {
+            if let Some(message) = logbook::init_error() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "message": message })),
+                )
+                    .into_response();
+            }
+            Json(LogbookResponse {
+                enabled: false,
+                page: Page::default(),
+            })
+            .into_response()
+        }
         // The database cannot answer for now: another process holds its
         // lock, or the disk fails.
         Ok(Some(Err(e))) => (

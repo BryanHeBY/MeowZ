@@ -83,16 +83,25 @@ pub(crate) async fn get_ledger(Query(params): Query<LedgerParams>) -> Response {
             report,
         })
         .into_response(),
-        Ok(None) => Json(LedgerResponse {
-            enabled: false,
-            report: Report {
-                from: traffic_ledger::date_of_day(query.from),
-                to: traffic_ledger::date_of_day(query.to),
-                by: query.by,
-                ..Report::default()
-            },
-        })
-        .into_response(),
+        Ok(None) => {
+            if let Some(message) = traffic_ledger::init_error() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "message": message })),
+                )
+                    .into_response();
+            }
+            Json(LedgerResponse {
+                enabled: false,
+                report: Report {
+                    from: traffic_ledger::date_of_day(query.from),
+                    to: traffic_ledger::date_of_day(query.to),
+                    by: query.by,
+                    ..Report::default()
+                },
+            })
+            .into_response()
+        }
         Ok(Some(Err(e))) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "message": format!("traffic ledger query failed: {e}") })),

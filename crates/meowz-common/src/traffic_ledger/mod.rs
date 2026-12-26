@@ -307,6 +307,9 @@ impl Counts {
 }
 
 static CURRENT: RwLock<Option<Arc<Ledger>>> = RwLock::new(None);
+/// Last initialization failure observed by [`apply`], cleared on successful
+/// [`install`] or [`uninstall`].
+static LAST_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
 /// Whether a ledger is installed, for producers that check per connection.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// [`Options::hosts`] of the installed ledger.
@@ -329,6 +332,20 @@ fn current() -> Option<Arc<Ledger>> {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
+}
+
+/// Last initialization failure from [`apply`], if the ledger failed to open.
+pub fn init_error() -> Option<String> {
+    LAST_INIT_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn set_init_error(error: Option<String>) {
+    *LAST_INIT_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = error;
 }
 
 /// Whether traffic is being recorded. A producer checks it once per
@@ -581,6 +598,7 @@ pub fn install(dir: &Path, options: Options) -> io::Result<()> {
     HOSTS.store(options.hosts, Ordering::Relaxed);
     APPS.store(options.apps, Ordering::Relaxed);
     ENABLED.store(true, Ordering::Relaxed);
+    set_init_error(None);
     // Its writer writes what arrived since as it stops.
     drop(previous);
     Ok(())
@@ -588,6 +606,7 @@ pub fn install(dir: &Path, options: Options) -> io::Result<()> {
 
 /// Stop recording, after writing out what is pending.
 pub fn uninstall() {
+    set_init_error(None);
     let previous = CURRENT
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -662,20 +681,29 @@ static MANAGED: AtomicBool = AtomicBool::new(false);
 /// Called by the embedder, never by a library path.
 pub fn apply(enable: bool, options: Options) {
     MANAGED.store(true, Ordering::Relaxed);
+    apply_dir(&crate::resolved_home_dir().join(DIR_NAME), enable, options);
+}
+
+#[doc(hidden)]
+pub fn apply_dir(dir: &Path, enable: bool, options: Options) {
     if !enable {
         uninstall();
         return;
     }
-    let dir = crate::resolved_home_dir().join(DIR_NAME);
-    match install(&dir, options) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+    match install(dir, options) {
+        Ok(()) => set_init_error(None),
+        Err(e) if !cfg!(feature = "traffic-ledger") && e.kind() == io::ErrorKind::Unsupported => {
+            set_init_error(None);
             tracing::debug!("traffic ledger: {e}; not recording");
         }
-        Err(e) => tracing::warn!(
-            "traffic ledger: cannot open {}: {e}; not recording",
-            dir.display()
-        ),
+        Err(e) => {
+            let message = format!(
+                "traffic ledger failed to initialize at {}: {e}",
+                dir.display()
+            );
+            tracing::warn!("{message}; not recording");
+            set_init_error(Some(message));
+        }
     }
 }
 

@@ -12244,6 +12244,29 @@ async fn logbook_lists_filters_and_clears_entries() {
 
     logbook::uninstall();
     assert_eq!(body_json(get("/logbook").await).await["enabled"], false);
+
+    // Lock contention during apply surfaces 503 instead of empty history.
+    let locked_dir = tempfile::tempdir().unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locked_dir.path().join("logbook.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+    logbook::apply_dir(locked_dir.path(), true);
+    let err_resp = get("/logbook").await;
+    assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err_json = body_json(err_resp).await;
+    let msg = err_json["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("logbook failed to initialize") && msg.contains("another meowz process"),
+        "unexpected logbook init error: {err_json}"
+    );
+    drop(lock_file);
+    logbook::uninstall();
+    assert!(logbook::init_error().is_none());
+    assert_eq!(body_json(get("/logbook").await).await["enabled"], false);
 }
 
 /// `GET /traffic/ledger` and `DELETE /traffic/ledger`. The ledger is
@@ -12381,6 +12404,33 @@ async fn traffic_ledger_groups_drills_and_clears() {
     assert_eq!(cleared["rows"], serde_json::json!([]));
 
     traffic_ledger::uninstall();
+    assert_eq!(
+        body_json(get("/traffic/ledger").await).await["enabled"],
+        false
+    );
+
+    // Lock contention during apply surfaces 503 instead of zeroed traffic.
+    let locked_dir = tempfile::tempdir().unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locked_dir.path().join("traffic.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+    traffic_ledger::apply_dir(locked_dir.path(), true, traffic_ledger::Options::default());
+    let err_resp = get("/traffic/ledger").await;
+    assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err_json = body_json(err_resp).await;
+    let msg = err_json["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("traffic ledger failed to initialize")
+            && msg.contains("another meowz process"),
+        "unexpected ledger init error: {err_json}"
+    );
+    drop(lock_file);
+    traffic_ledger::uninstall();
+    assert!(traffic_ledger::init_error().is_none());
     assert_eq!(
         body_json(get("/traffic/ledger").await).await["enabled"],
         false
