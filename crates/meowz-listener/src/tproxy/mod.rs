@@ -39,6 +39,29 @@ pub const BLOCK_UDP_443: u32 = 2;
 #[cfg(unix)]
 pub type SocketProtectFn = Arc<dyn Fn(std::os::fd::RawFd) -> std::io::Result<()> + Send + Sync>;
 
+/// Keep the failed operation for logs and the original I/O error for hosts.
+/// In particular, a successful port preflight does not reserve the UDP port.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Debug)]
+struct UdpSocketError {
+    context: String,
+    source: std::io::Error,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl std::fmt::Display for UdpSocketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.context, self.source)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl std::error::Error for UdpSocketError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Default cap on in-flight inbound connections per listener when the
 /// listener config doesn't set `max-connections` (mirrors
 /// `mixed::DEFAULT_MAX_CONNECTIONS` — kept as a separate constant rather than
@@ -291,6 +314,10 @@ impl TProxyListener {
     /// [`Self::run_on`], or the prepared firewall/UDP artifacts would
     /// target a different port than the one accepting TCP (`run_on`
     /// returns a hard error on mismatch).
+    ///
+    /// On Linux/Android, UDP setup errors retain a [`std::io::Error`] in
+    /// their [`std::error::Error::source`] chain. Match its `kind()` against
+    /// [`std::io::ErrorKind::AddrInUse`] for a late port conflict.
     pub async fn prepare(
         mut self,
         bound_addr: SocketAddr,
@@ -381,12 +408,9 @@ impl TProxyListener {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let udp_ingresses = if self.udp {
             let sockets = udp::bind_transparent(bound_addr, self.socket_protect.as_ref()).map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    format!(
-                        "tproxy `udp` transparent socket on {bound_addr} failed \
-                             (needs CAP_NET_ADMIN/CAP_NET_RAW): {e}"
-                    )
-                    .into()
+                |source| UdpSocketError {
+                    context: format!("tproxy `udp` transparent socket on {bound_addr} failed"),
+                    source,
                 },
             )?;
             Some(sockets)

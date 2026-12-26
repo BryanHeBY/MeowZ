@@ -351,6 +351,7 @@ pub(super) mod flow {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
+    use super::super::UdpSocketError;
     use super::flow::{self, ReplyMsg, DATAGRAM_BUF, FLOW_QUEUE};
     use meowz_common::packet_epoch::PacketEpoch;
     use meowz_common::{Metadata, Network};
@@ -785,14 +786,17 @@ mod linux {
         }
     }
 
+    // Keep io::Result for internal callers. The original errno must remain
+    // reachable through source(), even with the per-family bind context.
+    fn socket_error(context: String, source: io::Error) -> io::Error {
+        io::Error::new(source.kind(), UdpSocketError { context, source })
+    }
+
     fn bind_ingress(addr: SocketAddr, protect: Option<&SocketProtectFn>) -> io::Result<UdpIngress> {
         let std_sock = transparent_udp_socket(addr, true, protect)?;
-        let local_addr = std_sock.local_addr().map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("getsockname UDP transparent listener {addr}: {e}"),
-            )
-        })?;
+        let local_addr = std_sock
+            .local_addr()
+            .map_err(|e| socket_error(format!("getsockname UDP transparent listener {addr}"), e))?;
         let socket = UdpSocket::from_std(std_sock)?;
         Ok(UdpIngress {
             socket,
@@ -903,9 +907,9 @@ mod linux {
         };
         if bind_result != 0 {
             let e = io::Error::last_os_error();
-            return Err(io::Error::new(
-                e.kind(),
-                format!("bind UDP transparent {family} socket {addr}: {e}"),
+            return Err(socket_error(
+                format!("bind UDP transparent {family} socket {addr}"),
+                e,
             ));
         }
         Ok(())
@@ -978,9 +982,16 @@ mod linux {
                     Ok(())
                 } else {
                     let e = io::Error::last_os_error();
-                    Err(io::Error::new(
-                        e.kind(),
-                        format!("setsockopt {family}/{opt_name}: {e}"),
+                    let hint = if e.kind() == io::ErrorKind::PermissionDenied
+                        && matches!(opt_name, "IP_TRANSPARENT" | "IPV6_TRANSPARENT")
+                    {
+                        " (needs CAP_NET_ADMIN/CAP_NET_RAW)"
+                    } else {
+                        ""
+                    };
+                    Err(socket_error(
+                        format!("setsockopt {family}/{opt_name}{hint}"),
+                        e,
                     ))
                 }
             };
@@ -1874,6 +1885,44 @@ mod linux {
                 local_addr,
                 scripted: Some(ScriptedRecv::Repeat(RecvOutcome::Drop(drop))),
             }
+        }
+
+        #[test]
+        fn udp_socket_context_preserves_kind_and_original_errno() {
+            use std::error::Error;
+            for (errno, kind) in [
+                (libc::EADDRINUSE, io::ErrorKind::AddrInUse),
+                (libc::EACCES, io::ErrorKind::PermissionDenied),
+                (libc::EADDRNOTAVAIL, io::ErrorKind::AddrNotAvailable),
+            ] {
+                let err = socket_error("bind UDP".into(), io::Error::from_raw_os_error(errno));
+                assert_eq!(err.kind(), kind);
+                let original = err.source().unwrap().downcast_ref::<io::Error>().unwrap();
+                assert_eq!(original.raw_os_error(), Some(errno));
+            }
+        }
+
+        // Exercise the public boundary without needing transparent socket
+        // capabilities. The isolated Docker test covers real bind conflicts.
+        #[tokio::test]
+        async fn udp_prepare_preserves_io_error_before_socket_creation() {
+            let addr = "[2001:db8::1%7]:7893".parse().unwrap();
+            let listener = crate::tproxy::TProxyListener::new(
+                mk_tunnel(None),
+                addr,
+                false,
+                None,
+                "udp".into(),
+            )
+            .with_firewall(false)
+            .with_udp(true, Duration::from_secs(60));
+            let Err(err) = listener.prepare(addr).await else {
+                panic!("scoped v6 bind must be rejected");
+            };
+            assert!(err.to_string().contains(&addr.to_string()));
+            let source = err.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            assert_eq!(source.kind(), io::ErrorKind::InvalidInput);
+            assert!(source.to_string().contains("scoped IPv6"));
         }
 
         /// A programmatic scoped v6 bind must be rejected before any branch

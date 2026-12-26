@@ -8,6 +8,15 @@ the fields of `TproxyFirewallPlan` are unchanged.
 
 ## Host migration
 
+Call `TProxyListener::prepare` with the bound TCP address before directing
+traffic to the listener. A UDP preflight does not reserve the port. On
+failure, follow `Error::source()` and downcast to `std::io::Error`. Only
+`ErrorKind::AddrInUse` indicates a late port conflict (for example, HTTP
+409 `port_in_use` in a host API). Preserve `PermissionDenied` and
+`AddrNotAvailable` as separate failures. No message parsing is required.
+Failed dual-stack preparation drops both UDP sockets. The TCP listener
+remains the caller's responsibility.
+
 Keep one guard per running plan. Programs using `apply`, `update` and
 `teardown` can continue to use these methods. Plain `apply` records ownership
 only in memory. The old `cleanup_stale(table, priority, mark)` still validates
