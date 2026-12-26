@@ -506,6 +506,7 @@ impl TProxyListener {
             let udp_override = self.route_override.clone();
             let udp_flags = forwarding_flags.clone();
             let udp_protect = socket_protect.clone();
+            let udp_sniffer = self.sniffer.clone();
             // `run_udp` retries socket errors internally and only ends via
             // abort. Keep an abort handle scoped to this frame so both
             // ingress sockets and their reply dispatcher die with the TCP
@@ -522,6 +523,7 @@ impl TProxyListener {
                     udp_override,
                     udp_flags,
                     udp_protect,
+                    udp_sniffer,
                 )
                 .await;
             });

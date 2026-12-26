@@ -14,6 +14,7 @@ default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tprox
 listener-http = []
 listener-socks5 = []
 listener-tproxy = [
+    "dep:boring",
     "dep:meowz-dns",
     "dep:ipnet",
     "dep:netlink-packet-core",

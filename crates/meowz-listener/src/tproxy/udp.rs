@@ -39,6 +39,7 @@
 /// the Linux/Android socket layer.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(super) mod flow {
+    use std::collections::VecDeque;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -76,6 +77,7 @@ pub(super) mod flow {
         /// The named listener's `proxy:`/`rule:` route override, shared
         /// with every sibling flow (Arc bump per flow).
         pub route_override: Option<Arc<meowz_common::InboundRouteOverride>>,
+        pub sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
     }
 
     /// Route `orig_dst` through the tunnel, dial the outbound, then pump
@@ -100,6 +102,7 @@ pub(super) mod flow {
             in_name,
             in_port,
             route_override,
+            sniffer,
         } = ctx;
         // The flow key and metadata dst are the ORIGINAL destination — which
         // may be a fake-IP — never the post-resolution address: two fake-IPs
@@ -123,6 +126,55 @@ pub(super) mod flow {
         tunnel
             .apply_connection_owner(&mut metadata, client, orig_dst)
             .await;
+
+        // Hold at most four queued Initial datagrams, charged against the
+        // existing queue byte cap until replay. Never invent a domain when a
+        // packet cannot be parsed (including ECH), and never change the flow
+        // key/reply identity. Respect authoritative DNS mappings.
+        let mut held = VecDeque::new();
+        if let Some(rt) = sniffer.as_deref() {
+            // A live fake-IP allocation is authoritative, unlike a real IP
+            // shared by multiple domains. For real IPs sniff before consulting
+            // the shared DNS cache, just like the TCP listener.
+            if tunnel.resolver().in_fake_ip_range(orig_dst.ip()) {
+                if let Some(host) = tunnel
+                    .resolver()
+                    .reverse_lookup(orig_dst.ip())
+                    .filter(|h| meowz_common::is_valid_host(h))
+                {
+                    metadata.host = host;
+                }
+            }
+            if rt.wants_quic(&metadata) {
+                let deadline = Instant::now() + rt.timeout();
+                let mut quic = crate::sniffer_quic::QuicSniffer::default();
+                let mut sniff_flush = tunnel.inner().udp_flush_watch();
+                while held.len() < 4 {
+                    let packet = tokio::select! {
+                        biased;
+                        () = sniff_flush.flushed() => return Ok(()),
+                        packet = tokio::time::timeout_at(deadline, rx.recv()) => packet,
+                    };
+                    let Ok(Some(data)) = packet else { break };
+                    let step = quic.feed(&data);
+                    held.push_back(data);
+                    match step {
+                        crate::sniffer_quic::QuicSniffStep::Name(name) => {
+                            rt.maybe_apply_sniff(&name, &mut metadata);
+                            break;
+                        }
+                        crate::sniffer_quic::QuicSniffStep::More => {}
+                        crate::sniffer_quic::QuicSniffStep::Done => break,
+                    }
+                }
+            }
+        }
+
+        // The visible per-flow name wins over a real-IP reverse cache entry.
+        // Keep the original IP for datagram identity and transport routing.
+        if metadata.host.is_empty() && meowz_common::is_valid_host(&metadata.sniff_host) {
+            metadata.host = metadata.sniff_host.clone();
+        }
 
         let inner = tunnel.inner();
         if matches!(
@@ -274,7 +326,7 @@ pub(super) mod flow {
                 // Outbound sessions flushed (issue #695): end the flow; the
                 // client's next datagram opens a fresh one with a fresh dial.
                 () = flush.flushed() => break Ok(()),
-                queued = rx.recv() => match queued {
+                queued = async { match held.pop_front() { Some(data) => Some(data), None => rx.recv().await } } => match queued {
                     Some(data) => {
                         queued_bytes.fetch_sub(data.len(), Ordering::Relaxed);
                         // Drive write_packet in a nested select! so idle
@@ -431,6 +483,7 @@ mod linux {
         /// Shared `proxy:`/`rule:` override carried into every spawned
         /// flow's `FlowCtx`.
         route_override: Option<Arc<meowz_common::InboundRouteOverride>>,
+        sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
         sweep_countdown: u32,
         /// Last time a flow-cap drop was `warn!`-logged — rate-limited so a
         /// saturated `max-connections` is visible at default log levels
@@ -455,6 +508,7 @@ mod linux {
                 in_name,
                 in_port,
                 route_override,
+                sniffer: None,
                 sweep_countdown: SWEEP_INTERVAL,
                 cap_warned_at: None,
             }
@@ -576,6 +630,7 @@ mod linux {
                 in_name: self.in_name.clone(),
                 in_port: self.in_port,
                 route_override: self.route_override.clone(),
+                sniffer: self.sniffer.clone(),
             };
             spawn_flow(tunnel.clone(), rx, queued_bytes, self.reply_tx.clone(), ctx);
             true
@@ -1770,6 +1825,7 @@ mod linux {
         route_override: Option<meowz_common::InboundRouteOverride>,
         forwarding_flags: Option<Arc<AtomicU32>>,
         socket_protect: Option<SocketProtectFn>,
+        sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
     ) {
         let (reply_tx, reply_rx) = mpsc::channel::<ReplyMsg>(REPLY_QUEUE);
         let _dispatcher =
@@ -1784,6 +1840,7 @@ mod linux {
             in_port,
             route_override.map(Arc::new),
         );
+        dispatch.sniffer = sniffer;
         let mut v4 = ingresses.v4.map(IngressState::new);
         let mut v6 = ingresses.v6.map(IngressState::new);
         if v4.is_none() && v6.is_none() {
@@ -2142,6 +2199,7 @@ mod linux {
                 None,
                 None,
                 None,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(2), async {
                 while proxy.dial_count() == 0 {
@@ -2182,6 +2240,7 @@ mod linux {
                 0,
                 "t".into(),
                 7893,
+                None,
                 None,
                 None,
                 None,
@@ -3270,6 +3329,7 @@ mod tests {
             in_name: "tproxy".into(),
             in_port: 7894,
             route_override: None,
+            sniffer: None,
         }
     }
 
@@ -3281,6 +3341,132 @@ mod tests {
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9)),
         53,
     );
+
+    #[tokio::test]
+    async fn quic_initial_routes_by_domain_and_replays_original_datagram() {
+        let text: String = include_str!("../sniffer/fixtures/rfc9001-client.hex")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let packet: Vec<u8> = text
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+            .collect();
+        let domain_proxy = RecordingProxy::new(false);
+        let fallback = RecordingProxy::new(false);
+        let tunnel = mk_tunnel(None);
+        tunnel.set_mode(TunnelMode::Rule);
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("DOMAIN".into(), Arc::clone(&domain_proxy) as Arc<dyn Proxy>);
+        proxies.insert("FALLBACK".into(), Arc::clone(&fallback) as Arc<dyn Proxy>);
+        let res = meowz_config::rebuild_from_raw(&Default::default()).unwrap();
+        tunnel.update_proxies(proxies, res.dialer_registry);
+        tunnel.update_rules(vec![
+            Box::new(meowz_rules::domain::DomainRule::new(
+                "example.com",
+                "DOMAIN",
+            )),
+            Box::new(meowz_rules::final_rule::FinalRule::new("FALLBACK")),
+        ]);
+        let mut flow_ctx = ctx(60);
+        flow_ctx.orig_dst.set_port(443);
+        flow_ctx.sniffer = Some(Arc::new(crate::sniffer::SnifferRuntime::new(
+            meowz_common::sniffer::SnifferConfig {
+                enable: true,
+                quic_ports: vec![443],
+                ..Default::default()
+            },
+        )));
+        let (tx, rx) = mpsc::channel(flow::FLOW_QUEUE);
+        let (reply_tx, _reply_rx) = mpsc::channel(8);
+        let queued = Arc::new(AtomicUsize::new(packet.len()));
+        tx.send(packet.clone()).await.unwrap();
+        let t = tokio::spawn(flow::relay_udp_flow(
+            tunnel.clone(),
+            rx,
+            Arc::clone(&queued),
+            reply_tx,
+            flow_ctx,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let writes = domain_proxy
+                    .conns
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .map(|c| c.writes.lock().unwrap().clone())
+                    .unwrap_or_default();
+                if !writes.is_empty() {
+                    assert_eq!(
+                        writes,
+                        vec![(packet.clone(), SocketAddr::new(ORIG_DST.ip(), 443))]
+                    );
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("QUIC did not route by domain");
+        assert_eq!(fallback.dials.load(Ordering::SeqCst), 0);
+        assert_eq!(queued.load(Ordering::SeqCst), 0);
+        drop(tx);
+        t.await.unwrap().unwrap();
+
+        // A different tuple to the same address with no name must not
+        // inherit the preceding flow's sniffed hostname.
+        let mut opaque_ctx = ctx(60);
+        opaque_ctx.orig_dst.set_port(443);
+        opaque_ctx.client.set_port(CLIENT.port() + 1);
+        opaque_ctx.sniffer = Some(Arc::new(crate::sniffer::SnifferRuntime::new(
+            meowz_common::sniffer::SnifferConfig {
+                enable: true,
+                quic_ports: vec![443],
+                ..Default::default()
+            },
+        )));
+        let opaque = b"not a QUIC Initial".to_vec();
+        let (tx, rx) = mpsc::channel(flow::FLOW_QUEUE);
+        let (reply_tx, _reply_rx) = mpsc::channel(8);
+        let queued = Arc::new(AtomicUsize::new(opaque.len()));
+        tx.send(opaque.clone()).await.unwrap();
+        let t = tokio::spawn(flow::relay_udp_flow(
+            tunnel,
+            rx,
+            Arc::clone(&queued),
+            reply_tx,
+            opaque_ctx,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let writes = fallback
+                    .conns
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .map(|c| c.writes.lock().unwrap().clone())
+                    .unwrap_or_default();
+                if !writes.is_empty() {
+                    assert_eq!(
+                        writes,
+                        vec![(opaque.clone(), SocketAddr::new(ORIG_DST.ip(), 443))]
+                    );
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("opaque flow did not take fallback");
+        assert_eq!(domain_proxy.dials.load(Ordering::SeqCst), 1);
+        assert_eq!(queued.load(Ordering::SeqCst), 0);
+        drop(tx);
+        t.await.unwrap().unwrap();
+    }
 
     /// Both directions flow through one `dial_udp`, replies carry the
     /// original-destination identity, and dropping the queue shuts the
@@ -3409,6 +3595,7 @@ mod tests {
                 in_name: "tproxy-fake".into(),
                 in_port: 7895,
                 route_override: None,
+                sniffer: None,
             },
         ));
 
@@ -3514,6 +3701,7 @@ mod tests {
                 in_name: "tproxy-fake6".into(),
                 in_port: 7895,
                 route_override: None,
+                sniffer: None,
             },
         ));
 
@@ -3866,6 +4054,7 @@ mod tests {
                 in_name: "tproxy-bypass".into(),
                 in_port: 7895,
                 route_override: None,
+                sniffer: None,
             },
         ));
 

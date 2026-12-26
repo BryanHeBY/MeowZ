@@ -148,24 +148,33 @@ fn render_rules(chains: &ChainNames, v6: bool, plan: &TproxyFirewallPlan) -> Str
         let pat = iptables_iface_pattern(iface);
         let _ = writeln!(s, "-A {} -o {pat} -j RETURN", chains.out);
     }
-    // 4. fake_ip_v4 / fake_ip_v6
-    if let Some(ref net) = fake_ip {
-        for proto in ["tcp", "udp"] {
-            let _ = writeln!(
-                s,
-                "-A {} -p {proto} -d {net} -j {}",
-                chains.out, chains.mark
-            );
+    // 4/5. DNS and fake-IP shortcuts precede destination exemptions but can
+    // be restricted to positive, socket-owned UIDs. Unknown owners never match.
+    let scopes: Vec<String> = match &plan.special_uid_ranges {
+        None => vec![String::new()],
+        Some(ranges) => coalesce_uid_ranges(ranges)
+            .into_iter()
+            .map(|(start, end)| format!(" -m owner --uid-owner {}", uid_owner_arg(start, end)))
+            .collect(),
+    };
+    for scope in &scopes {
+        if let Some(ref net) = fake_ip {
+            for proto in ["tcp", "udp"] {
+                let _ = writeln!(
+                    s,
+                    "-A {} -p {proto} -d {net}{scope} -j {}",
+                    chains.out, chains.mark
+                );
+            }
         }
-    }
-    // 5. dns_hijack
-    if plan.dns_hijack {
-        for proto in ["tcp", "udp"] {
-            let _ = writeln!(
-                s,
-                "-A {} -p {proto} -m {proto} --dport 53 -j {}",
-                chains.out, chains.dns_out
-            );
+        if plan.dns_hijack {
+            for proto in ["tcp", "udp"] {
+                let _ = writeln!(
+                    s,
+                    "-A {} -p {proto} -m {proto} --dport 53{scope} -j {}",
+                    chains.out, chains.dns_out
+                );
+            }
         }
     }
     // 6. loopback: clear intercept_mask on `oif lo` before returning so
@@ -836,6 +845,33 @@ mod tests {
     fn idx(s: &str, needle: &str) -> usize {
         s.find(needle)
             .unwrap_or_else(|| panic!("missing {needle:?} in:\n{s}"))
+    }
+
+    #[test]
+    fn scoped_shortcuts_require_positive_socket_uid_in_both_families() {
+        let ch = ChainNames::new(42, 0);
+        let mut plan = sample_plan();
+        plan.uid_filter = UidFilter::Allow(vec![(10124, 10124)]);
+        plan.special_uid_ranges = Some(vec![(10124, 10124)]);
+        plan.block_ports.clear();
+        for v6 in [false, true] {
+            let rules = render_rules(&ch, v6, &plan);
+            let out: Vec<_> = rules
+                .lines()
+                .filter(|r| {
+                    r.starts_with("-A MZ_TPO_42_0 ")
+                        && (r.contains("--dport 53")
+                            || r.contains(if v6 { "fc00::/18" } else { "198.18.0.0/15" }))
+                })
+                .collect();
+            assert_eq!(out.len(), 4);
+            assert!(out.iter().all(|r| r.contains("--uid-owner 10124")));
+            assert!(!rules.contains("--dport 853"));
+        }
+        plan.special_uid_ranges = Some(vec![]);
+        let rules = render_rules(&ch, false, &plan);
+        assert!(!rules.lines().any(|r| r.starts_with("-A MZ_TPO_42_0 ")
+            && (r.contains("--dport 53") || r.contains("198.18.0.0/15"))));
     }
 
     #[test]

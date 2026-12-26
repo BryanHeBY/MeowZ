@@ -51,6 +51,7 @@ fn main() -> std::io::Result<()> {
         route_table: 70001,
         route_rule_priority: 10001,
         dns_hijack: false,
+        special_uid_ranges: None,
         block_ports: vec![],
         fake_ip_v4: None,
         fake_ip_v6: None,

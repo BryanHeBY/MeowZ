@@ -64,6 +64,10 @@ pub struct TproxyFirewallPlan {
     pub route_table: u32,
     pub route_rule_priority: u32,
     pub dns_hijack: bool,
+    /// Optional positive socket-UID scope for OUTPUT DNS/fake-IP shortcuts.
+    /// None preserves gateway/shared-resolver semantics. Some(empty) captures none.
+    /// Forwarded LAN traffic has no socket UID and is unaffected.
+    pub special_uid_ranges: Option<Vec<(u32, u32)>>,
     pub block_ports: Vec<(L4Proto, u16)>,
     pub fake_ip_v4: Option<Ipv4Net>,
     pub fake_ip_v6: Option<Ipv6Net>,
@@ -370,6 +374,7 @@ pub(crate) mod tests {
             route_table: 100,
             route_rule_priority: 1000,
             dns_hijack: true,
+            special_uid_ranges: None,
             block_ports: vec![(L4Proto::Tcp, 853)],
             fake_ip_v4: Some("198.18.0.0/15".parse().unwrap()),
             fake_ip_v6: Some("fc00::/18".parse().unwrap()),

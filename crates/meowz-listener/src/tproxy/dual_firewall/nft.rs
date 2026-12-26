@@ -146,14 +146,29 @@ pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan
         let pat = nft_iface_pattern(iface);
         rule!("oifname \"{pat}\" accept");
     }
-    // 4. fake_ip_v4 / fake_ip_v6
-    if let Some(ref net) = fake_ip {
-        rule!("{daddr} {net} {in_set} accept");
-    }
-    // 5. dns_hijack (:53 excluding multicast/broadcast/fe80::/10)
-    if plan.dns_hijack {
-        rule!("tcp dport 53 jump dns_out");
-        rule!("udp dport 53 jump dns_out");
+    // 4/5. Positive socket UID predicates keep scoped DNS/fake-IP
+    // shortcuts from intercepting exempt applications or shared resolvers.
+    let scopes: Vec<String> = match &plan.special_uid_ranges {
+        None => vec![String::new()],
+        Some(ranges) => coalesce_uid_ranges(ranges)
+            .into_iter()
+            .map(|(start, end)| {
+                if start == end {
+                    format!("meta skuid {start} ")
+                } else {
+                    format!("meta skuid {start}-{end} ")
+                }
+            })
+            .collect(),
+    };
+    for scope in &scopes {
+        if let Some(ref net) = fake_ip {
+            rule!("{scope}{daddr} {net} {in_set} accept");
+        }
+        if plan.dns_hijack {
+            rule!("{scope}tcp dport 53 jump dns_out");
+            rule!("{scope}udp dport 53 jump dns_out");
+        }
     }
     // 6. loopback: clear intercept_mask on `oif lo` before accepting so
     // kernel-reflected replies (Android `fwmark_reflect=1` / `tcp_fwmark_accept=1`
@@ -644,6 +659,32 @@ mod tests {
     fn idx(s: &str, needle: &str) -> usize {
         s.find(needle)
             .unwrap_or_else(|| panic!("missing {needle:?} in:\n{s}"))
+    }
+
+    #[test]
+    fn scoped_shortcuts_require_positive_socket_uid_in_both_families() {
+        let mut plan = sample_plan();
+        plan.uid_filter = UidFilter::Allow(vec![(10124, 10124)]);
+        plan.special_uid_ranges = Some(vec![(10124, 10124)]);
+        plan.block_ports.clear();
+        for v6 in [false, true] {
+            let rules = build_nft_ruleset("scope_test", v6, &plan);
+            let out = &rules[idx(&rules, "chain output {")..idx(&rules, "chain prerouting {")];
+            let shortcuts: Vec<_> = out
+                .lines()
+                .filter(|r| {
+                    r.contains("dport 53")
+                        || r.contains(if v6 { "fc00::/18" } else { "198.18.0.0/15" })
+                })
+                .collect();
+            assert_eq!(shortcuts.len(), 3);
+            assert!(shortcuts.iter().all(|r| r.contains("meta skuid 10124 ")));
+            assert!(!out.contains("dport 853"));
+        }
+        plan.special_uid_ranges = Some(vec![]);
+        let rules = build_nft_ruleset("scope_test", false, &plan);
+        let out = &rules[idx(&rules, "chain output {")..idx(&rules, "chain prerouting {")];
+        assert!(!out.contains("dport 53") && !out.contains("198.18.0.0/15"));
     }
 
     #[test]

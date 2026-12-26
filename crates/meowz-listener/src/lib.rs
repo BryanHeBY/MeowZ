@@ -100,7 +100,7 @@ pub use mixed::MixedListener;
 #[cfg(feature = "listener-shadowsocks")]
 pub use shadowsocks::{validate_listener_material, ShadowsocksListener, SsObfsMode};
 pub use sniffer::SnifferRuntime;
-#[cfg(feature = "listener-tun-embedded")]
+#[cfg(any(feature = "listener-tun-embedded", feature = "listener-tproxy"))]
 pub(crate) mod sniffer_quic;
 #[cfg(feature = "listener-tproxy")]
 pub use tproxy::TProxyListener;
