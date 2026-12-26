@@ -120,7 +120,7 @@ impl Ledger {
             .truncate(false)
             .write(true)
             .open(dir.join(LOCK_FILE))?;
-        match lock.try_lock() {
+        match crate::fs_util::try_lock_exclusive(&lock) {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 return Err(io::Error::new(

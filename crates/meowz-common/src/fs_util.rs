@@ -7,6 +7,8 @@
 //! orphan one — which is why cleanup is a best-effort sweep at the next
 //! open/write rather than a guarantee.
 
+use std::fs::{File, TryLockError};
+use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -151,6 +153,73 @@ fn creator_dead(pid: u64) -> bool {
 #[cfg(not(unix))]
 fn creator_dead(_pid: u64) -> bool {
     false
+}
+
+/// Non-blocking exclusive advisory file lock.
+///
+/// Android's Bionic / Rust stdlib reports `ErrorKind::Unsupported` for
+/// `File::try_lock()` on some kernels/targets, so Android uses `flock(2)`
+/// directly while preserving exclusive contention semantics.
+pub fn try_lock_exclusive(file: &File) -> Result<(), TryLockError> {
+    #[cfg(target_os = "android")]
+    {
+        flock_try_exclusive(file)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        file.try_lock()
+    }
+}
+
+/// Blocking shared advisory file lock.
+///
+/// Uses `flock(2)` directly on Android to stay consistent with
+/// [`try_lock_exclusive`] and avoid `std::fs::File` lock limitations.
+pub fn lock_shared(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        flock_shared(file)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        file.lock_shared()
+    }
+}
+
+#[cfg(any(target_os = "android", all(unix, test)))]
+fn flock_try_exclusive(file: &File) -> Result<(), TryLockError> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            #[allow(unreachable_patterns)]
+            Some(libc::EWOULDBLOCK | libc::EAGAIN) => return Err(TryLockError::WouldBlock),
+            _ => return Err(TryLockError::Error(err)),
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", all(unix, test)))]
+fn flock_shared(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_SH) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 #[cfg(test)]
@@ -303,5 +372,50 @@ mod tests {
         write(&stale);
         assert_eq!(sweep_scratch_siblings(&target, Duration::ZERO), 2);
         assert!(!source.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flock_helpers_enforce_exclusive_and_shared_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock.file");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+
+        let first = open();
+        let second = open();
+        flock_try_exclusive(&first).expect("first exclusive lock succeeds");
+        assert!(matches!(
+            flock_try_exclusive(&second),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(first);
+
+        flock_try_exclusive(&second).expect("lock released on drop");
+        drop(second);
+
+        let shared_a = open();
+        let shared_b = open();
+        flock_shared(&shared_a).expect("first shared lock succeeds");
+        flock_shared(&shared_b).expect("second shared lock coexists");
+        let contender = open();
+        assert!(matches!(
+            flock_try_exclusive(&contender),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(shared_a);
+        assert!(matches!(
+            flock_try_exclusive(&contender),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(shared_b);
+        flock_try_exclusive(&contender).expect("exclusive succeeds once shared locks drop");
     }
 }

@@ -156,7 +156,7 @@ pub fn publish_in(
     let written = (|| {
         let mut file = create_private_file(&scratch)?;
         file.write_all(&serde_json::to_vec(&entry)?)?;
-        file.lock_shared()?;
+        crate::fs_util::lock_shared(&file)?;
         fs::rename(&scratch, &path)?;
         Ok(file)
     })();
@@ -206,7 +206,7 @@ pub fn running_in(dir: &Path) -> Vec<Entry> {
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) || !owned_by_this_user(&file) {
             continue;
         }
-        match file.try_lock() {
+        match crate::fs_util::try_lock_exclusive(&file) {
             // Nobody holds it: its meowz is gone. Unless a meowz that reused
             // the pid has just renamed its own file into place.
             Ok(()) => {
