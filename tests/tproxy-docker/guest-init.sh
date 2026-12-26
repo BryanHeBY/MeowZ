@@ -30,6 +30,16 @@ meowz_chains() { # dump the `output` chain of every meowz-managed table
     for t in $(meowz_tables); do nft list chain inet "$t" output 2>/dev/null; done
 }
 
+# No packets or listeners. A new namespace per backend keeps policy changes
+# separate even from the other tests in this container.
+for backend in nft iptables; do
+    if unshare --net -- /usr/local/bin/tproxy-ownership "$backend"; then
+        pass "dual_stack_ownership_$backend"
+    else
+        fail "dual_stack_ownership_$backend"
+    fi
+done
+
 # --- Setup networking ---
 ip link set lo up 2>/dev/null || true
 # Add a non-loopback IP on lo for testing — traffic to this IP will be

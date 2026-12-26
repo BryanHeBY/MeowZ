@@ -94,11 +94,14 @@ docker run --rm \
             -o /target/tproxy-e2e-helper \
             /src/tests/tproxy-docker/udp-e2e-helper.rs
         strip /target/tproxy-e2e-helper
+        cargo build --locked -p meowz-listener --example tproxy-ownership
+        strip -o /target/tproxy-ownership /target/debug/examples/tproxy-ownership
     '
 
 rm -rf "$BUILD_CTX"
 mkdir -p "$BUILD_CTX"
 cp "$TARGET_DIR/meowz-tproxy" "$BUILD_CTX/meowz"
+cp "$TARGET_DIR/tproxy-ownership" "$BUILD_CTX/tproxy-ownership"
 cp "$TARGET_DIR/tproxy-e2e-helper" "$BUILD_CTX/tproxy-e2e-helper"
 cp \
     "$ROOT_DIR/tests/tproxy-docker/meowz-tproxy.yaml" \
@@ -113,9 +116,10 @@ echo "=== Building test container ==="
 docker build -t "$DOCKER_IMAGE" -f - "$BUILD_CTX" <<'DOCKERFILE'
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    nftables iproute2 netcat-traditional bash ca-certificates libstdc++6 \
+    nftables iptables iproute2 util-linux netcat-traditional bash ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 COPY meowz /usr/local/bin/meowz
+COPY tproxy-ownership /usr/local/bin/tproxy-ownership
 COPY tproxy-e2e-helper /usr/local/bin/tproxy-e2e-helper
 COPY meowz-tproxy.yaml /etc/meowz-tproxy.yaml
 COPY meowz-tproxy-ext.yaml /etc/meowz-tproxy-ext.yaml
@@ -159,6 +163,8 @@ done < <(grep "^TEST_FAIL:" "$CONTAINER_LOG" 2>/dev/null || true)
 # IPv6 is not optional in this job: an interrupted guest, a kernel without
 # IPv6/TPROXY support, or a renamed/missing assertion must not produce green.
 REQUIRED_V6_TESTS="
+dual_stack_ownership_nft
+dual_stack_ownership_iptables
 udp6_kernel_support
 udp6_nft_installed
 udp_dual_listener_sockets
