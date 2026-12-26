@@ -598,8 +598,10 @@ mod tests {
         let scope = PacketEpoch::default();
         let mut first =
             std::pin::pin!(run_blocked(tx, std::future::pending(), Some(scope.clone())));
-        assert!(futures::poll!(&mut first).is_pending());
-        ready.await.unwrap();
+        tokio::select! {
+            result = &mut first => panic!("first owner exited before ready: {result:?}"),
+            signal = ready => signal.unwrap(),
+        }
         // Keep the parent unpolled while its core exits. Its input pump
         // is still waiting inside recv, with access to the old device.
         scope.retire();
