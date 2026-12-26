@@ -241,6 +241,11 @@ async function api(path, opts) {
   const secret = localStorage.getItem('meowz-secret') || '';
   const headers = { 'Content-Type': 'application/json' };
   if (secret) headers['Authorization'] = 'Bearer ' + secret;
+  const readingRules = path === '/rules' && !opts;
+  if (readingRules) headers['x-meowz-rules-revision'] = 'read';
+  if (currentRulesRevision && (path === '/rules/reorder' || (opts?.method === 'DELETE' && path.startsWith('/rules/')))) {
+    headers['x-meowz-rules-revision'] = currentRulesRevision;
+  }
   const res = await fetch(API + path, { headers, ...opts });
   if (!res.ok) {
     const text = await res.text();
@@ -250,7 +255,9 @@ async function api(path, opts) {
     const persisted = res.headers.get('x-meowz-config-persisted');
     return persisted === null ? null : { persisted: persisted === 'true' };
   }
-  return res.json();
+  const data = await res.json();
+  if (readingRules) data.revision = res.headers.get('x-meowz-rules-revision');
+  return data;
 }
 
 function esc(s) { if (!s) return ''; return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
@@ -457,6 +464,7 @@ async function deleteGroup(name) {
 // ── Rules ────────────────────────────────────────────────────────
 
 let currentRules = [];
+let currentRulesRevision = null;
 
 function updateRuleTargets() {
   const sel = document.getElementById('rule-target');
@@ -473,6 +481,7 @@ async function loadRules() {
   try {
     const data = await api('/rules');
     currentRules = data.rules;
+    currentRulesRevision = data.revision;
     document.getElementById('rules-count').textContent = currentRules.length;
     document.getElementById('rules-search').value = '';
     renderRules();

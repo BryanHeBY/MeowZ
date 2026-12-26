@@ -1034,10 +1034,22 @@ struct RulesResponse<'a> {
     rules: Vec<RuleInfo<'a>>,
 }
 
-async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
+const RULES_REVISION: &str = "x-meowz-rules-revision";
+
+async fn get_rules(State(state): State<Arc<AppState>>, headers: header::HeaderMap) -> Response {
+    // An editor needs a revision from the same snapshot as its visible
+    // indexes. Ordinary monitoring requests keep the lock-free read path.
+    let (route, revision) = if headers.contains_key(RULES_REVISION) {
+        let _mutation = CONFIG_MUTATION.lock().await;
+        let raw = state.raw_config.read();
+        let revision =
+            meowz_config::subscription::rule_revision(raw.rules.as_deref().unwrap_or_default());
+        (state.tunnel.route_snapshot(), Some(revision))
+    } else {
+        (state.tunnel.route_snapshot(), None)
+    };
     // Serialise straight off the route snapshot — the old rules_info()
     // accessor built 3 Strings per rule per call (audit #182).
-    let route = state.tunnel.route_snapshot();
     let result: Vec<RuleInfo> = route
         .rules
         .iter()
@@ -1063,7 +1075,13 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
             }
         })
         .collect();
-    Json(RulesResponse { rules: result }).into_response()
+    let mut response = Json(RulesResponse { rules: result }).into_response();
+    if let Some(revision) = revision {
+        response
+            .headers_mut()
+            .insert(RULES_REVISION, revision.parse().expect("hex rule revision"));
+    }
+    response
 }
 
 /// `PATCH /rules/disable` — mihomo's `disableRules`: a JSON object of rule
@@ -4266,6 +4284,7 @@ struct UpdateRuleRequest {
 
 async fn update_rule_at_index(
     State(state): State<Arc<AppState>>,
+    headers: header::HeaderMap,
     Json(body): Json<UpdateRuleRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let mutation = CONFIG_MUTATION.lock().await;
@@ -4283,11 +4302,12 @@ async fn update_rule_at_index(
             }
         }
         let prior_rules = raw.rules.clone().unwrap_or_default();
-        let rules = raw.rules.get_or_insert_with(Vec::new);
-        if body.index >= rules.len() {
+        let indices = editable_rule_indices(&state, &raw, &headers)?;
+        let Some(&position) = indices.get(body.index) else {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
-        }
-        rules[body.index] = body.rule;
+        };
+        let rules = raw.rules.get_or_insert_with(Vec::new);
+        rules[position] = body.rule;
         meowz_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
@@ -4338,6 +4358,8 @@ async fn append_rule(
     Ok(StatusCode::NO_CONTENT)
 }
 
+type ParsedRuleLine = Result<Box<dyn meowz_common::Rule>, String>;
+
 /// Dry-run one `rules:` line through [`meowz_config::rule_parser`]'s
 /// per-line path against the inputs the commit's rebuild will use — the
 /// live rule-provider sets and the config's sub-rule blocks. The geo
@@ -4345,7 +4367,10 @@ async fn append_rule(
 /// validation uses: a GEOIP/IP-ASN line still parses, and were the real
 /// MMDB unreadable the rebuild's own context load would fail the commit
 /// anyway.
-fn dry_parse_rule_line(state: &AppState, raw: &RawConfig, line: &str) -> Result<(), String> {
+fn rule_line_parser(
+    state: &AppState,
+    raw: &RawConfig,
+) -> Result<impl Fn(&str) -> ParsedRuleLine, String> {
     let providers = meowz_config::rule_provider::live_ruleset_map(&state.rule_providers.read());
     let ctx = meowz_rules::ParserContext {
         geoip: Some(Arc::new(meowz_rules::country_index::CountryIndex::default())),
@@ -4362,23 +4387,73 @@ fn dry_parse_rule_line(state: &AppState, raw: &RawConfig, line: &str) -> Result<
         }
         _ => Default::default(),
     };
-    meowz_config::rule_parser::parse_one_rule_or_subrule(line, &providers, &ctx, &sub_rules)
-        .map(|_| ())
+    Ok(move |line| {
+        meowz_config::rule_parser::parse_one_rule_or_subrule(line, &providers, &ctx, &sub_rules)
+    })
+}
+
+fn dry_parse_rule_line(state: &AppState, raw: &RawConfig, line: &str) -> Result<(), String> {
+    rule_line_parser(state, raw)?(line).map(|_| ())
+}
+
+/// Called under CONFIG_MUTATION. GET /rules enumerates compiled rules, not
+/// YAML list positions. Never use that index to overwrite a skipped line.
+fn editable_rule_indices(
+    state: &AppState,
+    raw: &RawConfig,
+    headers: &header::HeaderMap,
+) -> Result<Vec<usize>, (StatusCode, String)> {
+    let conflict = || {
+        (
+            StatusCode::CONFLICT,
+            "rules changed, reload before editing".to_string(),
+        )
+    };
+    let lines = raw.rules.as_deref().unwrap_or_default();
+    if let Some(revision) = headers.get(RULES_REVISION) {
+        if revision.as_bytes() != meowz_config::subscription::rule_revision(lines).as_bytes() {
+            return Err(conflict());
+        }
+    }
+    let route = state.tunnel.route_snapshot();
+    let parse = rule_line_parser(state, raw).map_err(|_| conflict())?;
+    let mut indices = Vec::with_capacity(route.rules.len());
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Ok(rule) = parse(line) else { continue };
+        let current = route.rules.get(indices.len()).ok_or_else(conflict)?;
+        if rule.rule_type() != current.rule_type()
+            || rule.payload() != current.payload()
+            || rule.adapter() != current.adapter()
+        {
+            return Err(conflict());
+        }
+        indices.push(i);
+    }
+    if indices.len() != route.rules.len() {
+        return Err(conflict());
+    }
+    Ok(indices)
 }
 
 async fn delete_rule(
     State(state): State<Arc<AppState>>,
+    headers: header::HeaderMap,
     Path(index): Path<usize>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
         let prior_rules = raw.rules.clone().unwrap_or_default();
-        let rules = raw.rules.get_or_insert_with(Vec::new);
-        if index >= rules.len() {
+        let indices = editable_rule_indices(&state, &raw, &headers)?;
+        let Some(&position) = indices.get(index) else {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
-        }
-        rules.remove(index);
+        };
+        let rules = raw.rules.get_or_insert_with(Vec::new);
+        rules.remove(position);
         meowz_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
@@ -4395,17 +4470,30 @@ struct ReorderRulesRequest {
 
 async fn reorder_rules(
     State(state): State<Arc<AppState>>,
+    headers: header::HeaderMap,
     Json(body): Json<ReorderRulesRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
-        let rules = raw.rules.get_or_insert_with(Vec::new);
-        if body.from >= rules.len() || body.to >= rules.len() {
+        let indices = editable_rule_indices(&state, &raw, &headers)?;
+        if body.from >= indices.len() || body.to >= indices.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
-        let rule = rules.remove(body.from);
-        rules.insert(body.to, rule);
+        let prior_rules = raw.rules.clone().unwrap_or_default();
+        let rules = raw.rules.get_or_insert_with(Vec::new);
+        // Rotate visible slots only. Comments and skipped lines stay put.
+        let mut cursor = body.from;
+        while cursor != body.to {
+            let next = if cursor < body.to {
+                cursor + 1
+            } else {
+                cursor - 1
+            };
+            rules.swap(indices[cursor], indices[next]);
+            cursor = next;
+        }
+        meowz_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Moved rule {} to {}", body.from, body.to))
