@@ -4387,7 +4387,7 @@ fn rule_line_parser(
         }
         _ => Default::default(),
     };
-    Ok(move |line| {
+    Ok(move |line: &str| {
         meowz_config::rule_parser::parse_one_rule_or_subrule(line, &providers, &ctx, &sub_rules)
     })
 }
