@@ -8,11 +8,10 @@ use meowz_common::{Metadata, Network, ProxyAdapter};
 use meowz_proxy::dialer::DirectDialer;
 use meowz_proxy::ShadowsocksAdapter;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::Stdio;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, Duration};
 
 const SS_PASSWORD: &str = "test-password-1234";
@@ -111,74 +110,76 @@ async fn start_udp_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (addr, handle)
 }
 
-/// Start ssserver with the given port and target echo servers configured.
-async fn start_ssserver(ss_port: u16) -> Child {
-    start_ssserver_inner(ss_port, SS_CIPHER, SS_PASSWORD, None, None).await
+/// Own a direct child from spawn through readiness and test teardown. Reap
+/// it even on early return or panic, before nextest checks inherited stderr.
+struct Peer(Child);
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.kill().and_then(|_| self.0.wait()) {
+            eprintln!("failed to stop test peer {}: {err}", self.0.id());
+        }
+    }
+}
+
+async fn start_ssserver(ss_port: u16) -> Peer {
+    start_ssserver_with_cipher(ss_port, SS_CIPHER, SS_PASSWORD).await
 }
 
 /// Start ssserver with an explicit cipher + key (AEAD-2022 needs a base64
 /// iPSK rather than the suite's shared password).
-async fn start_ssserver_with_cipher(ss_port: u16, cipher: &str, key: &str) -> Child {
-    start_ssserver_inner(ss_port, cipher, key, None, None).await
-}
-
-/// Start ssserver with an optional SIP003 plugin.
-#[cfg(feature = "ss-obfs")]
-async fn start_ssserver_with_plugin(ss_port: u16, plugin: &str, plugin_opts: &str) -> Child {
-    start_ssserver_inner(
+async fn start_ssserver_with_cipher(ss_port: u16, cipher: &str, key: &str) -> Peer {
+    start_peer(
+        Command::new("ssserver").args([
+            "-s",
+            &format!("127.0.0.1:{ss_port}"),
+            "-k",
+            key,
+            "-m",
+            cipher,
+            "-U",
+        ]),
         ss_port,
-        SS_CIPHER,
-        SS_PASSWORD,
-        Some(plugin),
-        Some(plugin_opts),
     )
     .await
 }
 
-async fn start_ssserver_inner(
-    ss_port: u16,
-    cipher: &str,
-    password: &str,
-    plugin: Option<&str>,
-    plugin_opts: Option<&str>,
-) -> Child {
-    let mut args = vec![
-        "-s".to_string(),
-        format!("127.0.0.1:{}", ss_port),
-        "-k".to_string(),
-        password.to_string(),
-        "-m".to_string(),
-        cipher.to_string(),
-        "-U".to_string(), // enable UDP relay
-    ];
-    if let Some(p) = plugin {
-        args.push("--plugin".to_string());
-        args.push(p.to_string());
-    }
-    if let Some(opts) = plugin_opts {
-        args.push("--plugin-opts".to_string());
-        args.push(opts.to_string());
-    }
+/// With ssserver --plugin, killing ssserver orphans obfs-server, which
+/// still holds the test's stderr. Launch both peers ourselves using the
+/// SIP003 server contract: listen on REMOTE and forward to LOCAL.
+#[cfg(feature = "ss-obfs")]
+async fn start_ssserver_with_plugin(ss_port: u16, plugin_opts: &str) -> (Peer, Peer) {
+    let backend_port = free_port().await;
+    let server = start_ssserver(backend_port).await;
+    let plugin = start_peer(
+        Command::new("obfs-server")
+            .env("SS_REMOTE_HOST", "127.0.0.1")
+            .env("SS_REMOTE_PORT", ss_port.to_string())
+            .env("SS_LOCAL_HOST", "127.0.0.1")
+            .env("SS_LOCAL_PORT", backend_port.to_string())
+            .env("SS_PLUGIN_OPTIONS", plugin_opts),
+        ss_port,
+    )
+    .await;
+    (plugin, server)
+}
 
-    // stderr is inherited on purpose: when ssserver dies on startup (e.g. a
-    // port bind failure) the test otherwise fails with an opaque reset/EOF
-    // and no clue why.
-    let mut child = Command::new("ssserver")
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start ssserver");
+async fn start_peer(command: &mut Command, port: u16) -> Peer {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let mut peer = Peer(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit()) // keep startup diagnostics, e.g. bind failures
+            .spawn()
+            .unwrap_or_else(|err| panic!("failed to start {name}: {err}")),
+    );
 
-    // Wait for ssserver (or its SIP003 plugin, which owns the external port)
-    // to be ready by attempting TCP connections. Plugin startup on a loaded CI
-    // runner can be slow, so allow a generous window.
     for _ in 0..100 {
-        if let Some(status) = child.try_wait().expect("ssserver try_wait failed") {
-            panic!("ssserver exited during startup: {status}");
+        if let Some(status) = peer.0.try_wait().expect("peer try_wait failed") {
+            panic!("{name} exited during startup: {status}");
         }
-        if tokio::net::TcpStream::connect(format!("127.0.0.1:{ss_port}"))
+        if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .is_ok()
         {
@@ -186,21 +187,21 @@ async fn start_ssserver_inner(
             // still aborts moments later if e.g. its UDP bind (-U) fails.
             // Give it a beat and confirm it survived before handing it out.
             sleep(Duration::from_millis(50)).await;
-            if let Some(status) = child.try_wait().expect("ssserver try_wait failed") {
-                panic!("ssserver exited right after binding: {status}");
+            if let Some(status) = peer.0.try_wait().expect("peer try_wait failed") {
+                panic!("{name} exited right after binding: {status}");
             }
-            return child;
+            return peer;
         }
         sleep(Duration::from_millis(100)).await;
     }
-    panic!("ssserver did not become ready within 10 seconds");
+    panic!("{name} did not become ready within 10 seconds");
 }
 
 /// Hand out server ports from a range *below* the Linux ephemeral range
 /// (32768–60999), checked free by binding.
 ///
 /// Ports must not come from `bind(":0")`: the port is released before
-/// ssserver's plugin subprocess binds it (~100ms later), and during that
+/// the plugin binds it after backend startup, and during that
 /// window the kernel can hand the same ephemeral port to a concurrent test's
 /// `free_port()` or echo server. The readiness probe then connects to that
 /// impostor listener and the test dials a port its own server never bound
@@ -439,7 +440,7 @@ async fn test_ss_tcp_relay_with_obfs_plugin() {
     // Start echo server and ssserver with obfs-server plugin
     let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
     let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=http").await;
+    let _peers = start_ssserver_with_plugin(ss_port, "obfs=http").await;
 
     // Create adapter with obfs-local plugin (client side)
     let adapter = ShadowsocksAdapter::new(
@@ -532,7 +533,7 @@ async fn test_ss_tcp_relay_with_builtin_obfs_http() {
 
     let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
     let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=http").await;
+    let _peers = start_ssserver_with_plugin(ss_port, "obfs=http").await;
 
     // Client uses the *built-in* simple-obfs HTTP plugin (no external binary).
     let adapter = ShadowsocksAdapter::new(
@@ -620,7 +621,7 @@ async fn test_ss_builtin_obfs_http_server_first_banner() {
         }
     });
     let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=http").await;
+    let _peers = start_ssserver_with_plugin(ss_port, "obfs=http").await;
 
     let adapter = ShadowsocksAdapter::new(
         "test-ss-builtin-obfs-http-server-first",
@@ -669,7 +670,7 @@ async fn test_ss_tcp_relay_with_builtin_obfs_tls() {
 
     let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
     let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=tls").await;
+    let _peers = start_ssserver_with_plugin(ss_port, "obfs=tls").await;
 
     let adapter = ShadowsocksAdapter::new(
         "test-ss-builtin-obfs-tls",
@@ -841,7 +842,7 @@ async fn test_ss_connect_over_builtin_obfs_http() {
 
     let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
     let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=http").await;
+    let _peers = start_ssserver_with_plugin(ss_port, "obfs=http").await;
 
     // Dead port 1 — only the supplied stream can reach ssserver.
     let adapter = ShadowsocksAdapter::new(
@@ -898,7 +899,7 @@ async fn test_ss_connect_over_builtin_obfs_tls() {
 
     let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
     let ss_port = free_port().await;
-    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=tls").await;
+    let _peers = start_ssserver_with_plugin(ss_port, "obfs=tls").await;
 
     // Dead port 1 — only the supplied stream can reach ssserver.
     let adapter = ShadowsocksAdapter::new(

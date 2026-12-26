@@ -1,3 +1,8 @@
+# A passing echo must not hide an orphaned ssserver or SIP003 plugin.
+[[profile.default.overrides]]
+filter = 'binary(=shadowsocks_integration)'
+leak-timeout = { period = "100ms", result = "fail" }
+
 # Preserve the name and output of a stuck test when macOS smoke tests hang.
 [profile.macos-ci]
 slow-timeout = { period = "60s", terminate-after = 3 }
