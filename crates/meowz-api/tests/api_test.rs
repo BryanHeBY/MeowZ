@@ -3027,7 +3027,7 @@ async fn force_reload_preserves_last_bootable_timer_config() {
             }
         }
     }
-    let save = create_router(state.clone())
+    let save = create_router(Arc::clone(&state))
         .oneshot(
             Request::post("/api/config/save")
                 .body(axum::body::Body::empty())
@@ -6629,7 +6629,7 @@ async fn pending_provider_probe_releases_registry_before_await() {
         .proxy_providers
         .insert("group".into(), Arc::new(provider));
     let pending = tokio::spawn(delay_req(
-        create_router(state.clone()),
+        create_router(Arc::clone(&state)),
         format!(
             "/providers/proxies/group/a/healthcheck?url={}&timeout=5000",
             url_q()

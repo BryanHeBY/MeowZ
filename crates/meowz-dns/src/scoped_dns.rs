@@ -339,7 +339,7 @@ mod tests {
             _: &meowz_common::Metadata,
         ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
             Ok(Box::new(Reply {
-                received: self.received.clone(),
+                received: Arc::clone(&self.received),
                 response: Default::default(),
             }))
         }
@@ -381,7 +381,8 @@ mod tests {
             false,
         );
         let client =
-            DnsClient::udp(SocketAddr::from(([192, 0, 2, 53], 53))).with_proxy(ordinary.clone());
+            DnsClient::udp(SocketAddr::from(([192, 0, 2, 53], 53)))
+                .with_proxy(Arc::<Ordinary>::clone(&ordinary));
         resolver.replace_main_for_test(vec![Arc::new(client)]);
         let authority = authority(
             &resolver,
