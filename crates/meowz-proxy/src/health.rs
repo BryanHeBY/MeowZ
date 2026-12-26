@@ -315,20 +315,32 @@ impl ProbePath {
                 let fixed = proxy
                     .selection()
                     .and_then(meowz_common::ProxySelection::fixed);
-                let fixed_is_selected = fixed
-                    .as_deref()
-                    .zip(selected.as_ref())
-                    .is_some_and(|(name, selected)| selected.name() == name);
+                let fixed_is_selected =
+                    fixed
+                        .as_deref()
+                        .zip(selected.as_ref())
+                        .is_some_and(|(name, selected)| {
+                            // A URL-test group can also pick its first member
+                            // when every member is down. That is not a live pin.
+                            selected.name() == name
+                                && (kind != AdapterType::UrlTest
+                                    || selected.alive_for_url(proxy.test_url().unwrap_or_default()))
+                        });
                 let selected_is_alive = selected.as_ref().is_some_and(|member| member.alive());
                 let mut after_selected = false;
                 for member in proxy.member_proxies().unwrap_or_default() {
                     let is_selected = selected
                         .as_ref()
                         .is_some_and(|selected| Arc::ptr_eq(selected, &member));
-                    if kind == AdapterType::Fallback
-                        && !is_selected
-                        && (fixed_is_selected || (after_selected && selected_is_alive))
+                    // A live pin cannot be displaced by another member.
+                    // For automatic fallback, only earlier members can
+                    // displace a live pick. Automatic URL-test needs all.
+                    if !is_selected
                         && fixed.as_deref() != Some(member.name())
+                        && (fixed_is_selected
+                            || (kind == AdapterType::Fallback
+                                && after_selected
+                                && selected_is_alive))
                     {
                         continue;
                     }
@@ -1671,8 +1683,51 @@ fn parse_expected(spec: Option<&str>) -> Result<Vec<(u16, u16)>, String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fixed_url_test_ignores_unselected_health_but_fences_reselection() {
+        use crate::group::test_support::StreamProxy;
+
+        let _guard = route_check::test_isolate();
+        for reselect in [false, true] {
+            let a = StreamProxy::new("A", "a.example:443");
+            let b = StreamProxy::new("B", "b.example:443");
+            let group: Arc<dyn Proxy> = Arc::new(crate::UrlTestGroup::new(
+                "group",
+                vec![Arc::<StreamProxy>::clone(&a), Arc::<StreamProxy>::clone(&b)],
+                0,
+            ));
+            let selection = group.selection().unwrap();
+            selection.force_set(Some("A"));
+            group.health().set_alive(false);
+            let probe = probe_and_record_with(
+                &group,
+                "http://probe.test/204",
+                None,
+                Duration::from_secs(5),
+                false,
+                route_check::current_revision(),
+            );
+            tokio::pin!(probe);
+            // On this single-thread runtime the in-memory responder cannot
+            // run until we yield. The request has already selected A.
+            assert!(futures::poll!(&mut probe).is_pending());
+            assert_eq!((a.dials(), b.dials()), (1, 0));
+            if reselect {
+                selection.force_set(Some("B"));
+                selection.force_set(Some("A"));
+            } else {
+                b.health().set_alive(false);
+            }
+            assert_eq!(group.current().as_deref(), Some("A"));
+            assert_eq!(probe.await.is_ok(), !reselect);
+            assert_eq!(group.alive(), !reselect);
+            assert_eq!(group.health().delay_history().len(), usize::from(!reselect));
+        }
+    }
+
     #[test]
     fn retired_delay_results_cannot_change_current_health() {
+        let _guard = route_check::test_isolate();
         let health = ProxyHealth::new();
         let old = route_check::current_revision();
         {
