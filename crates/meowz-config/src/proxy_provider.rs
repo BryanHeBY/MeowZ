@@ -723,17 +723,25 @@ impl ProxyProvider {
     /// (issue #358). The view is seeded from the current slot contents and
     /// re-populated on every [`refresh`](Self::refresh).
     pub fn derived_slot(&self, filter: &GroupFilter) -> ProviderSlot {
-        let seeded: Vec<Arc<dyn Proxy>> = self
-            .slot
-            .read()
+        // Keep the main slot pinned until registration. A late startup
+        // commit must either seed this view or see it in update_derived.
+        // The lock order matches commit: main slot, then derived list.
+        let current = self.slot.read();
+        let seeded: Vec<Arc<dyn Proxy>> = current
             .iter()
             .filter(|p| filter.keep(p.as_ref()))
             .map(Arc::clone)
             .collect();
         let slot: ProviderSlot = Arc::new(RwLock::new(seeded));
+        #[cfg(test)]
+        assert!(
+            self.slot.try_write().is_none(),
+            "a commit could replace the seed before registration"
+        );
         self.derived
             .write()
             .push((filter.clone(), Arc::downgrade(&slot)));
+        drop(current);
         slot
     }
 
@@ -2463,6 +2471,54 @@ mod tests {
         let changed = route_check::current_revision();
         provider.refresh().await.unwrap();
         assert_eq!(route_check::current_revision(), changed);
+    }
+
+    #[tokio::test]
+    async fn startup_handoff_fences_late_commit_and_updates_registered_views() {
+        use meowz_common::route_check;
+
+        let _guard = route_check::test_isolate();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.yaml");
+        let provider = ProxyProvider::new(
+            "nodes",
+            &raw_file_provider("nodes.yaml"),
+            Some(dir.path()),
+            false,
+            true,
+            Default::default(),
+        )
+        .unwrap();
+        // Exercise the same commit boundary as a remote startup fetch
+        // without depending on a network, timer or task scheduling.
+        let detached = Mutex::new(false);
+        let scope = CommitScope::Startup(&detached);
+        let before = route_check::current_revision();
+        assert!(before.is_some());
+        std::fs::write(&path, "proxies: [{name: node-old, type: direct}]\n").unwrap();
+        assert!(provider
+            .initial_load_impl(true, true, EchResolution::Resolve, scope)
+            .await
+            .unwrap());
+        assert_eq!(route_check::current_revision(), before);
+
+        *detached.lock() = true;
+        let filter = group_filter(Some("^node-"), None, None);
+        let registered = provider.derived_slot(&filter);
+        assert_eq!(slot_names(&registered), ["node-old"]);
+        std::fs::write(
+            &path,
+            "proxies: [{name: node-new, type: direct}, {name: other, type: direct}]\n",
+        )
+        .unwrap();
+        assert!(provider
+            .initial_load_impl(true, true, EchResolution::Resolve, scope)
+            .await
+            .unwrap());
+        assert!(!route_check::probe_is_current(before));
+        assert!(route_check::current_revision().is_some());
+        assert_eq!(slot_names(&registered), ["node-new"]);
+        assert_eq!(slot_names(&provider.derived_slot(&filter)), ["node-new"]);
     }
 
     #[tokio::test]
