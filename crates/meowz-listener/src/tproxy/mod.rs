@@ -5,7 +5,7 @@ mod udp;
 
 pub use dual_firewall::{
     FirewallBackend, FirewallBackendPreference, L4Proto, TproxyCapabilities, TproxyFirewall,
-    TproxyFirewallPlan, UidFilter,
+    TproxyFirewallPlan, TproxyRollbackError, UidFilter,
 };
 
 use crate::sniffer::SnifferRuntime;

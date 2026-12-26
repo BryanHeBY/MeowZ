@@ -11,9 +11,7 @@ use std::io::Write as _;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::process::{Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::sync::atomic::Ordering;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use tracing::{info, warn};
+use tracing::info;
 
 use super::plan::TproxyFirewallPlan;
 #[cfg(any(target_os = "linux", target_os = "android", test))]
@@ -21,22 +19,8 @@ use super::plan::{
     coalesce_uid_ranges, dns_exempt_cidrs, iptables_iface_pattern, loopback_cidr,
     non_loopback_ifaces, proto_name, UidFilter,
 };
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
-use super::{managed_suffix, pid_alive, pid_is_meowz};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use super::{run_cmd_with_android_fallback, INSTANCE_SEQ, SETUP_LOCK};
-
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
-const MANAGED_PREFIXES: &[&str] = &[
-    "MZ_TPO_",
-    "MZ_TPP_",
-    "MZ_TPD_",
-    "MZ_TPM_",
-    "MZ_TPL_",
-    "MZ_TPE_",
-    "MZ_PRB_O_",
-    "MZ_PRB_P_",
-];
+use super::{random_id, run_cmd_with_android_fallback, SETUP_LOCK};
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,17 +83,9 @@ fn uid_owner_arg(start: u32, end: u32) -> String {
     }
 }
 
-/// Build an `iptables-restore --noflush` / `ip6tables-restore --noflush` batch for `*mangle`.
-///
-/// Never flushes `OUTPUT` or `PREROUTING`. Any chain in `flush_extra` (e.g. helper chains
-/// no longer needed after a hot-update) is flushed atomically before the caller deletes it.
+/// Render the packet matching logic separately from ownership and lifecycle commands.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-pub(crate) fn build_iptables_restore(
-    chains: &ChainNames,
-    v6: bool,
-    plan: &TproxyFirewallPlan,
-    flush_extra: &[String],
-) -> String {
+fn render_rules(chains: &ChainNames, v6: bool, plan: &TproxyFirewallPlan) -> String {
     let (bp_val, bp_mask) = plan.bypass_mark;
     let (in_val, in_mask) = plan.intercept_mark;
     let (listen_ip, listen_port) = if v6 {
@@ -129,20 +105,7 @@ pub(crate) fn build_iptables_restore(
         plan.fake_ip_v4.map(|n| n.to_string())
     };
     let has_lan = !plan.lan_ifaces.is_empty();
-    let active = chains.active_for(plan);
-
-    let mut s = String::from("*mangle\n");
-    for ch in &active {
-        let _ = writeln!(s, ":{ch} - [0:0]");
-    }
-    for ch in &active {
-        let _ = writeln!(s, "-F {ch}");
-    }
-    for ch in flush_extra {
-        if !active.iter().any(|a| a == ch) {
-            let _ = writeln!(s, "-F {ch}");
-        }
-    }
+    let mut s = String::new();
 
     // Atomic mark-and-accept helper (`-j MARK` is non-terminating in iptables).
     let _ = writeln!(
@@ -355,7 +318,6 @@ pub(crate) fn build_iptables_restore(
         let _ = writeln!(s, "-A {} -i {pat} -j {}", chains.pre, chains.lan);
     }
 
-    s.push_str("COMMIT\n");
     s
 }
 
@@ -368,10 +330,12 @@ pub(crate) fn build_iptables_probe_restore(out_chain: &str, pre_chain: &str, v6:
         TproxyFirewallPlan::probe_loopback_v4().to_string()
     };
     let mut s = String::from("*mangle\n");
-    let _ = writeln!(s, ":{out_chain} - [0:0]");
-    let _ = writeln!(s, ":{pre_chain} - [0:0]");
-    let _ = writeln!(s, "-F {out_chain}");
-    let _ = writeln!(s, "-F {pre_chain}");
+    let _ = writeln!(s, "-N {out_chain}");
+    let _ = writeln!(s, "-N {pre_chain}");
+    let _ = writeln!(
+        s,
+        "-A {out_chain} -m comment --comment meowz-probe -j RETURN"
+    );
     let _ = writeln!(
         s,
         "-A {out_chain} -m mark --mark 0x10000000/0x10000000 -j RETURN"
@@ -402,69 +366,197 @@ pub(crate) fn stderr_rejects_wait_flag(stderr: &str) -> bool {
             || lower.contains("unrecognized option"))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
-fn stale_iptables_chain(name: &str, own_pid: u32, reserved_seq: u32) -> bool {
-    let rest = MANAGED_PREFIXES
-        .iter()
-        .find_map(|prefix| name.strip_prefix(prefix));
-    let Some(rest) = rest else {
-        return false;
-    };
-    match managed_suffix(rest, '_') {
-        Some((pid, seq)) if pid == own_pid => seq >= reserved_seq,
-        Some((pid, _)) => !pid_alive(pid) || !pid_is_meowz(pid),
-        None => false,
+/// One family's portion of mangle. Each rule includes a comment bound to its
+/// chain (the target for a hook). Never use names or process liveness alone
+/// to infer ownership. Stored rule specs omit the leading -A / -D operation.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[derive(Default, Debug)]
+struct Rules {
+    chains: Vec<String>,
+    specs: Vec<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+impl Rules {
+    fn for_plan(names: &ChainNames, v6: bool, plan: &TproxyFirewallPlan) -> Self {
+        let mut specs = Vec::new();
+        for line in render_rules(names, v6, plan).lines() {
+            let rule = line.strip_prefix("-A ").expect("generated append rule");
+            let (chain, _) = rule.split_once(' ').expect("generated chain");
+            let (matches, target) = rule.split_once(" -j ").expect("generated jump");
+            specs.push(format!(
+                "{matches} -m comment --comment meowz-{chain} -j {target}"
+            ));
+        }
+        // Append after Android netd: its low-20-bit fwmark must be in place
+        // before our MARK + ACCEPT exits the built-in chain.
+        for (hook, target) in [("OUTPUT", &names.out), ("PREROUTING", &names.pre)] {
+            specs.push(format!(
+                "{hook} -m comment --comment meowz-{target} -j {target}"
+            ));
+        }
+        Self {
+            chains: names.active_for(plan),
+            specs,
+        }
+    }
+
+    /// Inspect only the six exact names in the trusted receipt. Refuse
+    /// foreign rules, empty unmarked chains and additional incoming links.
+    /// Missing chains / hooks are fine for retrying teardown, not updates.
+    fn inspect(names: &ChainNames, dump: &str) -> io::Result<Self> {
+        let candidates = [
+            &names.out,
+            &names.pre,
+            &names.mark,
+            &names.dns_out,
+            &names.lan,
+            &names.dns_lan,
+        ];
+        let ours = |s: &str| candidates.iter().any(|name| *name == s);
+        let conflict = |name: &str| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("cannot establish exclusive ownership of mangle chain {name}"),
+            )
+        };
+        let mut found = Self::default();
+        let mut policies = [false; 2];
+        let mut hooks = [false; 2];
+        for line in dump.lines().map(str::trim) {
+            if let Some(policy) = line.strip_prefix("-P ") {
+                match policy.split_whitespace().next() {
+                    Some("OUTPUT") => policies[0] = true,
+                    Some("PREROUTING") => policies[1] = true,
+                    _ => {}
+                }
+            } else if let Some(name) = line.strip_prefix("-N ") {
+                if ours(name) {
+                    found.chains.push(name.to_owned());
+                }
+            } else if let Some(spec) = line.strip_prefix("-A ") {
+                let (source, args) = spec.split_once(' ').unwrap_or((spec, ""));
+                if ours(source) {
+                    // -S may quote the xt_comment string. Match the argument
+                    // exactly, never an arbitrary substring of another comment.
+                    let Some((matches, _)) = args.split_once(" -j ") else {
+                        return Err(conflict(source));
+                    };
+                    let Some((prefix, tag)) = matches.split_once("-m comment --comment ") else {
+                        return Err(conflict(source));
+                    };
+                    if (!prefix.is_empty() && !prefix.ends_with(' '))
+                        || prefix.contains('"')
+                        || unquote(tag) != format!("meowz-{source}")
+                        || !found.chains.iter().any(|ch| ch == source)
+                    {
+                        return Err(conflict(source));
+                    }
+                } else {
+                    let mut tokens = args.split_whitespace();
+                    let mut incoming = None;
+                    while let Some(token) = tokens.next() {
+                        if matches!(token, "-j" | "-g" | "--jump" | "--goto") {
+                            if let Some(target) = tokens.next().filter(|t| ours(t)) {
+                                incoming = Some(target);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(target) = incoming else { continue };
+                    let idx = if source == "OUTPUT" && target == names.out {
+                        0
+                    } else if source == "PREROUTING" && target == names.pre {
+                        1
+                    } else {
+                        return Err(conflict(target));
+                    };
+                    let expected = format!("-m comment --comment meowz-{target} -j {target}");
+                    let quoted = format!("-m comment --comment \"meowz-{target}\" -j {target}");
+                    if hooks[idx] || (args != expected && args != quoted) {
+                        return Err(conflict(target));
+                    }
+                    hooks[idx] = true;
+                }
+                found.specs.push(spec.to_owned());
+            } else if !line.is_empty() && !line.starts_with('#') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unrecognized mangle -S output",
+                ));
+            }
+        }
+        if policies != [true; 2] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete mangle -S output",
+            ));
+        }
+        for chain in &found.chains {
+            if found.count(chain) == 0 {
+                return Err(conflict(chain));
+            }
+        }
+        Ok(found)
+    }
+
+    fn count(&self, source: &str) -> usize {
+        self.specs
+            .iter()
+            .filter(|spec| spec.split_whitespace().next() == Some(source))
+            .count()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chains.is_empty() && self.specs.is_empty()
+    }
+
+    fn verify(&self, expected: &Self) -> io::Result<()> {
+        if expected.is_empty()
+            || self.chains.len() != expected.chains.len()
+            || self.count("OUTPUT") != 1
+            || self.count("PREROUTING") != 1
+            || expected
+                .chains
+                .iter()
+                .any(|ch| self.count(ch) != expected.count(ch))
+        {
+            return Err(io::Error::other("owned mangle chains or jumps changed"));
+        }
+        Ok(())
+    }
+
+    /// Deletions are exact matches in the same transaction as creation.
+    /// A replaced rule causes -D to fail before COMMIT. -N fails on a race
+    /// with another creator, unlike :CHAIN which flushes even with --noflush.
+    fn transition_to(&self, next: &Self) -> String {
+        let mut batch = String::from("*mangle\n");
+        for spec in &self.specs {
+            let _ = writeln!(batch, "-D {spec}");
+        }
+        for chain in &self.chains {
+            if !next.chains.contains(chain) {
+                let _ = writeln!(batch, "-X {chain}");
+            }
+        }
+        for chain in &next.chains {
+            if !self.chains.contains(chain) {
+                let _ = writeln!(batch, "-N {chain}");
+            }
+        }
+        for spec in &next.specs {
+            let _ = writeln!(batch, "-A {spec}");
+        }
+        batch.push_str("COMMIT\n");
+        batch
     }
 }
 
-/// Extract stale jumps `(hook, chain)` and stale chain names from `iptables-save -t mangle` / `-S`.
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
-fn parse_iptables_save_stale(
-    dump: &str,
-    own_pid: u32,
-    reserved_seq: u32,
-) -> (Vec<(String, String)>, Vec<String>) {
-    let mut stale_jumps: Vec<(String, String)> = Vec::new();
-    let mut stale_chains: Vec<String> = Vec::new();
-    for line in dump.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(':') {
-            if let Some(name) = rest.split_whitespace().next() {
-                if stale_iptables_chain(name, own_pid, reserved_seq)
-                    && !stale_chains.iter().any(|c| c == name)
-                {
-                    stale_chains.push(name.to_owned());
-                }
-            }
-            continue;
-        }
-        let mut tokens = trimmed.split_whitespace();
-        if tokens.next() != Some("-A") {
-            continue;
-        }
-        let Some(hook) = tokens.next() else {
-            continue;
-        };
-        if !matches!(hook, "OUTPUT" | "PREROUTING") {
-            continue;
-        }
-        while let Some(tok) = tokens.next() {
-            if tok == "-j" {
-                if let Some(target) = tokens.next() {
-                    if stale_iptables_chain(target, own_pid, reserved_seq) {
-                        if !stale_jumps.iter().any(|(h, t)| h == hook && t == target) {
-                            stale_jumps.push((hook.to_owned(), target.to_owned()));
-                        }
-                        if !stale_chains.iter().any(|c| c == target) {
-                            stale_chains.push(target.to_owned());
-                        }
-                    }
-                }
-                break;
-            }
-        }
-    }
-    (stale_jumps, stale_chains)
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn unquote(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(s)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -482,15 +574,6 @@ const fn ipt_restore_cmd(v6: bool) -> &'static str {
         "ip6tables-restore"
     } else {
         "iptables-restore"
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const fn ipt_save_cmd(v6: bool) -> &'static str {
-    if v6 {
-        "ip6tables-save"
-    } else {
-        "iptables-save"
     }
 }
 
@@ -530,234 +613,137 @@ fn run_ipt_restore_once(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn run_ipt_restore(v6: bool, script: &str) -> io::Result<std::process::Output> {
+fn run_ipt_restore(v6: bool, script: &str, test_only: bool) -> io::Result<()> {
     let cmd = ipt_restore_cmd(v6);
-    let out = run_ipt_restore_once(cmd, &["--noflush", "-w"], script)?;
-    if !out.status.success() && stderr_rejects_wait_flag(&String::from_utf8_lossy(&out.stderr)) {
-        return run_ipt_restore_once(cmd, &["--noflush"], script);
-    }
-    Ok(out)
-}
-
-/// Build the `-A` jump arguments for linking a managed subchain into `mangle`.
-///
-/// Appending (`-A`) instead of inserting at position 1 (`-I <hook> 1`) is
-/// required because `MZ_TPM_*` / `MZ_TPD_*` terminate with `-j ACCEPT`, which
-/// exits the entire built-in `mangle/OUTPUT` (or `mangle/PREROUTING`) chain.
-/// Appending guarantees Android `netd` chains (`routectrl_mangle_OUTPUT`,
-/// `oem_out`, `bw_mangle_OUTPUT`, etc.) execute first and stamp low-20-bit
-/// fwmarks before MeowZ overlays its high bit.
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-const fn jump_append_args<'a>(hook: &'a str, chain: &'a str) -> [&'a str; 6] {
-    ["-t", "mangle", "-A", hook, "-j", chain]
+    restore_with(test_only, |args| run_ipt_restore_once(cmd, args, script))
+        .map_err(|e| io::Error::new(e.kind(), format!("{cmd} failed: {e}")))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn ensure_jump(v6: bool, hook: &str, chain: &str) -> io::Result<()> {
-    let check = run_ipt_cli(v6, &["-t", "mangle", "-C", hook, "-j", chain])?;
-    if check.status.success() {
-        return Ok(());
+fn restore_with(
+    test_only: bool,
+    mut run: impl FnMut(&[&str]) -> io::Result<std::process::Output>,
+) -> io::Result<()> {
+    let args: &[&str] = if test_only {
+        &["--noflush", "--test", "-w"]
+    } else {
+        &["--noflush", "-w"]
+    };
+    let mut out = run(args)?;
+    if !out.status.success() && stderr_rejects_wait_flag(&String::from_utf8_lossy(&out.stderr)) {
+        // Retain --test on old Android builds without -w support.
+        out = run(&args[..args.len() - 1])?;
     }
-    let append_args = jump_append_args(hook, chain);
-    let ins = run_ipt_cli(v6, &append_args)?;
-    if ins.status.success() {
+    if out.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&ins.stderr);
-        Err(io::Error::other(format!(
-            "{} -t mangle -A {hook} -j {chain} failed: {stderr}",
-            ipt_cmd(v6)
-        )))
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn delete_jumps(v6: bool, hook: &str, chain: &str) -> io::Result<()> {
-    for _ in 0..16 {
-        let out = run_ipt_cli(v6, &["-t", "mangle", "-D", hook, "-j", chain])?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("bad rule")
-                || lower.contains("does not exist")
-                || lower.contains("no chain")
-            {
-                return Ok(());
-            }
-            return Err(io::Error::other(format!(
-                "{} -t mangle -D {hook} -j {chain} failed: {stderr}",
-                ipt_cmd(v6)
-            )));
-        }
-    }
-    Err(io::Error::other(format!(
-        "exceeded retry bound removing {hook} -> {chain} jump"
-    )))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn flush_and_delete_chains(v6: bool, chains: &[String]) -> Vec<String> {
-    for ch in chains {
-        let _ = run_ipt_cli(v6, &["-t", "mangle", "-F", ch]);
-    }
-    let mut remaining = Vec::new();
-    for ch in chains.iter().rev() {
-        match run_ipt_cli(v6, &["-t", "mangle", "-X", ch]) {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let lower = stderr.to_ascii_lowercase();
-                if lower.contains("no chain/target/match") || lower.contains("does not exist") {
-                    continue;
-                }
-                warn!("{} -t mangle -X {ch} failed: {stderr}", ipt_cmd(v6));
-                remaining.push(ch.clone());
-            }
-            Err(e) => {
-                warn!("{} -t mangle -X {ch} spawn failed: {e}", ipt_cmd(v6));
-                remaining.push(ch.clone());
-            }
-        }
-    }
-    remaining
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(super) fn sweep_stale_chains(v6: bool, reserved_seq: u32) {
-    let dump_out = run_cmd_with_android_fallback(ipt_save_cmd(v6), |bin| {
-        Command::new(bin).args(["-t", "mangle"]).output()
-    })
-    .or_else(|_| run_ipt_cli(v6, &["-t", "mangle", "-S"]));
-    let Ok(out) = dump_out else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-    let dump = String::from_utf8_lossy(&out.stdout);
-    let (stale_jumps, stale_chains) =
-        parse_iptables_save_stale(&dump, std::process::id(), reserved_seq);
-    for (hook, target) in &stale_jumps {
-        let _ = delete_jumps(v6, hook, target);
-    }
-    if !stale_chains.is_empty() {
-        let _ = flush_and_delete_chains(v6, &stale_chains);
-        info!(
-            "swept {} stale {} mangle chain(s)",
-            stale_chains.len(),
-            ipt_cmd(v6)
-        );
+        Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) struct IptablesFamilyGuard {
-    chains: ChainNames,
-    active_chains: Vec<String>,
+    pid: u32,
+    seq: u32,
     v6: bool,
+    installed: Rules,
     torn_down: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl IptablesFamilyGuard {
-    pub(super) fn setup(v6: bool, plan: &TproxyFirewallPlan) -> io::Result<Self> {
-        let _setup = SETUP_LOCK.lock();
-        let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let chains = ChainNames::new(std::process::id(), seq);
-        sweep_stale_chains(v6, seq);
+    pub(super) fn identity(&self) -> (u32, u32) {
+        (self.pid, self.seq)
+    }
 
-        let active_chains = chains.active_for(plan);
-        let script = build_iptables_restore(&chains, v6, plan, &[]);
-        let restore_out = run_ipt_restore(v6, &script)?;
-        if !restore_out.status.success() {
-            let stderr = String::from_utf8_lossy(&restore_out.stderr);
-            let _ = flush_and_delete_chains(v6, &active_chains);
+    /// Reconstruct a cleanup handle from a trusted receipt. The active set
+    /// depends on the last plan, so re-read it before each removal attempt.
+    pub(super) fn from_identity(v6: bool, pid: u32, seq: u32) -> Self {
+        Self {
+            pid,
+            seq,
+            v6,
+            installed: Rules::default(),
+            torn_down: false,
+        }
+    }
+
+    fn read(&self) -> io::Result<Rules> {
+        let out = run_ipt_cli(self.v6, &["-t", "mangle", "-S"])?;
+        if !out.status.success() {
             return Err(io::Error::other(format!(
-                "{} apply failed: {stderr}",
-                ipt_restore_cmd(v6)
+                "{} -t mangle -S failed: {}",
+                ipt_cmd(self.v6),
+                String::from_utf8_lossy(&out.stderr)
             )));
         }
+        let dump = std::str::from_utf8(&out.stdout)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Rules::inspect(&ChainNames::new(self.pid, self.seq), dump)
+    }
 
-        if let Err(e) = ensure_jump(v6, "OUTPUT", &chains.out)
-            .and_then(|()| ensure_jump(v6, "PREROUTING", &chains.pre))
-        {
-            let _ = delete_jumps(v6, "OUTPUT", &chains.out);
-            let _ = delete_jumps(v6, "PREROUTING", &chains.pre);
-            let _ = flush_and_delete_chains(v6, &active_chains);
-            return Err(e);
+    pub(super) fn setup(v6: bool, plan: &TproxyFirewallPlan) -> io::Result<Self> {
+        let _setup = SETUP_LOCK.lock();
+        let mut guard = Self::from_identity(v6, std::process::id(), random_id()?);
+        let names = ChainNames::new(guard.pid, guard.seq);
+        let existing = guard.read()?;
+        if !existing.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "iptables instance already exists",
+            ));
         }
-
+        let next = Rules::for_plan(&names, v6, plan);
+        run_ipt_restore(v6, &existing.transition_to(&next), false)?;
+        guard.installed = next;
         info!(
             "{} mangle chains '{}' / '{}' applied",
             ipt_cmd(v6),
-            chains.out,
-            chains.pre
+            names.out,
+            names.pre
         );
-        Ok(Self {
-            chains,
-            active_chains,
-            v6,
-            torn_down: false,
-        })
+        Ok(guard)
+    }
+
+    pub(super) fn verify(&self) -> io::Result<()> {
+        self.read()?.verify(&self.installed)
     }
 
     pub(super) fn update(&mut self, plan: &TproxyFirewallPlan) -> io::Result<()> {
-        let new_active = self.chains.active_for(plan);
-        let obsolete: Vec<String> = self
-            .active_chains
-            .iter()
-            .filter(|ch| !new_active.iter().any(|n| n == *ch))
-            .cloned()
-            .collect();
-        let script = build_iptables_restore(&self.chains, self.v6, plan, &obsolete);
-        let out = run_ipt_restore(self.v6, &script)?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(io::Error::other(format!(
-                "{} update failed: {stderr}",
-                ipt_restore_cmd(self.v6)
-            )));
-        }
-        ensure_jump(self.v6, "OUTPUT", &self.chains.out)?;
-        ensure_jump(self.v6, "PREROUTING", &self.chains.pre)?;
-        if !obsolete.is_empty() {
-            let _ = flush_and_delete_chains(self.v6, &obsolete);
-        }
-        self.active_chains = new_active;
+        self.verify()?;
+        let next = Rules::for_plan(&ChainNames::new(self.pid, self.seq), self.v6, plan);
+        run_ipt_restore(self.v6, &self.installed.transition_to(&next), false)?;
+        self.installed = next;
         Ok(())
     }
 
     pub(super) fn teardown(&mut self) -> io::Result<()> {
-        if self.torn_down {
-            return Ok(());
-        }
-        let mut first_err: Option<io::Error> = None;
-        if let Err(e) = delete_jumps(self.v6, "OUTPUT", &self.chains.out) {
-            first_err.get_or_insert(e);
-        }
-        if let Err(e) = delete_jumps(self.v6, "PREROUTING", &self.chains.pre) {
-            first_err.get_or_insert(e);
-        }
-        let remaining = flush_and_delete_chains(self.v6, &self.active_chains);
-        self.active_chains = remaining;
-        if self.active_chains.is_empty() && first_err.is_none() {
+        self.teardown_with(Self::read, |v6, script| run_ipt_restore(v6, script, false))
+    }
+
+    fn teardown_with(
+        &mut self,
+        read: impl FnOnce(&Self) -> io::Result<Rules>,
+        restore: impl FnOnce(bool, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.torn_down {
+            let remaining = read(self)?;
+            if !remaining.is_empty() {
+                // Prefer the original specs for an intact live instance: a
+                // changed match or target with a copied tag then fails -D.
+                // Recovery and partial cleanup only have the tagged subset.
+                let remove = if remaining.verify(&self.installed).is_ok() {
+                    &self.installed
+                } else {
+                    &remaining
+                };
+                restore(self.v6, &remove.transition_to(&Rules::default()))?;
+            }
             self.torn_down = true;
-            info!(
-                "{} mangle chains '{}' / '{}' deleted",
-                ipt_cmd(self.v6),
-                self.chains.out,
-                self.chains.pre
-            );
-            Ok(())
-        } else {
-            Err(first_err.unwrap_or_else(|| {
-                io::Error::other(format!(
-                    "{} failed to delete chains: {:?}",
-                    ipt_cmd(self.v6),
-                    self.active_chains
-                ))
-            }))
         }
+        Ok(())
     }
 
     pub(super) fn is_torn_down(&self) -> bool {
@@ -767,27 +753,15 @@ impl IptablesFamilyGuard {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn probe(v6: bool) -> io::Result<()> {
-    let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = random_id()?;
     let pid = std::process::id();
     let out_chain = format!("MZ_PRB_O_{pid}_{seq}");
     let pre_chain = format!("MZ_PRB_P_{pid}_{seq}");
     debug_assert!(out_chain.len() <= 28 && pre_chain.len() <= 28);
     let script = build_iptables_probe_restore(&out_chain, &pre_chain, v6);
-    let probe_chains = vec![out_chain, pre_chain];
-    let apply_res = run_ipt_restore(v6, &script);
-    // Always clean up even on partial failure (never linked into OUTPUT / PREROUTING).
-    let _ = flush_and_delete_chains(v6, &probe_chains);
-
-    let out = apply_res?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(io::Error::other(format!(
-            "{} capability probe failed: {stderr}",
-            ipt_cmd(v6)
-        )))
-    }
+    // A backend without --test is unavailable. Never fall back to applying
+    // the probe, even if it is unlinked or only fails partway through.
+    run_ipt_restore(v6, &script, true)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -853,13 +827,7 @@ mod tests {
         let mut plan = sample_plan();
         plan.uid_filter = UidFilter::Exclude(vec![(1000, 1002), (1003, 1005)]);
         let ch = ChainNames::new(42, 0);
-        let rs = build_iptables_restore(&ch, false, &plan, &["MZ_TPL_42_0".into()]);
-
-        assert!(rs.starts_with("*mangle\n"));
-        assert!(rs.ends_with("COMMIT\n"));
-        assert!(!rs.contains("-F OUTPUT"));
-        assert!(!rs.contains("-F PREROUTING"));
-        assert!(rs.contains("-F MZ_TPL_42_0"));
+        let rs = render_rules(&ch, false, &plan);
 
         // Atomic MARK then ACCEPT in MZ_TPM_
         assert!(rs.contains("-A MZ_TPM_42_0 -j MARK --set-xmark 0x20000000/0x20000000"));
@@ -907,21 +875,13 @@ mod tests {
         assert!(p_root < p_excl);
         assert!(p_excl < p_default);
         assert!(!rs[..p_dns].contains("-A MZ_TPO_42_0 -o lo"));
-        assert_eq!(
-            jump_append_args("OUTPUT", "MZ_TPO_42_0"),
-            ["-t", "mangle", "-A", "OUTPUT", "-j", "MZ_TPO_42_0"]
-        );
-        assert_eq!(
-            jump_append_args("PREROUTING", "MZ_TPP_42_0"),
-            ["-t", "mangle", "-A", "PREROUTING", "-j", "MZ_TPP_42_0"]
-        );
     }
 
     #[test]
     fn v6_restore_uses_unbracketed_ip_and_excludes_fe80_dns() {
         let plan = sample_plan();
         let ch = ChainNames::new(42, 1);
-        let rs = build_iptables_restore(&ch, true, &plan, &[]);
+        let rs = render_rules(&ch, true, &plan);
         assert!(rs.contains("-A MZ_TPD_42_1 -d ff00::/8 -j ACCEPT"));
         assert!(rs.contains("-A MZ_TPD_42_1 -d fe80::/10 -j ACCEPT"));
         assert!(rs.contains("-d fc00::/18 -j MZ_TPM_42_1"));
@@ -940,7 +900,7 @@ mod tests {
         plan.include_root = true;
         plan.lan_ifaces = vec!["wlan*".into()];
         let ch = ChainNames::new(7, 2);
-        let rs = build_iptables_restore(&ch, false, &plan, &[]);
+        let rs = render_rules(&ch, false, &plan);
         assert!(rs.contains("-A MZ_TPO_7_2 -p tcp -m owner --uid-owner 0 -j MZ_TPM_7_2"));
         assert!(rs.contains("-A MZ_TPO_7_2 -p udp -m owner --uid-owner 10050 -j MZ_TPM_7_2"));
         assert!(rs.contains("-A MZ_TPO_7_2 -j RETURN"));
@@ -955,6 +915,9 @@ mod tests {
     #[test]
     fn probe_restore_and_wait_flag_detection() {
         let v4 = build_iptables_probe_restore("MZ_PRB_O_1_0", "MZ_PRB_P_1_0", false);
+        assert!(v4.starts_with("*mangle\n-N MZ_PRB_O_1_0\n-N MZ_PRB_P_1_0\n"));
+        assert!(v4.contains("-m comment --comment meowz-probe"));
+        assert!(!v4.contains("-F "));
         assert!(v4.contains("-m mark --mark 0x10000000/0x10000000 -j RETURN"));
         assert!(v4.contains("-m owner --uid-owner 0-0 -j RETURN"));
         assert!(v4.contains("-j MARK --set-xmark 0x20000000/0x20000000"));
@@ -973,35 +936,167 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
+    const BASE: &str = "-P PREROUTING ACCEPT\n-P OUTPUT ACCEPT\n";
+
+    fn dump(rules: &Rules) -> String {
+        let mut dump = String::from(BASE);
+        for chain in &rules.chains {
+            let _ = writeln!(dump, "-N {chain}");
+        }
+        for spec in &rules.specs {
+            let _ = writeln!(dump, "-A {spec}");
+        }
+        dump
+    }
+
     #[test]
-    fn parse_iptables_save_finds_stale_jumps_and_chains() {
-        let own = std::process::id();
-        let dump = format!(
-            "*mangle\n\
-             :OUTPUT ACCEPT [0:0]\n\
-             :MZ_TPO_{own}_5 - [0:0]\n\
-             :MZ_TPO_{own}_2 - [0:0]\n\
-             :MZ_PRB_O_{own}_9 - [0:0]\n\
-             :FOREIGN_CHAIN - [0:0]\n\
-             -A OUTPUT -j MZ_TPO_{own}_5\n\
-             -A OUTPUT -j MZ_TPO_{own}_2\n\
-             -A PREROUTING -j MZ_TPP_{own}_6\n\
-             -A OUTPUT -j FOREIGN_CHAIN\n\
-             COMMIT\n"
+    fn setup_is_exclusive_and_jumps_are_appended_in_one_batch() {
+        let names = ChainNames::new(42, 0);
+        let rules = Rules::for_plan(&names, false, &sample_plan());
+        let batch = Rules::default().transition_to(&rules);
+        assert!(batch.starts_with("*mangle\n-N MZ_TPO_42_0\n"));
+        assert!(batch.ends_with(
+            "-A OUTPUT -m comment --comment meowz-MZ_TPO_42_0 -j MZ_TPO_42_0\n\
+             -A PREROUTING -m comment --comment meowz-MZ_TPP_42_0 -j MZ_TPP_42_0\nCOMMIT\n"
+        ));
+        assert_eq!(batch.matches("COMMIT").count(), 1);
+        assert!(!batch.contains("\n:"));
+        assert!(!batch.contains("-F "));
+        assert!(!batch.contains("-D "));
+        assert!(!batch.contains("-X "));
+        assert!(Rules::inspect(&names, "").is_err());
+        for collision in [
+            "-N MZ_TPO_42_0",
+            "-N MZ_TPO_42_0\n-A MZ_TPO_42_0 -j RETURN",
+            "-A OUTPUT -j MZ_TPO_42_0",
+            "-A OUTPUT -p tcp -j MZ_TPO_42_0",
+            "-A third_party -g MZ_TPD_42_0",
+        ] {
+            let err = Rules::inspect(&names, &format!("{BASE}{collision}")).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        }
+    }
+
+    #[test]
+    fn changed_chains_or_jumps_are_not_claimed_for_update_or_removal() {
+        let names = ChainNames::new(42, 0);
+        let rules = Rules::for_plan(&names, false, &sample_plan());
+        let original = dump(&rules);
+        let quoted = original.replace("meowz-MZ_TPO_42_0", "\"meowz-MZ_TPO_42_0\"");
+        Rules::inspect(&names, &quoted)
+            .unwrap()
+            .verify(&rules)
+            .unwrap();
+        for changed in [
+            original.replacen("meowz-MZ_TPO_42_0", "somebody-else", 1),
+            original.replace("OUTPUT -m comment --comment meowz-MZ_TPO_42_0", "OUTPUT"),
+            format!("{original}-A MZ_TPM_42_0 -j RETURN"),
+            format!("{original}-A OUTPUT -m comment --comment meowz-MZ_TPO_42_0 -j MZ_TPO_42_0"),
+            format!("{original}-A PREROUTING -j MZ_TPP_42_0"),
+            format!("{original}-A other -p udp -j MZ_TPM_42_0"),
+        ] {
+            assert!(Rules::inspect(&names, &changed).is_err());
+        }
+    }
+
+    #[test]
+    fn update_adds_exclusive_helpers_and_removes_obsolete_ones_atomically() {
+        let names = ChainNames::new(42, 0);
+        let mut plan = sample_plan();
+        let before = Rules::for_plan(&names, true, &plan);
+        plan.dns_hijack = false;
+        plan.lan_ifaces.push("wlan+".to_owned());
+        let after = Rules::for_plan(&names, true, &plan);
+        let batch = before.transition_to(&after);
+        assert!(idx(&batch, "-D MZ_TPD_42_0 ") < idx(&batch, "-X MZ_TPD_42_0"));
+        assert!(idx(&batch, "-N MZ_TPL_42_0") < idx(&batch, "-A MZ_TPL_42_0 "));
+        assert!(!batch.contains("-F "));
+        assert!(!batch.contains("-N MZ_TPO_42_0"));
+        assert_eq!(batch.matches("COMMIT").count(), 1);
+        let current = Rules::inspect(&names, &dump(&after)).unwrap();
+        current.verify(&after).unwrap();
+        assert!(current.verify(&before).is_err());
+    }
+
+    #[test]
+    fn partial_cleanup_is_retryable_and_scoped_to_receipt() {
+        let names = ChainNames::new(42, 0);
+        let expected = Rules::for_plan(&names, false, &sample_plan());
+        let unrelated = format!(
+            "{BASE}-N MZ_TPO_42_1\n-A OUTPUT -j MZ_TPO_42_1\n-N MZ_PRB_P_42_10\n-N MZ_TPO_9_0\n"
         );
-        let (jumps, chains) = parse_iptables_save_stale(&dump, own, 5);
+        let partial = format!(
+            "{unrelated}-N MZ_TPO_42_0\n-A MZ_TPO_42_0 -o lo -m comment --comment meowz-MZ_TPO_42_0 -j RETURN\n"
+        );
+        let remaining = Rules::inspect(&names, &partial).unwrap();
+        assert!(remaining.verify(&expected).is_err());
+        let batch = remaining.transition_to(&Rules::default());
         assert_eq!(
-            jumps,
-            vec![
-                ("OUTPUT".into(), format!("MZ_TPO_{own}_5")),
-                ("PREROUTING".into(), format!("MZ_TPP_{own}_6")),
-            ]
+            batch,
+            "*mangle\n-D MZ_TPO_42_0 -o lo -m comment --comment meowz-MZ_TPO_42_0 -j RETURN\n-X MZ_TPO_42_0\nCOMMIT\n"
         );
-        assert!(chains.contains(&format!("MZ_TPO_{own}_5")));
-        assert!(chains.contains(&format!("MZ_TPP_{own}_6")));
-        assert!(chains.contains(&format!("MZ_PRB_O_{own}_9")));
-        assert!(!chains.contains(&format!("MZ_TPO_{own}_2")));
-        assert!(!chains.contains(&"FOREIGN_CHAIN".into()));
+        let absent = Rules::inspect(&names, &unrelated).unwrap();
+        assert!(absent.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn failed_cleanup_preserves_receipt_and_rereads_before_retry() {
+        let names = ChainNames::new(42, 7);
+        let mut guard = IptablesFamilyGuard::from_identity(true, 42, 7);
+        let listing = dump(&Rules::for_plan(&names, true, &sample_plan()));
+        let failed = guard.teardown_with(
+            |_| Rules::inspect(&names, &listing),
+            |v6, script| {
+                assert!(v6);
+                assert!(script.contains("-X MZ_TPP_42_7"));
+                Err(io::Error::other("commit failed"))
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(guard.identity(), (42, 7));
+        assert!(!guard.is_torn_down());
+        let foreign = format!("{BASE}-N MZ_TPP_42_7\n-A MZ_TPP_42_7 -j DROP\n");
+        assert!(guard
+            .teardown_with(
+                |_| Rules::inspect(&names, &foreign),
+                |_, _| panic!("foreign replacement must not be modified"),
+            )
+            .is_err());
+        assert!(!guard.is_torn_down());
+        guard
+            .teardown_with(
+                |_| Rules::inspect(&names, BASE),
+                |_, _| panic!("no remaining rules to delete"),
+            )
+            .unwrap();
+        assert!(guard.is_torn_down());
+        guard
+            .teardown_with(|_| panic!("already clean"), |_, _| panic!("already clean"))
+            .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn probe_never_drops_test_flag_on_old_android() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut calls = 0;
+        let result = restore_with(true, |args| {
+            calls += 1;
+            assert!(args.contains(&"--noflush"));
+            assert!(args.contains(&"--test"));
+            let stderr = if args.contains(&"-w") {
+                "invalid option -- 'w'"
+            } else {
+                "unrecognized option '--test'"
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
     }
 }

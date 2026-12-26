@@ -5,25 +5,18 @@
 
 use std::io;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use netlink_packet_core::{
-    NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
-    NLM_F_REPLACE, NLM_F_REQUEST,
+    NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
+    NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST,
 };
-#[cfg(any(target_os = "linux", target_os = "android"))]
+use netlink_packet_route::route::RoutePreference;
 use netlink_packet_route::route::{
     RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use tracing::{debug, warn};
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 const fn family(v6: bool) -> AddressFamily {
     if v6 {
         AddressFamily::Inet6
@@ -32,7 +25,6 @@ const fn family(v6: bool) -> AddressFamily {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 fn lo_ifindex() -> io::Result<u32> {
     // SAFETY: `c"lo"` is a valid NUL-terminated C string literal.
     let idx = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
@@ -45,7 +37,6 @@ fn lo_ifindex() -> io::Result<u32> {
     Ok(idx)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 fn build_rule_message(
     v6: bool,
     priority: u32,
@@ -64,11 +55,10 @@ fn build_rule_message(
     msg
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 fn build_local_default_route(v6: bool, table_id: u32, lo_idx: u32) -> RouteMessage {
     let mut msg = RouteMessage::default();
     msg.header.address_family = family(v6);
-    msg.header.protocol = RouteProtocol::Static;
+
     // IPv4 `local 0.0.0.0/0 dev lo` uses RT_SCOPE_HOST; IPv6 uses RT_SCOPE_UNIVERSE.
     msg.header.scope = if v6 {
         RouteScope::Universe
@@ -81,13 +71,11 @@ fn build_local_default_route(v6: bool, table_id: u32, lo_idx: u32) -> RouteMessa
     msg
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 struct Netlink {
     socket: Socket,
     sequence: u32,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Netlink {
     fn open() -> io::Result<Self> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
@@ -98,8 +86,23 @@ impl Netlink {
             sequence: 0,
         })
     }
+}
+trait Transport {
+    fn request(
+        &mut self,
+        payload: RouteNetlinkMessage,
+        flags: u16,
+    ) -> io::Result<Vec<RouteNetlinkMessage>>;
+}
 
-    fn request(&mut self, payload: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
+impl Transport for Netlink {
+    fn request(
+        &mut self,
+        payload: RouteNetlinkMessage,
+        flags: u16,
+    ) -> io::Result<Vec<RouteNetlinkMessage>> {
+        let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
+        let mut rows = Vec::new();
         self.sequence = self.sequence.wrapping_add(1);
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | flags;
@@ -110,9 +113,12 @@ impl Netlink {
         packet.serialize(&mut buf);
         self.socket.send(&buf, 0)?;
 
-        let mut recv_buf = vec![0; 64 * 1024];
         loop {
-            let len = self.socket.recv(&mut &mut recv_buf[..], 0)?;
+            let (recv_buf, sender) = self.socket.recv_from_full()?;
+            if sender.port_number() != 0 {
+                continue;
+            }
+            let len = recv_buf.len();
             let mut offset = 0;
             while offset < len {
                 let msg =
@@ -129,11 +135,19 @@ impl Netlink {
                 if msg.header.sequence_number != self.sequence {
                     continue;
                 }
+                if msg.header.flags & NLM_F_DUMP_INTR != 0 {
+                    return Err(io::Error::other("interrupted netlink dump"));
+                }
                 match msg.payload {
-                    NetlinkPayload::Done(_) => return Ok(()),
+                    NetlinkPayload::InnerMessage(row) if dump => rows.push(row),
+                    NetlinkPayload::Done(done) if dump && done.code == 0 => return Ok(rows),
+                    NetlinkPayload::Done(_) | NetlinkPayload::Overrun(_) => {
+                        return Err(io::Error::other("incomplete netlink reply"))
+                    }
                     NetlinkPayload::Error(e) => {
                         return match e.code {
-                            None => Ok(()),
+                            None if !dump => Ok(rows),
+                            None => Err(io::Error::other("missing dump completion")),
                             Some(_) => Err(e.to_io()),
                         };
                     }
@@ -149,283 +163,332 @@ impl Netlink {
 /// `EAFNOSUPPORT`/`EOPNOTSUPP` when `CONFIG_IPV6_MULTIPLE_TABLES=n`).
 ///
 /// This probe does not mutate any live routing table or rule.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(super) fn probe_family_policy_routing(
-    v6: bool,
-    _table_id: u32,
-    _priority: u32,
-) -> io::Result<()> {
+pub(super) fn probe_family_policy_routing(v6: bool) -> io::Result<()> {
     let _ = lo_ifindex()?;
     let mut nl = Netlink::open()?;
     let mut query = RuleMessage::default();
     query.header.family = family(v6);
     nl.request(RouteNetlinkMessage::GetRule(query), NLM_F_DUMP)
+        .map(drop)
 }
 
-/// Owns the per-family fwmark `ip rule` and `local` default route via `lo`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+// The bits are ACK receipts, not a desired state. A successful dump alone
+// (even a byte-for-byte match) never adds an object to this set.
+const ROUTE: u8 = 1;
+const RULE: u8 = 2;
+const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RoutePolicyGuard {
-    rules: Vec<RuleMessage>,
-    routes: Vec<RouteMessage>,
+    pub(super) table: u32,
+    pub(super) priority: u32,
+    pub(super) mark: (u32, u32),
+    pub(super) lo: u32,
+    pub(super) nonce: u32,
+    pub(super) owned: [u8; 2],
 }
 
-/// Treat missing rules/routes as already cleaned on both families, and treat
-/// missing kernel IPv6 policy-routing support as a no-op during IPv6 cleanup.
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-fn is_absent_or_unsupported_cleanup_err(is_v6: bool, raw_os_error: Option<i32>) -> bool {
-    match raw_os_error {
-        Some(libc::ENOENT | libc::ESRCH) => true,
-        Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP | libc::ENOPROTOOPT) => is_v6,
-        _ => false,
+fn conflict(v6: bool, what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "{} TPROXY {what} occupied or ownership changed",
+            if v6 { "IPv6" } else { "IPv4" }
+        ),
+    )
+}
+
+fn same_attributes<T: Eq>(a: &[T], b: &[T]) -> bool {
+    a.len() == b.len() && b.iter().all(|item| a.contains(item))
+}
+
+fn route_table(r: &RouteMessage) -> u32 {
+    r.attributes
+        .iter()
+        .find_map(|a| match a {
+            RouteAttribute::Table(id) => Some(*id),
+            _ => None,
+        })
+        .unwrap_or(r.header.table.into())
+}
+
+fn rule_table(r: &RuleMessage) -> u32 {
+    r.attributes
+        .iter()
+        .find_map(|a| match a {
+            RuleAttribute::Table(id) => Some(*id),
+            _ => None,
+        })
+        .unwrap_or(r.header.table.into())
+}
+
+// Compare the full selector, not just fields accepted by DEL (which can
+// behave like wildcards). Allow only the kernel's dump-only defaults.
+fn same_route(mut found: RouteMessage, expected: &RouteMessage) -> bool {
+    let table = route_table(&found);
+    found.header.table = 0;
+    found.attributes.retain(|a| {
+        !matches!(a,
+        RouteAttribute::CacheInfo(info) if info.expires == 0 && info.error == 0)
+    });
+    if found.header.address_family == AddressFamily::Inet6 {
+        found
+            .attributes
+            .retain(|a| !matches!(a, RouteAttribute::Preference(RoutePreference::Medium)));
     }
+    if !found
+        .attributes
+        .iter()
+        .any(|a| matches!(a, RouteAttribute::Table(_)))
+    {
+        found.attributes.push(RouteAttribute::Table(table));
+    }
+    found.header == expected.header && same_attributes(&found.attributes, &expected.attributes)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+fn same_rule(mut found: RuleMessage, expected: &RuleMessage) -> bool {
+    let table = rule_table(&found);
+    found.header.table = 0;
+    found
+        .attributes
+        .retain(|a| !matches!(a, RuleAttribute::SuppressPrefixLen(u32::MAX)));
+    if !found
+        .attributes
+        .iter()
+        .any(|a| matches!(a, RuleAttribute::Table(_)))
+    {
+        found.attributes.push(RuleAttribute::Table(table));
+    }
+    found.header == expected.header && same_attributes(&found.attributes, &expected.attributes)
+}
+
 impl RoutePolicyGuard {
-    /// Best-effort removal of stale policy-routing rules and `local` default
-    /// routes matching `(intercept_mark, table_id, priority)` across IPv4/IPv6.
-    pub(super) fn cleanup_stale(
-        (intercept_val, intercept_mask): (u32, u32),
-        table_id: u32,
-        priority: u32,
-    ) -> io::Result<()> {
-        let lo_idx = lo_ifindex()?;
-        let mut nl = Netlink::open()?;
-        let mut first_error: Option<io::Error> = None;
+    pub(super) fn new(plan: &super::TproxyFirewallPlan) -> io::Result<Self> {
+        Ok(Self {
+            table: plan.route_table,
+            priority: plan.route_rule_priority,
+            mark: plan.intercept_mark,
+            lo: lo_ifindex()?,
+            nonce: super::random_id()?,
+            owned: [0; 2],
+        })
+    }
 
-        for is_v6 in [false, true] {
-            let rule = build_rule_message(is_v6, priority, intercept_val, intercept_mask, table_id);
-            for _ in 0..16 {
-                match nl.request(RouteNetlinkMessage::DelRule(rule.clone()), NLM_F_ACK) {
-                    Ok(()) => {}
-                    Err(e) if is_absent_or_unsupported_cleanup_err(is_v6, e.raw_os_error()) => {
-                        break;
-                    }
-                    Err(e) => {
-                        warn!(
-                            "stale tproxy {} policy rule removal failed: {e}",
-                            if is_v6 { "ip6" } else { "ip" }
-                        );
-                        first_error.get_or_insert(e);
-                        break;
-                    }
+    // The per-install metric distinguishes generations. Protocol also narrows
+    // the kernel's delete selector. Neither field alone authorizes deletion.
+    fn protocol(&self) -> RouteProtocol {
+        RouteProtocol::Other(193 + (self.nonce % 60) as u8)
+    }
+
+    fn route(&self, v6: bool) -> RouteMessage {
+        let mut r = build_local_default_route(v6, self.table, self.lo);
+        r.header.protocol = self.protocol();
+        r.attributes.push(RouteAttribute::Priority(self.nonce));
+        r
+    }
+
+    fn rule(&self, v6: bool) -> RuleMessage {
+        let mut r = build_rule_message(v6, self.priority, self.mark.0, self.mark.1, self.table);
+        r.attributes.push(RuleAttribute::Protocol(self.protocol()));
+        r
+    }
+
+    fn routes(&self, nl: &mut impl Transport, v6: bool) -> io::Result<Vec<RouteMessage>> {
+        let mut query = RouteMessage::default();
+        query.header.address_family = family(v6);
+        let dump = nl.request(RouteNetlinkMessage::GetRoute(query), NLM_F_DUMP)?;
+        Ok(dump
+            .into_iter()
+            .filter_map(|msg| match msg {
+                RouteNetlinkMessage::NewRoute(r)
+                    if r.header.address_family == family(v6) && route_table(&r) == self.table =>
+                {
+                    Some(r)
                 }
-            }
+                _ => None,
+            })
+            .collect())
+    }
 
-            let route = build_local_default_route(is_v6, table_id, lo_idx);
-            match nl.request(RouteNetlinkMessage::DelRoute(route), NLM_F_ACK) {
-                Ok(()) => {}
-                Err(e) if is_absent_or_unsupported_cleanup_err(is_v6, e.raw_os_error()) => {}
-                Err(e) => {
-                    warn!(
-                        "stale tproxy {} local route removal failed: {e}",
-                        if is_v6 { "ip6" } else { "ip" }
-                    );
-                    first_error.get_or_insert(e);
+    fn rules(&self, nl: &mut impl Transport, v6: bool) -> io::Result<Vec<RuleMessage>> {
+        let mut query = RuleMessage::default();
+        query.header.family = family(v6);
+        let dump = nl.request(RouteNetlinkMessage::GetRule(query), NLM_F_DUMP)?;
+        let mut has_protocol = false;
+        let mut rules = Vec::new();
+        for msg in dump {
+            if let RouteNetlinkMessage::NewRule(r) = msg {
+                if r.header.family != family(v6) {
+                    continue;
+                }
+                has_protocol |= r
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a, RuleAttribute::Protocol(_)));
+                if rule_table(&r) == self.table
+                    || r.attributes
+                        .contains(&RuleAttribute::Priority(self.priority))
+                {
+                    rules.push(r);
                 }
             }
         }
-
-        first_error.map_or(Ok(()), Err)
+        // Old kernels may silently discard FRA_PROTOCOL. Never create a
+        // rule that we cannot subsequently identify.
+        if !has_protocol {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot verify FRA_PROTOCOL support",
+            ));
+        }
+        Ok(rules)
     }
 
     pub(super) fn install(
-        v4: bool,
-        v6: bool,
-        (intercept_val, intercept_mask): (u32, u32),
-        table_id: u32,
-        priority: u32,
-    ) -> io::Result<Self> {
-        let mut guard = Self {
-            rules: Vec::new(),
-            routes: Vec::new(),
-        };
-        if !v4 && !v6 {
-            return Ok(guard);
-        }
-        let lo_idx = lo_ifindex()?;
-        let mut nl = Netlink::open()?;
+        &mut self,
+        want: [bool; 2],
+        checkpoint: impl FnMut(Option<&Self>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.install_on(&mut Netlink::open()?, want, checkpoint)
+    }
 
-        for is_v6 in [false, true] {
-            if (is_v6 && !v6) || (!is_v6 && !v4) {
+    fn install_on(
+        &mut self,
+        nl: &mut impl Transport,
+        want: [bool; 2],
+        mut checkpoint: impl FnMut(Option<&Self>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for (i, enabled) in want.into_iter().enumerate() {
+            if !enabled {
                 continue;
             }
-            let route = build_local_default_route(is_v6, table_id, lo_idx);
-            if let Err(e) = nl.request(
-                RouteNetlinkMessage::NewRoute(route.clone()),
-                NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-            ) {
-                let _ = guard.release();
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!(
-                        "install {} local route in table {table_id}: {e}",
-                        if is_v6 { "ip6" } else { "ip" }
-                    ),
-                ));
+            let v6 = i == 1;
+            if !self.routes(nl, v6)?.is_empty() {
+                return Err(conflict(v6, "routing table"));
             }
-            guard.routes.push(route);
-
-            let rule = build_rule_message(is_v6, priority, intercept_val, intercept_mask, table_id);
-            match nl.request(
-                RouteNetlinkMessage::NewRule(rule.clone()),
-                NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
-            ) {
-                Ok(()) => guard.rules.push(rule),
-                // Exact duplicate leftover from a prior crash: adopt it so teardown removes it.
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-                    debug!(
-                        "tproxy policy rule already exists for {} prio {priority} table {table_id}; adopting",
-                        if is_v6 { "ip6" } else { "ip" }
-                    );
-                    guard.rules.push(rule);
-                }
-                Err(e) => {
-                    let _ = guard.release();
-                    return Err(io::Error::new(
-                        e.kind(),
-                        format!(
-                            "install {} policy rule prio {priority} table {table_id}: {e}",
-                            if is_v6 { "ip6" } else { "ip" }
-                        ),
-                    ));
-                }
+            if !self.rules(nl, v6)?.is_empty() {
+                return Err(conflict(v6, "policy rule"));
             }
         }
-        Ok(guard)
-    }
-
-    pub(super) fn release(&mut self) -> io::Result<()> {
-        if self.rules.is_empty() && self.routes.is_empty() {
-            return Ok(());
-        }
-        let mut nl = Netlink::open()?;
-        let mut first_error: Option<io::Error> = None;
-
-        let mut remaining_rules = Vec::new();
-        for rule in self.rules.drain(..) {
-            match nl.request(RouteNetlinkMessage::DelRule(rule.clone()), NLM_F_ACK) {
-                Ok(()) => {}
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
-                Err(e) => {
-                    warn!("tproxy policy rule removal failed: {e}");
-                    first_error.get_or_insert(e);
-                    remaining_rules.push(rule);
-                }
+        for (i, enabled) in want.into_iter().enumerate() {
+            if !enabled {
+                continue;
             }
+            let v6 = i == 1;
+            checkpoint(None)?;
+            nl.request(RouteNetlinkMessage::NewRoute(self.route(v6)), CREATE)?;
+            self.owned[i] |= ROUTE;
+            checkpoint(Some(self))?;
+            self.check_route(nl, v6)?;
+            checkpoint(None)?;
+            nl.request(RouteNetlinkMessage::NewRule(self.rule(v6)), CREATE)?;
+            self.owned[i] |= RULE;
+            checkpoint(Some(self))?;
         }
-        self.rules = remaining_rules;
+        self.verify_on(nl)
+    }
 
-        let mut remaining_routes = Vec::new();
-        for route in self.routes.drain(..) {
-            match nl.request(RouteNetlinkMessage::DelRoute(route.clone()), NLM_F_ACK) {
-                Ok(()) => {}
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
-                Err(e) => {
-                    warn!("tproxy local route removal failed: {e}");
-                    first_error.get_or_insert(e);
-                    remaining_routes.push(route);
-                }
-            }
+    fn check_route(&self, nl: &mut impl Transport, v6: bool) -> io::Result<()> {
+        let mut routes = self.routes(nl, v6)?;
+        if routes.len() != 1 || !same_route(routes.remove(0), &self.route(v6)) {
+            return Err(conflict(v6, "local route"));
         }
-        self.routes = remaining_routes;
-
-        first_error.map_or(Ok(()), Err)
-    }
-
-    pub(super) fn is_torn_down(&self) -> bool {
-        self.rules.is_empty() && self.routes.is_empty()
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(super) fn probe_family_policy_routing(
-    _v6: bool,
-    _table_id: u32,
-    _priority: u32,
-) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "TPROXY policy routing is only supported on Linux/Android",
-    ))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(super) struct RoutePolicyGuard;
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-impl RoutePolicyGuard {
-    pub(super) fn cleanup_stale(
-        _intercept_mark: (u32, u32),
-        _table_id: u32,
-        _priority: u32,
-    ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TPROXY policy routing is only supported on Linux/Android",
-        ))
-    }
-
-    pub(super) fn install(
-        _v4: bool,
-        _v6: bool,
-        _intercept_mark: (u32, u32),
-        _table_id: u32,
-        _priority: u32,
-    ) -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TPROXY policy routing is only supported on Linux/Android",
-        ))
-    }
-
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "matches Linux/Android RoutePolicyGuard API"
-    )]
-    pub(super) fn release(&mut self) -> io::Result<()> {
         Ok(())
     }
 
+    pub(super) fn verify(&self) -> io::Result<()> {
+        self.verify_on(&mut Netlink::open()?)
+    }
+
+    fn verify_on(&self, nl: &mut impl Transport) -> io::Result<()> {
+        for (i, &bits) in self.owned.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let v6 = i == 1;
+            self.check_route(nl, v6)?;
+            let mut rules = self.rules(nl, v6)?;
+            if bits != ROUTE | RULE
+                || rules.len() != 1
+                || !same_rule(rules.remove(0), &self.rule(v6))
+            {
+                return Err(conflict(v6, "policy rule"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self) -> io::Result<()> {
+        if self.is_torn_down() {
+            return Ok(());
+        }
+        self.release_on(&mut Netlink::open()?)
+    }
+
+    fn release_family(&mut self, nl: &mut impl Transport, i: usize) -> io::Result<()> {
+        let v6 = i == 1;
+        if self.owned[i] == 0 {
+            return Ok(());
+        }
+        let mut routes = self.routes(nl, v6)?;
+        // EXCL is scoped to a metric, not the entire table. A concurrent
+        // creator with another metric may have won after our preflight.
+        // Roll back just our ACKed route, never its sibling.
+        let present = !routes.is_empty();
+        if present {
+            routes.retain(|r| r.attributes.contains(&RouteAttribute::Priority(self.nonce)));
+            if routes.len() != 1 || !same_route(routes.remove(0), &self.route(v6)) {
+                return Err(conflict(v6, "local route"));
+            }
+        }
+        if self.owned[i] & RULE != 0 {
+            let mut rules = self.rules(nl, v6)?;
+            if !rules.is_empty() {
+                if !present || rules.len() != 1 || !same_rule(rules.remove(0), &self.rule(v6)) {
+                    return Err(conflict(v6, "policy rule"));
+                }
+                delete(nl, RouteNetlinkMessage::DelRule(self.rule(v6)))?;
+            }
+            self.owned[i] &= !RULE;
+        }
+        if present {
+            // Refetch after the rule ACK. Do not delete a replacement that
+            // arrived during teardown even if it retained our metric.
+            let mut routes = self.routes(nl, v6)?;
+            routes.retain(|r| r.attributes.contains(&RouteAttribute::Priority(self.nonce)));
+            if !routes.is_empty() {
+                if routes.len() != 1 || !same_route(routes.remove(0), &self.route(v6)) {
+                    return Err(conflict(v6, "local route"));
+                }
+                delete(nl, RouteNetlinkMessage::DelRoute(self.route(v6)))?;
+            }
+        }
+        self.owned[i] = 0;
+        Ok(())
+    }
+
+    fn release_on(&mut self, nl: &mut impl Transport) -> io::Result<()> {
+        let mut error = None;
+        for i in [1, 0] {
+            if let Err(e) = self.release_family(nl, i) {
+                error.get_or_insert(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+
     pub(super) fn is_torn_down(&self) -> bool {
-        true
+        self.owned == [0; 2]
+    }
+}
+
+fn delete(nl: &mut impl Transport, msg: RouteNetlinkMessage) -> io::Result<()> {
+    match nl.request(msg, NLM_F_ACK) {
+        Ok(_) => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cleanup_error_classifier_handles_absent_and_v6_unsupported() {
-        assert!(is_absent_or_unsupported_cleanup_err(
-            false,
-            Some(libc::ENOENT)
-        ));
-        assert!(is_absent_or_unsupported_cleanup_err(
-            true,
-            Some(libc::ESRCH)
-        ));
-        assert!(is_absent_or_unsupported_cleanup_err(
-            true,
-            Some(libc::EAFNOSUPPORT)
-        ));
-        assert!(is_absent_or_unsupported_cleanup_err(
-            true,
-            Some(libc::EOPNOTSUPP)
-        ));
-        assert!(!is_absent_or_unsupported_cleanup_err(
-            false,
-            Some(libc::EAFNOSUPPORT)
-        ));
-        assert!(!is_absent_or_unsupported_cleanup_err(
-            false,
-            Some(libc::EOPNOTSUPP)
-        ));
-        assert!(!is_absent_or_unsupported_cleanup_err(
-            true,
-            Some(libc::EPERM)
-        ));
-        assert!(!is_absent_or_unsupported_cleanup_err(false, None));
-    }
-}
+mod tests;

@@ -1,8 +1,11 @@
 //! Dual-backend (per-family nftables / iptables) TPROXY firewall and policy-routing manager.
 
 mod iptables;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod journal;
 mod nft;
 mod plan;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod route_policy;
 
 use std::io;
@@ -10,6 +13,7 @@ use tracing::warn;
 
 use iptables::IptablesFamilyGuard;
 use nft::NftFamilyGuard;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use route_policy::RoutePolicyGuard;
 
 pub use plan::{
@@ -17,10 +21,16 @@ pub use plan::{
     UidFilter,
 };
 
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
-use super::firewall::{managed_suffix, pid_alive, pid_is_meowz};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::firewall::{INSTANCE_SEQ, SETUP_LOCK};
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn random_id() -> io::Result<u32> {
+    use std::io::Read;
+    let mut bytes = [0; 4];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u32::from_ne_bytes(bytes).max(1))
+}
 
 /// Shared implementation behind `run_cmd_with_android_fallback` so fallback
 /// behavior can be unit-tested on non-Android hosts.
@@ -115,7 +125,8 @@ fn select_family_backend(
     diagnostics: &mut Vec<String>,
 ) -> Option<FirewallBackend> {
     let fam = if v6 { "ipv6" } else { "ipv4" };
-    if let Err(e) = route_policy::probe_family_policy_routing(v6, 0, 0) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) = route_policy::probe_family_policy_routing(v6) {
         diagnostics.push(format!("{fam} policy routing unavailable: {e}"));
         return None;
     }
@@ -147,13 +158,154 @@ fn probe_families(
     caps
 }
 
+/// Owns the concrete resources, also used for rollback and journal recovery.
+/// Stopping the marking rules is a prerequisite for dropping policy routing.
+struct Resources {
+    v4: Option<FamilyGuard>,
+    v6: Option<FamilyGuard>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    policy: RoutePolicyGuard,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    journal: Option<journal::Journal>,
+}
+
+impl Resources {
+    fn install(&mut self, plan: &TproxyFirewallPlan, caps: &TproxyCapabilities) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.policy
+            .install([caps.v4.is_some(), caps.v6.is_some()], |policy| {
+                if let Some(journal) = &mut self.journal {
+                    match policy {
+                        None => journal.begin()?,
+                        Some(ack) => journal.record(ack, None, None)?,
+                    }
+                }
+                Ok(())
+            })?;
+        if let Some(backend) = caps.v4 {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(journal) = &mut self.journal {
+                journal.begin()?;
+            }
+            self.v4 = Some(FamilyGuard::setup(backend, false, plan)?);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            self.checkpoint()?;
+        }
+        if let Some(backend) = caps.v6 {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(journal) = &mut self.journal {
+                journal.begin()?;
+            }
+            self.v6 = Some(FamilyGuard::setup(backend, true, plan)?);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            self.checkpoint()?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.verify()?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn checkpoint(&mut self) -> io::Result<()> {
+        if let Some(journal) = &mut self.journal {
+            journal.record(&self.policy, self.v4.as_ref(), self.v6.as_ref())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn verify(&self) -> io::Result<()> {
+        if let Some(j) = &self.journal {
+            j.check()?;
+        }
+        self.policy.verify()?;
+        for g in [&self.v4, &self.v6].into_iter().flatten() {
+            match g {
+                FamilyGuard::Nft(g) => g.verify()?,
+                FamilyGuard::Iptables(g) => g.verify()?,
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(j) = &self.journal {
+            j.check()?;
+        }
+        let mut failure = None;
+        for slot in [&mut self.v6, &mut self.v4] {
+            if let Some(g) = slot {
+                match g.teardown() {
+                    Ok(()) if g.is_torn_down() => *slot = None,
+                    result => {
+                        failure.get_or_insert_with(|| {
+                            result
+                                .err()
+                                .unwrap_or_else(|| io::Error::other("incomplete firewall teardown"))
+                        });
+                    }
+                }
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if failure.is_none() {
+            if let Err(e) = self.policy.release() {
+                failure = Some(e);
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.checkpoint()?;
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.journal = None;
+        }
+        Ok(())
+    }
+}
+
+/// A failed apply whose rollback also failed. Retrieve it with
+/// `io::Error::get_mut` and `downcast_mut` to retry with the original receipts.
+pub struct TproxyRollbackError {
+    cause: io::Error,
+    cleanup: io::Error,
+    pending: Box<Resources>,
+}
+
+impl std::fmt::Display for TproxyRollbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; TPROXY rollback incomplete: {}",
+            self.cause, self.cleanup
+        )
+    }
+}
+impl std::fmt::Debug for TproxyRollbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for TproxyRollbackError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+impl TproxyRollbackError {
+    /// Retry just the outstanding cleanup, without installing anything.
+    pub fn retry_cleanup(&mut self) -> io::Result<()> {
+        self.pending.release()
+    }
+}
+
 /// RAII owner of per-family TPROXY firewall rules and rtnetlink policy routing.
 pub struct TproxyFirewall {
     plan: TproxyFirewallPlan,
-    route_policy: Option<RoutePolicyGuard>,
-    v4: Option<FamilyGuard>,
-    v6: Option<FamilyGuard>,
-    torn_down: bool,
+    resources: Resources,
+    closing: bool,
 }
 
 impl TproxyFirewall {
@@ -162,202 +314,161 @@ impl TproxyFirewall {
         probe_families(pref, true, true)
     }
 
-    /// Remove stale managed TPROXY firewall chains/tables across both backends
-    /// and families, then remove matching policy-routing rules and `local`
-    /// default routes for `(route_table, route_rule_priority, intercept_mark)`.
-    ///
-    /// Intended for crash recovery, uninstall scripts, or switching to `idle` /
-    /// System Proxy mode without calling [`Self::apply`].
+    /// Kept for source compatibility. A tuple cannot establish ownership.
+    /// Valid inputs now return Unsupported without changing kernel state.
+    /// On Linux/Android use `cleanup_stale_with_journal` instead.
     pub fn cleanup_stale(
         route_table: u32,
         route_rule_priority: u32,
         intercept_mark: (u32, u32),
     ) -> io::Result<()> {
-        if route_table == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "route_table must be non-zero",
-            ));
-        }
-        if route_rule_priority == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "route_rule_priority must be non-zero",
-            ));
-        }
-        plan::validate_mark("intercept_mark", intercept_mark)?;
-
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            let _setup = SETUP_LOCK.lock();
-            let seq = INSTANCE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
-            // Sweep firewall jumps/chains/tables first so packets stop receiving
-            // intercept_mark before removing the local delivery routes.
-            iptables::sweep_stale_chains(false, seq);
-            iptables::sweep_stale_chains(true, seq);
-            nft::sweep_stale_tables(false, seq);
-            nft::sweep_stale_tables(true, seq);
-            RoutePolicyGuard::cleanup_stale(intercept_mark, route_table, route_rule_priority)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            RoutePolicyGuard::cleanup_stale(intercept_mark, route_table, route_rule_priority)
-        }
+        validate_selector(route_table, route_rule_priority, intercept_mark)?;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TPROXY cleanup requires the original guard or a trusted ownership journal",
+        ))
     }
 
-    /// Validate `plan`, select available backends per active family, install policy routing,
-    /// and apply firewall rules atomically with rollback on partial failure.
+    /// Apply with in-memory receipts only. Conflicting tables or rules are never adopted.
     pub fn apply(plan: TproxyFirewallPlan, pref: FirewallBackendPreference) -> io::Result<Self> {
+        Self::apply_inner(
+            plan,
+            pref,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            None,
+        )
+    }
+
+    /// Apply using a stable file in a trusted private directory for crash recovery.
+    /// Use the same path for all instances managing this plan. Never copy, replace
+    /// or unlink the file while a lease or its resources may exist.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn apply_with_journal(
+        plan: TproxyFirewallPlan,
+        pref: FirewallBackendPreference,
+        path: impl AsRef<std::path::Path>,
+    ) -> io::Result<Self> {
+        plan.validate()?;
+        Self::apply_inner(plan, pref, Some(journal::Journal::acquire(path.as_ref())?))
+    }
+
+    /// Recover only acknowledged resources of an inactive lease in this boot and
+    /// network namespace. A missing file is an error; an empty journal is clean.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn cleanup_stale_with_journal(path: impl AsRef<std::path::Path>) -> io::Result<()> {
+        if let Some(mut pending) = journal::Journal::recover(path.as_ref())? {
+            pending.release()?;
+        }
+        Ok(())
+    }
+
+    fn apply_inner(
+        plan: TproxyFirewallPlan,
+        pref: FirewallBackendPreference,
+        #[cfg(any(target_os = "linux", target_os = "android"))] journal: Option<journal::Journal>,
+    ) -> io::Result<Self> {
         plan.validate()?;
         let want_v4 = plan.v4_listen.is_some();
         let want_v6 = plan.v6_listen.is_some();
         let caps = probe_families(pref, want_v4, want_v6);
-
-        if want_v4 && caps.v4.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "no usable IPv4 TPROXY backend for {pref:?}: {}",
-                    caps.diagnostics.join("; ")
-                ),
-            ));
-        }
-        if want_v6 && caps.v6.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "no usable IPv6 TPROXY backend for {pref:?}: {}",
-                    caps.diagnostics.join("; ")
-                ),
-            ));
-        }
-
-        // Install policy routing before marking packets so marked traffic always routes locally.
-        let mut route_policy = RoutePolicyGuard::install(
-            want_v4,
-            want_v6,
-            plan.intercept_mark,
-            plan.route_table,
-            plan.route_rule_priority,
-        )?;
-
-        let mut v4_guard = None;
-        if let Some(backend) = caps.v4 {
-            match FamilyGuard::setup(backend, false, &plan) {
-                Ok(g) => v4_guard = Some(g),
-                Err(e) => {
-                    let _ = route_policy.release();
-                    return Err(e);
-                }
+        for (family, missing) in [
+            ("IPv4", want_v4 && caps.v4.is_none()),
+            ("IPv6", want_v6 && caps.v6.is_none()),
+        ] {
+            if missing {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "no usable {family} TPROXY backend for {pref:?}: {}",
+                        caps.diagnostics.join("; ")
+                    ),
+                ));
             }
         }
-
-        let mut v6_guard = None;
-        if let Some(backend) = caps.v6 {
-            match FamilyGuard::setup(backend, true, &plan) {
-                Ok(g) => v6_guard = Some(g),
-                Err(e) => {
-                    if let Some(ref mut g4) = v4_guard {
-                        let _ = g4.teardown();
-                    }
-                    let _ = route_policy.release();
-                    return Err(e);
-                }
-            }
+        let mut resources = Resources {
+            v4: None,
+            v6: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            policy: RoutePolicyGuard::new(&plan)?,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            journal,
+        };
+        if let Err(cause) = resources.install(&plan, &caps) {
+            return match resources.release() {
+                Ok(()) => Err(cause),
+                Err(cleanup) => Err(io::Error::new(
+                    cause.kind(),
+                    TproxyRollbackError {
+                        cause,
+                        cleanup,
+                        pending: Box::new(resources),
+                    },
+                )),
+            };
         }
-
         Ok(Self {
             plan,
-            route_policy: Some(route_policy),
-            v4: v4_guard,
-            v6: v6_guard,
-            torn_down: false,
+            resources,
+            closing: false,
         })
     }
 
-    /// Hot-update dynamic rule fields (`uid_filter`, `include_root`, `dns_hijack`,
-    /// `block_ports`, `fake_ip_*`, `bypass_ifaces`, `bypass_cidrs_*`, `lan_ifaces`).
-    ///
-    /// Changing active families, listen endpoints, marks, `route_table`, or
-    /// `route_rule_priority` is rejected and requires `teardown()` + `apply()`.
+    /// Hot-update dynamic fields only. Endpoints, marks and routing selectors
+    /// are immutable. Never update a partially stopped or unverified instance.
     pub fn update(&mut self, plan: TproxyFirewallPlan) -> io::Result<()> {
-        if self.torn_down {
+        if self.closing {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "tproxy firewall has already been torn down",
+                "TPROXY firewall is stopping",
             ));
         }
         plan.validate()?;
         self.plan.check_updatable_to(&plan)?;
-
-        if let Some(ref mut g4) = self.v4 {
-            g4.update(&plan)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.resources.verify()?;
+        if let Some(g) = &mut self.resources.v4 {
+            g.update(&plan)?;
         }
-        if let Some(ref mut g6) = self.v6 {
-            if let Err(e) = g6.update(&plan) {
-                // Best-effort rollback of v4 so both families stay aligned.
-                if let Some(ref mut g4) = self.v4 {
-                    if let Err(rb) = g4.update(&self.plan) {
-                        warn!("tproxy firewall v4 rollback failed after v6 update error: {rb}");
+        if let Some(g) = &mut self.resources.v6 {
+            if let Err(e) = g.update(&plan) {
+                if let Some(g) = &mut self.resources.v4 {
+                    if let Err(rb) = g.update(&self.plan) {
+                        self.closing = true;
+                        return Err(io::Error::other(format!(
+                            "IPv6 update failed: {e}; IPv4 rollback failed: {rb}"
+                        )));
                     }
                 }
                 return Err(e);
             }
         }
-
         self.plan = plan;
         Ok(())
     }
 
-    /// Currently active `(v4, v6)` firewall backends.
+    /// Backends still held by this guard, including any pending cleanup.
     pub fn active_backends(&self) -> (Option<FirewallBackend>, Option<FirewallBackend>) {
-        if self.torn_down {
-            return (None, None);
-        }
         (
-            self.v4.as_ref().map(FamilyGuard::backend),
-            self.v6.as_ref().map(FamilyGuard::backend),
+            self.resources.v4.as_ref().map(FamilyGuard::backend),
+            self.resources.v6.as_ref().map(FamilyGuard::backend),
         )
     }
 
-    /// Tear down firewall rules first, then remove policy routing rules and routes.
+    /// Errors leave pending cleanup in this handle for a subsequent call.
     pub fn teardown(&mut self) -> io::Result<()> {
-        if self.torn_down {
-            return Ok(());
-        }
-        let mut first_err: Option<io::Error> = None;
-
-        if let Some(ref mut g4) = self.v4 {
-            if let Err(e) = g4.teardown() {
-                first_err.get_or_insert(e);
-            }
-        }
-        if let Some(ref mut g6) = self.v6 {
-            if let Err(e) = g6.teardown() {
-                first_err.get_or_insert(e);
-            }
-        }
-        if let Some(ref mut rp) = self.route_policy {
-            if let Err(e) = rp.release() {
-                first_err.get_or_insert(e);
-            }
-        }
-
-        let v4_done = self.v4.as_ref().is_none_or(FamilyGuard::is_torn_down);
-        let v6_done = self.v6.as_ref().is_none_or(FamilyGuard::is_torn_down);
-        let rp_done = self
-            .route_policy
-            .as_ref()
-            .is_none_or(RoutePolicyGuard::is_torn_down);
-
-        if v4_done && v6_done && rp_done && first_err.is_none() {
-            self.torn_down = true;
-            Ok(())
-        } else {
-            Err(first_err
-                .unwrap_or_else(|| io::Error::other("incomplete tproxy firewall teardown")))
-        }
+        self.closing = true;
+        self.resources.release()
     }
+}
+
+fn validate_selector(table: u32, priority: u32, mark: (u32, u32)) -> io::Result<()> {
+    if table == 0 || priority == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "route_table and route_rule_priority must be non-zero",
+        ));
+    }
+    plan::validate_mark("intercept_mark", mark)
 }
 
 impl Drop for TproxyFirewall {

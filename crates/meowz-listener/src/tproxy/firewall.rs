@@ -42,12 +42,7 @@ static LIVE_MANAGED: AtomicUsize = AtomicUsize::new(0);
 /// Whether `pid` names a live process — `kill(pid, 0)` succeeds, or fails
 /// EPERM for a live pid owned by another user; ESRCH means the owner is
 /// gone and any firewall state it left is stale.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "android",
-    all(test, unix)
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 pub(super) fn pid_alive(pid: u32) -> bool {
     // pid 0 is not a real owner: `kill(0, 0)` targets our own process
     // group and always succeeds, so it must not count as "alive".
@@ -68,7 +63,7 @@ pub(super) fn pid_alive(pid: u32) -> bool {
 /// our own executable distinguishes "live meowz sibling" (keep) from
 /// "recycled foreign pid" (stale). Unverifiable → keep: never delete
 /// what we can't reason about.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", all(test, target_os = "android")))]
 pub(super) fn pid_is_meowz(pid: u32) -> bool {
     match (
         std::fs::read_link(format!("/proc/{pid}/exe")),
@@ -117,7 +112,7 @@ pub(super) fn pid_is_meowz(_pid: u32) -> bool {
 /// `<pid><sep><seq>` suffix (`_` for nftables `meowz_tproxy_*`, `.` for
 /// pf `com.meowz.tproxy.*`). Both halves must be all digits — a plain
 /// `u32::parse` would accept a leading `+`.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(super) fn managed_suffix(rest: &str, sep: char) -> Option<(u32, u32)> {
     let (pid, seq) = rest.split_once(sep)?;
     if pid.is_empty()

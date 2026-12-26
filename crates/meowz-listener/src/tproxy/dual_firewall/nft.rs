@@ -9,11 +9,11 @@ use std::io;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::io::Write as _;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::Ordering;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use tracing::{info, warn};
+use tracing::info;
 
 use super::plan::TproxyFirewallPlan;
 #[cfg(any(target_os = "linux", target_os = "android", test))]
@@ -21,18 +21,16 @@ use super::plan::{
     coalesce_uid_ranges, dns_exempt_cidrs, loopback_cidr, nft_iface_pattern, non_loopback_ifaces,
     proto_name, UidFilter,
 };
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
-use super::{managed_suffix, pid_alive, pid_is_meowz};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use super::{run_cmd_with_android_fallback, INSTANCE_SEQ, SETUP_LOCK};
+use super::{random_id, run_cmd_with_android_fallback, INSTANCE_SEQ, SETUP_LOCK};
 
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const NFT_TABLE_V4_PREFIX: &str = "meowz_tproxy4";
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const NFT_TABLE_V6_PREFIX: &str = "meowz_tproxy6";
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const NFT_PROBE_V4_PREFIX: &str = "meowz_tproxy4_probe";
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const NFT_PROBE_V6_PREFIX: &str = "meowz_tproxy6_probe";
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
@@ -65,23 +63,24 @@ fn mark_set(val: u32, mask: u32) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn write_tproxy_pair(out: &mut String, indent: &str, listen: &str, set_mark: Option<&str>) {
+fn write_rule(out: &mut String, table: &str, rule: std::fmt::Arguments<'_>) {
+    // nft normalizes expressions on readback. Label each rule so a third-party
+    // insertion in an otherwise owned chain is detectable even after a crash.
+    let _ = writeln!(out, "    {rule} comment \"{table}\"");
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn write_tproxy_pair(out: &mut String, table: &str, listen: &str, set_mark: &str) {
     for proto in ["tcp", "udp"] {
-        if let Some(mark_expr) = set_mark {
-            let _ = writeln!(
-                out,
-                "{indent}meta l4proto {proto} {mark_expr} tproxy to {listen} accept"
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "{indent}meta l4proto {proto} tproxy to {listen} accept"
-            );
-        }
+        write_rule(
+            out,
+            table,
+            format_args!("meta l4proto {proto} {set_mark} tproxy to {listen} accept"),
+        );
     }
 }
 
-/// Build the atomic `nft -f -` script replacing `table ip/ip6 <table>`.
+/// Build the atomic `nft -f -` script exclusively creating `table ip/ip6 <table>`.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan) -> String {
     let fam = nft_family(v6);
@@ -104,27 +103,33 @@ pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan
     let has_lan = !plan.lan_ifaces.is_empty();
 
     let mut s = String::new();
-    let _ = writeln!(s, "add table {fam} {table}");
-    let _ = writeln!(s, "delete table {fam} {table}");
+    macro_rules! rule {
+        ($($args:tt)*) => {
+            write_rule(&mut s, table, format_args!($($args)*))
+        };
+    }
+    let _ = writeln!(s, "create table {fam} {table}");
     let _ = writeln!(s, "table {fam} {table} {{");
+    let _ = writeln!(s, "  chain owner_{table} {{");
+    let _ = writeln!(s, "  }}");
 
     // Helper chain for OUTPUT `:53`: excludes multicast/broadcast (and fe80::/10 on v6)
     // via `accept` so those packets never fall through to step 10 even if omitted from bypass_cidrs.
     if plan.dns_hijack {
         let _ = writeln!(s, "  chain dns_out {{");
         for cidr in dns_exempt_cidrs(v6) {
-            let _ = writeln!(s, "    {daddr} {cidr} accept");
+            rule!("{daddr} {cidr} accept");
         }
-        let _ = writeln!(s, "    {in_set} accept");
+        rule!("{in_set} accept");
         let _ = writeln!(s, "  }}");
     }
 
     if has_lan && plan.dns_hijack {
         let _ = writeln!(s, "  chain dns_lan {{");
         for cidr in dns_exempt_cidrs(v6) {
-            let _ = writeln!(s, "    {daddr} {cidr} accept");
+            rule!("{daddr} {cidr} accept");
         }
-        write_tproxy_pair(&mut s, "    ", &listen, Some(&in_set));
+        write_tproxy_pair(&mut s, table, &listen, &in_set);
         let _ = writeln!(s, "  }}");
     }
 
@@ -135,22 +140,22 @@ pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan
         "    type route hook output priority mangle; policy accept;"
     );
     // 1. bypass_mark
-    let _ = writeln!(s, "    {bp_match} accept");
+    rule!("{bp_match} accept");
     // 2. non-TCP/UDP
-    let _ = writeln!(s, "    meta l4proto != tcp meta l4proto != udp accept");
+    rule!("meta l4proto != tcp meta l4proto != udp accept");
     // 3. non-lo bypass_ifaces
     for iface in non_loopback_ifaces(&plan.bypass_ifaces) {
         let pat = nft_iface_pattern(iface);
-        let _ = writeln!(s, "    oifname \"{pat}\" accept");
+        rule!("oifname \"{pat}\" accept");
     }
     // 4. fake_ip_v4 / fake_ip_v6
     if let Some(ref net) = fake_ip {
-        let _ = writeln!(s, "    {daddr} {net} {in_set} accept");
+        rule!("{daddr} {net} {in_set} accept");
     }
     // 5. dns_hijack (:53 excluding multicast/broadcast/fe80::/10)
     if plan.dns_hijack {
-        let _ = writeln!(s, "    tcp dport 53 jump dns_out");
-        let _ = writeln!(s, "    udp dport 53 jump dns_out");
+        rule!("tcp dport 53 jump dns_out");
+        rule!("udp dport 53 jump dns_out");
     }
     // 6. loopback: clear intercept_mask on `oif lo` before accepting so
     // kernel-reflected replies (Android `fwmark_reflect=1` / `tcp_fwmark_accept=1`
@@ -159,62 +164,59 @@ pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan
     // (`:53` hijack) have already exited; clearing only `in_mask` preserves
     // Android `netd`'s low-20-bit fwmark.
     let inv_in_mask = !in_mask;
-    let _ = writeln!(
-        s,
-        "    oifname \"lo\" {in_match} meta mark set meta mark & 0x{inv_in_mask:x} accept"
-    );
-    let _ = writeln!(s, "    oifname \"lo\" accept");
-    let _ = writeln!(s, "    {daddr} {} accept", loopback_cidr(v6));
+    rule!("oifname \"lo\" {in_match} meta mark set meta mark & 0x{inv_in_mask:x} accept");
+    rule!("oifname \"lo\" accept");
+    rule!("{daddr} {} accept", loopback_cidr(v6));
     // 7. bypass_cidrs
     if v6 {
         for cidr in &plan.bypass_cidrs_v6 {
-            let _ = writeln!(s, "    {daddr} {cidr} accept");
+            rule!("{daddr} {cidr} accept");
         }
     } else {
         for cidr in &plan.bypass_cidrs_v4 {
-            let _ = writeln!(s, "    {daddr} {cidr} accept");
+            rule!("{daddr} {cidr} accept");
         }
     }
     // 8. block_ports before `!include_root` / `uid_filter` so root-owned DNS
     // clients (e.g. Android `netd` UID 0 Private DNS over TCP/853) cannot
     // bypass the block; our own upstreams already exited at step 1 via bypass_mark.
     for &(proto, port) in &plan.block_ports {
-        let _ = writeln!(s, "    {} dport {port} drop", proto_name(proto));
+        rule!("{} dport {port} drop", proto_name(proto));
     }
     // 9. uid_filter + include_root
     if !plan.include_root {
-        let _ = writeln!(s, "    meta skuid 0 accept");
+        rule!("meta skuid 0 accept");
     }
     match &plan.uid_filter {
         UidFilter::All => {
             // 10. default mark
-            let _ = writeln!(s, "    {in_set} accept");
+            rule!("{in_set} accept");
         }
         UidFilter::Exclude(ranges) => {
             for (start, end) in coalesce_uid_ranges(ranges) {
                 if start == end {
-                    let _ = writeln!(s, "    meta skuid {start} accept");
+                    rule!("meta skuid {start} accept");
                 } else {
-                    let _ = writeln!(s, "    meta skuid {start}-{end} accept");
+                    rule!("meta skuid {start}-{end} accept");
                 }
             }
             // 10. default mark
-            let _ = writeln!(s, "    {in_set} accept");
+            rule!("{in_set} accept");
         }
         UidFilter::Allow(ranges) => {
             let coalesced = coalesce_uid_ranges(ranges);
             if plan.include_root && coalesced.first().is_none_or(|(start, _)| *start != 0) {
-                let _ = writeln!(s, "    meta skuid 0 {in_set} accept");
+                rule!("meta skuid 0 {in_set} accept");
             }
             for (start, end) in coalesced {
                 if start == end {
-                    let _ = writeln!(s, "    meta skuid {start} {in_set} accept");
+                    rule!("meta skuid {start} {in_set} accept");
                 } else {
-                    let _ = writeln!(s, "    meta skuid {start}-{end} {in_set} accept");
+                    rule!("meta skuid {start}-{end} {in_set} accept");
                 }
             }
             // 10. default accept
-            let _ = writeln!(s, "    accept");
+            rule!("accept");
         }
     }
     let _ = writeln!(s, "  }}");
@@ -223,39 +225,36 @@ pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan
     if has_lan {
         let _ = writeln!(s, "  chain prerouting_lan {{");
         // 1. bypass_mark
-        let _ = writeln!(s, "    {bp_match} accept");
+        rule!("{bp_match} accept");
         // 2. non-TCP/UDP
-        let _ = writeln!(s, "    meta l4proto != tcp meta l4proto != udp accept");
+        rule!("meta l4proto != tcp meta l4proto != udp accept");
         // 3. fake_ip
         if let Some(ref net) = fake_ip {
             for proto in ["tcp", "udp"] {
-                let _ = writeln!(
-                    s,
-                    "    meta l4proto {proto} {daddr} {net} {in_set} tproxy to {listen} accept"
-                );
+                rule!("meta l4proto {proto} {daddr} {net} {in_set} tproxy to {listen} accept");
             }
         }
         // 4. dns_hijack
         if plan.dns_hijack {
-            let _ = writeln!(s, "    tcp dport 53 jump dns_lan");
-            let _ = writeln!(s, "    udp dport 53 jump dns_lan");
+            rule!("tcp dport 53 jump dns_lan");
+            rule!("udp dport 53 jump dns_lan");
         }
         // 5. bypass_cidrs
         if v6 {
             for cidr in &plan.bypass_cidrs_v6 {
-                let _ = writeln!(s, "    {daddr} {cidr} accept");
+                rule!("{daddr} {cidr} accept");
             }
         } else {
             for cidr in &plan.bypass_cidrs_v4 {
-                let _ = writeln!(s, "    {daddr} {cidr} accept");
+                rule!("{daddr} {cidr} accept");
             }
         }
         // 6. block_ports
         for &(proto, port) in &plan.block_ports {
-            let _ = writeln!(s, "    {} dport {port} drop", proto_name(proto));
+            rule!("{} dport {port} drop", proto_name(proto));
         }
         // 7. default TPROXY (sets intercept_mark so routing delivers locally)
-        write_tproxy_pair(&mut s, "    ", &listen, Some(&in_set));
+        write_tproxy_pair(&mut s, table, &listen, &in_set);
         let _ = writeln!(s, "  }}");
     }
 
@@ -266,14 +265,11 @@ pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan
         "    type filter hook prerouting priority mangle; policy accept;"
     );
     for proto in ["tcp", "udp"] {
-        let _ = writeln!(
-            s,
-            "    iifname \"lo\" meta l4proto {proto} {in_match} tproxy to {listen} accept"
-        );
+        rule!("iifname \"lo\" meta l4proto {proto} {in_match} tproxy to {listen} accept");
     }
     for iface in &plan.lan_ifaces {
         let pat = nft_iface_pattern(iface);
-        let _ = writeln!(s, "    iifname \"{pat}\" jump prerouting_lan");
+        rule!("iifname \"{pat}\" jump prerouting_lan");
     }
     let _ = writeln!(s, "  }}");
     let _ = writeln!(s, "}}");
@@ -293,10 +289,7 @@ pub(crate) fn build_nft_probe_ruleset(table: &str, v6: bool, live_fallback: bool
         format!("{}:1", TproxyFirewallPlan::probe_loopback_v4())
     };
     let mut s = String::new();
-    if live_fallback {
-        let _ = writeln!(s, "add table {fam} {table}");
-        let _ = writeln!(s, "delete table {fam} {table}");
-    }
+    let _ = writeln!(s, "create table {fam} {table}");
     let _ = writeln!(s, "table {fam} {table} {{");
     let _ = writeln!(s, "  chain output {{");
     let _ = writeln!(
@@ -307,7 +300,7 @@ pub(crate) fn build_nft_probe_ruleset(table: &str, v6: bool, live_fallback: bool
         let _ = writeln!(s, "    return");
     }
     let _ = writeln!(s, "    meta mark & 0x10000000 == 0x10000000 accept");
-    let _ = writeln!(s, "    meta skuid 0-0 accept");
+    write_rule(&mut s, table, format_args!("meta skuid 0-0 accept"));
     let _ = writeln!(
         s,
         "    meta mark set meta mark & 0xdfffffff | 0x20000000 accept"
@@ -325,6 +318,11 @@ pub(crate) fn build_nft_probe_ruleset(table: &str, v6: bool, live_fallback: bool
     let _ = writeln!(s, "    meta l4proto udp tproxy to {listen} accept");
     let _ = writeln!(s, "  }}");
     let _ = writeln!(s, "}}");
+    if live_fallback {
+        // One transaction: a collision aborts creation AND deletion. Even
+        // an interrupted probe cannot leave behind an installed table.
+        let _ = writeln!(s, "delete table {fam} {table}");
+    }
     s
 }
 
@@ -337,39 +335,80 @@ pub(crate) fn stderr_rejects_check_flag(stderr: &str) -> bool {
             || lower.contains("unrecognized option"))
 }
 
-/// Whether `name` in `table ip` / `table ip6` is a stale table left by a dead or
-/// recycled-pid meowz instance (or a crashed probe).
-#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
-fn stale_nft_table(name: &str, v6: bool, own_pid: u32, reserved_seq: u32) -> bool {
-    let (main_prefix, probe_prefix) = if v6 {
-        (NFT_TABLE_V6_PREFIX, NFT_PROBE_V6_PREFIX)
-    } else {
-        (NFT_TABLE_V4_PREFIX, NFT_PROBE_V4_PREFIX)
-    };
-    let rest = name
-        .strip_prefix(probe_prefix)
-        .and_then(|s| s.strip_prefix('_'))
-        .or_else(|| {
-            name.strip_prefix(main_prefix)
-                .and_then(|s| s.strip_prefix('_'))
-        });
-    let Some(rest) = rest else {
+/// Accept only our empty ownership marker, known chains and labelled rules.
+/// An identically named table alone is never evidence of ownership.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn owned_listing(fam: &str, table: &str, listing: &str) -> bool {
+    let mut lines = listing.lines().map(str::trim).filter(|l| !l.is_empty());
+    let header = format!("table {fam} {table} {{");
+    if lines.next() != Some(header.as_str()) {
         return false;
-    };
-    match managed_suffix(rest, '_') {
-        Some((pid, seq)) if pid == own_pid => seq >= reserved_seq,
-        Some((pid, _)) => !pid_alive(pid) || !pid_is_meowz(pid),
-        None => false,
     }
+
+    let owner = format!("owner_{table}");
+    let label = format!(" comment \"{table}\"");
+    let mut chains = std::collections::HashSet::new();
+    while let Some(line) = lines.next() {
+        if line == "}" {
+            return lines.next().is_none()
+                && chains.contains(owner.as_str())
+                && chains.contains("output")
+                && chains.contains("prerouting");
+        }
+        let Some(name) = line
+            .strip_prefix("chain ")
+            .and_then(|s| s.strip_suffix(" {"))
+        else {
+            return false;
+        };
+        if !chains.insert(name) {
+            return false;
+        }
+        let hook = match name {
+            n if n == owner => {
+                if lines.next() != Some("}") {
+                    return false;
+                }
+                continue;
+            }
+            "output" => Some("type route hook output priority "),
+            "prerouting" => Some("type filter hook prerouting priority "),
+            "dns_out" | "dns_lan" | "prerouting_lan" => None,
+            _ => return false,
+        };
+        if let Some(prefix) = hook {
+            let priority = lines.next().and_then(|s| s.strip_prefix(prefix));
+            if !matches!(
+                priority,
+                Some("mangle; policy accept;" | "-150; policy accept;")
+            ) {
+                return false;
+            }
+        }
+        let mut has_rule = false;
+        for rule in lines.by_ref() {
+            if rule == "}" {
+                break;
+            }
+            if !rule.ends_with(&label) {
+                return false;
+            }
+            has_rule = true;
+        }
+        if !has_rule {
+            return false;
+        }
+    }
+    false
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn run_nft_output(args: &[&str]) -> io::Result<std::process::Output> {
-    run_cmd_with_android_fallback("nft", |bin| Command::new(bin).args(args).output())
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn run_nft_stdin(args: &[&str], script: &str) -> io::Result<std::process::Output> {
+fn run_nft(args: &[&str], script: Option<&str>) -> io::Result<Output> {
+    let Some(script) = script else {
+        return run_cmd_with_android_fallback("nft", |bin| {
+            Command::new(bin).env("LC_ALL", "C").args(args).output()
+        });
+    };
     let mut child = run_cmd_with_android_fallback("nft", |bin| {
         Command::new(bin)
             .args(args)
@@ -389,33 +428,14 @@ fn run_nft_stdin(args: &[&str], script: &str) -> io::Result<std::process::Output
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(super) fn sweep_stale_tables(v6: bool, reserved_seq: u32) {
-    let fam = nft_family(v6);
-    let list_prefix = if v6 { "table ip6 " } else { "table ip " };
-    let own_pid = std::process::id();
-    let Ok(out) = run_nft_output(&["list", "tables"]) else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some(name) = line.strip_prefix(list_prefix).map(str::trim) else {
-            continue;
-        };
-        if !stale_nft_table(name, v6, own_pid, reserved_seq) {
-            continue;
-        }
-        match run_nft_output(&["delete", "table", fam, name]) {
-            Ok(o) if o.status.success() => {
-                info!("swept stale nftables table '{fam} {name}'");
-            }
-            Ok(o) => warn!(
-                "failed to sweep stale nftables table '{fam} {name}': {}",
-                String::from_utf8_lossy(&o.stderr)
-            ),
-            Err(e) => warn!("failed to sweep stale nftables table '{fam} {name}': {e}"),
-        }
+fn require_success(output: &Output, action: &str) -> io::Result<()> {
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "nft {action} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
     }
 }
 
@@ -423,6 +443,8 @@ pub(super) fn sweep_stale_tables(v6: bool, reserved_seq: u32) {
 pub(super) struct NftFamilyGuard {
     table: String,
     v6: bool,
+    pid: u32,
+    seq: u32,
     torn_down: bool,
 }
 
@@ -430,62 +452,118 @@ pub(super) struct NftFamilyGuard {
 impl NftFamilyGuard {
     pub(super) fn setup(v6: bool, plan: &TproxyFirewallPlan) -> io::Result<Self> {
         let _setup = SETUP_LOCK.lock();
-        let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let guard = Self::from_identity(v6, std::process::id(), random_id()?);
+        let table = &guard.table;
+        let fam = nft_family(v6);
+        let script = build_nft_ruleset(table, v6, plan);
+        let output = run_nft(&["-f", "-"], Some(&script))?;
+        require_success(&output, &format!("create {fam} {table}"))?;
+        info!("nftables table '{fam} {table}' applied");
+        Ok(guard)
+    }
+
+    pub(super) fn identity(&self) -> (u32, u32) {
+        (self.pid, self.seq)
+    }
+
+    pub(super) fn from_identity(v6: bool, pid: u32, seq: u32) -> Self {
         let prefix = if v6 {
             NFT_TABLE_V6_PREFIX
         } else {
             NFT_TABLE_V4_PREFIX
         };
-        let table = format!("{prefix}_{}_{}", std::process::id(), seq);
-        sweep_stale_tables(v6, seq);
-        let script = build_nft_ruleset(&table, v6, plan);
-        let output = run_nft_stdin(&["-f", "-"], &script)?;
+        Self {
+            table: format!("{prefix}_{pid}_{seq}"),
+            v6,
+            pid,
+            seq,
+            torn_down: false,
+        }
+    }
+
+    /// Only a missing table is idempotently clean. A failed read or foreign
+    /// replacement must leave the guard (and its receipt) available for retry.
+    fn present(
+        &self,
+        run: &mut impl FnMut(&[&str], Option<&str>) -> io::Result<Output>,
+    ) -> io::Result<bool> {
+        if self.torn_down {
+            return Ok(false);
+        }
+        let fam = nft_family(self.v6);
+        let table = &self.table;
+        let output = run(&["list", "table", fam, table], None)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(io::Error::other(format!(
-                "nft apply failed for {} {table}: {stderr}",
-                nft_family(v6)
-            )));
+            if stderr.lines().any(|line| {
+                line.starts_with("Error: No such file or directory")
+                    || line == "Error: Could not process rule: No such file or directory"
+            }) {
+                return Ok(false);
+            }
+            require_success(&output, &format!("list table {fam} {table}"))?;
         }
-        info!("nftables table '{} {table}' applied", nft_family(v6));
-        Ok(Self {
-            table,
-            v6,
-            torn_down: false,
-        })
+        if !std::str::from_utf8(&output.stdout).is_ok_and(|s| owned_listing(fam, table, s)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to modify unverified nft table {fam} {table}"),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn missing(&self) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("missing nft table {} {}", nft_family(self.v6), self.table),
+        )
+    }
+
+    pub(super) fn verify(&self) -> io::Result<()> {
+        if self.present(&mut run_nft)? {
+            Ok(())
+        } else {
+            Err(self.missing())
+        }
     }
 
     pub(super) fn update(&mut self, plan: &TproxyFirewallPlan) -> io::Result<()> {
-        let script = build_nft_ruleset(&self.table, self.v6, plan);
-        let output = run_nft_stdin(&["-f", "-"], &script)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(io::Error::other(format!(
-                "nft update failed for {} {}: {stderr}",
-                nft_family(self.v6),
-                self.table
-            )));
-        }
-        Ok(())
+        self.change(Some(plan), run_nft)
     }
 
     pub(super) fn teardown(&mut self) -> io::Result<()> {
-        if self.torn_down {
+        self.change(None, run_nft)
+    }
+
+    fn change(
+        &mut self,
+        next: Option<&TproxyFirewallPlan>,
+        mut run: impl FnMut(&[&str], Option<&str>) -> io::Result<Output>,
+    ) -> io::Result<()> {
+        let fam = nft_family(self.v6);
+        let table = &self.table;
+        if !self.present(&mut run)? {
+            if next.is_some() {
+                return Err(self.missing());
+            }
+            self.torn_down = true;
             return Ok(());
         }
-        let fam = nft_family(self.v6);
-        let output = run_nft_output(&["delete", "table", fam, &self.table])?;
-        if output.status.success() {
-            self.torn_down = true;
-            info!("nftables table '{fam} {}' deleted", self.table);
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(io::Error::other(format!(
-                "nft delete table {fam} {} failed: {stderr}",
-                self.table
-            )))
+        // Recheck the marker inside the same transaction as the destructive
+        // operation. A name reused after the listing lacks our marker, so the
+        // entire batch fails without touching the replacement.
+        let mut script =
+            format!("delete chain {fam} {table} owner_{table}\ndelete table {fam} {table}\n");
+        if let Some(plan) = next {
+            script.push_str(&build_nft_ruleset(table, self.v6, plan));
         }
+        let output = run(&["-f", "-"], Some(&script))?;
+        require_success(&output, &format!("change {fam} {table}"))?;
+        if next.is_none() {
+            self.torn_down = true;
+            info!("nftables table '{fam} {table}' deleted");
+        }
+        Ok(())
     }
 
     pub(super) fn is_torn_down(&self) -> bool {
@@ -496,47 +574,35 @@ impl NftFamilyGuard {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn probe(v6: bool) -> io::Result<()> {
     let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let fam = nft_family(v6);
     let prefix = if v6 {
         NFT_PROBE_V6_PREFIX
     } else {
         NFT_PROBE_V4_PREFIX
     };
-    let table = format!("{prefix}_{}_{}", std::process::id(), seq);
+    let table = format!("{prefix}_{}_{seq}", std::process::id());
+    probe_with(&table, v6, run_nft)
+}
 
-    let dry_script = build_nft_probe_ruleset(&table, v6, false);
-    let dry_out = run_nft_stdin(&["-c", "-f", "-"], &dry_script)?;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn probe_with(
+    table: &str,
+    v6: bool,
+    mut run: impl FnMut(&[&str], Option<&str>) -> io::Result<Output>,
+) -> io::Result<()> {
+    let fam = nft_family(v6);
+    let dry_script = build_nft_probe_ruleset(table, v6, false);
+    let dry_out = run(&["-c", "-f", "-"], Some(&dry_script))?;
     if dry_out.status.success() {
         return Ok(());
     }
-    let dry_stderr = String::from_utf8_lossy(&dry_out.stderr);
-    if !stderr_rejects_check_flag(&dry_stderr) {
-        return Err(io::Error::other(format!(
-            "nft {fam} capability probe failed: {dry_stderr}"
-        )));
+    if !stderr_rejects_check_flag(&String::from_utf8_lossy(&dry_out.stderr)) {
+        return require_success(&dry_out, &format!("{fam} capability probe"));
     }
 
-    // Older nft binary lacks `-c`; install a non-intercepting probe table and delete it immediately.
-    let live_script = build_nft_probe_ruleset(&table, v6, true);
-    let apply_res = run_nft_stdin(&["-f", "-"], &live_script);
-    let del_res = run_nft_output(&["delete", "table", fam, &table]);
-    if let Ok(ref out) = del_res {
-        if !out.status.success() && apply_res.as_ref().is_ok_and(|o| o.status.success()) {
-            warn!(
-                "failed to delete nft probe table '{fam} {table}': {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-    let apply_out = apply_res?;
-    if apply_out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&apply_out.stderr);
-        Err(io::Error::other(format!(
-            "nft {fam} live fallback probe failed: {stderr}"
-        )))
-    }
+    // Older nft binaries lack `-c`. Never follow a failed create with cleanup.
+    let live_script = build_nft_probe_ruleset(table, v6, true);
+    let live_out = run(&["-f", "-"], Some(&live_script))?;
+    require_success(&live_out, &format!("{fam} live fallback probe"))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -595,8 +661,9 @@ mod tests {
         plan.uid_filter = UidFilter::Exclude(vec![(1000, 1002), (1003, 1005)]);
         let rs = build_nft_ruleset("meowz_tproxy4_1_0", false, &plan);
 
-        assert!(rs.contains("add table ip meowz_tproxy4_1_0"));
-        assert!(rs.contains("delete table ip meowz_tproxy4_1_0"));
+        assert!(rs.starts_with("create table ip meowz_tproxy4_1_0\n"));
+        assert!(!rs.contains("add table"));
+        assert!(!rs.contains("delete table"));
         assert!(rs.contains("table ip meowz_tproxy4_1_0 {"));
         assert!(rs.contains("type route hook output priority mangle; policy accept;"));
         assert!(rs.contains("type filter hook prerouting priority mangle; policy accept;"));
@@ -674,7 +741,9 @@ mod tests {
         assert!(out.contains("ip daddr 198.18.0.0/15 meta mark set"));
         assert!(out.contains("tcp dport 53 jump dns_out"));
         assert!(out.contains("meta skuid 0 accept"));
-        assert!(out.trim_end().ends_with("accept\n  }"));
+        assert!(out
+            .trim_end()
+            .ends_with("accept comment \"meowz_tproxy4_1_0\"\n  }"));
     }
 
     #[test]
@@ -711,6 +780,7 @@ mod tests {
     #[test]
     fn probe_ruleset_and_flag_detection() {
         let dry = build_nft_probe_ruleset("meowz_tproxy4_probe_1_0", false, false);
+        assert!(dry.starts_with("create table ip meowz_tproxy4_probe_1_0\n"));
         assert!(!dry.contains("delete table"));
         assert!(dry.contains("meta mark & 0x10000000 == 0x10000000 accept"));
         assert!(dry.contains("meta skuid 0-0 accept"));
@@ -718,7 +788,9 @@ mod tests {
         assert!(dry.contains("meta l4proto tcp tproxy to 127.0.0.1:1 accept"));
 
         let live = build_nft_probe_ruleset("meowz_tproxy6_probe_1_0", true, true);
-        assert!(live.contains("delete table ip6 meowz_tproxy6_probe_1_0"));
+        assert!(live.starts_with("create table ip6 meowz_tproxy6_probe_1_0\n"));
+        assert!(live.ends_with("delete table ip6 meowz_tproxy6_probe_1_0\n"));
+        assert_eq!(live.matches("delete table").count(), 1);
         assert!(live.contains("return"));
         assert!(live.contains("meta l4proto udp tproxy to [::1]:1 accept"));
 
@@ -729,46 +801,156 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn stale_nft_table_matches_family_and_seq() {
-        let own = std::process::id();
-        assert!(stale_nft_table(
-            &format!("meowz_tproxy4_{own}_5"),
-            false,
-            own,
-            5
-        ));
-        assert!(!stale_nft_table(
-            &format!("meowz_tproxy4_{own}_4"),
-            false,
-            own,
-            5
-        ));
-        assert!(!stale_nft_table(
-            &format!("meowz_tproxy4_{own}_5"),
-            true,
-            own,
-            5
-        ));
-        assert!(stale_nft_table(
-            &format!("meowz_tproxy6_{own}_5"),
-            true,
-            own,
-            5
-        ));
-        assert!(stale_nft_table(
-            &format!("meowz_tproxy4_probe_{own}_5"),
-            false,
-            own,
-            5
-        ));
-        assert!(!stale_nft_table(
-            &format!("meowz_tproxy_{own}_5"),
-            false,
-            own,
-            5
-        ));
-        assert!(!stale_nft_table("other_table", false, own, 0));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod ownership {
+        use super::*;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        fn output(stdout: &str, stderr: &str) -> Output {
+            Output {
+                status: ExitStatus::from_raw(if stderr.is_empty() { 0 } else { 1 << 8 }),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            }
+        }
+
+        fn listing(guard: &NftFamilyGuard) -> String {
+            let mut plan = sample_plan();
+            plan.lan_ifaces = vec!["wlan+".into()];
+            let script = build_nft_ruleset(&guard.table, guard.v6, &plan);
+            script.split_once('\n').unwrap().1.to_owned()
+        }
+
+        #[test]
+        fn receipts_recover_only_exact_markers_and_labelled_rules() {
+            for v6 in [false, true] {
+                let guard = NftFamilyGuard::from_identity(v6, 123, 456);
+                let table = &guard.table;
+                let fam = nft_family(v6);
+                assert_eq!(guard.identity(), (123, 456));
+                let owned = listing(&guard);
+                assert!(owned_listing(fam, table, &owned));
+                assert!(owned_listing(
+                    fam,
+                    table,
+                    &owned.replace("priority mangle", "priority -150")
+                ));
+                assert!(!owned_listing(nft_family(!v6), table, &owned));
+                for (original, foreign) in [
+                    ("owner_", "other_"),
+                    ("comment", "counter"),
+                    ("chain output", "set ips {\n}\nchain output"),
+                    ("policy accept;", "policy accept;\n drop"),
+                    ("chain output", "chain external {\n}\nchain output"),
+                    ("chain output", "chain output {\n}\nchain output"),
+                ] {
+                    let changed = owned.replacen(original, foreign, 1);
+                    assert!(!owned_listing(fam, table, &changed), "{changed}");
+                }
+                assert!(!owned_listing(
+                    fam,
+                    table,
+                    owned.trim_end_matches(['\n', '}'])
+                ));
+            }
+        }
+
+        #[test]
+        fn update_and_cleanup_leave_external_replacements_untouched() {
+            let mut guard = NftFamilyGuard::from_identity(false, 123, 456);
+            let replaced = listing(&guard).replacen("comment", "counter", 1);
+            for next in [Some(&sample_plan()), None] {
+                for foreign in ["table ip meowz_tproxy4_123_456 {\n}", &replaced] {
+                    let err = guard
+                        .change(next, |args, script| {
+                            assert_eq!(args, ["list", "table", "ip", "meowz_tproxy4_123_456"]);
+                            assert!(script.is_none());
+                            Ok(output(foreign, ""))
+                        })
+                        .unwrap_err();
+                    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                    assert!(!guard.is_torn_down());
+                }
+            }
+        }
+
+        #[test]
+        fn checked_mutations_are_atomic_and_failed_cleanup_can_retry() {
+            let mut guard = NftFamilyGuard::from_identity(true, 123, 456);
+            let owned = listing(&guard);
+            let table = "meowz_tproxy6_123_456";
+            let delete =
+                format!("delete chain ip6 {table} owner_{table}\ndelete table ip6 {table}\n");
+            let plan = sample_plan();
+            let update = format!("{delete}{}", build_nft_ruleset(table, true, &plan));
+            for (next, expected, failure) in [
+                (Some(&plan), &update, ""),
+                (None, &delete, "Error: No such file or directory"),
+                (None, &delete, ""),
+            ] {
+                let mut calls = 0;
+                let result = guard.change(next, |args, script| {
+                    calls += 1;
+                    if calls == 1 {
+                        assert_eq!(args, ["list", "table", "ip6", table]);
+                        assert!(script.is_none());
+                        return Ok(output(&owned, ""));
+                    }
+                    assert_eq!(args, ["-f", "-"]);
+                    assert_eq!(script, Some(expected.as_str()));
+                    Ok(output("", failure))
+                });
+                assert_eq!(calls, 2);
+                assert_eq!(result.is_ok(), failure.is_empty());
+                assert_eq!(guard.is_torn_down(), next.is_none() && failure.is_empty());
+            }
+            guard
+                .change(None, |_, _| panic!("already torn down"))
+                .unwrap();
+        }
+
+        #[test]
+        fn failed_read_is_not_absence_and_missing_table_is_never_recreated() {
+            let mut guard = NftFamilyGuard::from_identity(false, 123, 456);
+            assert!(guard
+                .change(None, |_, _| Ok(output(
+                    "",
+                    "Error: Operation not permitted"
+                )))
+                .is_err());
+            assert!(!guard.is_torn_down());
+            for next in [Some(&sample_plan()), None] {
+                let result = guard.change(next, |args, script| {
+                    assert_eq!(args[0], "list");
+                    assert!(script.is_none());
+                    Ok(output("", "Error: No such file or directory"))
+                });
+                assert_eq!(result.is_ok(), next.is_none());
+                assert_eq!(guard.is_torn_down(), next.is_none());
+            }
+        }
+
+        #[test]
+        fn live_probe_collision_never_issues_a_separate_delete() {
+            let mut calls = 0;
+            let result = probe_with("meowz_tproxy4_probe_123_0", false, |args, script| {
+                calls += 1;
+                assert!(script
+                    .unwrap()
+                    .starts_with("create table ip meowz_tproxy4_probe_123_0\n"));
+                if calls == 1 {
+                    assert_eq!(args, ["-c", "-f", "-"]);
+                    return Ok(output("", "nft: invalid option -- 'c'"));
+                }
+                assert_eq!(args, ["-f", "-"]);
+                assert!(script
+                    .unwrap()
+                    .ends_with("delete table ip meowz_tproxy4_probe_123_0\n"));
+                Ok(output("", "Error: File exists"))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, 2);
+        }
     }
 }
