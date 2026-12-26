@@ -65,7 +65,24 @@ pub(crate) async fn query(
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let ScopedDnsAnswer::Wire(wire) = scope.query(wire).await? else {
+    // The attachment may retire independently of the resolver. A host
+    // implementation need not use the FFI bridge, so fence dispatch and
+    // the verdict here too, before Unowned can reach ordinary resolution.
+    let answer = if let Ok(epoch) = INGRESS_EPOCH.try_with(Clone::clone) {
+        let answer = tokio::select! {
+            biased;
+            () = epoch.retired() => return Err(io::ErrorKind::Interrupted.into()),
+            answer = scope.query(wire) => answer?,
+        };
+        // A callback may have retired the ingress during its final poll.
+        if !epoch.is_current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        answer
+    } else {
+        scope.query(wire).await?
+    };
+    let ScopedDnsAnswer::Wire(wire) = answer else {
         return Ok(None);
     };
     let mut decoder = BinDecoder::new(&wire);
@@ -124,6 +141,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Decision {
         Unowned,
+        RetireUnowned,
+        RetireReply,
         Answer(ResponseCode),
         NoData,
         InvalidId,
@@ -151,6 +170,18 @@ mod tests {
                 .unwrap_or(Decision::Unowned);
             match decision {
                 Decision::Unowned => Ok(ScopedDnsAnswer::Unowned),
+                Decision::RetireUnowned => {
+                    INGRESS_EPOCH.with(PacketEpoch::retire);
+                    Ok(ScopedDnsAnswer::Unowned)
+                }
+                Decision::RetireReply => {
+                    INGRESS_EPOCH.with(PacketEpoch::retire);
+                    Ok(ScopedDnsAnswer::Wire(
+                        response(&req, ResponseCode::NoError, Some(PRIVATE_IP))
+                            .to_vec()
+                            .unwrap(),
+                    ))
+                }
                 Decision::WrongSource => Err(io::ErrorKind::PermissionDenied.into()),
                 Decision::MissingWire => Ok(ScopedDnsAnswer::Wire(Vec::new())),
                 Decision::NoData => Ok(ScopedDnsAnswer::Wire(
@@ -245,6 +276,163 @@ mod tests {
         let scope = Arc::clone(&host);
         resolver.set_scoped_dns(scope).unwrap();
         host
+    }
+
+    // Run the real ordinary DnsClient against an in-memory packet endpoint.
+    // Count writes, not just tasks started or verdicts returned.
+    #[derive(Default)]
+    struct Ordinary {
+        health: meowz_common::ProxyHealth,
+        received: Arc<AtomicUsize>,
+    }
+
+    struct Reply {
+        received: Arc<AtomicUsize>,
+        response: parking_lot::Mutex<Option<(Vec<u8>, SocketAddr)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl meowz_common::ProxyPacketConn for Reply {
+        async fn write_packet(
+            &self,
+            data: &[u8],
+            addr: &SocketAddr,
+        ) -> meowz_common::Result<usize> {
+            let req = Message::from_vec(data).unwrap();
+            self.received.fetch_add(1, Ordering::Relaxed);
+            let reply = response(&req, ResponseCode::NoError, Some(ORDINARY_IP));
+            *self.response.lock() = Some((reply.to_vec().unwrap(), *addr));
+            Ok(data.len())
+        }
+        async fn read_packet(&self, data: &mut [u8]) -> meowz_common::Result<(usize, SocketAddr)> {
+            let (wire, addr) = self.response.lock().take().unwrap();
+            data[..wire.len()].copy_from_slice(&wire);
+            Ok((wire.len(), addr))
+        }
+        fn local_addr(&self) -> meowz_common::Result<SocketAddr> {
+            Ok(SocketAddr::from(([0; 4], 0)))
+        }
+        fn close(&self) -> meowz_common::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meowz_common::ProxyAdapter for Ordinary {
+        fn name(&self) -> &str {
+            "in-memory"
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn health(&self) -> &meowz_common::ProxyHealth {
+            &self.health
+        }
+        fn adapter_type(&self) -> meowz_common::AdapterType {
+            meowz_common::AdapterType::Direct
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_udp(
+            &self,
+            _: &meowz_common::Metadata,
+        ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
+            Ok(Box::new(Reply {
+                received: self.received.clone(),
+                response: Default::default(),
+            }))
+        }
+        async fn dial_tcp(
+            &self,
+            _: &meowz_common::Metadata,
+        ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
+            unreachable!("unexpected TCP retry")
+        }
+    }
+
+    impl meowz_common::Proxy for Ordinary {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meowz_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_ingress_retirement_fences_dispatch_and_unowned() {
+        let ordinary = Arc::new(Ordinary::default());
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            false,
+        );
+        let client =
+            DnsClient::udp(SocketAddr::from(([192, 0, 2, 53], 53))).with_proxy(ordinary.clone());
+        resolver.replace_main_for_test(vec![Arc::new(client)]);
+        let authority = authority(
+            &resolver,
+            &[
+                ("private.test.", Decision::Answer(ResponseCode::NoError)),
+                ("denied.test.", Decision::WrongSource),
+                ("stale.test.", Decision::RetireUnowned),
+                ("late.test.", Decision::RetireReply),
+            ],
+        );
+        for (name, retired, requests) in [
+            ("denied.test.", false, 1),
+            ("old.test.", true, 1),
+            ("stale.test.", false, 2),
+            ("late.test.", false, 3),
+        ] {
+            let ingress = PacketEpoch::default();
+            if retired {
+                ingress.retire();
+            }
+            let answer =
+                with_scoped_ingress(Some(ingress), ask(&resolver, name, RecordType::A)).await;
+            assert_eq!(
+                answer.metadata.response_code,
+                ResponseCode::ServFail,
+                "{name}"
+            );
+            assert!(answer.answers.is_empty());
+            assert_eq!(
+                authority.requests.load(Ordering::Relaxed),
+                requests,
+                "{name}"
+            );
+            assert_eq!(ordinary.received.load(Ordering::Relaxed), 0, "{name}");
+        }
+        let current = PacketEpoch::default();
+        let private = with_scoped_ingress(
+            Some(current.clone()),
+            ask(&resolver, "private.test.", RecordType::A),
+        )
+        .await;
+        assert_address(&private, PRIVATE_IP);
+        assert_eq!(ordinary.received.load(Ordering::Relaxed), 0);
+        let unowned = with_scoped_ingress(
+            Some(current),
+            ask(&resolver, "ordinary.test.", RecordType::A),
+        )
+        .await;
+        assert_address(&unowned, ORDINARY_IP);
+        assert_eq!(authority.requests.load(Ordering::Relaxed), 5);
+        assert_eq!(ordinary.received.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
