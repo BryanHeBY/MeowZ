@@ -338,7 +338,7 @@ async fn fetch(proxy: &dyn ProxyAdapter, url: &Url) -> ProbeResult {
     if head.framing == Framing::Chunked {
         // Keep GET's wire-size bound, including metadata.
         read_chunked(stream.take(GET_BODY_CAP as u64), |data| {
-            body.extend_from_slice(data)
+            body.extend_from_slice(data);
         })
         .await?;
     } else {
@@ -621,7 +621,7 @@ mod tests {
         for split in 0..=wire.len() {
             let mut body = Vec::new();
             read_chunked((&wire[..split]).chain(&wire[split..]), |data| {
-                body.extend_from_slice(data)
+                body.extend_from_slice(data);
             })
             .await
             .unwrap();
