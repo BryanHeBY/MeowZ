@@ -937,6 +937,7 @@ impl ProxyProvider {
         source: Source,
         ech: EchResolution,
         record: bool,
+        scope: CommitScope<'_>,
     ) -> Result<bool, anyhow::Error> {
         let strict = self.strict.load(Ordering::Relaxed);
         let hash = content_hash(&content);
@@ -979,7 +980,7 @@ impl ProxyProvider {
         } else {
             Payload::First
         };
-        self.commit(proxies);
+        self.commit(proxies, scope);
         *self.content_hash.lock() = Some((hash, strict));
         self.load_failed.store(false, Ordering::Release);
         // Committed bytes are retained for a fingerprint-only rebuild to
@@ -1052,7 +1053,7 @@ impl ProxyProvider {
     /// The cached set is served at once and revalidated in the background
     /// ([`Self::spawn_initial_fetch`]), so a restart neither waits on the
     /// feed nor keeps a stale generation past that first refetch.
-    async fn load_from_cache(&self) -> bool {
+    async fn load_from_cache(&self, scope: CommitScope<'_>) -> bool {
         let Vehicle::Http {
             cache_path: Some(path),
             ..
@@ -1073,7 +1074,7 @@ impl ProxyProvider {
             }
         };
         if let Err(e) = self
-            .ingest(content, Source::Cache, EchResolution::Resolve, true)
+            .ingest(content, Source::Cache, EchResolution::Resolve, true, scope)
             .await
         {
             warn!(provider = %self.name, path = ?path, error = %e, "ignoring unparseable provider cache");
@@ -1119,7 +1120,7 @@ impl ProxyProvider {
     /// tick or a manual refresh succeeds. Lenient mode can bind unusable
     /// nodes of supported protocols to unavailable placeholders.
     async fn initial_load(&self, strict: bool) -> anyhow::Result<bool> {
-        self.initial_load_impl(strict, true, EchResolution::Resolve)
+        self.initial_load_impl(strict, true, EchResolution::Resolve, CommitScope::Candidate)
             .await
     }
 
@@ -1134,7 +1135,7 @@ impl ProxyProvider {
     /// provider's detached first fetch owes the deferred pass (see
     /// [`ProxyProvider::ech_pending`]).
     async fn initial_load_unrecorded(&self, strict: bool) -> anyhow::Result<bool> {
-        self.initial_load_impl(strict, false, EchResolution::Defer)
+        self.initial_load_impl(strict, false, EchResolution::Defer, CommitScope::Candidate)
             .await
     }
 
@@ -1143,6 +1144,7 @@ impl ProxyProvider {
         strict: bool,
         record: bool,
         ech: EchResolution,
+        scope: CommitScope<'_>,
     ) -> anyhow::Result<bool> {
         let _generation = self.refresh_lock.lock().await;
         let (content, source) = match self.fetch_content(record).await {
@@ -1152,7 +1154,7 @@ impl ProxyProvider {
                 return Ok(false);
             }
         };
-        match self.ingest(content, source, ech, record).await {
+        match self.ingest(content, source, ech, record, scope).await {
             Ok(_) => Ok(true),
             Err(e) => {
                 if record {
@@ -1266,9 +1268,15 @@ impl ProxyProvider {
                         .context("building temporary tokio runtime for proxy-provider load")?;
                     rt.block_on(async {
                         let _generation = self.refresh_lock.lock().await;
-                        self.ingest(content, Source::Cache, EchResolution::Defer, false)
-                            .await
-                            .map(|_| ())
+                        self.ingest(
+                            content,
+                            Source::Cache,
+                            EchResolution::Defer,
+                            false,
+                            CommitScope::Candidate,
+                        )
+                        .await
+                        .map(|_| ())
                     })
                 })
             })
@@ -1299,6 +1307,7 @@ impl ProxyProvider {
                     Source::Fetched(userinfo),
                     EchResolution::Resolve,
                     true,
+                    CommitScope::Live,
                 )
                 .await
                 .map(|_| ())
@@ -1483,9 +1492,22 @@ impl ProxyProvider {
 
     /// Publish a freshly parsed node set — shared by `refresh` and the
     /// strict-gated initial load in [`load_proxy_providers`].
-    fn commit(&self, proxies: Vec<Arc<dyn Proxy>>) {
+    fn commit(&self, proxies: Vec<Arc<dyn Proxy>>, scope: CommitScope<'_>) {
         info!(provider = %self.name, count = proxies.len(), "proxy-provider refreshed");
-        let _publication = meowz_common::route_check::publishing();
+        // Candidate slots are private. Publishing a rejected rebuild here
+        // would needlessly invalidate probes of the still-active route.
+        // For a remote startup task, serialize this short swap with the
+        // deadline handoff so it cannot straddle exposure of the slot.
+        let handoff;
+        let live = match scope {
+            CommitScope::Candidate => false,
+            CommitScope::Live => true,
+            CommitScope::Startup(detached) => {
+                handoff = detached.lock();
+                *handoff
+            }
+        };
+        let _publication = live.then(meowz_common::route_check::publishing);
         // Main slot first, then the derived views — readers can never
         // observe new derived contents against a stale main slot.
         *self.slot.write() = proxies;
@@ -1749,6 +1771,7 @@ impl ProxyProvider {
                         Source::Fetched(userinfo),
                         EchResolution::Resolve,
                         true,
+                        CommitScope::Live,
                     )
                     .await
                 {
@@ -1778,10 +1801,16 @@ impl ProxyProvider {
     pub async fn acquire_initial(&self) -> anyhow::Result<()> {
         let _generation = self.refresh_lock.lock().await;
         let (content, source) = self.fetch_content(true).await.map_err(anyhow::Error::msg)?;
-        self.ingest(content, source, EchResolution::Resolve, true)
-            .await
-            .map(|_| ())
-            .inspect_err(|e| self.logbook_failed(&e.to_string()))
+        self.ingest(
+            content,
+            source,
+            EchResolution::Resolve,
+            true,
+            CommitScope::Live,
+        )
+        .await
+        .map(|_| ())
+        .inspect_err(|e| self.logbook_failed(&e.to_string()))
     }
 
     /// Consumes the deferred-initial-fetch flags: `true` once per provider
@@ -1970,16 +1999,27 @@ pub async fn load_proxy_providers_within(
             // offline). Its strict verdict therefore cannot differ
             // between validation and a real start.
             provider.initial_load(strict).await?;
-        } else if provider.load_from_cache().await {
+        } else if provider.load_from_cache(CommitScope::Candidate).await {
             provider.background_pending.store(true, Ordering::Relaxed);
         } else if !crate::is_offline_validate() {
             // Offline validation can use a local cache or an empty provider.
             // A remote feed must not block validation of the configuration.
             let fetching = Arc::clone(&provider);
+            let detached = Arc::new(Mutex::new(false));
             fetches.push((
                 name.clone(),
                 Arc::clone(&provider),
-                tokio::spawn(async move { fetching.initial_load(strict).await }),
+                Arc::clone(&detached),
+                tokio::spawn(async move {
+                    fetching
+                        .initial_load_impl(
+                            strict,
+                            true,
+                            EchResolution::Resolve,
+                            CommitScope::Startup(&detached),
+                        )
+                        .await
+                }),
             ));
         }
         result.insert(name.clone(), provider);
@@ -1988,7 +2028,7 @@ pub async fn load_proxy_providers_within(
     // Concurrent, so startup waits for the slowest feed rather than the sum
     // of them. Every wait shares one absolute deadline.
     let deadline_at = deadline.map(|d| tokio::time::Instant::now() + d);
-    for (name, provider, mut fetch) in fetches {
+    for (name, provider, detached, mut fetch) in fetches {
         let outcome = match deadline_at {
             None => Some((&mut fetch).await),
             Some(at) => tokio::time::timeout_at(at, &mut fetch).await.ok(),
@@ -2016,6 +2056,7 @@ pub async fn load_proxy_providers_within(
                 warn!(provider = %name,
                     "proxy-provider still fetching at the startup deadline; \
                      starting empty and finishing in the background");
+                *detached.lock() = true;
                 provider.background_pending.store(true, Ordering::Relaxed);
                 tokio::spawn(async move {
                     if let Ok(Err(e)) = fetch.await {
@@ -2079,6 +2120,15 @@ enum EchResolution {
     Defer,
 }
 
+/// Visibility of the slot being populated, independent of log recording.
+#[derive(Clone, Copy)]
+enum CommitScope<'a> {
+    Candidate,
+    Live,
+    /// A remote startup fetch can outlive the construction of its route map.
+    Startup(&'a Mutex<bool>),
+}
+
 /// Where a payload handed to [`ProxyProvider::ingest`] came from.
 #[derive(Clone, Copy)]
 enum Source {
@@ -2104,7 +2154,7 @@ async fn background_fetch_loop(provider: Weak<ProxyProvider>) {
     // A provider a config commit just created starts empty; a startup-loaded
     // one already tried its cache (this re-check is then a no-op).
     if let Some(p) = provider.upgrade() {
-        p.load_from_cache().await;
+        p.load_from_cache(CommitScope::Live).await;
     }
     let mut delay = BACKGROUND_RETRY_MIN;
     let mut failed_revalidations = 0;
@@ -2372,6 +2422,47 @@ mod tests {
             dialer_proxy: None,
             extra: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn candidate_load_preserves_route_revision_until_live_refresh() {
+        use meowz_common::route_check;
+
+        let _guard = route_check::test_isolate();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.yaml");
+        let raw = raw_file_provider("nodes.yaml");
+        let make_provider = || {
+            ProxyProvider::new(
+                "nodes",
+                &raw,
+                Some(dir.path()),
+                false,
+                true,
+                Default::default(),
+            )
+            .unwrap()
+        };
+        std::fs::write(&path, "proxies: [{name: previous, type: direct}]\n").unwrap();
+        let before = route_check::current_revision();
+        assert!(before.is_some());
+
+        let candidate = make_provider();
+        assert!(candidate.initial_load_unrecorded(true).await.unwrap());
+        assert_eq!(candidate.proxies()[0].name(), "previous");
+        assert_eq!(route_check::current_revision(), before);
+        drop(candidate);
+
+        let provider = make_provider();
+        assert!(provider.initial_load(true).await.unwrap());
+        assert_eq!(route_check::current_revision(), before);
+        std::fs::write(&path, "proxies: [{name: replacement, type: direct}]\n").unwrap();
+        provider.refresh().await.unwrap();
+        assert_eq!(provider.proxies()[0].name(), "replacement");
+        assert!(!route_check::probe_is_current(before));
+        let changed = route_check::current_revision();
+        provider.refresh().await.unwrap();
+        assert_eq!(route_check::current_revision(), changed);
     }
 
     #[tokio::test]
