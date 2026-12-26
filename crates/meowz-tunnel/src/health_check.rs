@@ -111,17 +111,16 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             Err(_) => return,
         };
 
-        // Weak capture: a tunnel that no external handle pins means the
-        // embedder dropped it — stop probing instead of keeping
-        // `TunnelInner` alive forever through this task (issue #514).
-        let Some(inner) = inner.upgrade() else {
+        // Keep the dialer registry alive via the route, but release the
+        // owner before any await. Otherwise the probe itself keeps its
+        // supervisor alive and prevents Drop from aborting the probe.
+        let Some(route) = inner.upgrade().map(|owner| owner.route()) else {
             debug!(
                 "health-check: tunnel dropped, stopping '{}'",
                 spec.group_name
             );
             return;
         };
-        let route = inner.route();
         let proxies = &route.proxies;
         let Some(group) = proxies.get(spec.group_name.as_str()).cloned() else {
             debug!(
@@ -159,9 +158,13 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             let mut phase = DefaultHasher::new();
             spec.group_name.hash(&mut phase);
             tokio::time::sleep(Duration::from_millis(phase.finish() % window_ms)).await;
-            if !Arc::ptr_eq(&route, &inner.route()) {
+            let Some(current) = inner.upgrade() else {
+                return;
+            };
+            if !Arc::ptr_eq(&route, &current.route()) {
                 continue;
             }
+            drop(current);
             // One global light probe at a time. A resume or reload can
             // wake many groups together, so skip a busy slot instead of
             // queuing a second burst on the radio.
@@ -916,6 +919,47 @@ mod tests {
         assert_eq!(replacement.dials(), 2, "first use must trigger a new round");
 
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_flight_probe_stops_only_when_last_tunnel_owner_drops() {
+        let _route_guard = meowz_common::route_check::test_isolate();
+        for keep_owner in [false, true] {
+            let tunnel = stub_tunnel();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut member = ProbeMock::named("member");
+            Arc::get_mut(&mut member).unwrap().first_probe = Some((Arc::clone(&release), true));
+            let group = Arc::new(meowz_proxy::FallbackGroup::new(
+                "lazy-fb",
+                vec![Arc::<ProbeMock>::clone(&member)],
+            ));
+            tunnel_with_lazy_fallback(&tunnel, &group, &[("member", Arc::clone(&member))]);
+            tunnel.reconcile_health_checks(&[HealthCheckSpec {
+                group_name: "lazy-fb".into(),
+                url: "http://probe.test/204".into(),
+                interval_secs: 60,
+                lazy: false,
+            }]);
+            let task = tunnel.inner().health_checks.lock().tasks["lazy-fb"]
+                .1
+                .abort_handle();
+            until(Duration::from_secs(1), || member.dials() == 1).await;
+            let weak = tunnel.weak_inner();
+            let owner = keep_owner.then(|| Arc::clone(tunnel.inner()));
+            drop(tunnel);
+            assert_eq!(weak.upgrade().is_some(), keep_owner);
+            release.notify_one();
+            if keep_owner {
+                until(Duration::from_secs(1), || {
+                    !member.delay_history().is_empty()
+                })
+                .await;
+            }
+            drop(owner);
+            until(Duration::from_secs(1), || task.is_finished()).await;
+            assert!(weak.upgrade().is_none());
+            assert_eq!(member.delay_history().len(), usize::from(keep_owner));
+        }
     }
 
     #[tokio::test(start_paused = true)]
