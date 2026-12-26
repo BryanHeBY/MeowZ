@@ -39,6 +39,12 @@ cargo test -p meowz-dns --lib
 cargo clippy --all-targets
 ```
 
+## Cleanup after verification
+
+Use a task-specific directory for temporary files. Once the task's builds
+and checks finish, remove its temporary files and any unused Cargo incremental
+cache it created. Preserve active builds and deliverables.
+
 ## Manual Real-Node Smoke Tests
 
 Real-node tests are opt-in and must never run in CI. Use this flow to test any
