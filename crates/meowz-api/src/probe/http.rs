@@ -13,7 +13,7 @@ use meowz_transport::{Stream, Transport as _};
 use rand::RngCore as _;
 use serde_json::json;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{timeout, timeout_at};
 
 /// One exit-IP source's attempt; the UI moves on to the next source after it.
@@ -231,41 +231,63 @@ fn parse_head(buf: &[u8]) -> Result<Option<(usize, Head)>, ProbeError> {
     )))
 }
 
-/// Decodes a chunked body. `None` until its last chunk has arrived.
-fn dechunk(raw: &[u8]) -> Result<Option<Vec<u8>>, ProbeError> {
-    let mut body = Vec::new();
-    let mut rest = raw;
+/// Decode one chunked stream without allocating a peer-declared chunk.
+/// GET keeps the (bounded) body, while download only counts its octets.
+async fn read_chunked(
+    input: impl AsyncRead + Unpin,
+    mut payload: impl FnMut(&[u8]),
+) -> Result<(), ProbeError> {
+    let mut reader = BufReader::with_capacity(64 * 1024, input);
+    let mut line = Vec::new();
+    let read_error = |e| ProbeError::failed(format!("read: {e}"));
     loop {
-        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
+        line.clear();
+        (&mut reader)
+            .take(HEAD_CAP as u64)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(read_error)?;
+        let mut left = match httparse::parse_chunk_size(&line) {
+            Ok(httparse::Status::Complete((len, size)))
+                if len == line.len() && line[0].is_ascii_hexdigit() =>
+            {
+                size
+            }
+            _ => return Err(ProbeError::failed("bad or incomplete chunk size")),
         };
-        let line = std::str::from_utf8(&rest[..line_end])
-            .map_err(|_| ProbeError::failed("bad chunk size"))?;
-        let size = line.split(';').next().unwrap_or_default().trim();
-        let size =
-            usize::from_str_radix(size, 16).map_err(|_| ProbeError::failed("bad chunk size"))?;
-        rest = &rest[line_end + 2..];
-        if size == 0 {
-            // Trailers are not read; the body is complete.
-            return Ok(Some(body));
+        if left == 0 {
+            break;
         }
-        if rest.len() < size + 2 {
-            return Ok(None);
+        while left > 0 {
+            // Keep the outer timeout observable even on an always-ready stream.
+            tokio::task::consume_budget().await;
+            let data = reader.fill_buf().await.map_err(read_error)?;
+            if data.is_empty() {
+                return Err(ProbeError::failed("connection closed mid-chunk"));
+            }
+            let n = left.min(data.len() as u64) as usize;
+            payload(&data[..n]);
+            reader.consume(n);
+            left -= n as u64;
         }
-        body.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).await.map_err(read_error)?;
+        if crlf != *b"\r\n" {
+            return Err(ProbeError::failed("bad chunk terminator"));
+        }
     }
-}
-
-/// The body as framed, or `None` while more is to come.
-fn complete_body(raw: &[u8], framing: Framing) -> Result<Option<Vec<u8>>, ProbeError> {
-    match framing {
-        Framing::Length(len) => Ok(usize::try_from(len)
-            .ok()
-            .filter(|len| raw.len() >= *len)
-            .map(|len| raw[..len].to_vec())),
-        Framing::Chunked => dechunk(raw),
-        Framing::UntilClose => Ok(None),
+    let mut trailers = reader.take(HEAD_CAP as u64);
+    loop {
+        line.clear();
+        trailers
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(read_error)?;
+        match line.as_slice() {
+            b"\r\n" => return Ok(()),
+            line if line.ends_with(b"\r\n") => {}
+            _ => return Err(ProbeError::failed("incomplete or oversized chunk trailers")),
+        }
     }
 }
 
@@ -311,26 +333,31 @@ async fn fetch(proxy: &dyn ProxyAdapter, url: &Url) -> ProbeResult {
     write_all(&mut conn, get_request(url).as_bytes()).await?;
     let mut raw = Vec::new();
     let head = read_head(&mut conn, &mut raw).await?;
-    let mut chunk = [0u8; 4096];
-    let body = loop {
-        if let Some(body) = complete_body(&raw, head.framing)? {
-            break body;
-        }
-        if raw.len() > GET_BODY_CAP {
-            return Err(ProbeError::failed("response body too large"));
-        }
-        let n = conn
-            .read(&mut chunk)
+    let stream = raw.as_slice().chain(conn);
+    let mut body = Vec::new();
+    if head.framing == Framing::Chunked {
+        // Keep GET's wire-size bound, including metadata.
+        read_chunked(stream.take(GET_BODY_CAP as u64), |data| {
+            body.extend_from_slice(data)
+        })
+        .await?;
+    } else {
+        let limit = match head.framing {
+            Framing::Length(len) => len.min(GET_BODY_CAP as u64 + 1),
+            _ => GET_BODY_CAP as u64 + 1,
+        };
+        stream
+            .take(limit)
+            .read_to_end(&mut body)
             .await
             .map_err(|e| ProbeError::failed(format!("read: {e}")))?;
-        if n == 0 {
-            if head.framing == Framing::UntilClose {
-                break raw;
-            }
+        if body.len() > GET_BODY_CAP {
+            return Err(ProbeError::failed("response body too large"));
+        }
+        if matches!(head.framing, Framing::Length(len) if len != body.len() as u64) {
             return Err(ProbeError::failed("connection closed mid-body"));
         }
-        raw.extend_from_slice(&chunk[..n]);
-    };
+    }
     Ok(json!({
         "status": head.status,
         "body": String::from_utf8_lossy(&body),
@@ -350,7 +377,7 @@ pub(super) async fn download(proxy: &dyn ProxyAdapter) -> ProbeResult {
 /// dial and handshakes stay out of the rate: `{"bytes": …, "ms": …}`.
 async fn download_from(proxy: &dyn ProxyAdapter, url: &Url, window: Duration) -> ProbeResult {
     let mut carry = Vec::new();
-    let (mut conn, head) = timeout(SETUP_TIMEOUT, async {
+    let (conn, head) = timeout(SETUP_TIMEOUT, async {
         let mut conn = open(proxy, url).await?;
         write_all(&mut conn, get_request(url).as_bytes()).await?;
         let head = read_head(&mut conn, &mut carry).await?;
@@ -361,25 +388,43 @@ async fn download_from(proxy: &dyn ProxyAdapter, url: &Url, window: Duration) ->
     if head.status != 200 {
         return Err(ProbeError::failed(format!("HTTP {}", head.status)));
     }
-    let limit = match head.framing {
-        Framing::Length(len) => len,
-        Framing::Chunked | Framing::UntilClose => u64::MAX,
-    };
+    sample_download(carry.as_slice().chain(conn), head.framing, window).await
+}
+
+async fn sample_download(
+    mut input: impl AsyncRead + Unpin,
+    framing: Framing,
+    window: Duration,
+) -> ProbeResult {
     let started = Instant::now();
-    let deadline = tokio::time::Instant::from_std(started + window);
-    let mut bytes = (carry.len() as u64).min(limit);
-    let mut buf = vec![0u8; 64 * 1024];
-    while bytes < limit {
-        match timeout_at(deadline, conn.read(&mut buf)).await {
-            Err(_) | Ok(Ok(0)) => break,
-            Ok(Ok(n)) => bytes += n as u64,
-            Ok(Err(e)) => return Err(ProbeError::failed(format!("read: {e}"))),
+    let deadline = tokio::time::Instant::now() + window;
+    let mut bytes = 0u64;
+    if framing == Framing::Chunked {
+        // At the deadline a partial sample is valid. An earlier EOF or
+        // framing error is a failed response, even after some payload.
+        let sample = read_chunked(input, |data| bytes += data.len() as u64);
+        if let Ok(result) = timeout_at(deadline, sample).await {
+            result?;
         }
+    } else {
+        let limit = match framing {
+            Framing::Length(len) => len,
+            _ => u64::MAX,
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        while bytes < limit && tokio::time::Instant::now() < deadline {
+            match timeout_at(deadline, input.read(&mut buf)).await {
+                Err(_) | Ok(Ok(0)) => break,
+                Ok(Ok(n)) => bytes += n as u64,
+                Ok(Err(e)) => return Err(ProbeError::failed(format!("read: {e}"))),
+            }
+        }
+        bytes = bytes.min(limit);
     }
     if bytes == 0 {
         return Err(ProbeError::failed("no data received"));
     }
-    Ok(json!({ "bytes": bytes.min(limit), "ms": millis(started.elapsed()) }))
+    Ok(json!({ "bytes": bytes, "ms": millis(started.elapsed()) }))
 }
 
 pub(super) async fn upload(proxy: &dyn ProxyAdapter) -> ProbeResult {
@@ -570,15 +615,72 @@ mod tests {
         assert!(parse_head(b"SSH-2.0-OpenSSH\r\n\r\n").is_err());
     }
 
-    #[test]
-    fn chunked_bodies() {
-        assert_eq!(dechunk(b"5\r\nhello\r\n").unwrap(), None);
-        assert_eq!(
-            dechunk(b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
-            Some(b"hello world".to_vec())
+    #[tokio::test]
+    async fn chunked_bodies() {
+        let wire = &b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: ignored\r\n\r\n"[..];
+        for split in 0..=wire.len() {
+            let mut body = Vec::new();
+            read_chunked((&wire[..split]).chain(&wire[split..]), |data| {
+                body.extend_from_slice(data)
+            })
+            .await
+            .unwrap();
+            assert_eq!(body, b"hello world");
+        }
+        let mut empty = Vec::new();
+        read_chunked(&b"0\r\n\r\n"[..], |data| empty.extend_from_slice(data))
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chunked_sample_counts_only_payload_and_rejects_incomplete_frames() {
+        let wire =
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n"[..];
+        for split in 0..=wire.len() {
+            let mut stream = (&wire[..split]).chain(&wire[split..]);
+            let mut carry = Vec::new();
+            let head = read_head(&mut stream, &mut carry).await.unwrap();
+            let value =
+                sample_download(carry.as_slice().chain(stream), head.framing, SAMPLE_WINDOW)
+                    .await
+                    .unwrap();
+            assert_eq!(value["bytes"], 4);
+        }
+        for invalid in [
+            &b"0\r\n\r\n"[..],
+            b"zz\r\n",
+            b"5\r\nhello\r\n",
+            b"4\r\ntes",
+            b"4\r\ntestxx0\r\n\r\n",
+            b"4\r\ntest\r\n0\r\nTrailer: partial",
+            b"FFFFFFFFFFFFFFFF\r\nx",
+            b"10000000000000000\r\nx",
+        ] {
+            let result = sample_download(invalid, Framing::Chunked, SAMPLE_WINDOW).await;
+            assert!(result.is_err(), "{invalid:?}");
+        }
+        let line = format!("1;{}\r\nx\r\n0\r\n\r\n", "a".repeat(HEAD_CAP));
+        assert!(
+            sample_download(line.as_bytes(), Framing::Chunked, SAMPLE_WINDOW)
+                .await
+                .is_err()
         );
-        assert_eq!(dechunk(b"0\r\n\r\n").unwrap(), Some(Vec::new()));
-        assert!(dechunk(b"zz\r\n").is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chunked_sample_stops_mid_chunk_at_the_window() {
+        let (client, mut server) = tokio::io::duplex(128);
+        server.write_all(b"800000\r\ndata").await.unwrap();
+        let start = tokio::time::Instant::now();
+        let value = sample_download(client, Framing::Chunked, SAMPLE_WINDOW)
+            .await
+            .unwrap();
+        assert_eq!(value["bytes"], 4);
+        assert!(start.elapsed() >= SAMPLE_WINDOW);
+        assert!(start.elapsed() < SAMPLE_WINDOW + Duration::from_millis(100));
+        drop(server);
     }
 
     /// Serves one canned response per connection, after reading the request
