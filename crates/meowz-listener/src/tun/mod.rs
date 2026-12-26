@@ -201,17 +201,30 @@ pub use outbound_binding::{StartupRoutePending, StartupRouteWait};
 /// Process-global serialization point for lwIP generations (issue #514).
 /// `NetStack::new` must not run while a previous core is still tearing
 /// down — aborted pump tasks are reaped asynchronously, so the core's
-/// `core_done` signal is the only reliable barrier. The mutex is held
-/// across the (synchronous) stack build so two listeners can never
-/// interleave through the gate.
+/// `core_done` signal is required even after the previous listener drops.
+/// Embedded devices also hold the admission lock until both packet pumps
+/// have released the device: in scoped mode the core can exit first.
 static PREVIOUS_CORE: tokio::sync::Mutex<Option<tokio::sync::watch::Receiver<bool>>> =
     tokio::sync::Mutex::const_new(None);
 
 /// Upper bound on waiting for a previous lwIP core's teardown. Teardown is
-/// a synchronous pcb sweep — well under a second — so this only bounds a
-/// wedged-core scenario; proceeding past it logs loudly because two live
-/// cores risk corrupting lwIP's process-global pcb lists.
+/// a synchronous pcb sweep, but the predecessor may also have an active
+/// device. A timeout must leave both barriers intact for the next caller.
 const PREVIOUS_CORE_TEARDOWN_WAIT: Duration = Duration::from_secs(10);
+
+type LwipAdmission = tokio::sync::MutexGuard<'static, Option<tokio::sync::watch::Receiver<bool>>>;
+
+async fn wait_for_lwip_admission() -> io::Result<LwipAdmission> {
+    let mut slot = PREVIOUS_CORE.lock().await;
+    // Borrow, never take: cancellation, timeout and failed construction
+    // must all leave the previous generation's barrier in place.
+    if let Some(done) = slot.as_mut() {
+        done.wait_for(|done| *done)
+            .await
+            .map_err(|_| io::Error::other("previous lwIP core did not acknowledge teardown"))?;
+    }
+    Ok(slot)
+}
 
 async fn acquire_lwip(
     mtu: u16,
@@ -220,44 +233,20 @@ async fn acquire_lwip(
     meowz_lwip::NetStack,
     meowz_lwip::TcpListener,
     Box<meowz_lwip::UdpSocket>,
+    LwipAdmission,
 )> {
-    let mut prev_slot = PREVIOUS_CORE.lock().await;
-    // Clone, not take: if this task is dropped mid-wait (startup
-    // timeout, `NetStack::new` error via `?`), the slot must keep the
-    // barrier so the next generation still gates on this core's
-    // teardown rather than building a second stack over a live one.
-    if let Some(mut prev_done) = prev_slot.clone() {
-        match timeout(
-            PREVIOUS_CORE_TEARDOWN_WAIT,
-            prev_done.wait_for(|done| *done),
-        )
+    let mut prev_slot = timeout(PREVIOUS_CORE_TEARDOWN_WAIT, wait_for_lwip_admission())
         .await
-        {
-            // Teardown signalled, or the core's sender vanished entirely
-            // (core panicked/exited without signalling — nothing left to
-            // wait on either way).
-            Ok(Err(_)) if scope.is_some() => {
-                return Err(io::Error::other(
-                    "previous lwIP core did not acknowledge teardown",
-                ));
-            }
-            Ok(_) => {}
-            // A still-living predecessor owns the process-global pcb
-            // lists `NetStack::new` is about to overwrite — proceeding
-            // is a data race on C state, not a recoverable wait. Fail
-            // the listener; the caller rolls `tun.enable` back.
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "previous lwIP core did not finish teardown within \
-                         {PREVIOUS_CORE_TEARDOWN_WAIT:?}; refusing to build \
-                         a second stack over live pcb globals"
-                    ),
-                ));
-            }
-        }
-    }
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "previous lwIP core did not finish teardown within \
+                     {PREVIOUS_CORE_TEARDOWN_WAIT:?}; refusing to build \
+                     a second stack over live pcb globals"
+                ),
+            )
+        })??;
     let stack = match scope {
         Some(scope) => meowz_lwip::NetStack::with_isolated_mtu(mtu, scope),
         None => meowz_lwip::NetStack::with_mtu(mtu),
@@ -268,7 +257,7 @@ async fn acquire_lwip(
     // gates on it — including the case where this listener is aborted
     // before readiness fires.
     *prev_slot = Some(stack.core_done());
-    Ok((stack, tcp_listener, udp_socket))
+    Ok((stack, tcp_listener, udp_socket, prev_slot))
 }
 
 pub mod embedded;
@@ -1226,7 +1215,9 @@ impl TunListener {
         // that reaping, so gate construction on the previous core's
         // `core_done` signal instead of trusting task ordering.
         let t_stack = Instant::now();
-        let (stack, tcp_listener, udp_socket) = acquire_lwip(cfg.mtu, None).await?;
+        // The managed device pumps retain both halves of the stack until
+        // the device is dropped (device::PumpEnd), so core_done suffices.
+        let (stack, tcp_listener, udp_socket, _) = acquire_lwip(cfg.mtu, None).await?;
         let core_done = stack.core_done();
 
         let stack_ms = t_stack.elapsed().as_secs_f64() * 1000.0;
