@@ -3004,6 +3004,48 @@ async fn put_configs_local_gates_precede_ech_preresolve() {
 }
 
 #[tokio::test]
+async fn force_reload_preserves_last_bootable_timer_config() {
+    let _globals_lane = process_globals_lane().await;
+    let limit = meowz_common::MAX_DURATION_SECS;
+    let initial = format!("tcp-connect-timeout: {limit}\nrules: ['MATCH,DIRECT']\n");
+    let state = test_state(meowz_config::parse_raw_yaml(&initial).unwrap());
+    let path = state.config_path.as_deref().unwrap();
+    std::fs::write(path, &initial).unwrap();
+    let too_long = limit + 1;
+    let mut invalid = vec![format!("tcp-connect-timeout: {too_long}\n")];
+    for kind in ["url-test", "fallback", "load-balance"] {
+        invalid.push(format!("proxy-groups:\n  - {{name: g, type: {kind}, proxies: [DIRECT], interval: {too_long}}}\n"));
+    }
+    for yaml in invalid {
+        for strict in [true, false] {
+            for force in [true, false] {
+                let input = format!("strict: {strict}\n{yaml}");
+                assert_eq!(
+                    put_config_yaml(&state, &input, force).await,
+                    StatusCode::BAD_REQUEST
+                );
+                let raw = state.raw_config.read();
+                assert!(raw.proxy_groups.is_none());
+                assert_eq!(raw.tcp_connect_timeout, Some(limit));
+                assert_eq!(std::fs::read_to_string(path).unwrap(), initial);
+            }
+        }
+    }
+    let save = create_router(state.clone())
+        .oneshot(
+            Request::post("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save.status(), StatusCode::OK);
+    let saved = meowz_config::load_raw_config(path).await.unwrap();
+    assert_eq!(saved.tcp_connect_timeout, Some(limit));
+    meowz_config::rebuild_from_raw(&saved).unwrap();
+}
+
+#[tokio::test]
 async fn force_reload_preserves_last_bootable_group_health_config() {
     use base64::Engine as _;
     let _globals_lane = process_globals_lane().await;

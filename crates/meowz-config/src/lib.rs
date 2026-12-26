@@ -4599,17 +4599,7 @@ fn build_proxy_layer(
     let ipv6 = effective_ipv6(raw.ipv6);
     let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
     let mut static_proxy_names = std::collections::HashSet::new();
-    // `tcp-connect-timeout` seconds feed `tokio::time::timeout` per dial —
-    // an absurd u64 overflows `Instant + Duration` and aborts the process
-    // (issue #648). Checked here, in the Result-returning scope, because the
-    // `make_direct` closure cannot propagate.
-    if let Some(secs) = raw.tcp_connect_timeout {
-        anyhow::ensure!(
-            secs <= meowz_common::MAX_DURATION_SECS,
-            "tcp-connect-timeout: {secs}s exceeds the {}s ceiling",
-            meowz_common::MAX_DURATION_SECS
-        );
-    }
+    validate_probe_durations(raw)?;
     // Built-in proxies — upstream registers DIRECT, REJECT, REJECT-DROP,
     // COMPATIBLE, PASS, PASS-RULE (`config.go` ~line 891).
     let make_direct = |compatible: bool| {
@@ -4737,17 +4727,6 @@ fn build_proxy_layer(
     for group in raw_groups {
         proxy_parser::adaptive_options(group)
             .map_err(|error| anyhow::anyhow!("proxy group '{}': {error}", group.name))?;
-        // `interval` (seconds) reaches `tokio::time::interval` in the
-        // health-check supervisor — an absurd u64 overflows
-        // `Instant + Duration` and, with `panic = "abort"`, kills the
-        // process. Subscription-controlled groups reach the same path
-        // (issue #648).
-        anyhow::ensure!(
-            group.interval.unwrap_or(0) <= meowz_common::MAX_DURATION_SECS,
-            "proxy group '{}': interval exceeds the {}s ceiling",
-            group.name,
-            meowz_common::MAX_DURATION_SECS
-        );
     }
 
     reject_declared_group_cycles(raw_groups)?;
@@ -17434,6 +17413,36 @@ fn group_health_url(group: &raw::RawProxyGroup) -> &str {
         .url
         .as_deref()
         .map_or("https://www.gstatic.com/generate_204", str::trim)
+}
+
+/// Timer limits are hard constraints even on forced reload. A lenient
+/// retry must never save an out-of-range interval or timeout verbatim.
+pub fn validate_probe_durations(raw: &raw::RawConfig) -> anyhow::Result<()> {
+    // `tcp-connect-timeout` seconds feed `tokio::time::timeout` per dial —
+    // an absurd u64 overflows `Instant + Duration` and aborts the process
+    // (issue #648). Checked here, in the Result-returning scope, because the
+    // `make_direct` closure cannot propagate.
+    if let Some(secs) = raw.tcp_connect_timeout {
+        anyhow::ensure!(
+            secs <= meowz_common::MAX_DURATION_SECS,
+            "tcp-connect-timeout: {secs}s exceeds the {}s ceiling",
+            meowz_common::MAX_DURATION_SECS
+        );
+    }
+    for group in raw.proxy_groups.as_deref().unwrap_or_default() {
+        // `interval` (seconds) reaches `tokio::time::interval` in the
+        // health-check supervisor — an absurd u64 overflows
+        // `Instant + Duration` and, with `panic = "abort"`, kills the
+        // process. Subscription-controlled groups reach the same path
+        // (issue #648).
+        anyhow::ensure!(
+            group.interval.unwrap_or(0) <= meowz_common::MAX_DURATION_SECS,
+            "proxy group '{}': interval exceeds the {}s ceiling",
+            group.name,
+            meowz_common::MAX_DURATION_SECS
+        );
+    }
+    Ok(())
 }
 
 /// Required by both cold startup and hot replacement, including forced PUT.

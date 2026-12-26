@@ -5804,7 +5804,9 @@ async fn put_configs(
             return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"));
         }
     };
-    if let Err(error) = meowz_config::validate_strict_group_health(&raw_config) {
+    if let Err(error) = meowz_config::validate_probe_durations(&raw_config)
+        .and_then(|()| meowz_config::validate_strict_group_health(&raw_config))
+    {
         return reload_rejected(StatusCode::BAD_REQUEST, &error.to_string());
     }
     let mode = match raw_config
