@@ -6492,6 +6492,54 @@ async fn fallback_probe_cannot_publish_after_automatic_handoff() {
 
 // ── A: single-proxy happy path ───────────────────────────────────────
 
+#[tokio::test(start_paused = true)]
+async fn pending_provider_probe_releases_registry_before_await() {
+    let _route_guard = meowz_common::route_check::test_isolate();
+    let state = test_state_default();
+    let decl = meowz_config::parse_raw_yaml(
+        "proxy-providers:\n  group:\n    type: inline\n    payload: [{name: a, type: direct}]\n",
+    )
+    .unwrap();
+    let provider = meowz_config::proxy_provider::ProxyProvider::new(
+        "group",
+        &decl.proxy_providers.unwrap()["group"],
+        None,
+        false,
+        false,
+        Default::default(),
+    )
+    .unwrap();
+    let a = TestAdapter::new(
+        "a",
+        DialBehavior::SleepThenOk(std::time::Duration::from_millis(100)),
+    );
+    let dials = Arc::clone(&a.dial_starts);
+    provider.slot.write().push(a.into_proxy());
+    state
+        .proxy_providers
+        .insert("group".into(), Arc::new(provider));
+    let pending = tokio::spawn(delay_req(
+        create_router(state.clone()),
+        format!(
+            "/providers/proxies/group/a/healthcheck?url={}&timeout=5000",
+            url_q()
+        ),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while dials.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!pending.is_finished());
+    assert!(matches!(
+        state.proxy_providers.try_get_mut("group"),
+        dashmap::try_result::TryResult::Present(_)
+    ));
+    assert_eq!(pending.await.unwrap().status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn a1_get_proxy_delay_ok_records_delay() {
     let _route_guard = meowz_common::route_check::test_isolate();

@@ -7665,7 +7665,13 @@ async fn provider_proxy_healthcheck(
         Err(response) => return *response,
     };
     let revision = meowz_common::route_check::current_revision();
-    let Some(provider) = state.proxy_providers.get(&provider_name) else {
+    // Never retain a registry shard guard across a potentially slow probe.
+    // Reload replaces entries synchronously on the same executor.
+    let Some(provider) = state
+        .proxy_providers
+        .get(&provider_name)
+        .map(|p| Arc::clone(p.value()))
+    else {
         return msg_err(StatusCode::NOT_FOUND, "Resource not found");
     };
     let Some(proxy) = provider
