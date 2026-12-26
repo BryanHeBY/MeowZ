@@ -7,8 +7,6 @@
 use std::fmt::Write as _;
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::io::Write as _;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::process::{Command, Output, Stdio};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::Ordering;
@@ -409,7 +407,7 @@ fn run_nft(args: &[&str], script: Option<&str>) -> io::Result<Output> {
             Command::new(bin).env("LC_ALL", "C").args(args).output()
         });
     };
-    let mut child = run_cmd_with_android_fallback("nft", |bin| {
+    let child = run_cmd_with_android_fallback("nft", |bin| {
         Command::new(bin)
             .args(args)
             .stdin(Stdio::piped())
@@ -417,14 +415,7 @@ fn run_nft(args: &[&str], script: Option<&str>) -> io::Result<Output> {
             .stderr(Stdio::piped())
             .spawn()
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(script.as_bytes()) {
-            if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(e);
-            }
-        }
-    }
-    child.wait_with_output()
+    super::finish_batch(child, script)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

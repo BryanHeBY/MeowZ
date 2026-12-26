@@ -102,7 +102,7 @@ impl Transport for Netlink {
         flags: u16,
     ) -> io::Result<Vec<RouteNetlinkMessage>> {
         let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
-        let mut rows = Vec::new();
+
         self.sequence = self.sequence.wrapping_add(1);
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | flags;
@@ -113,8 +113,24 @@ impl Transport for Netlink {
         packet.serialize(&mut buf);
         self.socket.send(&buf, 0)?;
 
+        // Keep a negative ACK distinct from a lost ACK. A receive or
+        // decode error after a successful send cannot prove rejection.
+        match self.reply(dump) {
+            Ok(reply) => reply,
+            Err(e) if flags & NLM_F_CREATE != 0 => Err(super::unconfirmed(e)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Netlink {
+    fn reply(&self, dump: bool) -> io::Result<io::Result<Vec<RouteNetlinkMessage>>> {
+        let mut rows = Vec::new();
         loop {
-            let (recv_buf, sender) = self.socket.recv_from_full()?;
+            let (recv_buf, sender) = match self.socket.recv_from_full() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                reply => reply?,
+            };
             if sender.port_number() != 0 {
                 continue;
             }
@@ -140,15 +156,15 @@ impl Transport for Netlink {
                 }
                 match msg.payload {
                     NetlinkPayload::InnerMessage(row) if dump => rows.push(row),
-                    NetlinkPayload::Done(done) if dump && done.code == 0 => return Ok(rows),
+                    NetlinkPayload::Done(done) if dump && done.code == 0 => return Ok(Ok(rows)),
                     NetlinkPayload::Done(_) | NetlinkPayload::Overrun(_) => {
                         return Err(io::Error::other("incomplete netlink reply"))
                     }
                     NetlinkPayload::Error(e) => {
                         return match e.code {
-                            None if !dump => Ok(rows),
+                            None if !dump => Ok(Ok(rows)),
                             None => Err(io::Error::other("missing dump completion")),
-                            Some(_) => Err(e.to_io()),
+                            Some(_) => Ok(Err(e.to_io())),
                         };
                     }
                     _ => {}
@@ -168,14 +184,26 @@ pub(super) fn probe_family_policy_routing(v6: bool) -> io::Result<()> {
     let mut nl = Netlink::open()?;
     let mut query = RuleMessage::default();
     query.header.family = family(v6);
-    nl.request(RouteNetlinkMessage::GetRule(query), NLM_F_DUMP)
-        .map(drop)
+    let dump = nl.request(RouteNetlinkMessage::GetRule(query), NLM_F_DUMP)?;
+    require_protocol(&dump, v6)
+}
+
+fn require_protocol(dump: &[RouteNetlinkMessage], v6: bool) -> io::Result<()> {
+    if dump.iter().any(|m|matches!(m,RouteNetlinkMessage::NewRule(r)
+        if r.header.family==family(v6) && r.attributes.iter().any(|a|matches!(a,RuleAttribute::Protocol(_))))) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::Unsupported,"cannot verify FRA_PROTOCOL support"))
+    }
 }
 
 // The bits are ACK receipts, not a desired state. A successful dump alone
 // (even a byte-for-byte match) never adds an object to this set.
 const ROUTE: u8 = 1;
 const RULE: u8 = 2;
+// Never treat a lost ACK as a receipt. Keep dependencies until an
+// independent dump confirms the unacknowledged object is absent.
+const UNKNOWN: u8 = 4;
 const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,17 +342,13 @@ impl RoutePolicyGuard {
         let mut query = RuleMessage::default();
         query.header.family = family(v6);
         let dump = nl.request(RouteNetlinkMessage::GetRule(query), NLM_F_DUMP)?;
-        let mut has_protocol = false;
+        require_protocol(&dump, v6)?;
         let mut rules = Vec::new();
         for msg in dump {
             if let RouteNetlinkMessage::NewRule(r) = msg {
                 if r.header.family != family(v6) {
                     continue;
                 }
-                has_protocol |= r
-                    .attributes
-                    .iter()
-                    .any(|a| matches!(a, RuleAttribute::Protocol(_)));
                 if rule_table(&r) == self.table
                     || r.attributes
                         .contains(&RuleAttribute::Priority(self.priority))
@@ -332,14 +356,6 @@ impl RoutePolicyGuard {
                     rules.push(r);
                 }
             }
-        }
-        // Old kernels may silently discard FRA_PROTOCOL. Never create a
-        // rule that we cannot subsequently identify.
-        if !has_protocol {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "cannot verify FRA_PROTOCOL support",
-            ));
         }
         Ok(rules)
     }
@@ -376,12 +392,22 @@ impl RoutePolicyGuard {
             }
             let v6 = i == 1;
             checkpoint(None)?;
-            nl.request(RouteNetlinkMessage::NewRoute(self.route(v6)), CREATE)?;
+            if let Err(e) = nl.request(RouteNetlinkMessage::NewRoute(self.route(v6)), CREATE) {
+                if super::is_unconfirmed(&e) {
+                    self.owned[i] |= UNKNOWN;
+                }
+                return Err(e);
+            }
             self.owned[i] |= ROUTE;
             checkpoint(Some(self))?;
             self.check_route(nl, v6)?;
             checkpoint(None)?;
-            nl.request(RouteNetlinkMessage::NewRule(self.rule(v6)), CREATE)?;
+            if let Err(e) = nl.request(RouteNetlinkMessage::NewRule(self.rule(v6)), CREATE) {
+                if super::is_unconfirmed(&e) {
+                    self.owned[i] |= UNKNOWN;
+                }
+                return Err(e);
+            }
             self.owned[i] |= RULE;
             checkpoint(Some(self))?;
         }
@@ -425,22 +451,39 @@ impl RoutePolicyGuard {
         self.release_on(&mut Netlink::open()?)
     }
 
+    fn owned_route_present(&self, nl: &mut impl Transport, v6: bool) -> io::Result<bool> {
+        let mut routes = self.routes(nl, v6)?;
+        if routes.is_empty() {
+            return Ok(false);
+        }
+        // EXCL is scoped to a metric. A concurrent writer may have
+        // created a different metric between preflight and our ACK.
+        routes.retain(|r| r.attributes.contains(&RouteAttribute::Priority(self.nonce)));
+        if routes.len() != 1 || !same_route(routes.remove(0), &self.route(v6)) {
+            return Err(conflict(v6, "local route"));
+        }
+        Ok(true)
+    }
+
     fn release_family(&mut self, nl: &mut impl Transport, i: usize) -> io::Result<()> {
         let v6 = i == 1;
         if self.owned[i] == 0 {
             return Ok(());
         }
-        let mut routes = self.routes(nl, v6)?;
-        // EXCL is scoped to a metric, not the entire table. A concurrent
-        // creator with another metric may have won after our preflight.
-        // Roll back just our ACKed route, never its sibling.
-        let present = !routes.is_empty();
-        if present {
-            routes.retain(|r| r.attributes.contains(&RouteAttribute::Priority(self.nonce)));
-            if routes.len() != 1 || !same_route(routes.remove(0), &self.route(v6)) {
-                return Err(conflict(v6, "local route"));
+        if self.owned[i] & UNKNOWN != 0 {
+            if self.owned[i] & ROUTE == 0 {
+                if !self.routes(nl, v6)?.is_empty() {
+                    return Err(conflict(v6, "unconfirmed route"));
+                }
+                self.owned[i] = 0;
+                return Ok(());
             }
+            if !self.rules(nl, v6)?.is_empty() {
+                return Err(conflict(v6, "unconfirmed rule"));
+            }
+            self.owned[i] &= !UNKNOWN;
         }
+        let present = self.owned_route_present(nl, v6)?;
         if self.owned[i] & RULE != 0 {
             let mut rules = self.rules(nl, v6)?;
             if !rules.is_empty() {
@@ -451,17 +494,9 @@ impl RoutePolicyGuard {
             }
             self.owned[i] &= !RULE;
         }
-        if present {
-            // Refetch after the rule ACK. Do not delete a replacement that
-            // arrived during teardown even if it retained our metric.
-            let mut routes = self.routes(nl, v6)?;
-            routes.retain(|r| r.attributes.contains(&RouteAttribute::Priority(self.nonce)));
-            if !routes.is_empty() {
-                if routes.len() != 1 || !same_route(routes.remove(0), &self.route(v6)) {
-                    return Err(conflict(v6, "local route"));
-                }
-                delete(nl, RouteNetlinkMessage::DelRoute(self.route(v6)))?;
-            }
+        // A replacement may have arrived during the rule ACK.
+        if present && self.owned_route_present(nl, v6)? {
+            delete(nl, RouteNetlinkMessage::DelRoute(self.route(v6)))?;
         }
         self.owned[i] = 0;
         Ok(())
@@ -475,6 +510,10 @@ impl RoutePolicyGuard {
             }
         }
         error.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn awaiting_ack(&self) -> bool {
+        self.owned.iter().any(|bits| bits & UNKNOWN != 0)
     }
 
     pub(super) fn is_torn_down(&self) -> bool {

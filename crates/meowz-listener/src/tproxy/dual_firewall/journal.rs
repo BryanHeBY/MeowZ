@@ -194,7 +194,7 @@ impl Journal {
         if policy.lo == 0
             || policy.nonce == 0
             || policy.is_torn_down()
-            || policy.owned.iter().any(|v| !matches!(v, 0 | 1 | 3))
+            || policy.owned.iter().any(|v| !matches!(v, 0 | 1 | 3 | 4 | 5))
         {
             return Err(invalid());
         }
@@ -219,7 +219,10 @@ mod tests {
 
     #[test]
     fn receipts_are_private_and_bound_to_the_original_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("owner");
         let mut j = Journal::acquire(&path).unwrap();
         let p = RoutePolicyGuard {
@@ -251,7 +254,10 @@ mod tests {
 
     #[test]
     fn interrupted_create_or_torn_receipt_never_authorizes_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("owner");
         let mut j = Journal::acquire(&path).unwrap();
         j.begin().unwrap();

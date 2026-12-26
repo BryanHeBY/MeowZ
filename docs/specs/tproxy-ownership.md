@@ -78,7 +78,10 @@ Teardown stops marking before withdrawing rules, then removes local routes.
 A fresh dump must confirm the generation and exact selectors, including
 attributes that a kernel delete might otherwise treat as wildcards.
 Ambiguous dumps, ownership changes and backend errors leave cleanup pending.
-An incomplete dump is never treated as absence. The two firewall backends
+An incomplete dump is never treated as absence. A lost create ACK gives no
+delete authority. Retry checks for absence before withdrawing dependencies.
+If the firewall tool exits without reporting a verdict, keep the pending
+journal and check the namespace before any further action. The two firewall backends
 require unique instance names and object markers. nftables checks a marker
 chain in the same transaction. iptables requires comment matching, -S and
 restore --test/--noflush, and removes individual rules without flushing

@@ -32,6 +32,57 @@ pub(super) fn random_id() -> io::Result<u32> {
     Ok(u32::from_ne_bytes(bytes).max(1))
 }
 
+/// An error after dispatch with no reliable kernel or process verdict.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Debug)]
+struct Unconfirmed(io::Error);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unconfirmed TPROXY mutation, check ownership before retry: {}",
+            self.0
+        )
+    }
+}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl std::error::Error for Unconfirmed {}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn unconfirmed(e: io::Error) -> io::Error {
+    io::Error::other(Unconfirmed(e))
+}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_unconfirmed(e: &io::Error) -> bool {
+    let Some(inner) = e.get_ref() else {
+        return false;
+    };
+    inner.is::<Unconfirmed>()
+}
+
+/// A child that disappeared after reading its batch might have committed.
+/// Always reap it and do not let a missing verdict clear a pending journal.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn finish_batch(mut child: std::process::Child, script: &str) -> io::Result<std::process::Output> {
+    use std::io::Write;
+    let write = child
+        .stdin
+        .take()
+        .expect("piped firewall input")
+        .write_all(script.as_bytes());
+    let out = child.wait_with_output().map_err(unconfirmed)?;
+    if out.status.code().is_none() {
+        return Err(unconfirmed(io::Error::other(format!(
+            "firewall command terminated: {}",
+            out.status
+        ))));
+    }
+    if out.status.success() {
+        write.map_err(unconfirmed)?;
+    }
+    Ok(out)
+}
+
 /// Shared implementation behind `run_cmd_with_android_fallback` so fallback
 /// behavior can be unit-tested on non-Android hosts.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
@@ -394,6 +445,13 @@ impl TproxyFirewall {
             journal,
         };
         if let Err(cause) = resources.install(&plan, &caps) {
+            // An indeterminate firewall submission may already be marking.
+            // There is no creation receipt for that backend. Keep the pending
+            // record and dependent routes for explicit reconciliation.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if is_unconfirmed(&cause) && !resources.policy.awaiting_ack() {
+                return Err(cause);
+            }
             return match resources.release() {
                 Ok(()) => Err(cause),
                 Err(cleanup) => Err(io::Error::new(

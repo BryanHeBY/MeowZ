@@ -25,6 +25,8 @@ struct Fake {
     fail_once: Option<(Op, AddressFamily, i32)>,
     no_rule_protocol: bool,
     replace_after_rule_delete: bool,
+    change_metric: bool,
+    lose_ack: Option<Op>,
     competing_route: Option<RouteMessage>,
 }
 
@@ -138,11 +140,24 @@ impl Transport for Fake {
                     .position(|row| row == &r)
                     .expect("unowned rule delete");
                 self.rules.remove(i);
+                if self.change_metric {
+                    for attr in &mut self.routes[0].attributes {
+                        if let RouteAttribute::Priority(metric) = attr {
+                            *metric += 1;
+                        }
+                    }
+                }
                 if self.replace_after_rule_delete {
                     self.routes[0].header.protocol = RouteProtocol::Static;
                 }
             }
             _ => unreachable!(),
+        }
+        if self.lose_ack == Some(op) {
+            self.lose_ack = None;
+            return Err(super::super::unconfirmed(io::Error::from_raw_os_error(
+                libc::ENOBUFS,
+            )));
         }
         Ok(rows)
     }
@@ -449,7 +464,11 @@ fn second_instance_and_late_cleanup_cannot_take_each_others_objects() {
 #[test]
 fn recovery_requires_a_locked_receipt_and_rechecks_kernel_state() {
     use super::super::{journal::Journal, TproxyFirewall};
-    let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let path = dir.path().join("lease");
     let mut nl = Fake::default();
     let mut g = guard(12345);
@@ -489,4 +508,38 @@ fn recovery_requires_a_locked_receipt_and_rechecks_kernel_state() {
     drop(retry);
     TproxyFirewall::cleanup_stale_with_journal(&path).unwrap();
     assert!(Journal::acquire(&path).is_ok());
+}
+
+#[test]
+fn no_authority_from_a_lost_ack_and_no_early_withdrawal() {
+    for op in [Op::AddRoute, Op::AddRule] {
+        let mut nl = Fake {
+            lose_ack: Some(op),
+            ..Default::default()
+        };
+        let mut g = guard(9090);
+        assert!(g.install_on(&mut nl, [true, false], |_| Ok(())).is_err());
+        nl.writes.clear();
+        assert!(g.release_on(&mut nl).is_err());
+        assert!(nl.writes.is_empty());
+        assert_eq!(nl.routes.len(), 1);
+        assert!(!g.is_torn_down());
+        match op {
+            Op::AddRule => nl.rules.clear(),
+            Op::AddRoute => nl.routes.clear(),
+            _ => unreachable!(),
+        }
+        g.release_on(&mut nl).unwrap();
+        assert!(g.is_torn_down());
+        assert!(nl.routes.is_empty());
+    }
+}
+
+#[test]
+fn new_metric_during_rule_ack_is_not_reported_as_cleanup() {
+    let (mut g, mut nl) = installed();
+    nl.change_metric = true;
+    assert!(g.release_on(&mut nl).is_err());
+    assert_eq!(g.owned, [ROUTE, 0]);
+    assert_eq!(nl.writes, [(Op::DeleteRule, AddressFamily::Inet)]);
 }

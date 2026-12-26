@@ -7,8 +7,6 @@
 use std::fmt::Write as _;
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::io::Write as _;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::process::{Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tracing::info;
@@ -455,13 +453,28 @@ impl Rules {
                 } else {
                     let mut tokens = args.split_whitespace();
                     let mut incoming = None;
+                    let mut quoted = false;
                     while let Some(token) = tokens.next() {
+                        // A quoted xt_comment may contain text such as "-j CHAIN".
+                        if token.contains('"') || quoted {
+                            let mut escaped = false;
+                            for b in token.bytes() {
+                                if !escaped && b == b'"' {
+                                    quoted = !quoted;
+                                }
+                                escaped = !escaped && b == b'\\';
+                            }
+                            continue;
+                        }
                         if matches!(token, "-j" | "-g" | "--jump" | "--goto") {
                             if let Some(target) = tokens.next().filter(|t| ours(t)) {
                                 incoming = Some(target);
                                 break;
                             }
                         }
+                    }
+                    if quoted {
+                        return Err(conflict(source));
                     }
                     let Some(target) = incoming else { continue };
                     let idx = if source == "OUTPUT" && target == names.out {
@@ -531,7 +544,17 @@ impl Rules {
     /// with another creator, unlike :CHAIN which flushes even with --noflush.
     fn transition_to(&self, next: &Self) -> String {
         let mut batch = String::from("*mangle\n");
+        // Leave existing hooks in place on update: removing/re-appending
+        // would move them past rules installed later by another manager.
+        let unchanged_hook = |spec: &String| {
+            (spec.starts_with("OUTPUT ") || spec.starts_with("PREROUTING "))
+                && self.specs.contains(spec)
+                && next.specs.contains(spec)
+        };
         for spec in &self.specs {
+            if unchanged_hook(spec) {
+                continue;
+            }
             let _ = writeln!(batch, "-D {spec}");
         }
         for chain in &self.chains {
@@ -545,6 +568,9 @@ impl Rules {
             }
         }
         for spec in &next.specs {
+            if unchanged_hook(spec) {
+                continue;
+            }
             let _ = writeln!(batch, "-A {spec}");
         }
         batch.push_str("COMMIT\n");
@@ -594,7 +620,7 @@ fn run_ipt_restore_once(
     args: &[&str],
     script: &str,
 ) -> io::Result<std::process::Output> {
-    let mut child = run_cmd_with_android_fallback(cmd, |bin| {
+    let child = run_cmd_with_android_fallback(cmd, |bin| {
         Command::new(bin)
             .args(args)
             .stdin(Stdio::piped())
@@ -602,21 +628,19 @@ fn run_ipt_restore_once(
             .stderr(Stdio::piped())
             .spawn()
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(script.as_bytes()) {
-            if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(e);
-            }
-        }
-    }
-    child.wait_with_output()
+    super::finish_batch(child, script)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn run_ipt_restore(v6: bool, script: &str, test_only: bool) -> io::Result<()> {
     let cmd = ipt_restore_cmd(v6);
-    restore_with(test_only, |args| run_ipt_restore_once(cmd, args, script))
-        .map_err(|e| io::Error::new(e.kind(), format!("{cmd} failed: {e}")))
+    restore_with(test_only, |args| run_ipt_restore_once(cmd, args, script)).map_err(|e| {
+        if super::is_unconfirmed(&e) {
+            e
+        } else {
+            io::Error::new(e.kind(), format!("{cmd} failed: {e}"))
+        }
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -978,6 +1002,14 @@ mod tests {
     }
 
     #[test]
+    fn quoted_jump_text_does_not_own_or_interfere_with_other_rules() {
+        let names = ChainNames::new(42, 0);
+        let unrelated =
+            format!(r#"{BASE}-A INPUT -m comment --comment "debug -j MZ_TPO_42_0 here" -j ACCEPT"#);
+        assert!(Rules::inspect(&names, &unrelated).unwrap().is_empty());
+    }
+
+    #[test]
     fn changed_chains_or_jumps_are_not_claimed_for_update_or_removal() {
         let names = ChainNames::new(42, 0);
         let rules = Rules::for_plan(&names, false, &sample_plan());
@@ -1008,6 +1040,8 @@ mod tests {
         plan.lan_ifaces.push("wlan+".to_owned());
         let after = Rules::for_plan(&names, true, &plan);
         let batch = before.transition_to(&after);
+        assert!(!batch.contains(" OUTPUT "));
+        assert!(!batch.contains(" PREROUTING "));
         assert!(idx(&batch, "-D MZ_TPD_42_0 ") < idx(&batch, "-X MZ_TPD_42_0"));
         assert!(idx(&batch, "-N MZ_TPL_42_0") < idx(&batch, "-A MZ_TPL_42_0 "));
         assert!(!batch.contains("-F "));
