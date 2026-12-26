@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use meowz_common::packet_epoch::PacketEpoch;
 use meowz_listener::tun::embedded::PacketDevice;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
 use crate::engine::AttachmentState;
@@ -237,10 +237,22 @@ impl PacketQueues {
     }
 }
 
-fn queues(attachment: Option<&AttachmentHandle>) -> Result<&Queues, Status> {
+fn queues(
+    attachment: Option<&AttachmentHandle>,
+) -> Result<(&Queues, MutexGuard<'_, State>), Status> {
     let attachment = attachment.ok_or(Status::Invalid)?;
+    // Recheck lifecycle after any wait behind another batch. Finishing is
+    // already terminal for I/O: the exit callback may still be running, but
+    // no pump remains to consume a submission or satisfy a new readiness arm.
+    let locked = attachment
+        .packets
+        .as_deref()
+        .map(|queues| (queues, queues.state.lock()));
     if attachment.stop.is_cancelled()
-        || matches!(*attachment.state.borrow(), AttachmentState::Stopped(_))
+        || matches!(
+            *attachment.state.borrow(),
+            AttachmentState::Finishing(_) | AttachmentState::Stopped(_)
+        )
         || attachment
             .scope
             .as_ref()
@@ -248,7 +260,7 @@ fn queues(attachment: Option<&AttachmentHandle>) -> Result<&Queues, Status> {
     {
         return Err(Status::Closed);
     }
-    attachment.packets.as_deref().ok_or(Status::Unsupported)
+    locked.ok_or(Status::Unsupported)
 }
 
 /// # Safety
@@ -315,11 +327,10 @@ pub unsafe extern "C" fn meowz_packets_arm(
     if interests & !(READABLE | WRITABLE) != 0 {
         return Status::Invalid;
     }
-    let queues = match queues(unsafe { handle.as_ref() }) {
+    let (queues, mut state) = match queues(unsafe { handle.as_ref() }) {
         Ok(value) => value,
         Err(status) => return status,
     };
-    let mut state = queues.state.lock();
     if state.discard_retired() {
         queues.output_space.notify_one();
     }
@@ -344,11 +355,10 @@ pub unsafe extern "C" fn meowz_packets_submit(
         return Status::Invalid;
     }
     let attachment = unsafe { handle.as_ref() };
-    let queues = match queues(attachment) {
+    let (queues, mut state) = match queues(attachment) {
         Ok(value) => value,
         Err(status) => return status,
     };
-    let mut state = queues.state.lock();
     // All packets in this queue inherit its attachment's immutable epoch.
     // Hold the admission guard through the accepted-prefix copy.
     let _scope_guard = match attachment.and_then(|attachment| attachment.scope.as_ref()) {
@@ -390,11 +400,10 @@ pub unsafe extern "C" fn meowz_packets_drain(
     if packets.is_null() || capacity > CAPACITY {
         return Status::Invalid;
     }
-    let queues = match queues(unsafe { handle.as_ref() }) {
+    let (queues, mut state) = match queues(unsafe { handle.as_ref() }) {
         Ok(value) => value,
         Err(status) => return status,
     };
-    let mut state = queues.state.lock();
     for buffer in unsafe { std::slice::from_raw_parts_mut(packets, capacity) } {
         loop {
             let Some(packet) = state.output.front() else {
@@ -435,6 +444,113 @@ fn copy_output(packet: &OutputPacket, buffer: &mut Buffer) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(scope: Option<PacketEpoch>) -> (EngineHandle, AttachmentHandle, PacketQueues) {
+        let (engine, mut attachment, _) = attachment::tests::fixture(scope);
+        let queues = Arc::new(Queues {
+            state: Mutex::default(),
+            input_added: Notify::new(),
+            output_space: Notify::new(),
+            context: 0,
+            notify: None,
+            #[cfg(feature = "zerotier")]
+            companion: None,
+        });
+        Arc::get_mut(&mut attachment).unwrap().packets = Some(Arc::clone(&queues));
+        attachment.state.send_replace(AttachmentState::Ready);
+        (engine, attachment, PacketQueues(queues))
+    }
+
+    #[tokio::test]
+    async fn finished_pump_closes_packets_before_exit_callback_returns() {
+        let (_engine, handle, device) = fixture(None);
+        device.send(&[1]).await.unwrap();
+        let packet = [2];
+        let view = View {
+            data: packet.as_ptr(),
+            len: packet.len(),
+        };
+        let mut bytes = [0];
+        let mut buf = Buffer {
+            data: bytes.as_mut_ptr(),
+            capacity: bytes.len(),
+            len: 0,
+        };
+        for state in [
+            AttachmentState::Finishing(Status::Failed),
+            AttachmentState::Finishing(Status::Ok),
+            AttachmentState::Stopped(Status::Ok),
+        ] {
+            handle.state.send_replace(state);
+            let mut accepted = 99;
+            let mut ready = 99;
+            let mut written = 99;
+            // SAFETY: descriptors and the attachment are live throughout each call.
+            let results = unsafe {
+                (
+                    meowz_packets_submit(&handle, &view, 1, &mut accepted),
+                    meowz_packets_arm(&handle, READABLE | WRITABLE, &mut ready),
+                    meowz_packets_drain(&handle, &mut buf, 1, &mut written),
+                )
+            };
+            assert_eq!(results, (Status::Closed, Status::Closed, Status::Closed));
+            assert_eq!((accepted, ready, written), (0, 0, 0));
+            assert_eq!(bytes, [0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn packet_batches_report_backpressure_and_skip_retired_replies() {
+        let (_engine, handle, device) = fixture(None);
+        let ids = [1u8, 2];
+        let view = |data| View { data, len: 1 };
+        let batch = [view(&ids[0]), view(&ids[1])];
+        device.0.state.lock().input.resize(CAPACITY - 1, vec![0]);
+        let mut accepted = 0;
+        let mut ready = 0;
+        // SAFETY: the batch references ids for the entire call.
+        let result = unsafe { meowz_packets_submit(&handle, batch.as_ptr(), 2, &mut accepted) };
+        assert_eq!((result, accepted), (Status::WouldBlock, 1));
+        assert_eq!(device.0.state.lock().input.back().unwrap(), &[1]);
+        let arm = |ready: &mut u32| {
+            // SAFETY: the queue and mask are valid throughout the call.
+            unsafe { meowz_packets_arm(&handle, WRITABLE | READABLE, ready) }
+        };
+        assert_eq!(arm(&mut ready), Status::Ok);
+        assert_eq!(ready, 0);
+        device.recv(&mut [0]).await.unwrap();
+        assert_eq!(arm(&mut ready), Status::Ok);
+        assert_eq!(ready, WRITABLE);
+
+        let old = PacketEpoch::default();
+        device.send_dns(&[1], old.clone()).await.unwrap();
+        device.send(&[2, 3]).await.unwrap();
+        device.send_dns(&[4], PacketEpoch::default()).await.unwrap();
+        assert_eq!(arm(&mut ready), Status::Ok);
+        assert_eq!(ready, READABLE | WRITABLE);
+        old.retire();
+        let mut bytes = [0; 2];
+        let mut buf = Buffer {
+            data: bytes.as_mut_ptr(),
+            capacity: 1,
+            len: 0,
+        };
+        let drain = |buf: &mut Buffer| {
+            let mut written = 0;
+            // SAFETY: the buffer points to two live bytes for the whole test.
+            let result = unsafe { meowz_packets_drain(&handle, buf, 1, &mut written) };
+            (result, written)
+        };
+        assert_eq!(drain(&mut buf), (Status::BufferTooSmall, 0));
+        assert_eq!(buf.len, 2);
+        assert_eq!(bytes, [0, 0]);
+        buf.capacity = bytes.len();
+        assert_eq!(drain(&mut buf), (Status::Ok, 1));
+        assert_eq!(bytes, [2, 3]);
+        assert_eq!(drain(&mut buf), (Status::Ok, 1));
+        assert_eq!(&bytes[..buf.len], &[4]);
+        assert_eq!(drain(&mut buf), (Status::Ok, 0));
+    }
 
     #[cfg(feature = "zerotier")]
     #[tokio::test]

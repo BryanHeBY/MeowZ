@@ -344,7 +344,7 @@ pub(crate) async fn forward(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Bytes, EngineConfig};
     use meowz_common::packet_epoch::PacketEpoch;
@@ -357,7 +357,9 @@ mod tests {
         }
     }
 
-    fn fixture(scope: Option<PacketEpoch>) -> (Arc<Engine>, AttachmentHandle, AttachmentConfig) {
+    pub(crate) fn fixture(
+        scope: Option<PacketEpoch>,
+    ) -> (Arc<Engine>, AttachmentHandle, AttachmentConfig) {
         unsafe extern "C" fn protect(_: *mut std::ffi::c_void, _: i32) -> i32 {
             1
         }
