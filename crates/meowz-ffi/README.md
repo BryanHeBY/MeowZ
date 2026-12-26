@@ -48,6 +48,16 @@ readiness under the queue lock. Process ready bits returned by the call
 immediately. The callback handles bits that become ready later. The v1
 packet descriptor layout is fixed.
 
+Use `accepted` as the length of the copied prefix, including on
+`MEOWZ_WOULD_BLOCK`. Retry only the remainder after writable readiness.
+Acceptance confirms queueing only. Record delivery at the receiving end.
+On `MEOWZ_BUFFER_TOO_SMALL`, consume the `written` prefix, grow the next
+buffer to its reported `len` and retry. Retired DNS replies are discarded
+before copying. Once forwarding exits, packet calls return `MEOWZ_CLOSED`
+even while the exit callback runs. Continue waiting for a terminal
+`meowz_attachment_wait_stopped` result before releasing callback state.
+`MEOWZ_TIMEOUT` leaves the attachment handle live.
+
 ## Connection ownership
 
 Register the optional owner lookup after Engine creation and before start.
@@ -121,6 +131,12 @@ with `meowz_engine_set_traffic_context`. Hosts can use
 `meowz_engine_record_network_change` with the last applied generation to
 record a `network.change` entry with structured details. The independent
 history readers work with the same data directory after the VPN disconnects.
+Use the running engine's authenticated controller to clear live history.
+A logbook DELETE returning HTTP 503 has no confirmed durable result. A
+pending database transaction may still complete, so read back after
+recovery. Offline Rust callers of `logbook::clear_at` must wait until
+the writer releases its lock if they get `WouldBlock`.
+
 DNS validation reports an invalid endpoint's position and reason without
 including the invalid URL or its query parameters.
 
