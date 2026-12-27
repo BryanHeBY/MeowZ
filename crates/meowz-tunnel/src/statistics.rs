@@ -1484,7 +1484,7 @@ mod ledger_tests {
         assert_eq!((row.upload, row.download, row.requests), (7, 15, 1));
         assert_eq!(row.last_seen, Some(seen));
 
-        let mut udp = flow.clone();
+        let mut udp = flow;
         udp.network = meowz_common::Network::Udp;
         udp.sniff_host = "udp-accounting.test".into();
         let datagrams = stats.begin_udp_flow("DIRECT", || None, &udp);
