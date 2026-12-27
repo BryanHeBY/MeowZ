@@ -15,9 +15,8 @@
 // `parking_lot::Mutex` was the dominant lock-contention site; sharding gives
 // O(1/N) contention with the same lookup cost.
 //
-// Per-entry savings: CacheEntry 40 B → 32 B (−8 B); ReverseEntry 40 B → 32 B (−8 B).
-// At default caps (1024 fwd, 4096 rev): total struct savings ≈ 40 KiB; on top,
-// reverse-entry domain allocation drops from N+1 to 1 per cache write.
+// The reverse table also keeps one Instant per entry for reporting
+// conflicts. Domain storage remains shared with the forward table.
 use hickory_proto::rr::RecordType;
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -245,6 +244,9 @@ pub(crate) struct CacheLookup {
 struct ReverseEntry {
     domain: Arc<str>,
     expire_at: Instant,
+    // Routing deliberately keeps the latest name even on shared addresses.
+    // For reporting, remember how long a competing name can still be live.
+    ambiguous_until: Instant,
 }
 
 // Reverse cache holds one entry per resolved IP. Domains commonly resolve to
@@ -481,6 +483,30 @@ impl DnsCache {
         self.put_replacing(domain, ips, ttl, source, queried, neg);
     }
 
+    fn remember_reverse(&self, ip: IpAddr, key: &Arc<str>, now: Instant, expire_at: Instant) {
+        let mut reverse = self.reverse[shard_ip(ip)].lock();
+        // Do not extend a conflict on every refresh of the same answer.
+        // A third name must not make an earlier collision disappear either.
+        let ambiguous_until = reverse.peek(&ip).map_or(now, |old| {
+            if old.domain.trim_end_matches('.') == key.trim_end_matches('.') {
+                old.ambiguous_until
+            } else {
+                old.ambiguous_until.max(old.expire_at)
+            }
+        });
+        reverse.put(
+            ip,
+            ReverseEntry {
+                domain: Arc::clone(key),
+                expire_at,
+                ambiguous_until,
+            },
+        );
+        if reverse.len() > self.rev_shard_cap {
+            reverse.pop_lru();
+        }
+    }
+
     fn put_replacing(
         &self,
         domain: &str,
@@ -504,19 +530,7 @@ impl DnsCache {
         // could group by shard first, but allocating to dedupe would defeat
         // the point.
         for &ip in ips {
-            let mut reverse = self.reverse[shard_ip(ip)].lock();
-            reverse.put(
-                ip,
-                ReverseEntry {
-                    domain: Arc::clone(&key),
-                    expire_at: reverse_expire_at,
-                },
-            );
-            // Manual cap enforcement (shards are unbounded — see struct docs).
-            // One put per lock hold, so a single eviction restores the cap.
-            if reverse.len() > self.rev_shard_cap {
-                reverse.pop_lru();
-            }
+            self.remember_reverse(ip, &key, now, reverse_expire_at);
         }
 
         let entry = CacheEntry {
@@ -581,17 +595,7 @@ impl DnsCache {
         let key: Arc<str> = Arc::from(domain.as_ref());
 
         for &ip in ips {
-            let mut reverse = self.reverse[shard_ip(ip)].lock();
-            reverse.put(
-                ip,
-                ReverseEntry {
-                    domain: Arc::clone(&key),
-                    expire_at: reverse_expire_at,
-                },
-            );
-            if reverse.len() > self.rev_shard_cap {
-                reverse.pop_lru();
-            }
+            self.remember_reverse(ip, &key, now, reverse_expire_at);
         }
 
         let other = family.other();
@@ -716,15 +720,43 @@ impl DnsCache {
 
     /// Reverse lookup: given an IP, return the domain that resolved to it.
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<SmolStr> {
-        let shard = &self.reverse[shard_ip(ip)];
-        let mut reverse = shard.lock();
+        self.reverse_entry(ip).map(|(host, _)| host)
+    }
+
+    fn reverse_entry(&self, ip: IpAddr) -> Option<(SmolStr, bool)> {
+        let mut reverse = self.reverse[shard_ip(ip)].lock();
         let now = Instant::now();
         let entry = reverse.get(&ip)?;
-        if entry.expire_at > now {
-            return Some(SmolStr::from(entry.domain.as_ref()));
+        if entry.expire_at <= now {
+            reverse.pop(&ip);
+            return None;
         }
-        reverse.pop(&ip);
-        None
+        Some((
+            SmolStr::from(entry.domain.as_ref()),
+            entry.ambiguous_until <= now,
+        ))
+    }
+
+    /// The reverse TTL floor is for routing only. A display label also
+    /// needs a fresh forward answer for this exact IP and no competing name.
+    /// Peek without refreshing the forward LRU, after releasing the reverse
+    /// lock. Missing, evicted or superseded answers cannot identify a flow.
+    pub(crate) fn reverse_for_flow(&self, ip: IpAddr) -> Option<(SmolStr, bool)> {
+        let (host, unique) = self.reverse_entry(ip)?;
+        let current = unique
+            && self.cache[shard_str(&host)]
+                .lock()
+                .peek(host.as_str())
+                .is_some_and(|e| {
+                    let now = Instant::now();
+                    let fresh = if ip.is_ipv4() {
+                        e.expire_v4
+                    } else {
+                        e.expire_v6
+                    };
+                    fresh > now && e.queried.contains_ip(ip) && e.ips.contains(&ip)
+                });
+        Some((host, current))
     }
 
     pub fn clear(&self) {
@@ -842,6 +874,8 @@ impl DnsCache {
                 ReverseEntry {
                     domain: Arc::from(e.domain.as_str()),
                     expire_at: now + e.remaining,
+                    // Restored reverse-only entries contain no conflict history.
+                    ambiguous_until: now + e.remaining,
                 },
             );
             if reverse.len() > self.rev_shard_cap {
@@ -861,6 +895,7 @@ impl DnsCache {
             ReverseEntry {
                 domain: Arc::from(domain),
                 expire_at,
+                ambiguous_until: Instant::now(),
             },
         );
         if reverse.len() > self.rev_shard_cap {
@@ -953,6 +988,62 @@ mod tests {
             Some("rev.example")
         );
         assert!(c.reverse_lookup(ipv4(192, 0, 2, 99)).is_none());
+    }
+
+    #[test]
+    fn shared_addresses_keep_the_route_without_naming_unrelated_flows() {
+        let c = DnsCache::new(64);
+        let ttl = Duration::from_secs(60);
+        let v4 = ipv4(192, 0, 2, 1);
+        let v6 = "2001:db8::1".parse().unwrap();
+        c.put("first.example", &[v4, v6], ttl);
+        c.put("FIRST.example.", &[v4, v6], ttl);
+        for ip in [v4, v6] {
+            assert_eq!(
+                c.reverse_for_flow(ip),
+                Some(("first.example.".into(), true))
+            );
+        }
+        c.put("second.test", &[v4], ttl);
+        c.merge_family(
+            "second.test",
+            QueryFamilies::IPV6,
+            &[v6],
+            ttl,
+            None,
+            FamilyNeg::None,
+        );
+        for ip in [v4, v6] {
+            assert_eq!(c.reverse_lookup(ip).as_deref(), Some("second.test"));
+            assert_eq!(c.reverse_for_flow(ip), Some(("second.test".into(), false)));
+        }
+        // Even a refresh from the latest name cannot hide the conflict.
+        c.put("second.test", &[v4, v6], ttl);
+        assert_eq!(c.reverse_for_flow(v4), Some(("second.test".into(), false)));
+        c.clear();
+        c.put("second.test", &[v4], ttl);
+        assert_eq!(c.reverse_for_flow(v4), Some(("second.test".into(), true)));
+    }
+
+    #[test]
+    fn reverse_routing_floor_is_not_proof_of_a_fresh_forward_answer() {
+        let c = DnsCache::new(64);
+        let ip = ipv4(192, 0, 2, 5);
+        c.put("short.test", &[ip], Duration::ZERO);
+        assert_eq!(c.reverse_lookup(ip).as_deref(), Some("short.test"));
+        assert_eq!(c.reverse_for_flow(ip), Some(("short.test".into(), false)));
+        let ttl = Duration::from_secs(60);
+        c.put("short.test", &[ip], ttl);
+        assert_eq!(c.reverse_for_flow(ip), Some(("short.test".into(), true)));
+        c.put("short.test", &[ipv4(192, 0, 2, 6)], ttl);
+        assert_eq!(c.reverse_for_flow(ip), Some(("short.test".into(), false)));
+        let restored = DnsCache::new(64);
+        restored.restore_reverse(c.reverse_snapshot());
+        assert_eq!(
+            restored.reverse_for_flow(ip),
+            Some(("short.test".into(), false))
+        );
+        assert_eq!(restored.reverse_lookup(ip).as_deref(), Some("short.test"));
     }
 
     #[test]

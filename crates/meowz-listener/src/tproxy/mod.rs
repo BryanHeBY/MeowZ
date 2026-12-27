@@ -1163,13 +1163,13 @@ async fn handle_tproxy_flow(
     if hostname.is_empty() {
         // A snooped name that is not a hostname is not used (issue #734);
         // the flow keeps its IP literal.
-        if let Some(domain) = tunnel
+        if let Some((domain, source)) = tunnel
             .resolver()
-            .reverse_lookup(orig_dst.ip())
-            .filter(|d| meowz_common::is_valid_host(d))
+            .reverse_for_flow(orig_dst.ip())
+            .filter(|(d, _)| meowz_common::is_valid_host(d))
         {
             hostname = domain;
-            metadata.host_source = meowz_common::metadata::HostSource::Dns;
+            metadata.host_source = source;
         }
     } else {
         metadata.host_source = meowz_common::metadata::HostSource::Sniff;

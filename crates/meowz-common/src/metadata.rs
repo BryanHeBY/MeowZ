@@ -473,7 +473,9 @@ impl Metadata {
     pub fn reported_host(&self) -> (SmolStr, HostSource) {
         let valid_name =
             |s: &str| !s.is_empty() && is_valid_host(s) && metadata_ip_literal(s).is_none();
-        let named = valid_name(&self.host);
+        // A shared or stale DNS address may retain a route hint in host.
+        // That hint cannot identify the service this connection visited.
+        let named = self.host_source != HostSource::Ip && valid_name(&self.host);
         let sniffed = valid_name(&self.sniff_host);
         let canonical = |s: &SmolStr| {
             if s.ends_with('.') || s.bytes().any(|b| b.is_ascii_uppercase()) {

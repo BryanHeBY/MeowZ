@@ -137,13 +137,13 @@ pub(super) mod flow {
             // shared by multiple domains. For real IPs sniff before consulting
             // the shared DNS cache, just like the TCP listener.
             if tunnel.resolver().in_fake_ip_range(orig_dst.ip()) {
-                if let Some(host) = tunnel
+                if let Some((host, source)) = tunnel
                     .resolver()
-                    .reverse_lookup(orig_dst.ip())
-                    .filter(|h| meowz_common::is_valid_host(h))
+                    .reverse_for_flow(orig_dst.ip())
+                    .filter(|(h, _)| meowz_common::is_valid_host(h))
                 {
                     metadata.host = host;
-                    metadata.host_source = meowz_common::metadata::HostSource::FakeIp;
+                    metadata.host_source = source;
                 }
             }
             if rt.wants_quic(&metadata) {

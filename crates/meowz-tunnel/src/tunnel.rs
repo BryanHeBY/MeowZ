@@ -535,8 +535,8 @@ impl TunnelInner {
         metadata.dst_ip = Some(ip);
         let resolver = self.resolver();
         if resolver.in_fake_ip_range(ip) {
-            match resolver.reverse_lookup(ip) {
-                Some(host) if !is_valid_host(&host) => {
+            match resolver.reverse_for_flow(ip) {
+                Some((host, _)) if !is_valid_host(&host) => {
                     debug!("pre_handle_metadata: drop fake-ip {ip} → non-hostname {host:?}");
                     conn_note!(
                         Dns,
@@ -544,7 +544,7 @@ impl TunnelInner {
                     );
                     return PreHandleVerdict::Drop;
                 }
-                Some(host) => {
+                Some((host, source)) => {
                     debug!("pre_handle_metadata: fake-ip {ip} → {host}");
                     conn_note!(Dns, "Fake IP {ip} maps to {host}");
                     // The live allocation wins routing and the dial: a
@@ -557,7 +557,7 @@ impl TunnelInner {
                         metadata.sniff_host = Default::default();
                     }
                     metadata.host = host;
-                    metadata.host_source = meowz_common::metadata::HostSource::FakeIp;
+                    metadata.host_source = source;
                     metadata.dst_ip = None;
                 }
                 None => {
@@ -605,7 +605,10 @@ impl TunnelInner {
         // `DNSMapping` mode contract used by the tproxy listener.
         let mut snooped = false;
         if metadata.host.is_empty() {
-            if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
+            if let Some((host, source)) = resolver
+                .reverse_for_flow(ip)
+                .filter(|(h, _)| is_valid_host(h))
+            {
                 conn_note!(Dns, "{ip} was resolved earlier for {host}; using that name");
                 metadata.host = host;
                 // mihomo `DNSMapping`: the name is only a label for the
@@ -613,7 +616,7 @@ impl TunnelInner {
                 // `dst_ip` rather than re-resolving it via
                 // `dns.direct-nameserver` (upstream `Metadata.Pure()`).
                 metadata.dns_mode = meowz_common::DnsMode::Mapping;
-                metadata.host_source = meowz_common::metadata::HostSource::Dns;
+                metadata.host_source = source;
                 snooped = true;
             }
         }
@@ -5055,6 +5058,44 @@ mod tests {
             dst_port: 443,
             sniff_host: sniff_host.into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ambiguous_dns_keeps_rules_and_dial_but_reports_ip_or_flow_sniff() {
+        use meowz_common::metadata::HostSource;
+        let tunnel = test_tunnel();
+        let inner = tunnel.inner();
+        for literal in ["192.0.2.33", "2001:db8::33"] {
+            let ip = literal.parse().unwrap();
+            for name in ["one.test", "two.example"] {
+                inner
+                    .resolver()
+                    .preload_cache(name, &[ip], std::time::Duration::from_secs(60));
+            }
+            for network in [Network::Tcp, Network::Udp] {
+                let mut md = Metadata {
+                    network,
+                    dst_ip: Some(ip),
+                    dst_port: 443,
+                    ..Metadata::default()
+                };
+                assert_eq!(
+                    inner.pre_handle_metadata(&mut md),
+                    PreHandleVerdict::Continue
+                );
+                assert_eq!(md.rule_host(), "two.example");
+                assert_eq!(md.dns_mode, DnsMode::Mapping);
+                assert_eq!(md.pure().reported_host(), (literal.into(), HostSource::Ip));
+                md.sniff_host = "flow.example".into();
+                assert_eq!(
+                    md.pure().reported_host(),
+                    ("flow.example".into(), HostSource::Sniff)
+                );
+                assert_eq!(md.host, "two.example");
+                assert_eq!(md.dst_ip, Some(ip));
+                assert_eq!(md.dst_port, 443);
+            }
         }
     }
 

@@ -35,12 +35,12 @@ pub(crate) fn prefill_host(resolver: &meowz_dns::Resolver, metadata: &mut Metada
     if !metadata.host.is_empty() {
         return;
     }
-    if let Some(host) = metadata
+    if let Some((host, source)) = metadata
         .dst_ip
-        .and_then(|ip| resolver.reverse_lookup(ip.to_canonical()))
+        .and_then(|ip| resolver.reverse_for_flow(ip.to_canonical()))
     {
         metadata.host = host;
-        metadata.host_source = meowz_common::metadata::HostSource::Dns;
+        metadata.host_source = source;
     }
 }
 
@@ -692,6 +692,25 @@ mod tests {
         assert_eq!(flow.dns_mode, DnsMode::Normal);
         assert_eq!(flow.dst_ip, Some(ip));
         assert!(flow.sniff_host.is_empty());
+
+        resolver.preload_cache("other.test", &[ip], std::time::Duration::from_secs(20));
+        let mut shared = make_metadata("", 443);
+        shared.conn_type = ConnType::Tun;
+        shared.dst_ip = Some(ip);
+        prefill_host(&resolver, &mut shared);
+        assert_eq!(shared.host, "other.test");
+        assert_eq!(shared.rule_host(), "other.test");
+        assert_eq!(
+            shared.pure().reported_host(),
+            ("192.0.2.55".into(), HostSource::Ip)
+        );
+        shared.sniff_host = "actual.example".into();
+        assert_eq!(
+            shared.pure().reported_host(),
+            ("actual.example".into(), HostSource::Sniff)
+        );
+        assert_eq!(shared.host, "other.test");
+        assert_eq!(shared.dst_ip, Some(ip));
     }
 
     #[test]

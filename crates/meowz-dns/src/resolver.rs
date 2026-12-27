@@ -2833,6 +2833,35 @@ impl Resolver {
             .or_else(|| self.answer_generation().cache.reverse_lookup(ip))
     }
 
+    /// Use the same route as reverse_lookup, but identify whether that
+    /// label may also be displayed. Only a real pool hit proves FakeIp.
+    /// An ambiguous cache hit still supplies the route, with Ip indicating
+    /// that reporting must fall back to the destination unless sniffed.
+    pub fn reverse_for_flow(
+        &self,
+        ip: IpAddr,
+    ) -> Option<(SmolStr, meowz_common::metadata::HostSource)> {
+        use meowz_common::metadata::HostSource;
+        self.fakeip_pools()
+            .find_map(|pool| pool.look_back(ip))
+            .map(|host| (host, HostSource::FakeIp))
+            .or_else(|| {
+                self.answer_generation()
+                    .cache
+                    .reverse_for_flow(ip)
+                    .map(|(host, reliable)| {
+                        (
+                            host,
+                            if reliable {
+                                HostSource::Dns
+                            } else {
+                                HostSource::Ip
+                            },
+                        )
+                    })
+            })
+    }
+
     /// True when fake-IP synthesis applies to `host` — i.e. its A/AAAA
     /// answers will be synthetic. Mirrors the gating in [`Self::lookup_ipv4`] /
     /// [`Self::lookup_ipv6`]: fake-IP mode, at least one pool configured, the
