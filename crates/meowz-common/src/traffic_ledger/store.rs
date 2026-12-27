@@ -373,7 +373,22 @@ impl Writer {
     /// up.
     fn commit(&mut self) -> rusqlite::Result<()> {
         let (hosts, apps) = (super::hosts(), super::apps());
-        let tx = self.conn.unchecked_transaction()?;
+        // The UI can clear through a second connection while settle() is
+        // collecting counters. Check again under the SQLite write lock.
+        // No other writer can now slip between this check and the UPSERT.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = data_version(&tx)?;
+        if version != self.data_version {
+            tx.rollback()?;
+            self.data_version = version;
+            self.ip_hosts = None;
+            // Never invoke Source callbacks while holding the database lock.
+            // flush() discards the entire old backlog on this successful return.
+            super::discard_pending();
+            return Ok(());
+        }
         {
             let mut upsert = tx.prepare(UPSERT)?;
             for batch in &self.backlog {
@@ -1346,6 +1361,53 @@ mod tests {
             .is_empty());
         ledger::uninstall();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_external_clear_during_settle_cannot_resurrect_stale_rows() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct ClearOnce(PathBuf, AtomicBool);
+        impl ledger::Source for ClearOnce {
+            fn settle(&self) {
+                if self.1.swap(false, Ordering::AcqRel) {
+                    ledger::clear_at(&self.0).unwrap();
+                }
+            }
+        }
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for seeded in [false, true] {
+            let dir = dir("clear-during-settle");
+            ledger::install(&dir, Options::default()).unwrap();
+            let host = SmolStr::new("old.example");
+            let app = SmolStr::default();
+            let route = Route::from("DIRECT");
+            if seeded {
+                add(&host, &app, &route, 10, 0, 1);
+                ledger::flush();
+            }
+            let old = ledger::mark();
+            add(&host, &app, &route, 5, 0, 1);
+            // Clear from the UI connection between the writer's first version
+            // check and its UPSERT. No timing sleeps or thread races required.
+            let trigger: Arc<dyn ledger::Source> =
+                Arc::new(ClearOnce(dir.clone(), AtomicBool::new(true)));
+            ledger::register(Arc::downgrade(&trigger));
+            let q = query(GroupBy::Host);
+            let during = ledger::query(&q).unwrap().unwrap();
+            old.add(&host, &app, &route, 7, 0, 1);
+            add(&SmolStr::new("fresh.example"), &app, &route, 13, 0, 1);
+            ledger::uninstall();
+            let after = ledger::read(&dir, &q).unwrap();
+            assert!(
+                during.rows.is_empty(),
+                "stale rows survived clear, seeded={seeded}"
+            );
+            assert_eq!((after.rows.len(), after.upload), (1, 13));
+            assert_eq!(after.rows[0].name, "fresh.example");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
