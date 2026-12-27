@@ -557,6 +557,7 @@ impl TunnelInner {
                         metadata.sniff_host = Default::default();
                     }
                     metadata.host = host;
+                    metadata.host_source = meowz_common::metadata::HostSource::FakeIp;
                     metadata.dst_ip = None;
                 }
                 None => {
@@ -570,6 +571,7 @@ impl TunnelInner {
                     // surviving `host` here is a genuine name.
                     if metadata.host.is_empty() && is_sniffed_name(metadata) {
                         metadata.host = metadata.sniff_host.clone();
+                        metadata.host_source = meowz_common::metadata::HostSource::Sniff;
                     } else if sniff_conflicts(&metadata.sniff_host, &metadata.host) {
                         // A surviving `host` names the dial target, so a
                         // sniffed name that differs is discarded —
@@ -611,6 +613,7 @@ impl TunnelInner {
                 // `dst_ip` rather than re-resolving it via
                 // `dns.direct-nameserver` (upstream `Metadata.Pure()`).
                 metadata.dns_mode = meowz_common::DnsMode::Mapping;
+                metadata.host_source = meowz_common::metadata::HostSource::Dns;
                 snooped = true;
             }
         }
@@ -635,6 +638,7 @@ impl TunnelInner {
                 metadata.sniff_host
             );
             metadata.host = metadata.sniff_host.clone();
+            metadata.host_source = meowz_common::metadata::HostSource::Sniff;
             metadata.dst_ip = None;
         }
         PreHandleVerdict::Continue
@@ -5134,6 +5138,14 @@ mod tests {
             PreHandleVerdict::Continue
         );
         assert_eq!(md.host, "good.example");
+        assert_eq!(
+            md.pure().reported_host().1,
+            meowz_common::metadata::HostSource::FakeIp
+        );
+        assert!(
+            md.dst_ip.is_none(),
+            "the allocation is not a real dial address"
+        );
 
         // A non-hostname sniffed name is not a rescue for a foreign fake IP.
         let tunnel = fake_ip_tunnel("28.0.0.0/8");

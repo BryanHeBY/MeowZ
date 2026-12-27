@@ -40,6 +40,7 @@ pub(crate) fn prefill_host(resolver: &meowz_dns::Resolver, metadata: &mut Metada
         .and_then(|ip| resolver.reverse_lookup(ip.to_canonical()))
     {
         metadata.host = host;
+        metadata.host_source = meowz_common::metadata::HostSource::Dns;
     }
 }
 
@@ -219,6 +220,7 @@ impl SnifferRuntime {
         metadata.sniff_host = host.into();
         if self.cfg.override_destination {
             metadata.host = host.into();
+            metadata.host_source = meowz_common::metadata::HostSource::Sniff;
         }
     }
 }
@@ -622,6 +624,74 @@ mod tests {
         rt.sniff(&server, &mut meta).await;
         assert_eq!(meta.sniff_host, "real-sni.example.com");
         assert_eq!(meta.host, "real-sni.example.com");
+    }
+
+    #[test]
+    fn flow_reporting_uses_only_accepted_sniffs_without_changing_ip_or_route_fields() {
+        use meowz_common::metadata::HostSource;
+        let ip = "2001:db8::10".parse().unwrap();
+        for (enable, rewrite, expected) in [
+            (false, true, HostSource::Ip),
+            (true, false, HostSource::Sniff),
+            (true, true, HostSource::Sniff),
+        ] {
+            let mut flow = make_metadata("", 443);
+            flow.conn_type = ConnType::Tun;
+            flow.dst_ip = Some(ip);
+            let rt = make_runtime(SnifferConfig {
+                enable,
+                override_destination: rewrite,
+                ..Default::default()
+            });
+            rt.maybe_apply_sniff("video.example", &mut flow);
+            let (host, source) = flow.pure().reported_host();
+            assert_eq!(source, expected);
+            assert_eq!(
+                host,
+                if enable {
+                    "video.example"
+                } else {
+                    "2001:db8::10"
+                }
+            );
+            assert_eq!(
+                flow.host,
+                if enable && rewrite {
+                    "video.example"
+                } else {
+                    ""
+                }
+            );
+            assert_eq!(flow.dst_ip, Some(ip));
+            assert_eq!(flow.rule_host(), if enable { "video.example" } else { "" });
+        }
+    }
+
+    #[cfg(any(feature = "listener-tun-embedded", feature = "listener-wireguard"))]
+    #[test]
+    fn prefilled_dns_label_does_not_require_sniffing_or_change_dns_mode() {
+        use meowz_common::{metadata::HostSource, DnsMode};
+        let resolver = meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Mapping,
+            DomainTrie::new(),
+            true,
+            true,
+        );
+        let ip = "192.0.2.55".parse().unwrap();
+        resolver.preload_cache("cached.example", &[ip], std::time::Duration::from_secs(20));
+        let mut flow = make_metadata("", 443);
+        flow.conn_type = ConnType::Tun;
+        flow.dst_ip = Some(ip);
+        prefill_host(&resolver, &mut flow);
+        assert_eq!(
+            flow.reported_host(),
+            ("cached.example".into(), HostSource::Dns)
+        );
+        assert_eq!(flow.dns_mode, DnsMode::Normal);
+        assert_eq!(flow.dst_ip, Some(ip));
+        assert!(flow.sniff_host.is_empty());
     }
 
     #[test]

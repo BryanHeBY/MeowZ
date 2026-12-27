@@ -14,6 +14,19 @@ use std::sync::Arc;
 //   (8 B, allocated only where a named listener carries the override)
 // Breaking change permitted per ADR-0009 §"Public-API stability stance".
 
+/// Provenance for the *reported* destination. Never used to match or dial.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostSource {
+    #[default]
+    Unknown,
+    Explicit,
+    Sniff,
+    Dns,
+    FakeIp,
+    Ip,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Metadata {
     pub network: Network,
@@ -28,6 +41,10 @@ pub struct Metadata {
     #[serde(rename = "destinationPort")]
     pub dst_port: u16,
     pub host: SmolStr,
+    /// Only an actual mapping lookup may stamp a fake-IP source. Never
+    /// accept an attribution claim from externally supplied metadata.
+    #[serde(rename = "hostSource", skip_deserializing)]
+    pub host_source: HostSource,
     #[serde(rename = "dnsMode")]
     pub dns_mode: DnsMode,
     pub process: SmolStr,
@@ -304,6 +321,7 @@ impl Default for Metadata {
             src_port: 0,
             dst_port: 0,
             host: SmolStr::default(),
+            host_source: HostSource::Unknown,
             dns_mode: DnsMode::Normal,
             process: SmolStr::default(),
             process_path: SmolStr::default(),
@@ -449,6 +467,44 @@ impl Metadata {
         self.dst_ip.is_some()
     }
 
+    /// One presentation key for API-tracked, headless and UDP accounting.
+    /// Only consume evidence already obtained for this flow. In particular
+    /// do not resolve a name, enable sniffing or change the dial address.
+    pub fn reported_host(&self) -> (SmolStr, HostSource) {
+        let valid_name =
+            |s: &str| !s.is_empty() && is_valid_host(s) && metadata_ip_literal(s).is_none();
+        let named = valid_name(&self.host);
+        let sniffed = valid_name(&self.sniff_host);
+        let canonical = |s: &SmolStr| {
+            if s.ends_with('.') || s.bytes().any(|b| b.is_ascii_uppercase()) {
+                Self::lower_host(s.trim_end_matches('.'))
+            } else {
+                s.clone()
+            }
+        };
+        // A live fake-IP lease is authoritative. TProxy has no client
+        // authority field: the listener promotes either SNI/Host or a
+        // cached DNS answer into host. A real-IP cache can be shared by
+        // several sites, so a valid per-flow sniff wins over that cache.
+        if named && self.host_source == HostSource::FakeIp {
+            return (canonical(&self.host), HostSource::FakeIp);
+        }
+        let mapped = self.dns_mode == DnsMode::Mapping || self.host_source == HostSource::Dns;
+        if named && !mapped && self.host_source != HostSource::Sniff {
+            return (canonical(&self.host), HostSource::Explicit);
+        }
+        if sniffed {
+            return (canonical(&self.sniff_host), HostSource::Sniff);
+        }
+        if named {
+            return (canonical(&self.host), HostSource::Dns);
+        }
+        if let Some(ip) = self.dst_ip.or_else(|| metadata_ip_literal(&self.host)) {
+            return (smol_str::format_smolstr!("{ip}"), HostSource::Ip);
+        }
+        (SmolStr::default(), HostSource::Unknown)
+    }
+
     /// The copy the connection table keeps for `/connections`. Who opened
     /// the flow (`process` / `processPath` / `uid`) and the DSCP its
     /// packets carried stay, as upstream reports them; inbound details and
@@ -462,6 +518,7 @@ impl Metadata {
             src_port: self.src_port,
             dst_port: self.dst_port,
             host: self.host.clone(),
+            host_source: self.host_source,
             dns_mode: self.dns_mode,
             process: self.process.clone(),
             process_path: self.process_path.clone(),
@@ -469,7 +526,9 @@ impl Metadata {
             dscp: self.dscp,
             src_geo_ip: Vec::new(),
             dst_geo_ip: Vec::new(),
-            sniff_host: SmolStr::default(),
+            // Sniffing may be enabled without overriding the dial. This
+            // label is still useful to the API and the traffic ledger.
+            sniff_host: self.sniff_host.clone(),
             in_name: SmolStr::default(),
             in_port: 0,
             in_user: None,
@@ -586,6 +645,60 @@ pub fn is_valid_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reporting_prefers_flow_evidence_without_changing_dial_or_rule_fields() {
+        let ip = "2001:db8::4".parse().unwrap();
+        let mut flow = Metadata {
+            conn_type: ConnType::Tun,
+            dst_ip: Some(ip),
+            dst_port: 8443,
+            ..Metadata::default()
+        };
+        for bad in ["", "[::1]", "192.0.2.7", "bad@secret.test", "bad/path"] {
+            flow.sniff_host = bad.into();
+            assert_eq!(flow.reported_host(), ("2001:db8::4".into(), HostSource::Ip));
+        }
+        flow.host = "shared-cache.example".into();
+        flow.dns_mode = DnsMode::Mapping;
+        assert_eq!(
+            flow.reported_host(),
+            ("shared-cache.example".into(), HostSource::Dns)
+        );
+        flow.sniff_host = "Actual.Example.".into();
+        assert_eq!(
+            flow.pure().reported_host(),
+            ("actual.example".into(), HostSource::Sniff)
+        );
+        assert_eq!(flow.rule_host(), "Actual.Example");
+        assert_eq!(flow.host, "shared-cache.example");
+        assert_eq!(flow.dst_ip, Some(ip));
+        assert_eq!(flow.dst_port, 8443);
+
+        // An explicit proxy authority outranks unrelated sniffed content.
+        flow.conn_type = ConnType::Http;
+        flow.dns_mode = DnsMode::Normal;
+        flow.host = "explicit.example".into();
+        assert_eq!(
+            flow.reported_host(),
+            ("explicit.example".into(), HostSource::Explicit)
+        );
+        flow.host = "[2001:db8::4]".into();
+        assert_eq!(
+            flow.reported_host(),
+            ("actual.example".into(), HostSource::Sniff)
+        );
+
+        flow.conn_type = ConnType::TProxy;
+        flow.host = "cached.example".into();
+        flow.host_source = HostSource::Dns;
+        flow.sniff_host = SmolStr::default();
+        assert_eq!(
+            flow.reported_host(),
+            ("cached.example".into(), HostSource::Dns)
+        );
+        assert_eq!(Metadata::default().reported_host().1, HostSource::Unknown);
+    }
 
     /// Plain and bracketed IP literals parse; names and malformed
     /// brackets do not — the UDP demux fast path keys on exactly this

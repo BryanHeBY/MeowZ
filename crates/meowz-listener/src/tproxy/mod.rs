@@ -1169,7 +1169,10 @@ async fn handle_tproxy_flow(
             .filter(|d| meowz_common::is_valid_host(d))
         {
             hostname = domain;
+            metadata.host_source = meowz_common::metadata::HostSource::Dns;
         }
+    } else {
+        metadata.host_source = meowz_common::metadata::HostSource::Sniff;
     }
 
     // Prefer sniff_host for display but fall back to DNS-snooped hostname.

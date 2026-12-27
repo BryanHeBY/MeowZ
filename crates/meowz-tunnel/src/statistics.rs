@@ -63,6 +63,46 @@ impl Default for RuleMatchCounters {
     }
 }
 
+/// Epoch milliseconds cannot use the platform-sized byte counters on
+/// 32-bit targets. Retain the latest event even when upload/download race.
+#[derive(Default, Debug)]
+struct Activity {
+    #[cfg(target_has_atomic = "64")]
+    millis: std::sync::atomic::AtomicI64,
+    #[cfg(not(target_has_atomic = "64"))]
+    millis: Mutex<i64>,
+}
+
+impl Activity {
+    fn touch(&self) {
+        if let Some(ms) = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        {
+            self.observe(ms);
+        }
+    }
+
+    fn observe(&self, ms: i64) {
+        #[cfg(target_has_atomic = "64")]
+        self.millis.fetch_max(ms, Ordering::Relaxed);
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let mut millis = self.millis.lock();
+            *millis = (*millis).max(ms);
+        }
+    }
+
+    fn last_seen(&self) -> Option<i64> {
+        #[cfg(target_has_atomic = "64")]
+        let ms = self.millis.load(Ordering::Relaxed);
+        #[cfg(not(target_has_atomic = "64"))]
+        let ms = *self.millis.lock();
+        (ms > 0).then_some(ms)
+    }
+}
+
 /// Live per-connection byte counters, shared between the relay closures and
 /// the `/connections` serializer. `Arc`-owned by the relay's `ConnectionGuard`
 /// so the hot loop bumps the atomics directly — no per-chunk DashMap lookup
@@ -74,6 +114,7 @@ impl Default for RuleMatchCounters {
 pub struct ConnCounters {
     pub upload: AtomicI,
     pub download: AtomicI,
+    activity: Activity,
     // Stored in the existing Arc so cancellation adds no setup allocation.
     closed: AtomicBool,
     close_notify: tokio::sync::Notify,
@@ -151,12 +192,8 @@ impl LedgerTag {
         if !traffic_ledger::enabled() {
             return None;
         }
-        let host = if !traffic_ledger::hosts() {
-            SmolStr::default()
-        } else if !metadata.host.is_empty() {
-            metadata.host.clone()
-        } else if let Some(ip) = metadata.dst_ip {
-            smol_str::format_smolstr!("{ip}")
+        let host = if traffic_ledger::hosts() {
+            metadata.reported_host().0
         } else {
             SmolStr::default()
         };
@@ -225,7 +262,8 @@ impl LedgerTag {
 /// this is the settle that took its first bytes. Racing settlers each take
 /// a disjoint part; one alone takes the first bytes.
 fn unsettled(count: &AtomicI, settled: &AtomicI) -> (u64, bool) {
-    let now = count.load(Ordering::Relaxed);
+    // Acquire the event timestamp published before this byte delta.
+    let now = count.load(Ordering::Acquire);
     let before = settled.fetch_max(now, Ordering::Relaxed);
     (
         u64::try_from(now.saturating_sub(before)).unwrap_or(0),
@@ -251,12 +289,18 @@ impl ConnCounters {
         let counters = Arc::new(Self {
             upload: AtomicI::new(0),
             download: AtomicI::new(0),
+            activity: Activity::default(),
             closed: AtomicBool::new(false),
             close_notify: tokio::sync::Notify::new(),
             notes,
             proxy,
             ledger,
         });
+        // A TCP request is an event at registration, even when the app
+        // lookup settles later. UDP has no request until its first send.
+        if !udp {
+            counters.activity.touch();
+        }
         // A connection whose app is known is a request now.
         counters.settle_ledger();
         match lookup {
@@ -344,13 +388,14 @@ impl ConnCounters {
         } else {
             tag.owed.swap(false, Ordering::Relaxed)
         };
-        mark.add(
+        mark.add_at(
             &tag.host,
             app,
             &tag.route,
             upload,
             download,
             u64::from(requests),
+            self.activity.last_seen(),
         );
     }
 
@@ -395,14 +440,14 @@ impl Drop for ConnCounters {
     }
 }
 
-// Serialises as `"upload": N, "download": N` so the flattened field keeps the
-// exact mihomo connection JSON shape the plain i64 fields produced.
+// Keep the flattened byte counts, with the UTC activity time beside them.
 impl Serialize for ConnCounters {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("ConnCounters", 2)?;
+        let mut s = serializer.serialize_struct("ConnCounters", 3)?;
         s.serialize_field("upload", &self.upload_bytes())?;
         s.serialize_field("download", &self.download_bytes())?;
+        s.serialize_field("lastSeen", &self.activity.last_seen())?;
         s.end()
     }
 }
@@ -574,8 +619,8 @@ impl Statistics {
         self.download_total.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Per-chunk relay accounting: relaxed atomic adds (the connection, its
-    /// proxy, the totals), no map lookup.
+    /// Per-chunk relay accounting: publish activity with the connection
+    /// bytes, then account for proxy and totals without a map lookup.
     /// Callers obtain the `ConnCounters` once at connection setup via
     /// [`Self::connection_counters`] (or `ConnectionGuard::counters`).
     pub fn record_upload(&self, counters: &ConnCounters, n: Int) {
@@ -588,7 +633,10 @@ impl Statistics {
         proxy: Option<&ProxyTraffic>,
         n: Int,
     ) {
-        counters.upload.fetch_add(n, Ordering::Relaxed);
+        if n > 0 {
+            counters.activity.touch();
+        }
+        counters.upload.fetch_add(n, Ordering::Release);
         self.record_packet_upload(proxy, n);
     }
 
@@ -603,7 +651,10 @@ impl Statistics {
         proxy: Option<&ProxyTraffic>,
         n: Int,
     ) {
-        counters.download.fetch_add(n, Ordering::Relaxed);
+        if n > 0 {
+            counters.activity.touch();
+        }
+        counters.download.fetch_add(n, Ordering::Release);
         self.record_packet_download(proxy, n);
     }
 
@@ -789,6 +840,10 @@ impl Statistics {
             || Some(self.route(Arc::clone(chains.first()?), via())),
             &self.process_policy(),
         );
+        // The table owns its own metadata snapshot. Promote the same
+        // display key used by headless TCP and UDP, never the dial target.
+        let mut metadata = metadata;
+        (metadata.host, metadata.host_source) = metadata.reported_host();
         let info = ConnectionInfo {
             id: uuid,
             metadata: Arc::new(metadata),
@@ -1149,6 +1204,7 @@ mod ledger_tests {
         Arc::new(ConnCounters {
             upload: AtomicI::new(0),
             download: AtomicI::new(0),
+            activity: Activity::default(),
             closed: AtomicBool::new(true),
             close_notify: tokio::sync::Notify::new(),
             notes: None,
@@ -1379,6 +1435,86 @@ mod ledger_tests {
             }
         }
 
+        traffic_ledger::uninstall();
+    }
+
+    #[test]
+    fn report_labels_and_times_come_from_activity_even_when_settled_late() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        traffic_ledger::install(dir.path(), Options::default()).unwrap();
+        let stats = Statistics::new();
+        let flow = Metadata {
+            conn_type: meowz_common::ConnType::Tun,
+            dst_ip: Some("2001:db8::8".parse().unwrap()),
+            dst_port: 9443,
+            sniff_host: "Accounting.Test.".into(),
+            ..Metadata::default()
+        };
+        let (id, counters) = stats.track_connection_with_counters(
+            flow.pure(),
+            "MATCH".into(),
+            "".into(),
+            smallvec::smallvec![Arc::from("DIRECT")],
+            None,
+            || None,
+        );
+        let opened = counters.activity.last_seen().unwrap();
+        let request = report("accounting.test", GroupBy::Host);
+        assert_eq!(
+            (request.upload, request.download, request.requests),
+            (0, 0, 1)
+        );
+        assert_eq!(request.rows[0].last_seen, Some(opened));
+        let visible = stats.connection_detail(id).unwrap().info;
+        assert_eq!(visible.metadata.host, request.rows[0].name.as_str());
+        assert_eq!(visible.metadata.sniff_host, flow.sniff_host);
+        assert_eq!(visible.metadata.dst_ip, flow.dst_ip);
+        assert!(flow.host.is_empty());
+        stats.record_download(&counters, 0);
+        assert_eq!(counters.activity.last_seen(), Some(opened));
+        stats.record_upload(&counters, 7);
+        stats.record_download(&counters, 15);
+        let seen = counters.activity.last_seen().unwrap();
+        assert!(seen >= opened);
+        stats.close_connection(id);
+        let row = &report("accounting.test", GroupBy::Host).rows[0];
+        assert_eq!((row.upload, row.download, row.requests), (7, 15, 1));
+        assert_eq!(row.last_seen, Some(seen));
+
+        let mut udp = flow.clone();
+        udp.network = meowz_common::Network::Udp;
+        udp.sniff_host = "udp-accounting.test".into();
+        let datagrams = stats.begin_udp_flow("DIRECT", || None, &udp);
+        assert_eq!(datagrams.activity.last_seen(), None);
+        stats.record_upload(&datagrams, 5);
+        let sent = datagrams.activity.last_seen().unwrap();
+        stats.end_udp_flow(&datagrams);
+        let row = &report("udp-accounting.test", GroupBy::Host).rows[0];
+        assert_eq!(
+            (row.upload, row.requests, row.last_seen),
+            (5, 1, Some(sent))
+        );
+
+        // Simulate an app lookup finishing well after the last transfer.
+        // Repeated reads, idle settlement and an older observation must
+        // neither advance nor rewind the event time.
+        let delayed = looked_up("late-accounting.test");
+        let prior = opened - 5_000;
+        delayed.activity.observe(prior);
+        delayed.activity.observe(prior - 1);
+        delayed.upload.store(12, Ordering::Release);
+        delayed.resolve_app("Late App".into());
+        for _ in 0..2 {
+            delayed.settle_ledger();
+            let row = &report("late-accounting.test", GroupBy::Host).rows[0];
+            assert_eq!(
+                (row.upload, row.requests, row.last_seen),
+                (12, 1, Some(prior))
+            );
+        }
         traffic_ledger::uninstall();
     }
 

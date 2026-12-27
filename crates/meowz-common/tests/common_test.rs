@@ -330,10 +330,11 @@ fn test_metadata_pure_clears_extra_fields() {
     // So is the DSCP the flow's packets carried (TProxy).
     assert_eq!(pure.dscp, Some(46));
 
+    assert_eq!(pure.sniff_host, "sniffed.com");
+
     // Cleared fields
     assert!(pure.src_geo_ip.is_empty());
     assert!(pure.dst_geo_ip.is_empty());
-    assert!(pure.sniff_host.is_empty());
     assert!(pure.in_name.is_empty());
     assert_eq!(pure.in_port, 0);
     assert!(pure.special_route.is_none());

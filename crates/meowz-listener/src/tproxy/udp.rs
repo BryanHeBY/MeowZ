@@ -143,6 +143,7 @@ pub(super) mod flow {
                     .filter(|h| meowz_common::is_valid_host(h))
                 {
                     metadata.host = host;
+                    metadata.host_source = meowz_common::metadata::HostSource::FakeIp;
                 }
             }
             if rt.wants_quic(&metadata) {
@@ -174,6 +175,7 @@ pub(super) mod flow {
         // Keep the original IP for datagram identity and transport routing.
         if metadata.host.is_empty() && meowz_common::is_valid_host(&metadata.sniff_host) {
             metadata.host = metadata.sniff_host.clone();
+            metadata.host_source = meowz_common::metadata::HostSource::Sniff;
         }
 
         let inner = tunnel.inner();

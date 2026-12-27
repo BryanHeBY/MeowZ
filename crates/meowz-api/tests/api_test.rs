@@ -8459,6 +8459,8 @@ async fn get_connections_entry_has_camel_case_shape() {
     // render `host:port` as the connection title instead of the rule type.
     let metadata = conn.get("metadata").expect("metadata is serialised");
     assert_eq!(metadata["host"], "example.com");
+    assert_eq!(metadata["hostSource"], "explicit");
+    assert!(conn["lastSeen"].as_i64().unwrap() > 0);
     assert_eq!(metadata["destinationPort"], 80);
     assert_eq!(metadata["network"], "tcp");
     assert_eq!(metadata["type"], "Http");
@@ -8466,6 +8468,45 @@ async fn get_connections_entry_has_camel_case_shape() {
         conn.get("rule_payload").is_none(),
         "snake_case key must not appear"
     );
+}
+
+#[tokio::test]
+async fn connections_and_detail_share_sniff_label_address_and_last_activity() {
+    use meowz_common::{ConnType, Metadata};
+    let state = test_state_default();
+    let stats = state.tunnel.statistics();
+    let id = stats.track_connection(
+        Metadata {
+            conn_type: ConnType::TProxy,
+            dst_ip: Some("192.0.2.44".parse().unwrap()),
+            dst_port: 443,
+            sniff_host: "Video.Example.".into(),
+            ..Default::default()
+        },
+        "MATCH".into(),
+        "".into(),
+        smallvec![Arc::from("DIRECT")],
+    );
+    let counters = stats.connection_counters(id).unwrap();
+    stats.record_download(&counters, 123);
+    let app = create_router(Arc::clone(&state));
+    let get = |path: String| {
+        app.clone()
+            .oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap())
+    };
+    let list = body_json(get("/connections".into()).await.unwrap()).await;
+    let first = &list["connections"][0];
+    let detail = body_json(get(format!("/connections/{id}")).await.unwrap()).await;
+    for entry in [first, &detail] {
+        assert_eq!(entry["metadata"]["host"], "video.example");
+        assert_eq!(entry["metadata"]["sniffHost"], "Video.Example.");
+        assert_eq!(entry["metadata"]["hostSource"], "sniff");
+        assert_eq!(entry["metadata"]["destinationIP"], "192.0.2.44");
+        assert_eq!(entry["metadata"]["destinationPort"], 443);
+        assert_eq!(entry["download"], 123);
+        assert!(entry["lastSeen"].as_i64().unwrap() > 0);
+        assert_eq!(entry["lastSeen"], first["lastSeen"]);
+    }
 }
 
 /// `ConnType::WireGuard` serialises as `"wireguard"` in `/connections`
