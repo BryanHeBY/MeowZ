@@ -196,6 +196,18 @@ pub(crate) fn build_nft_ruleset(table: &str, v6: bool, plan: &TproxyFirewallPlan
     for &(proto, port) in &plan.block_ports {
         rule!("{} dport {port} drop", proto_name(proto));
     }
+    // Scoped positives have already terminated. Do not let an unmatched
+    // DNS/fake-IP packet fall through to an ordinary UID/default mark.
+    // Retain loopback mark cleanup and explicit drops before these accepts.
+    if plan.special_uid_ranges.is_some() {
+        if let Some(ref net) = fake_ip {
+            rule!("{daddr} {net} accept");
+        }
+        if plan.dns_hijack {
+            rule!("tcp dport 53 accept");
+            rule!("udp dport 53 accept");
+        }
+    }
     // 9. uid_filter + include_root
     if !plan.include_root {
         rule!("meta skuid 0 accept");
@@ -673,8 +685,9 @@ mod tests {
             let shortcuts: Vec<_> = out
                 .lines()
                 .filter(|r| {
-                    r.contains("dport 53")
-                        || r.contains(if v6 { "fc00::/18" } else { "198.18.0.0/15" })
+                    r.contains("dport 53 jump")
+                        || (r.contains(if v6 { "fc00::/18" } else { "198.18.0.0/15" })
+                            && r.contains("meta mark set"))
                 })
                 .collect();
             assert_eq!(shortcuts.len(), 3);
@@ -684,7 +697,47 @@ mod tests {
         plan.special_uid_ranges = Some(vec![]);
         let rules = build_nft_ruleset("scope_test", false, &plan);
         let out = &rules[idx(&rules, "chain output {")..idx(&rules, "chain prerouting {")];
-        assert!(!out.contains("dport 53") && !out.contains("198.18.0.0/15"));
+        assert!(!out.contains("dport 53 jump") && !out.contains("198.18.0.0/15 meta mark set"));
+    }
+
+    #[test]
+    fn scoped_shortcut_misses_cannot_reach_exclude_default_mark() {
+        let mut plan = sample_plan();
+        plan.uid_filter = UidFilter::Exclude(vec![(10123, 10123)]);
+        plan.lan_ifaces = vec!["br0".into()];
+        for v6 in [false, true] {
+            let fake = if v6 {
+                "ip6 daddr fc00::/18"
+            } else {
+                "ip daddr 198.18.0.0/15"
+            };
+            for scope in [vec![(10124, 10124)], vec![]] {
+                plan.special_uid_ranges = Some(scope.clone());
+                let rules = build_nft_ruleset("scope_test", v6, &plan);
+                let out =
+                    &rules[idx(&rules, "chain output {")..idx(&rules, "chain prerouting_lan {")];
+                let cleanup = idx(out, "oifname \"lo\" accept");
+                let block = idx(out, "tcp dport 853 drop");
+                let excluded = idx(out, "meta skuid 10123 accept");
+                let default = idx(
+                    &out[excluded..],
+                    "meta mark set meta mark & 0xdfffffff | 0x20000000 accept",
+                );
+                assert!(default > 0);
+                for condition in [fake, "tcp dport 53", "udp dport 53"] {
+                    let bypass = idx(out, &format!("{condition} accept"));
+                    assert!(cleanup < block && block < bypass && bypass < excluded);
+                    let scoped = format!("meta skuid 10124 {condition} ");
+                    assert_eq!(out[..cleanup].contains(&scoped), !scope.is_empty());
+                }
+                assert!(rules.contains("udp dport 53 jump dns_lan"));
+            }
+        }
+        plan.dns_hijack = false;
+        plan.fake_ip_v4 = None;
+        let scoped = build_nft_ruleset("scope_test", false, &plan);
+        plan.special_uid_ranges = None;
+        assert_eq!(scoped, build_nft_ruleset("scope_test", false, &plan));
     }
 
     #[test]

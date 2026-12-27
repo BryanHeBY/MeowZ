@@ -207,6 +207,23 @@ fn render_rules(chains: &ChainNames, v6: bool, plan: &TproxyFirewallPlan) -> Str
         let p = proto_name(proto);
         let _ = writeln!(s, "-A {} -p {p} -m {p} --dport {port} -j DROP", chains.out);
     }
+    // A scoped shortcut already terminated every positive match. Keep misses
+    // (including unknown owners) out of the ordinary default mark. This comes
+    // after loopback mark cleanup and explicit drops, and only affects OUTPUT.
+    if plan.special_uid_ranges.is_some() {
+        for proto in ["tcp", "udp"] {
+            if let Some(ref net) = fake_ip {
+                let _ = writeln!(s, "-A {} -p {proto} -d {net} -j RETURN", chains.out);
+            }
+            if plan.dns_hijack {
+                let _ = writeln!(
+                    s,
+                    "-A {} -p {proto} -m {proto} --dport 53 -j RETURN",
+                    chains.out
+                );
+            }
+        }
+    }
     // 9. uid_filter + include_root
     if !plan.include_root {
         let _ = writeln!(s, "-A {} -m owner --uid-owner 0 -j RETURN", chains.out);
@@ -860,6 +877,7 @@ mod tests {
                 .lines()
                 .filter(|r| {
                     r.starts_with("-A MZ_TPO_42_0 ")
+                        && !r.ends_with("-j RETURN")
                         && (r.contains("--dport 53")
                             || r.contains(if v6 { "fc00::/18" } else { "198.18.0.0/15" }))
                 })
@@ -871,7 +889,42 @@ mod tests {
         plan.special_uid_ranges = Some(vec![]);
         let rules = render_rules(&ch, false, &plan);
         assert!(!rules.lines().any(|r| r.starts_with("-A MZ_TPO_42_0 ")
+            && !r.ends_with("-j RETURN")
             && (r.contains("--dport 53") || r.contains("198.18.0.0/15"))));
+    }
+
+    #[test]
+    fn scoped_shortcut_misses_cannot_reach_exclude_default_mark() {
+        let ch = ChainNames::new(42, 0);
+        let mut plan = sample_plan();
+        plan.uid_filter = UidFilter::Exclude(vec![(10123, 10123)]);
+        plan.lan_ifaces = vec!["br0".into()];
+        for v6 in [false, true] {
+            let net = if v6 { "fc00::/18" } else { "198.18.0.0/15" };
+            for scope in [vec![(10124, 10124)], vec![]] {
+                plan.special_uid_ranges = Some(scope.clone());
+                let rules = render_rules(&ch, v6, &plan);
+                let cleanup = idx(&rules, "-A MZ_TPO_42_0 -o lo -j RETURN");
+                let block = idx(&rules, "--dport 853 -j DROP");
+                for proto in ["tcp", "udp"] {
+                    let prefix = format!("-A MZ_TPO_42_0 -p {proto}");
+                    let default = idx(&rules, &format!("{prefix} -j MZ_TPM_42_0"));
+                    for condition in [format!("-d {net}"), format!("-m {proto} --dport 53")] {
+                        let rule = format!("{prefix} {condition}");
+                        let bypass = idx(&rules, &format!("{rule} -j RETURN"));
+                        assert!(cleanup < block && block < bypass && bypass < default);
+                        let scoped = format!("{rule} -m owner --uid-owner 10124 -j ");
+                        assert_eq!(rules[..cleanup].contains(&scoped), !scope.is_empty());
+                    }
+                }
+                assert!(rules.contains("-A MZ_TPL_42_0 -p udp -m udp --dport 53 -j MZ_TPE_42_0"));
+            }
+        }
+        plan.dns_hijack = false;
+        plan.fake_ip_v4 = None;
+        let scoped = render_rules(&ch, false, &plan);
+        plan.special_uid_ranges = None;
+        assert_eq!(scoped, render_rules(&ch, false, &plan));
     }
 
     #[test]
