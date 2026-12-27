@@ -32,8 +32,18 @@ flows that sent something (`requests`).
   (8192) distinct addresses; past it, that day's other bare-address flows
   (peer-to-peer swarms, a scan) fold into the host `*`. An address the
   day has keeps its row, and a flush with more new addresses than the
-  day has room for keeps the busiest. No paths, ports or times finer than
-  a day.
+  day has room for keeps the busiest. Paths and ports stay out of
+  the ledger. The connection details retain the original destination
+  address and port when available. Both surfaces use the same reporting
+  decision based on the authority, a valid per-flow sniff or an available
+  DNS/Fake-IP mapping. A bare IP stays an IP when that evidence is absent.
+  No extra lookup or routing change is needed for display.
+- **Latest activity** is the maximum event timestamp in each bucket,
+  in UTC Unix milliseconds. A request or a nonzero byte delta can
+  advance it. Reads, delayed app identification, idle time, periodic
+  flushes and retries cannot. Pre-migration buckets have no known time
+  until a new event is recorded. The ledger retains no individual event
+  sequence.
 - **App** is the app that opened the flow: the package name an Android
   VPN supplies in `Metadata::process`; elsewhere the owner of a flow from
   this host, found with the socket lookup PROCESS-NAME rules use, named
@@ -73,19 +83,19 @@ flows that sent something (`requests`).
 - **Interface** is a label the embedder pushes (`set_interface`), such as
   `Wi-Fi` or `Cellular` on mobile; empty when none was given.
 
-Unlike the logbook, the ledger records destinations. With hosts on (the
-default), it is a coarse browsing history, and with apps on, one by app.
-It never leaves the device: `traffic-ledger: {enable: false}` turns it
-off, `hosts: false` and `apps: false` keep an empty host or app for what
-is counted from then on (by flows that opened with them on too), and
-`DELETE /traffic/ledger` empties it, write-ahead log included.
+The ledger contains sensitive browsing history. With hosts and apps on
+(the defaults), a reader can associate an application and destination
+with a precise latest time. Keep the database and controller private.
+Use `traffic-ledger: {enable: false}` to stop recording, or set
+`hosts: false` or `apps: false` to omit that dimension for future records.
+These switches leave existing data in place. `DELETE /traffic/ledger`
+empties it, including the write-ahead log.
 
 ### Recording
 
-The relay path is untouched. A flow's counters (`ConnCounters`) carry a
-`LedgerTag` — its host, app, leaf name and carrier, shared with the connection
-rather than copied — while the ledger records, and nothing when it does
-not; `ConnectionInfo` does not change size. A connection counts as a
+Flow counters (`ConnCounters`) maintain activity in memory, without
+SQLite calls per packet. During recording each flow has a `LedgerTag`
+for its host, app, leaf name and carrier. A connection counts as a
 request as it is tracked, a UDP flow as it first sends, so a dial that
 lost the race for its NAT entry, or was flushed, is none. Its bytes reach
 the ledger when the tunnel, a `traffic_ledger::Source`, settles every
@@ -133,35 +143,31 @@ socket table and then the IPv6 one, which lists an AF_INET6 socket on an
 IPv4 address (Java's default) under the mapped address. PROCESS-NAME,
 PROCESS-PATH and UID rules share the lookup. An Android VPN supplies the package with
 every flow and needs none. A flow whose rules looked its process up
-already is looked up again: rule matching keeps its enriched metadata to
-itself, so `/connections` stays as it was.
+already may reuse a cached lookup. The ledger's app lookup does not
+mutate the connection's routing metadata.
 
 A flow whose app is being looked up as the ledger crosses a boundary
 files what it carried until then once its app is known. A clear, and a
 ledger installed while none recorded, drop everything counted so far:
 they move the ledger's epoch on, and a flow that settles under a newer
 epoch than its last settle drops what it carried until then and the
-request it had not counted, as the drop could not settle it. Midnight
-and a change of interface label do not wait for the lookups: such a
-flow's bytes until then go under the day and label of when its app is
-known, a lookup's delay later. No platform has both a lookup and an
-interface label today.
+request it had not counted, as the drop could not settle it. Midnight and an
+interface change do not wait for the lookup. A delayed delta uses
+the local day of its latest event and the interface label available
+when it settles. The ledger cannot split one unsampled delta across
+boundaries.
 
 ### Days
 
-A day is a local calendar day, numbered from 1970-01-01. The embedder
-pushes the UTC offset and its next change (`set_time_zone`) before it
-starts the engine and whenever it changes, so a phone that crosses a DST
-change or a time zone files traffic under the day the user sees; what was
-counted under the previous zone is written under its day first. The day
-is decided as the writer takes what is pending, so a writer held up past
-the change's 5 s wait files that under the new zone's day; this takes a
-change of zone that moves the date while the disk stalls. Without one,
-meowz uses UTC. A flush up to two minutes past midnight files what is
-pending under the day that ended; a later one, after the clock jumped (a
-resume from sleep, a clock set at boot), under today. Retention is 62
-days, today included, which always covers last month in full. Older days
-are deleted at a flush. Months are not compacted.
+A day is a local calendar day numbered from 1970-01-01. The embedder
+provides the UTC offset and next change through `set_time_zone` before
+startup and on zone changes. UTC is the default. The ledger settles the
+old zone first and groups pending deltas by local event day, so delayed
+writes across midnight or a month boundary preserve separate buckets.
+For producers without an event time, a flush within two minutes after
+midnight uses the previous day. Later flushes use today. In both cases
+the timestamp remains unknown. Retention is 62 days including today,
+which covers the entire previous month. Older days expire at flush.
 
 ### Storage
 
@@ -173,14 +179,15 @@ CREATE TABLE traffic (
     day INTEGER NOT NULL, host TEXT NOT NULL, app TEXT NOT NULL,
     policy TEXT NOT NULL, via TEXT NOT NULL, interface TEXT NOT NULL,
     upload INTEGER NOT NULL, download INTEGER NOT NULL,
-    requests INTEGER NOT NULL,
+    requests INTEGER NOT NULL, last_seen INTEGER,
     PRIMARY KEY (day, host, app, policy, via, interface)
 ) WITHOUT ROWID;
 ```
 
 A flush is one transaction of `INSERT … ON CONFLICT DO UPDATE` that adds
-to the existing row, so any grouping and drill-down is a `SUM … GROUP BY`
-over a span of days. A writer thread owns the connection. A lock file
+to the existing row while retaining the later non-null timestamp. Queries
+sum counters and take `MAX(last_seen)` across matching rows and days.
+A writer thread owns the connection. A lock file
 keeps a second meowz process off the directory, and a database that cannot
 be read (or carries a schema no meowz writes) is set aside and started
 over, as for the logbook. One from a newer meowz is left alone, neither
@@ -193,12 +200,22 @@ ledger shipped and is set aside like a damaged one. Schema 2, without
 in place as the ledger opens (its rows keep an empty `via`), and a reader
 in another process reads it as it is until then.
 
+`last_seen` is an additive, nullable `INTEGER` extension to schema 3.
+The writer checks the actual column list, adds the missing column with
+`ALTER TABLE` and validates the upsert in one transaction. A failed
+migration rolls back and reports an initialization error, preserving
+the database and indexes for recovery. Readers open old schema 2 or 3
+databases without migrating them and project `NULL` for the missing time.
+Older schema 3 writers use named columns and can still update counts
+after a downgrade. Such updates have no timestamp, so only the latest
+**known** time can be reported. Historical IP keys and totals stay intact.
+
 ### API
 
 `GET /traffic/ledger?from=&to=&by=&host=&app=&policy=&interface=` returns
 the traffic of the local days `from` to `to` (`YYYY-MM-DD`, both
 included, today by default; `from` after `to` is a 400), grouped `by`
-`host` (the default), `app`, `policy` or `interface`, rows largest first,
+`host` (the default), `app`, `policy` or `interface`, rows largest first by default,
 plus the totals, each flow counted once. A row also gives `via_upload`,
 `via_download` and `via_requests`: the part of a policy row the node
 carried as a dialer-proxy front, zero in the other views. `host`, `app`,
@@ -223,6 +240,36 @@ minute, or at a query) and drops what it counted until then, its backlog
 and the day's addresses toward the IP cap, as a clear of its own would,
 rather than write them over the clear. The process lock leaves
 `clear_at` the only other connection that commits.
+
+### Ordering, pagination and older clients
+
+For example, `GET /traffic/ledger?by=host&app=org.example.browser&sort=lastSeen&order=desc&limit=50&offset=0`
+returns that application's most recently active hosts.
+
+| Optional field | Values and default |
+| --- | --- |
+| `sort` | `bytes` (default, upload plus download), `requests`, `name`, `lastSeen` |
+| `order` | `desc` (default) or `asc` |
+| `limit` | Unsigned 32-bit group count, all groups if omitted |
+| `offset` | Unsigned 32-bit group offset, default 0 |
+
+Selection, grouping and sorting precede pagination. Missing timestamps
+sort last in both directions. Names use SQLite NOCASE with binary ties.
+Numeric ties use stable secondary keys ending with the group name. Each
+response includes `sort`, `order`, `offset` and `totalRows`. The count and
+byte/request totals cover the entire filtered result even past its last
+page. Each row includes `lastSeen` (UTC Unix milliseconds or `null`).
+Concurrent activity can change the ordering between requests. Refresh
+from the first page to obtain a fresh ranking.
+
+The C ABI is unchanged. `meowz_history_read_traffic` accepts the same
+fields in a JSON object, with integer pagination fields. It returns
+the report from the last committed snapshot without HTTP's `enabled`
+flag. Older controllers can ignore unknown arguments and older FFI
+builds can reject them. Clients should detect missing response fields,
+fall back to the original query for incompatible readers, and present
+unknown times explicitly. They must not infer event times from refresh
+or rank a partial byte-sorted page as the most recent results.
 
 ### Config
 
@@ -250,12 +297,9 @@ API and records nothing.
 - A client can show today, this month and last month by host, app,
   policy or interface, and drill from one into another, from a single
   table.
-- With the ledger on, each connection takes the ledger's pending-counts
-  mutex once as it opens, and each flow pays for two more atomics plus a
-  settle a minute. `ConnCounters` grows by the tag (112 B with the app
-  slot and the carrier, one allocation per flow either way). A UDP flow allocates its own
-  counters, and a flow to a bare IPv6 address formats it (an allocation
-  past 23 bytes). Off, a connection pays one relaxed load.
+- Flow counters record latest activity in memory. The ledger collects
+  pending deltas on settlement and performs batched writes. UDP flows
+  keep their own counters.
 - With apps on, on Linux, macOS and Windows every flow from this host
   costs a platform socket lookup on the lookup thread: Linux serves most
   from its short-TTL caches, macOS scans every process's sockets. On
@@ -264,16 +308,12 @@ API and records nothing.
   host's own flows reach the ledger a little later than the rest, by the
   lookup queue's length, and what one carried before its app is known is
   lost if the ledger stops first. `apps: false` stops the lookups.
-- The database grows with distinct hosts and apps per day: IP hosts are
-  capped, registrable domains and apps are not, and days go after 62. A
-  row takes about 74 B on disk, so a day at the IP cap adds about 600 KB
-  and 62 of them about 36 MiB; the writer holds the day's addresses in
-  memory, under 1 MB at the cap. The cap was 1024 at first, which a
-  phone's apps that dial bare addresses (peer-to-peer, CDNs picked by
-  address) filled within a day.
-- A report lists every group: a month by host can run to the IP cap
-  times its days (about 254,000 rows and 0.8 s to read on a desktop when
-  every day is full of new addresses).
+- Disk usage grows with distinct hosts and apps per day. The address
+  cap applies only to bare IPs. A non-null timestamp adds one SQLite
+  integer per bucket.
+- Unpaged reports can contain hundreds of thousands of groups. Mobile
+  clients should request bounded pages. Computing totals and ordering
+  still requires grouping the complete filtered set.
 - The standalone `meowz` sets no time zone, so its days are UTC days.
 - iOS and tvOS name no app: a packet tunnel does not see a flow's owner.
 
@@ -281,8 +321,6 @@ API and records nothing.
 
 - An in-app switch and per-host deletion in the mobile apps.
 - `meowz-cli` support.
-- A row limit on reports (the largest rows and a count of the rest), so
-  a month by host stays small for a phone's UI.
 - The standalone `meowz` reads the system time zone (UTC today).
 - A cheaper macOS socket lookup (one `net.inet.tcp.pcblist_n` read
   instead of a walk of every process), which PROCESS-NAME rules would

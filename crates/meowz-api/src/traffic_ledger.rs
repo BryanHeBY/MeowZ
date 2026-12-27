@@ -19,6 +19,13 @@ pub(crate) struct LedgerParams {
     app: Option<String>,
     policy: Option<String>,
     interface: Option<String>,
+    #[serde(default)]
+    sort: traffic_ledger::Sort,
+    #[serde(default)]
+    order: traffic_ledger::Order,
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: u32,
 }
 
 #[derive(Serialize)]
@@ -41,7 +48,9 @@ fn bad_request(message: &str) -> Response {
 /// `GET /traffic/ledger?from=&to=&by=&host=&app=&policy=&interface=`: the
 /// traffic of the local days `from` to `to` (`YYYY-MM-DD`, both included,
 /// today by default), grouped `by` `host` (the default), `app`, `policy`
-/// or `interface`, largest first. `host`, `app`, `policy` and `interface`
+/// or `interface`. Optional sort=bytes|requests|name|lastSeen and order=asc|desc
+/// default to descending bytes. Pagination uses offset/limit after grouping.
+/// lastSeen is UTC epoch milliseconds, unknown values always sort last. `host`, `app`, `policy` and `interface`
 /// keep the rows matching them, to drill into one group.
 pub(crate) async fn get_ledger(Query(params): Query<LedgerParams>) -> Response {
     let today = traffic_ledger::today();
@@ -73,6 +82,10 @@ pub(crate) async fn get_ledger(Query(params): Query<LedgerParams>) -> Response {
         app: params.app,
         policy: params.policy,
         interface: params.interface,
+        sort: params.sort,
+        order: params.order,
+        limit: params.limit,
+        offset: params.offset,
     };
     // A query writes out what the tunnel counted first, then reads the
     // database.
@@ -97,6 +110,9 @@ pub(crate) async fn get_ledger(Query(params): Query<LedgerParams>) -> Response {
                     from: traffic_ledger::date_of_day(query.from),
                     to: traffic_ledger::date_of_day(query.to),
                     by: query.by,
+                    sort: query.sort,
+                    order: query.order,
+                    offset: query.offset,
                     ..Report::default()
                 },
             })

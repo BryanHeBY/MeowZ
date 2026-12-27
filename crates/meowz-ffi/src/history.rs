@@ -137,6 +137,13 @@ struct LedgerQuery {
     app: Option<String>,
     policy: Option<String>,
     interface: Option<String>,
+    #[serde(default)]
+    sort: traffic_ledger::Sort,
+    #[serde(default)]
+    order: traffic_ledger::Order,
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: u32,
 }
 
 impl LedgerQuery {
@@ -159,6 +166,10 @@ impl LedgerQuery {
             app: self.app,
             policy: self.policy,
             interface: self.interface,
+            sort: self.sort,
+            order: self.order,
+            limit: self.limit,
+            offset: self.offset,
         })
     }
 }
@@ -281,5 +292,36 @@ pub(crate) unsafe fn write_result<T: serde::Serialize>(
         Status::BufferTooSmall
     } else {
         Status::Ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_query_defaults_and_explicit_order_are_abi_compatible() {
+        let parse = |text| {
+            serde_json::from_str::<LedgerQuery>(text)
+                .unwrap()
+                .parse()
+                .ok()
+                .unwrap()
+        };
+        let old = parse("{}");
+        assert_eq!(old.sort, traffic_ledger::Sort::Bytes);
+        assert_eq!(old.order, traffic_ledger::Order::Desc);
+        assert_eq!((old.limit, old.offset), (None, 0));
+        let ordered = parse(r#"{"by":"app","sort":"lastSeen","order":"asc","limit":2,"offset":1}"#);
+        assert_eq!(ordered.sort, traffic_ledger::Sort::LastSeen);
+        assert_eq!(ordered.order, traffic_ledger::Order::Asc);
+        assert_eq!((ordered.limit, ordered.offset), (Some(2), 1));
+        for bad in [
+            r#"{"sort":"today"}"#,
+            r#"{"order":"abc"}"#,
+            r#"{"offset":-1}"#,
+        ] {
+            assert!(serde_json::from_str::<LedgerQuery>(bad).is_err());
+        }
     }
 }

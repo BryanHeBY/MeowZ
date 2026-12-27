@@ -12,7 +12,7 @@
 //!
 //! Unlike the logbook (ADR-0014), the ledger records destinations: with
 //! hosts on, it is a coarse browsing history (registrable domains, no
-//! paths, no times finer than a day), and with apps on, one by app. It never
+//! paths, latest event time per bucket), and with apps on, one by app. It never
 //! leaves the device; a config turns it off (`traffic-ledger.enable:
 //! false`), keeps no hosts (`hosts: false`) or no apps (`apps: false`),
 //! and [`clear`] empties it.
@@ -31,21 +31,21 @@
 //!
 //! # Recording
 //!
-//! The relay path is untouched: a connection keeps counting into its own
-//! counters, and the tunnel, a [`Source`], hands the ledger what its
+//! A connection keeps counters and its latest event time in memory.
+//! The tunnel, a [`Source`], hands the ledger what its
 //! connections carried since the last time — every [`FLUSH_INTERVAL`], at
 //! local midnight, before the interface label changes, at a query and at a
 //! stop — and what a connection carried last as it closes. What it hands
 //! over is counted under the interface label read as it takes it (a
-//! [`Mark`]), and the writer thread commits it all in one transaction under
-//! the current day.
+//! [`Mark`]), and the writer thread commits it all in one transaction.
+//! Settled deltas keep their local day even if a write crosses midnight.
 
 #[cfg_attr(not(feature = "traffic-ledger"), path = "disabled.rs")]
 mod store;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -124,6 +124,25 @@ impl std::str::FromStr for GroupBy {
     }
 }
 
+/// Order groups before pagination. The default preserves the historical byte ranking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Sort {
+    #[default]
+    Bytes,
+    Requests,
+    Name,
+    LastSeen,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Order {
+    #[default]
+    Desc,
+    Asc,
+}
+
 /// What a [`Report`] covers: the days `from..=to` (local days since
 /// 1970-01-01, see [`day_of_date`]), grouped `by` one column, keeping only
 /// the rows whose other columns match the filters given. Drilling into a
@@ -139,12 +158,20 @@ pub struct Query {
     /// it left through and the ones whose `dialer-proxy` hop it carried.
     pub policy: Option<String>,
     pub interface: Option<String>,
+    pub sort: Sort,
+    pub order: Order,
+    /// None keeps the original unpaged query.
+    pub limit: Option<u32>,
+    pub offset: u32,
 }
 
 /// One group of a [`Report`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
     pub name: String,
+    /// Latest observed activity in UTC Unix milliseconds. Older rows have no timestamp.
+    #[serde(default, rename = "lastSeen")]
+    pub last_seen: Option<i64>,
     pub upload: u64,
     pub download: u64,
     pub requests: u64,
@@ -159,9 +186,8 @@ pub struct Row {
     pub via_requests: u64,
 }
 
-/// A [`Query`] answered: its rows by total bytes, largest first, and the
-/// sums of the flows they cover, each counted once. Those are the sums of
-/// the rows, but for [`GroupBy::Policy`] rows that carried hops.
+/// A [`Query`] answered. Counts cover the complete filtered set, before
+/// pagination, and only count flows once even for [`GroupBy::Policy`] hops.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// `YYYY-MM-DD`.
@@ -173,6 +199,14 @@ pub struct Report {
     pub download: u64,
     pub requests: u64,
     pub rows: Vec<Row>,
+    #[serde(default)]
+    pub sort: Sort,
+    #[serde(default)]
+    pub order: Order,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default, rename = "totalRows")]
+    pub total_rows: u64,
 }
 
 /// How a ledger records.
@@ -296,6 +330,7 @@ struct Counts {
     upload: u64,
     download: u64,
     requests: u64,
+    last_seen: Option<i64>,
 }
 
 impl Counts {
@@ -303,6 +338,7 @@ impl Counts {
         self.upload = self.upload.saturating_add(other.upload);
         self.download = self.download.saturating_add(other.download);
         self.requests = self.requests.saturating_add(other.requests);
+        self.last_seen = self.last_seen.max(other.last_seen);
     }
 }
 
@@ -319,7 +355,9 @@ static APPS: AtomicBool = AtomicBool::new(true);
 /// Moved on as the ledger drops what every flow carried so far (see
 /// [`epoch`]).
 static EPOCH: AtomicU32 = AtomicU32::new(0);
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+// Distinct days are normally only needed across midnight. A source with
+// no event clock uses the writer's original day boundary heuristic.
+static PENDING: Mutex<BTreeMap<Option<i32>, Pending>> = Mutex::new(BTreeMap::new());
 static SOURCES: Mutex<Vec<Weak<dyn Source>>> = Mutex::new(Vec::new());
 static INTERFACE: Mutex<SmolStr> = Mutex::new(SmolStr::new_inline(""));
 static ZONE: Mutex<TimeZone> = Mutex::new(TimeZone {
@@ -425,9 +463,31 @@ impl Mark {
         download: u64,
         requests: u64,
     ) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|time| i64::try_from(time.as_millis()).ok());
+        self.add_at(host, app, route, upload, download, requests, now);
+    }
+
+    /// Add a settled delta with its actual last event time (UTC Unix ms).
+    /// Producers that buffer deltas must not substitute a settle or query
+    /// timestamp. Unknown times stay NULL and never erase a known time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_at(
+        self,
+        host: &SmolStr,
+        app: &SmolStr,
+        route: &Route,
+        upload: u64,
+        download: u64,
+        requests: u64,
+        last_seen: Option<i64>,
+    ) {
         if !enabled() || (upload == 0 && download == 0 && requests == 0) {
             return;
         }
+        let day = last_seen.map(|ms| zone().day(ms.div_euclid(1000)));
         let held = {
             let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
             // Read under the lock a clear takes what is pending under: a
@@ -436,7 +496,7 @@ impl Mark {
             if EPOCH.load(Ordering::Relaxed) != self.epoch {
                 return;
             }
-            let pending = pending.get_or_insert_with(HashMap::new);
+            let pending = pending.entry(day).or_default();
             pending
                 .entry((host.clone(), app.clone(), route.clone(), self.interface))
                 .or_default()
@@ -444,6 +504,7 @@ impl Mark {
                     upload,
                     download,
                     requests,
+                    last_seen,
                 });
             pending.len()
         };
@@ -474,13 +535,9 @@ fn settle_sources() {
 }
 
 /// Take what is pending, after asking every live [`Source`] to settle.
-fn take_pending() -> Pending {
+fn take_pending() -> BTreeMap<Option<i32>, Pending> {
     settle_sources();
-    PENDING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-        .unwrap_or_default()
+    std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// Drop what is pending and what every flow carried so far.
@@ -530,8 +587,8 @@ fn interface() -> SmolStr {
 /// and whenever the zone changes. What was counted is written under the
 /// previous zone's day first, and the writer then waits for the new zone's
 /// midnight. A writer held up past [`flush`]'s wait files that under the
-/// new zone's day instead: unlike the interface label, the day is decided
-/// as the writer takes what is pending.
+/// new zone only for events without a timestamp. Timestamped deltas
+/// already carry their local day when settled.
 pub fn set_time_zone(zone: TimeZone) {
     let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     if *ZONE.lock().unwrap_or_else(PoisonError::into_inner) == zone {
@@ -734,10 +791,10 @@ impl Batch {
     /// new ones up to [`MAX_IP_HOSTS`] in all, the busiest first; the rest
     /// fold into [`OTHER_IPS`], so batches a failing disk holds for a retry
     /// stay small.
-    fn take(day: i32, known: &HashSet<String>) -> Self {
+    fn for_day(day: i32, known: &HashSet<String>, pending: Pending) -> Self {
         let (hosts, apps) = (hosts(), apps());
         let mut rows: HashMap<RowKey, Counts> = HashMap::new();
-        for ((host, app, route, interface), counts) in take_pending() {
+        for ((host, app, route, interface), counts) in pending {
             let host = if hosts {
                 host_key(&host)
             } else {

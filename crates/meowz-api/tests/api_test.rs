@@ -12557,6 +12557,33 @@ async fn traffic_ledger_groups_drills_and_clears() {
     assert_eq!(rows[0]["name"], "ledger-api.example");
     assert_eq!(rows[0]["requests"], 3);
 
+    assert!(rows[0]["lastSeen"]
+        .as_i64()
+        .is_some_and(|ms| ms > 1_000_000_000_000));
+    assert_eq!(hosts["sort"], "bytes");
+    assert_eq!(hosts["order"], "desc");
+    let page = body_json(
+        get("/traffic/ledger?by=policy&host=ledger-api.example&sort=requests&order=asc&limit=1")
+            .await,
+    )
+    .await;
+    assert_eq!(page["rows"][0]["name"], "DIRECT");
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["totalRows"], 3);
+    assert_eq!(page["download"], 2100);
+    assert_eq!(page["requests"], 3);
+    let recent = body_json(
+        get("/traffic/ledger?by=policy&host=ledger-api.example&sort=lastSeen&limit=1&offset=1")
+            .await,
+    )
+    .await;
+    assert_eq!(recent["offset"], 1);
+    assert_eq!(recent["sort"], "lastSeen");
+    assert_eq!(recent["rows"].as_array().unwrap().len(), 1);
+    for url in ["/traffic/ledger?sort=bogus", "/traffic/ledger?offset=-1"] {
+        assert_eq!(get(url).await.status().as_u16(), 400);
+    }
+
     let policies = body_json(get("/traffic/ledger?by=policy&host=ledger-api.example").await).await;
     let rows = policies["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3, "{policies}");

@@ -238,6 +238,12 @@ meowz_status meowz_engine_record_network_change(const meowz_engine *, uint64_t g
 /* Read the installed history format from an absolute data directory, even
  * after stopping the engine. Use empty query bytes for defaults or a JSON
  * object with the same keys as GET /traffic/ledger and GET /logbook.
+ * Traffic query options include sort (bytes, requests, name, lastSeen),
+ * order (desc, asc), limit and offset (unsigned 32-bit JSON numbers).
+ * Defaults return all groups by descending bytes. The traffic report
+ * echoes sort, order, offset and totalRows (before pagination). Row
+ * lastSeen is UTC Unix milliseconds or null. Older libraries may reject
+ * new keys and omit these fields. Retry with legacy keys in that case.
  * BUFFER_TOO_SMALL reports required NUL-terminated JSON capacity. Reads see
  * the last flushed state. Use the controller for live queries and clearing. */
 meowz_status meowz_history_read_traffic(meowz_bytes data_dir, meowz_bytes query_json,

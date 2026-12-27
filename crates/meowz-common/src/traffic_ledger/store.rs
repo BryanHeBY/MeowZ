@@ -2,8 +2,8 @@
 //! the tunnel counted to an SQLite database.
 
 use super::{
-    date_of_day, unix_now, zone, Batch, GroupBy, Query, Report, Row, TimeZone, MAX_IP_HOSTS,
-    OTHER_IPS, RETENTION_DAYS,
+    date_of_day, unix_now, zone, Batch, GroupBy, Order, Query, Report, Row, Sort, TimeZone,
+    MAX_IP_HOSTS, OTHER_IPS, RETENTION_DAYS,
 };
 use rusqlite::{params, Connection, ErrorCode, OpenFlags};
 use std::collections::HashSet;
@@ -24,7 +24,9 @@ const LOCK_FILE: &str = "traffic.lock";
 /// left alone, neither read nor rewritten. Schema 1, without `app`, was
 /// only written by test builds before the ledger shipped; one is set aside.
 /// Schema 2, without `via`, is moved to this one as the ledger opens it,
-/// and read as it is until then.
+/// and read as it is until then. The optional last_seen column deliberately
+/// leaves user_version at 3. Existing engines reference columns by name,
+/// so a rollback can still read and write the same counters and keys.
 const SCHEMA_VERSION: i64 = 3;
 
 /// A contract with readers in other processes. `day` counts local days
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS traffic (
     upload    INTEGER NOT NULL,
     download  INTEGER NOT NULL,
     requests  INTEGER NOT NULL,
+    last_seen INTEGER,
     PRIMARY KEY (day, host, app, policy, via, interface)
 ) WITHOUT ROWID;
 ";
@@ -58,7 +61,8 @@ DROP TABLE traffic_2;
 
 /// The table of a database in [`SCHEMA_VERSION`] 2, as a reader sees it
 /// until the ledger opens it.
-const SCHEMA_2_TABLE: &str = "(SELECT *, '' AS via FROM traffic)";
+const SCHEMA_2_TABLE: &str = "(SELECT *, '' AS via, NULL AS last_seen FROM traffic)";
+const SCHEMA_3_LEGACY: &str = "(SELECT *, NULL AS last_seen FROM traffic)";
 
 /// As the logbook's: commits survive a killed process, a power cut loses at
 /// most the last ones, and the log and cache stay small for an iOS network
@@ -71,12 +75,14 @@ PRAGMA cache_size = -256;
 ";
 
 const UPSERT: &str = "
-INSERT INTO traffic (day, host, app, policy, via, interface, upload, download, requests)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+INSERT INTO traffic (day, host, app, policy, via, interface, upload, download, requests, last_seen)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
 ON CONFLICT (day, host, app, policy, via, interface) DO UPDATE SET
     upload = upload + excluded.upload,
     download = download + excluded.download,
-    requests = requests + excluded.requests
+    requests = requests + excluded.requests,
+    last_seen = CASE WHEN last_seen IS NULL OR excluded.last_seen > last_seen
+                     THEN excluded.last_seen ELSE last_seen END
 ";
 
 /// How long a flush, a query or a clear waits for the writer, queueing
@@ -310,9 +316,8 @@ impl Writer {
         }
     }
 
-    /// Take what is pending and commit it, with what failed before, under
-    /// the day [`flush_day`] picks; the commit's error when it failed, and
-    /// what it held is kept for the next flush.
+    /// Commit each settled day and what failed before. Only producers
+    /// without an event clock need the old [`flush_day`] fallback.
     fn flush(&mut self, day_end: &mut i64) -> rusqlite::Result<()> {
         if self.cleared_elsewhere() {
             // What this process counted before an app's UI emptied the
@@ -324,12 +329,18 @@ impl Writer {
         }
         let now = unix_now();
         let zone = zone();
-        let day = flush_day(zone, now, *day_end);
+        let fallback = flush_day(zone, now, *day_end);
         *day_end = zone.next_midnight(now);
-        let none = HashSet::new();
-        let known = ip_hosts_of(&self.conn, &mut self.ip_hosts, day).map_or(&none, |known| &*known);
-        let batch = Batch::take(day, known);
-        if !batch.rows.is_empty() {
+        let oldest = zone.day(now).saturating_sub(RETENTION_DAYS - 1);
+        for (day, pending) in super::take_pending() {
+            let day = day.unwrap_or(fallback);
+            if day < oldest {
+                continue;
+            }
+            let none = HashSet::new();
+            let known =
+                ip_hosts_of(&self.conn, &mut self.ip_hosts, day).map_or(&none, |known| &*known);
+            let batch = Batch::for_day(day, known, pending);
             if self.backlog.len() == BACKLOG {
                 self.backlog.remove(0);
             }
@@ -379,6 +390,7 @@ impl Writer {
                         int(counts.upload),
                         int(counts.download),
                         int(counts.requests),
+                        counts.last_seen,
                     ])?;
                 }
             }
@@ -517,59 +529,79 @@ fn report(conn: &Connection, query: &Query, table: &str) -> rusqlite::Result<Rep
     // Each flow once under its group, and by Policy once more under the
     // member that carried its hop, as that member's `via_*`.
     let mut flows = format!(
-        "SELECT {column} AS name, upload, download, requests, \
+        "SELECT {column} AS name, upload, download, requests, last_seen, \
          0 AS hop_up, 0 AS hop_down, 0 AS hop_requests FROM {table} WHERE {filter}"
     );
     if query.by == GroupBy::Policy {
         flows = format!(
             "{flows} UNION ALL \
-             SELECT via, upload, download, requests, upload, download, requests \
+             SELECT via, upload, download, requests, last_seen, upload, download, requests \
              FROM {table} WHERE via != '' AND {filter}"
         );
     }
+
+    // Only enum-selected expressions go into SQL. Break ties deterministically
+    // across pages. Unknown activity belongs last in either direction.
+    let dir = match query.order {
+        Order::Asc => "ASC",
+        Order::Desc => "DESC",
+    };
+    let order = match query.sort {
+        Sort::Bytes => format!("up + down {dir}, req DESC, name"),
+        Sort::Requests => format!("req {dir}, up + down DESC, name"),
+        Sort::Name => format!("name COLLATE NOCASE {dir}, name {dir}"),
+        Sort::LastSeen => format!("seen IS NULL, seen {dir}, name"),
+    };
+    // One snapshot even when a concurrent process clears the ledger. The
+    // summary stays available past the last page, and excludes via-hop
+    // duplicates. Only materialize requested rows on the Rust side.
     let sql = format!(
-        "SELECT name, SUM(upload), SUM(download), SUM(requests), \
-         SUM(hop_up), SUM(hop_down), SUM(hop_requests) FROM ({flows}) \
-         GROUP BY name \
-         ORDER BY SUM(upload) + SUM(download) DESC, SUM(requests) DESC, name"
+        "WITH grouped AS (
+            SELECT name, SUM(upload) AS up, SUM(download) AS down,
+                   SUM(requests) AS req, SUM(hop_up) AS via_up,
+                   SUM(hop_down) AS via_down, SUM(hop_requests) AS via_req,
+                   MAX(last_seen) AS seen FROM ({flows}) GROUP BY name
+         ), totals AS (
+            SELECT COUNT(*) AS n, COALESCE(SUM(up - via_up), 0) AS total_up,
+                   COALESCE(SUM(down - via_down), 0) AS total_down,
+                   COALESCE(SUM(req - via_req), 0) AS total_req FROM grouped
+         ), page AS (
+            SELECT * FROM grouped ORDER BY {order} LIMIT ?7 OFFSET ?8
+         )
+         SELECT totals.*, page.* FROM totals LEFT JOIN page ON 1 ORDER BY {order}"
     );
     let mut statement = conn.prepare(&sql)?;
-    let rows = statement
-        .query_map(
-            params![
-                query.from,
-                query.to,
-                query.host,
-                query.app,
-                query.policy,
-                query.interface
-            ],
-            |row| {
-                Ok(Row {
-                    name: row.get(0)?,
-                    upload: uint(row.get(1)?),
-                    download: uint(row.get(2)?),
-                    requests: uint(row.get(3)?),
-                    via_upload: uint(row.get(4)?),
-                    via_download: uint(row.get(5)?),
-                    via_requests: uint(row.get(6)?),
-                })
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = statement.query(params![
+        query.from,
+        query.to,
+        query.host,
+        query.app,
+        query.policy,
+        query.interface,
+        query.limit.map_or(-1, i64::from),
+        query.offset,
+    ])?;
     let mut report = empty_report(query);
-    for row in &rows {
-        // A hop's flow is counted once already, under its leaf proxy.
-        let flows = (
-            row.upload.saturating_sub(row.via_upload),
-            row.download.saturating_sub(row.via_download),
-            row.requests.saturating_sub(row.via_requests),
-        );
-        report.upload = report.upload.saturating_add(flows.0);
-        report.download = report.download.saturating_add(flows.1);
-        report.requests = report.requests.saturating_add(flows.2);
+    while let Some(row) = rows.next()? {
+        if report.rows.is_empty() {
+            report.total_rows = uint(row.get(0)?);
+            report.upload = uint(row.get(1)?);
+            report.download = uint(row.get(2)?);
+            report.requests = uint(row.get(3)?);
+        }
+        if let Some(name) = row.get(4)? {
+            report.rows.push(Row {
+                name,
+                upload: uint(row.get(5)?),
+                download: uint(row.get(6)?),
+                requests: uint(row.get(7)?),
+                via_upload: uint(row.get(8)?),
+                via_download: uint(row.get(9)?),
+                via_requests: uint(row.get(10)?),
+                last_seen: row.get(11)?,
+            });
+        }
     }
-    report.rows = rows;
     Ok(report)
 }
 
@@ -578,6 +610,9 @@ fn empty_report(query: &Query) -> Report {
         from: date_of_day(query.from),
         to: date_of_day(query.to),
         by: query.by,
+        sort: query.sort,
+        order: query.order,
+        offset: query.offset,
         ..Report::default()
     }
 }
@@ -594,13 +629,17 @@ pub fn read(dir: &Path, query: &Query) -> io::Result<Report> {
     )
     .map_err(io::Error::other)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(io::Error::other)?;
-    let table = match schema_version(&conn).map_err(Unusable::into_io)? {
+    // Hold the same schema snapshot for probing and reading while a writer
+    // may migrate the database.
+    let tx = conn.unchecked_transaction().map_err(io::Error::other)?;
+    let table = match schema_version(&tx).map_err(Unusable::into_io)? {
         // Created, and the schema not committed yet.
         0 => return Ok(empty_report(query)),
         2 => SCHEMA_2_TABLE,
+        3 if !has_last_seen(&tx).map_err(io::Error::other)? => SCHEMA_3_LEGACY,
         _ => "traffic",
     };
-    report(&conn, query, table).map_err(io::Error::other)
+    report(&tx, query, table).map_err(io::Error::other)
 }
 
 /// Empty the ledger in `dir` from another process (see [`super::clear_at`]).
@@ -694,8 +733,27 @@ fn connect(path: &Path) -> Result<Connection, Unusable> {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         vacuum(&conn)?;
+    } else if !has_last_seen(&conn)? {
+        // A failed additive migration must not quarantine an otherwise
+        // readable ledger. DDL and statement validation commit together.
+        migrate_last_seen(&conn).map_err(|e| Unusable::Failed(io::Error::other(e)))?;
     }
     Ok(conn)
+}
+
+fn has_last_seen(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('traffic') WHERE name='last_seen')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn migrate_last_seen(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE traffic ADD COLUMN last_seen INTEGER")?;
+    tx.prepare(UPSERT)?;
+    tx.commit()
 }
 
 /// The database's `user_version`; one from a newer meowz is an error, and
@@ -1028,6 +1086,7 @@ mod tests {
             ledger::read(&dir, &query(GroupBy::Policy)).unwrap(),
         );
         assert_eq!(rows(&before.0), [("example.com", 1, 10, 1, 0, 0)]);
+        assert_eq!(before.0.rows[0].last_seen, None);
         assert_eq!(rows(&before.1), [("Node A", 1, 10, 1, 0, 0)]);
 
         ledger::install(&dir, Options::default()).unwrap();
@@ -1059,6 +1118,209 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
         drop(conn);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v3_remains_readable_before_and_after_additive_migration() {
+        let dir = dir("v3-index");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DB_FILE);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&SCHEMA.replace("    last_seen INTEGER,\n", ""))
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=3;
+            CREATE INDEX traffic_app ON traffic(app);
+            INSERT INTO traffic VALUES (42, '2001:db8::1', 'browser', 'P', '', 'WiFi', 1, 2, 3);",
+        )
+        .unwrap();
+        let q = Query {
+            from: 42,
+            to: 42,
+            ..Query::default()
+        };
+        let before = read(&dir, &q).unwrap();
+        assert_eq!(before.rows[0].last_seen, None);
+        assert!(
+            !has_last_seen(&conn).unwrap(),
+            "offline reader must not migrate"
+        );
+        drop(conn);
+
+        let conn = connect(&path).ok().unwrap();
+        assert!(has_last_seen(&conn).unwrap());
+        assert_eq!(schema_version(&conn).ok(), Some(3));
+        assert_eq!(read(&dir, &q).unwrap(), before);
+        conn.prepare("SELECT app FROM traffic INDEXED BY traffic_app")
+            .unwrap();
+        // The pre-upgrade engine uses explicit column names on writes.
+        conn.execute_batch(
+            "INSERT INTO traffic (day,host,app,policy,via,interface,upload,download,requests)
+            VALUES (42, '2001:db8::1', 'browser', 'P', '', 'WiFi', 1, 2, 3)
+            ON CONFLICT(day,host,app,policy,via,interface)
+            DO UPDATE SET upload=upload+excluded.upload;",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = connect(&path).ok().unwrap();
+        let after = report(&conn, &q, "traffic").unwrap();
+        assert_eq!(after.rows[0].upload, 2);
+        assert_eq!(after.rows[0].last_seen, None);
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_schema_and_preserves_original_data() {
+        let dir = dir("failed-migration");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DB_FILE);
+        let conn = Connection::open(&path).unwrap();
+        // A missing conflict key fails UPSERT preparation *after* ALTER.
+        conn.execute_batch(
+            "PRAGMA user_version=3; CREATE TABLE traffic(day INTEGER);
+            INSERT INTO traffic VALUES (42);",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(matches!(connect(&path), Err(Unusable::Failed(_))));
+        assert!(Ledger::open(&dir).is_err());
+        assert!(!dir.join(CORRUPT_FILE).exists());
+        let conn = Connection::open(&path).unwrap();
+        assert!(!has_last_seen(&conn).unwrap());
+        assert_eq!(rows_of_day(&conn, 42), 1);
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ordered_pages_use_all_matching_groups_before_limit_and_ignore_hop_duplicates() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let jan = ledger::day_of_date("2026-01-31").unwrap();
+        let feb = ledger::day_of_date("2026-02-01").unwrap();
+        let midnight = i64::from(feb) * 86_400_000;
+        for (day, host, up, req, when) in [
+            (jan, "a", 10, 1, None),
+            (jan, "b", 2, 1, Some(midnight - 1)),
+            (feb, "b", 1, 1, Some(midnight + 2)),
+            (feb, "c", 3, 2, Some(midnight + 2)),
+            (feb, "d", 1, 5, Some(midnight)),
+        ] {
+            conn.execute(
+                UPSERT,
+                params![day, host, "app", "node", "hop", "wifi", up, 0, req, when],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            UPSERT,
+            params![
+                feb,
+                "outside",
+                "other",
+                "node",
+                "",
+                "wifi",
+                999,
+                0,
+                99,
+                midnight + 20
+            ],
+        )
+        .unwrap();
+        let mut q = Query {
+            from: jan,
+            to: feb,
+            app: Some("app".into()),
+            ..Query::default()
+        };
+        for (sort, order, names) in [
+            (Sort::Bytes, Order::Desc, ["a", "b", "c", "d"]),
+            (Sort::Bytes, Order::Asc, ["d", "b", "c", "a"]),
+            (Sort::Requests, Order::Desc, ["d", "b", "c", "a"]),
+            (Sort::Requests, Order::Asc, ["a", "b", "c", "d"]),
+            (Sort::Name, Order::Asc, ["a", "b", "c", "d"]),
+            (Sort::Name, Order::Desc, ["d", "c", "b", "a"]),
+            (Sort::LastSeen, Order::Desc, ["b", "c", "d", "a"]),
+            (Sort::LastSeen, Order::Asc, ["d", "b", "c", "a"]),
+        ] {
+            q.sort = sort;
+            q.order = order;
+            q.limit = Some(1);
+            for offset in 0..=4 {
+                q.offset = offset;
+                let page = report(&conn, &q, "traffic").unwrap();
+                assert_eq!((page.total_rows, page.upload, page.requests), (4, 17, 10));
+                assert_eq!((page.sort, page.order, page.offset), (sort, order, offset));
+                assert_eq!(
+                    page.rows.first().map(|r| r.name.as_str()),
+                    names.get(offset as usize).copied()
+                );
+                assert!(page.rows.len() <= 1);
+            }
+        }
+        q.offset = 0;
+        q.by = GroupBy::Policy;
+        let page = report(&conn, &q, "traffic").unwrap();
+        assert_eq!((page.total_rows, page.upload, page.requests), (2, 17, 10));
+        assert_eq!(page.rows[0].via_upload, 17);
+        assert_eq!(page.rows[0].last_seen, Some(midnight + 2));
+        let json = serde_json::to_value(page).unwrap();
+        assert_eq!(json["rows"][0]["lastSeen"], midnight + 2);
+        assert_eq!(json["totalRows"], 2);
+        assert_eq!(json["sort"], "lastSeen");
+    }
+
+    #[test]
+    fn concurrent_activity_keeps_event_days_maximum_and_clear_epoch() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = dir("last-seen");
+        ledger::install(&dir, Options::default()).unwrap();
+        let q = query(GroupBy::Host);
+        let midnight = i64::from(q.to) * 86_400_000;
+        let host = SmolStr::new("www.example.com");
+        let app = SmolStr::new("browser");
+        let direct = Route::from("DIRECT");
+        let record =
+            |up, requests, when| ledger::mark().add_at(&host, &app, &direct, up, 0, requests, when);
+        record(0, 1, Some(midnight - 1));
+        record(0, 0, Some(midnight + 500));
+        record(1, 0, Some(midnight));
+        let yesterday = Query {
+            to: q.from,
+            ..q.clone()
+        };
+        let yesterday_report = ledger::query(&yesterday).unwrap().unwrap();
+        assert_eq!(yesterday_report.rows[0].last_seen, Some(midnight - 1));
+        assert_eq!((yesterday_report.upload, yesterday_report.requests), (0, 1));
+        std::thread::scope(|scope| {
+            for t in 1..=4 {
+                let record = &record;
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        record(1, 0, Some(midnight + t * 10 + i));
+                    }
+                });
+            }
+            ledger::flush();
+        });
+        let current = || ledger::query(&q).unwrap().unwrap();
+        assert_eq!(current().rows[0].last_seen, Some(midnight + 49));
+        record(1, 0, Some(midnight + 1));
+        record(1, 0, None);
+        let latest = current();
+        assert_eq!((latest.upload, latest.requests), (43, 1));
+        assert_eq!(latest.rows[0].last_seen, Some(midnight + 49));
+        assert_eq!(ledger::read(&dir, &q).unwrap(), latest);
+        let stale = ledger::mark();
+        ledger::clear().unwrap();
+        stale.add_at(&host, &app, &direct, 1, 0, 0, Some(midnight + 100));
+        assert_eq!(current().total_rows, 0);
+        ledger::uninstall();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1186,7 +1448,18 @@ mod tests {
         for day in [today - RETENTION_DAYS, today - RETENTION_DAYS + 1, today] {
             conn.execute(
                 UPSERT,
-                params![day, "example.com", "", "DIRECT", "", "", 1, 1, 1],
+                params![
+                    day,
+                    "example.com",
+                    "",
+                    "DIRECT",
+                    "",
+                    "",
+                    1,
+                    1,
+                    1,
+                    None::<i64>
+                ],
             )
             .unwrap();
         }
@@ -1244,7 +1517,11 @@ mod tests {
         add(&SmolStr::new("10.0.0.1"), &none, &direct, 1, 0, 1);
         add(&SmolStr::new("192.0.2.1"), &none, &direct, 100, 0, 1);
         add(&SmolStr::new("192.0.2.2"), &none, &direct, 10, 0, 1);
-        let batch = Batch::take(20_000, &known);
+        let batch = Batch::for_day(
+            20_000,
+            &known,
+            ledger::take_pending().pop_first().unwrap().1,
+        );
         assert_eq!(hosts_of(&batch), [OTHER_IPS, "10.0.0.1", "192.0.2.1"]);
         // A full day folds every new address, never one it has, however
         // much busier the new ones are. A few stand for many: past
@@ -1255,7 +1532,11 @@ mod tests {
             let host = SmolStr::new(format!("172.16.0.{i}"));
             add(&host, &none, &direct, 1_000, 0, 1);
         }
-        let batch = Batch::take(20_000, &known);
+        let batch = Batch::for_day(
+            20_000,
+            &known,
+            ledger::take_pending().pop_first().unwrap().1,
+        );
         assert_eq!(hosts_of(&batch), [OTHER_IPS, "10.0.0.1"]);
         ledger::uninstall();
         let _ = fs::remove_dir_all(&dir);

@@ -173,8 +173,14 @@ The following routes are retained and do not collide with the mihomo surface:
   `host`, `app`, `policy`, `interface` to drill into one group. A
   policy row counts what the node carried as a `dialer-proxy` front too
   (`via_upload`, `via_download`, `via_requests`), so `policy=` takes in
-  those flows as well. `traffic-ledger: {enable: false}` turns it off;
-  a `minimal` build reports `enabled: false`. See
+  those flows as well. Set `sort=bytes|requests|name|lastSeen`,
+  `order=desc|asc`, `limit` and `offset` to page through ordered groups.
+  Defaults preserve the unpaged descending byte ranking. Each row carries
+  `lastSeen` in UTC Unix milliseconds or `null` for unknown activity.
+  Totals and `totalRows` cover all matching groups.
+  `traffic-ledger: {enable: false}` stops recording and leaves earlier
+  records on disk.
+  A `minimal` build reports `enabled: false`. See
   [ADR-0015](adr/0015-traffic-ledger.md)
 
 When the mihomo baseline changes, compare `hub/route` and the outbound-group
