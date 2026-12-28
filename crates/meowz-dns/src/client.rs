@@ -273,7 +273,8 @@ static DEFAULT_FACTORY: DefaultSocketFactory = DefaultSocketFactory;
 
 /// Install a custom [`SocketFactory`]. Can only be called once; subsequent
 /// calls return the supplied factory unchanged so the caller can detect the
-/// programming error.
+/// programming error. A UDP exchange already in flight keeps its original
+/// factory for any TCP fallback.
 pub fn set_socket_factory(factory: Arc<dyn SocketFactory>) -> Result<(), Arc<dyn SocketFactory>> {
     SOCKET_FACTORY.set(factory)
 }
@@ -789,6 +790,11 @@ pub(crate) struct FamilySet {
 }
 
 enum Transport {
+    #[cfg(test)]
+    TimedA {
+        address: std::net::Ipv4Addr,
+        delay: Duration,
+    },
     System,
     Udp {
         addr: SocketAddr,
@@ -838,6 +844,8 @@ impl Transport {
             Self::Dot { addr, .. } | Self::Doh { addr, .. } => *addr,
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
+            #[cfg(test)]
+            Self::TimedA { .. } => unreachable!("synthetic upstream has no dial address"),
             Self::System | Self::RCode { .. } => {
                 unreachable!("transport has no dial address")
             }
@@ -852,6 +860,14 @@ impl DnsClient {
         // connection of their own.
         let mut client = Self::udp(SocketAddr::from(([0, 0, 0, 0], 0)));
         client.transport = Transport::System;
+        client
+    }
+
+    /// In-memory upstream for paused-clock tests. Only A queries complete.
+    #[cfg(test)]
+    pub(crate) fn timed_a(address: std::net::Ipv4Addr, delay: Duration) -> Self {
+        let mut client = Self::rcode(ResponseCode::NoError);
+        client.transport = Transport::TimedA { address, delay };
         client
     }
 
@@ -1293,6 +1309,8 @@ impl DnsClient {
                     }
                     None => socket_label(*addr, 53),
                 },
+                #[cfg(test)]
+                Transport::TimedA { .. } => "timed-a".to_owned(),
                 Transport::System => "system".to_owned(),
                 Transport::RCode { code } => format!("rcode:{code:?}"),
                 #[cfg(feature = "encrypted")]
@@ -2279,6 +2297,8 @@ impl DnsClient {
                     let response = self.proxy_tcp_exchange(proxy, wire).await?;
                     return decode_validated_response(&response, expected);
                 }
+                #[cfg(test)]
+                Transport::TimedA { .. } => unreachable!("synthetic upstream cannot be proxied"),
                 Transport::System | Transport::RCode { .. } => {
                     return Err(ClientError::Protocol(
                         "unexpected transport in proxied exchange",
@@ -2297,6 +2317,21 @@ impl DnsClient {
             }
         }
         match &self.transport {
+            #[cfg(test)]
+            Transport::TimedA { address, delay } => {
+                if expected.query.query_type != RecordType::A {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(*delay).await;
+                let mut reply = Message::new(expected.id, MessageType::Response, OpCode::Query);
+                reply.add_query(expected.query.clone());
+                reply.add_answer(Record::from_rdata(
+                    expected.query.name.clone(),
+                    60,
+                    RData::A(hickory_proto::rr::rdata::A(*address)),
+                ));
+                Ok(reply)
+            }
             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
             Transport::System | Transport::RCode { .. } => Err(ClientError::Protocol(
@@ -2877,6 +2912,7 @@ async fn udp_exchange(
     wire: &[u8],
     expected: &ExpectedResponse,
 ) -> Result<Message, ClientError> {
+    let factory = factory();
     // A loopback upstream (e.g. the resolver's own `dns.listen` socket,
     // which some subscriptions name in `proxy-server-nameserver`) must be
     // dialed from a loopback-bound socket, not the wildcard the factory
@@ -2895,7 +2931,7 @@ async fn udp_exchange(
         };
         UdpSocket::bind(local).await?
     } else {
-        factory().bind_udp_for_peer(addr.ip()).await?
+        factory.bind_udp_for_peer(addr.ip()).await?
     };
     sock.connect(addr).await?;
     sock.send(wire).await?;
@@ -2912,7 +2948,7 @@ async fn udp_exchange(
             // RFC 7766 §0: retry a truncated UDP answer over TCP with a
             // one-off connection (the truncation fallback is intentionally
             // not pooled).
-            let mut stream = factory().connect_tcp(addr).await?;
+            let mut stream = factory.connect_tcp(addr).await?;
             return tcp_message_exchange(&mut stream, wire, expected).await;
         }
         return Ok(response);
