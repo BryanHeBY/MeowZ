@@ -415,11 +415,11 @@ pub async fn handle_tcp_stream<C>(
 /// DIRECT relay splices in the kernel.
 pub async fn handle_tcp_socket(
     tunnel: &TunnelInner,
-    mut conn: tokio::net::TcpStream,
+    conn: tokio::net::TcpStream,
     mut metadata: Metadata,
 ) {
     crate::sniff::sniff_unnamed_peek(tunnel, &conn, &mut metadata).await;
-    route_inbound_tcp(tunnel, &mut conn, metadata, &[]).await;
+    route_inbound_tcp_owned(tunnel, conn, metadata, &[]).await;
 }
 
 /// Route a decrypted inbound TCP connection through the rule engine and relay
@@ -476,6 +476,11 @@ pub async fn handle_tcp_socket(
 /// kernel on Linux and Android (see [`RelayOptions::with_tcp_views`]).
 ///
 /// [`RelayOptions::with_tcp_views`]: crate::RelayOptions::with_tcp_views
+enum InboundStream<'a, C> {
+    Borrowed(&'a mut C),
+    OwnedTcp(tokio::net::TcpStream),
+}
+
 #[doc(hidden)]
 pub async fn route_inbound_tcp<C>(
     inner: &TunnelInner,
@@ -488,7 +493,27 @@ pub async fn route_inbound_tcp<C>(
     let notes = inner.connection_notes();
     ConnNotes::scope(
         notes,
-        route_inbound_tcp_scoped(inner, conn, metadata, prefix),
+        route_inbound_tcp_scoped(inner, InboundStream::Borrowed(conn), metadata, prefix),
+    )
+    .await;
+}
+
+#[doc(hidden)]
+pub async fn route_inbound_tcp_owned(
+    inner: &TunnelInner,
+    conn: tokio::net::TcpStream,
+    metadata: Metadata,
+    prefix: &[u8],
+) {
+    let notes = inner.connection_notes();
+    ConnNotes::scope(
+        notes,
+        route_inbound_tcp_scoped(
+            inner,
+            InboundStream::<tokio::net::TcpStream>::OwnedTcp(conn),
+            metadata,
+            prefix,
+        ),
     )
     .await;
 }
@@ -513,7 +538,7 @@ fn inbound_write_bytes_view<C: 'static>(conn: &mut C) -> Option<&mut dyn WriteBy
 
 async fn route_inbound_tcp_scoped<C>(
     inner: &TunnelInner,
-    conn: &mut C,
+    conn: InboundStream<'_, C>,
     mut metadata: Metadata,
     prefix: &[u8],
 ) where
@@ -662,40 +687,108 @@ async fn route_inbound_tcp_scoped<C>(
                             prefix.len() as meowz_common::atomic::Int,
                         );
                     }
-                    match RelayOptions::new()
-                        .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
-                        .with_write_bytes_views(
-                            inbound_write_bytes_view,
-                            proxy_conn_write_bytes_view,
-                        )
-                        .with_callbacks(
-                            |n| {
-                                #[cfg(feature = "adaptive")]
-                                if let Some(transfer) = adaptive_transfer.as_ref() {
-                                    transfer.on_upload();
-                                }
-                                inner.stats.record_upload_via(
-                                    &up,
-                                    proxy_counters,
-                                    n as meowz_common::atomic::Int,
-                                );
-                            },
-                            |n| {
-                                #[cfg(feature = "adaptive")]
-                                if let Some(transfer) = adaptive_transfer.as_ref() {
-                                    transfer.on_download();
-                                }
-                                inner.stats.record_download_via(
-                                    &dn,
-                                    proxy_counters,
-                                    n as meowz_common::atomic::Int,
-                                );
-                            },
-                        )
-                        .with_idle_timeout(inner.tcp_idle_timeout())
-                        .run(conn, &mut *remote, &mut buf_up, &mut buf_dn)
-                        .await
-                    {
+                    // Adaptive telemetry is stack-local. Keep its two callbacks
+                    // on one task even when both endpoints expose owned sockets.
+                    #[cfg(feature = "adaptive")]
+                    let split_allowed = adaptive_transfer.is_none() && actual_proxy.is_none();
+                    #[cfg(not(feature = "adaptive"))]
+                    let split_allowed = true;
+                    let relay_res = match conn {
+                        InboundStream::OwnedTcp(inbound_tcp)
+                            if split_allowed && remote.has_owned_tcp_stream() =>
+                        {
+                            let outbound_tcp = *remote
+                                .into_tcp_stream()
+                                .expect("has_owned_tcp_stream checked");
+                            let stats_up = Arc::clone(&inner.stats);
+                            let stats_dn = Arc::clone(&inner.stats);
+                            crate::relay::relay_owned_tcp(
+                                inbound_tcp,
+                                outbound_tcp,
+                                &mut buf_up,
+                                &mut buf_dn,
+                                move |n| {
+                                    stats_up.record_upload(&up, n as meowz_common::atomic::Int);
+                                },
+                                move |n| {
+                                    stats_dn.record_download(&dn, n as meowz_common::atomic::Int);
+                                },
+                                inner.tcp_idle_timeout(),
+                            )
+                            .await
+                        }
+                        InboundStream::OwnedTcp(mut inbound_tcp) => {
+                            RelayOptions::new()
+                                .with_tcp_views(crate::relay::tcp_view, proxy_conn_tcp_view)
+                                .with_write_bytes_views(
+                                    crate::relay::no_write_bytes_view,
+                                    proxy_conn_write_bytes_view,
+                                )
+                                .with_callbacks(
+                                    |n| {
+                                        #[cfg(feature = "adaptive")]
+                                        if let Some(transfer) = adaptive_transfer.as_ref() {
+                                            transfer.on_upload();
+                                        }
+                                        inner.stats.record_upload_via(
+                                            &up,
+                                            proxy_counters,
+                                            n as meowz_common::atomic::Int,
+                                        );
+                                    },
+                                    |n| {
+                                        #[cfg(feature = "adaptive")]
+                                        if let Some(transfer) = adaptive_transfer.as_ref() {
+                                            transfer.on_download();
+                                        }
+                                        inner.stats.record_download_via(
+                                            &dn,
+                                            proxy_counters,
+                                            n as meowz_common::atomic::Int,
+                                        );
+                                    },
+                                )
+                                .with_idle_timeout(inner.tcp_idle_timeout())
+                                .run(&mut inbound_tcp, &mut *remote, &mut buf_up, &mut buf_dn)
+                                .await
+                        }
+                        InboundStream::Borrowed(inbound_conn) => {
+                            RelayOptions::new()
+                                .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
+                                .with_write_bytes_views(
+                                    inbound_write_bytes_view,
+                                    proxy_conn_write_bytes_view,
+                                )
+                                .with_callbacks(
+                                    |n| {
+                                        #[cfg(feature = "adaptive")]
+                                        if let Some(transfer) = adaptive_transfer.as_ref() {
+                                            transfer.on_upload();
+                                        }
+                                        inner.stats.record_upload_via(
+                                            &up,
+                                            proxy_counters,
+                                            n as meowz_common::atomic::Int,
+                                        );
+                                    },
+                                    |n| {
+                                        #[cfg(feature = "adaptive")]
+                                        if let Some(transfer) = adaptive_transfer.as_ref() {
+                                            transfer.on_download();
+                                        }
+                                        inner.stats.record_download_via(
+                                            &dn,
+                                            proxy_counters,
+                                            n as meowz_common::atomic::Int,
+                                        );
+                                    },
+                                )
+                                .with_idle_timeout(inner.tcp_idle_timeout())
+                                .run(inbound_conn, &mut *remote, &mut buf_up, &mut buf_dn)
+                                .await
+                        }
+                    };
+                    match relay_res {
                         Ok((up, down)) => {
                             debug!(
                                 "{} {} relay closed: up={} down={}",
@@ -2174,9 +2267,14 @@ proxy-groups:
 
             // Snapshot active TCP connection IDs & chains before patching weights.
             let before_conns = tunnel.statistics().active_connections();
-            assert_eq!(before_conns.len(), 2);
+            assert_eq!(before_conns.len(), 3);
+            let before_udp = before_conns
+                .iter()
+                .find(|c| c.metadata.network == meowz_common::Network::Udp)
+                .expect("adaptive UDP flow must be visible");
             let before_smart = before_conns
                 .iter()
+                .filter(|c| c.metadata.network == meowz_common::Network::Tcp)
                 .find(|c| c.chains.last().map(AsRef::as_ref) == Some("Smart"))
                 .unwrap()
                 .clone();
@@ -2219,7 +2317,12 @@ proxy-groups:
 
             // Verify connection IDs, chains, UDP NAT session identity, and zero extra dials/resets.
             let after_conns = tunnel.statistics().active_connections();
-            assert_eq!(after_conns.len(), 2);
+            assert_eq!(after_conns.len(), 3);
+            let after_udp = after_conns
+                .iter()
+                .find(|c| c.id == before_udp.id)
+                .expect("adaptive UDP flow must keep the same identity");
+            assert_eq!(after_udp.chains, before_udp.chains);
             let after_smart = after_conns
                 .iter()
                 .find(|c| c.id == before_smart.id)

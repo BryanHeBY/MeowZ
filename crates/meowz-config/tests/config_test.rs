@@ -1,5 +1,35 @@
 use meowz_config::{load_config_from_str, ListenerSpec};
 
+fn install_capture_fallback() {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
+    struct Fallback;
+
+    impl Subscriber for Fallback {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Fallback);
+    });
+}
+
 fn assert_dead_placeholder(
     config: &meowz_config::Config,
     name: &str,
@@ -2716,6 +2746,7 @@ listeners:
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     let config = tracing::subscriber::with_default(subscriber, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2772,6 +2803,7 @@ tproxy-port: 7893
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     let config = tracing::subscriber::with_default(subscriber, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2849,6 +2881,7 @@ listeners:
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     tracing::subscriber::with_default(subscriber, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3134,6 +3167,7 @@ listeners:
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     let config = tracing::subscriber::with_default(subscriber, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3192,6 +3226,7 @@ listeners:
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     let config = tracing::subscriber::with_default(subscriber, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -4082,6 +4117,7 @@ mod unknown_key_warns {
     }
 
     fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, String) {
+        super::install_capture_fallback();
         let sink = Sink(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
@@ -6022,16 +6058,8 @@ mod sip003_plugin_credential_hygiene {
                 self.clone()
             }
         }
+        super::install_capture_fallback();
         let sink = Sink(Arc::new(Mutex::new(Vec::new())));
-        // A global discard subscriber keeps bare-thread warnings from caching
-        // `Interest::never` before this scoped capture first hits the callsite.
-        let _ = tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
-                .with_writer(std::io::sink)
-                .with_ansi(false)
-                .with_max_level(tracing::Level::WARN)
-                .finish(),
-        );
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
             .with_ansi(false)
@@ -6152,16 +6180,8 @@ mod sip003_v2ray_header_hygiene {
                 self.clone()
             }
         }
+        super::install_capture_fallback();
         let sink = Sink(Arc::new(Mutex::new(Vec::new())));
-        // A global discard subscriber keeps bare-thread warnings from caching
-        // `Interest::never` before this scoped capture first hits the callsite.
-        let _ = tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
-                .with_writer(std::io::sink)
-                .with_ansi(false)
-                .with_max_level(tracing::Level::WARN)
-                .finish(),
-        );
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
             .with_ansi(false)

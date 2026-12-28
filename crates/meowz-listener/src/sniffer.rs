@@ -84,18 +84,40 @@ impl SnifferRuntime {
     /// failure, skip-domain discard) collapse to a silent no-op that leaves
     /// `metadata` unchanged.
     pub async fn sniff(&self, stream: &TcpStream, metadata: &mut Metadata) {
+        self.sniff_with_prefix(&[], stream, metadata).await;
+    }
+
+    pub async fn sniff_with_prefix(
+        &self,
+        prefix: &[u8],
+        stream: &TcpStream,
+        metadata: &mut Metadata,
+    ) {
         let Some(protocols) = self.wanted_protocols(metadata) else {
             return;
         };
 
         let mut buf = [0u8; 8192];
+        let copy_len = prefix.len().min(buf.len());
+        if copy_len > 0 {
+            buf[..copy_len].copy_from_slice(&prefix[..copy_len]);
+            match protocols.sniff(&buf[..copy_len]) {
+                SniffResult::Host(host) => {
+                    self.maybe_apply_sniff(&host, metadata);
+                    return;
+                }
+                SniffResult::NeedMore if copy_len < buf.len() => {}
+                _ => return,
+            }
+        }
+
         let gather = async {
             let mut poll = std::time::Duration::from_millis(5);
             loop {
-                let n = stream.peek(&mut buf).await.ok()?;
-                match protocols.sniff(&buf[..n]) {
-                    SniffResult::NeedMore if n > 0 && n < buf.len() => {
-                        // A socket peek remains ready while the prefix is queued.
+                let n = stream.peek(&mut buf[copy_len..]).await.ok()?;
+                let total = copy_len + n;
+                match protocols.sniff(&buf[..total]) {
+                    SniffResult::NeedMore if n > 0 && total < buf.len() => {
                         tokio::time::sleep(poll).await;
                         poll = (poll * 2).min(std::time::Duration::from_millis(50));
                     }
@@ -109,7 +131,7 @@ impl SnifferRuntime {
     }
 
     /// Keep every consumed byte in the relay prefix, including on timeout or EOF.
-    #[cfg(any(feature = "listener-tun", feature = "listener-wireguard"))]
+    #[cfg(any(feature = "listener-tun-embedded", feature = "listener-wireguard"))]
     pub(crate) async fn sniff_stream<R: tokio::io::AsyncRead + Unpin>(
         &self,
         stream: &mut R,

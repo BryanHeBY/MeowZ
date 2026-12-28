@@ -2446,6 +2446,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "dns-encrypted")]
     fn implicit_fake_ip_tun_gets_unproxied_bootstrap_free_defaults() {
         let entries = implicit_tun_nameservers(true, "fake-ip", "");
         assert_eq!(
@@ -2467,6 +2468,25 @@ mod tests {
         );
         assert!(implicit_tun_nameservers(false, "fake-ip", "").is_empty());
         assert!(implicit_tun_nameservers(true, "redir-host", "").is_empty());
+    }
+
+    #[cfg(not(feature = "dns-encrypted"))]
+    #[test]
+    fn implicit_fake_ip_tun_declines_unavailable_encrypted_defaults() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "tun: {enable: true}\ndns: {enable: true, enhanced-mode: fake-ip}",
+        )
+        .unwrap();
+        let dns = raw.dns.as_ref().unwrap();
+        for prefer in [false, true] {
+            let err = main_nameserver_entries(&raw, dns, prefer).unwrap_err();
+            assert!(err.to_string().contains("encrypted DNS requires"), "{err}");
+        }
+        assert!(NameServerEntry::parse(&prefer_h3_url(
+            "https://192.0.2.1/dns-query#h3=true",
+            true
+        ))
+        .is_err());
     }
 
     #[test]
@@ -2494,6 +2514,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "dns-encrypted")]
     async fn implicit_tun_main_is_independent_of_configured_node_nameservers() {
         use hickory_proto::{
             op::ResponseCode,
@@ -2580,6 +2601,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "dns-encrypted")]
     fn prefer_h3_preserves_fragment_force() {
         let raw = "https://1.1.1.1/dns-query?x=1#h3=true";
         let entry = NameServerEntry::parse(&prefer_h3_url(raw, true)).unwrap();
@@ -3095,6 +3117,7 @@ mod tests {
             .build()
             .expect("current_thread runtime");
 
+        crate::test_support::install_global_discard_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(async {
                 let yaml = |top, fakeip, wire| {
@@ -5599,6 +5622,7 @@ mod tests {
             .build()
             .expect("current_thread runtime");
 
+        crate::test_support::install_global_discard_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(async {
                 // UDP bootstrap stub: `A` answers 203.0.113.9, `AAAA` gets
@@ -5715,6 +5739,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("current_thread runtime");
+        crate::test_support::install_global_discard_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(build_policy_resolvers(
                 "geosite:gfw",
@@ -5789,6 +5814,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("current_thread runtime");
+        crate::test_support::install_global_discard_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(parse_dns(
                 &raw,

@@ -119,6 +119,7 @@ pub struct ConnCounters {
     // Stored in the existing Arc so cancellation adds no setup allocation.
     closed: AtomicBool,
     close_notify: tokio::sync::Notify,
+    poll_wakers: parking_lot::Mutex<Option<Box<[Option<std::task::Waker>; 2]>>>,
     /// The connection's notes when the tunnel records them (see
     /// `Tunnel::set_connection_notes`). Kept here, not on `ConnectionInfo`,
     /// so the info struct keeps its size and the list JSON its shape; only
@@ -293,6 +294,7 @@ impl ConnCounters {
             activity: Activity::default(),
             closed: AtomicBool::new(false),
             close_notify: tokio::sync::Notify::new(),
+            poll_wakers: parking_lot::Mutex::new(None),
             notes,
             proxy,
             ledger,
@@ -401,8 +403,34 @@ impl ConnCounters {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        let wakers = {
+            let mut guard = self.poll_wakers.lock();
+            self.closed.store(true, Ordering::Release);
+            guard.take()
+        };
         self.close_notify.notify_waiters();
+        if let Some(slots) = wakers {
+            for waker in (*slots).into_iter().flatten() {
+                waker.wake();
+            }
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_close_waker(&self, slot: usize, waker: &std::task::Waker) -> bool {
+        let mut guard = self.poll_wakers.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        let slots = guard.get_or_insert_with(|| Box::new([None, None]));
+        match &mut slots[slot] {
+            Some(existing) if existing.will_wake(waker) => {}
+            slot_ref => *slot_ref = Some(waker.clone()),
+        }
+        false
     }
 
     pub(crate) async fn closed(&self) {
@@ -1282,6 +1310,7 @@ mod ledger_tests {
             activity: Activity::default(),
             closed: AtomicBool::new(true),
             close_notify: tokio::sync::Notify::new(),
+            poll_wakers: parking_lot::Mutex::new(None),
             notes: None,
             proxy: None,
             ledger: Some(tag),

@@ -120,7 +120,7 @@ tracing = { workspace = true }
 # Accepted-socket TCP keepalive (`tcp_posture::apply`) — unconditional: the
 # helper is `#[cfg]`-gated internally per platform, not dep-gated.
 socket2 = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 smallvec = { workspace = true }
 smol_str = { workspace = true }
 tun-rs = { workspace = true, optional = true }
@@ -158,8 +158,7 @@ meowz-transport = { workspace = true, optional = true }
 # narrow codec/adapter features they need (the workspace edge is
 # default-features = false).
 meowz-proxy = { workspace = true }
-parking_lot.workspace = true
-anyhow = { workspace = true }
+parking_lot = { workspace = true }
 
 [dev-dependencies]
 meowz-config = { workspace = true }
@@ -180,7 +179,7 @@ smol_str = { workspace = true }
 meowz-proxy = { workspace = true, features = ["wireguard"] }
 x25519-dalek = { workspace = true }
 base64 = { workspace = true }
-rcgen = "0.13"
+rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 hex = { workspace = true }

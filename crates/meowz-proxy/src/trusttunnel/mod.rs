@@ -134,8 +134,8 @@ impl TrustTunnelAdapter {
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
         let client_fingerprint = tls.fingerprint.clone();
-        let (connector, hop_udp) = match transport {
-            Transport::H2 => (Self::h2_connector(server, port, tls, dialer)?, false),
+        let (hop_udp, connector) = match transport {
+            Transport::H2 => (false, Self::h2_connector(server, port, tls, dialer)?),
             #[cfg(feature = "trusttunnel-h3")]
             Transport::H3 => {
                 // A real `dialer-proxy` chain carries the QUIC endpoint's
@@ -156,7 +156,7 @@ impl TrustTunnelAdapter {
                 } else {
                     protocol::QuicConnector::new(server, port, &tls, options.timeout)?
                 };
-                (Arc::new(connector) as Arc<dyn protocol::Connector>, true)
+                (true, Arc::new(connector) as Arc<dyn protocol::Connector>)
             }
         };
         let client = Client::new(connector, options)?;
