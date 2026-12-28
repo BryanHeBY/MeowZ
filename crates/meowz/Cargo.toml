@@ -183,7 +183,9 @@ listener-tailscale = [
 ]
 
 # Convenience bundles
-minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
+# Router profiles have always accepted DoT and HTTP/1.1 DoH. Request
+# them explicitly now that meowz-config no longer enables them implicitly.
+minimal = ["ss", "ss-obfs", "trojan", "dns-server", "dns-encrypted", "listener-mixed"]
 full = [
     "meowz-config/regex-perf",
     "surge-module", "http-capture",

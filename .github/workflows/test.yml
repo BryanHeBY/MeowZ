@@ -1346,7 +1346,7 @@ jobs:
       # Same pin as build.yml (see the comment there).
       - run: cargo +${{ steps.tc.outputs.channel }} install --locked cargo-zigbuild --version 0.23.2
 
-      - name: Verify regular expression features in the release workspace
+      - name: Check DNS and regex features in the release workspace
         run: |
           # Match the release workspace selection. Filtering to -p meowz hides
           # features unified through sibling crates, even with --bin meowz.
@@ -1354,6 +1354,7 @@ jobs:
             tree="$RUNNER_TEMP/$profile-regex.tree"
             cargo tree --locked --target "$TARGET" --no-default-features \
               --features "$profile,alloc-mimalloc" -e normal --prefix none -f '{p} {f}' > "$tree"
+            grep -Em1 '^meowz-dns v[^ ]+ .*encrypted' "$tree"
             grep -Em1 '^regex v[^ ]+ .*unicode' "$tree"
             grep -Em1 '^fancy-regex v[^ ]+ .*unicode' "$tree"
             if [[ "$profile" == minimal ]]; then

@@ -2,6 +2,30 @@
 
 const OFFLINE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+// Enabling encrypted DNS indirectly in a dependency or a test build
+// used to hide omissions in the router feature bundle. The ARM size job
+// also checks the production graph, without test dependencies.
+#[cfg(any(feature = "minimal", feature = "full", feature = "embedded-full"))]
+#[tokio::test]
+async fn config_test_router_accepts_encrypted_nameservers_offline() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.yaml");
+    for server in ["tls://192.0.2.1:853", "https://192.0.2.1/dns-query"] {
+        std::fs::write(
+            &config,
+            format!("strict: true\ndns:\n  enable: true\n  nameserver: ['{server}']\nrules: ['MATCH,DIRECT']\n"),
+        )
+        .unwrap();
+        let output = run_offline(directory.path(), &config).await;
+        assert!(
+            output.status.success(),
+            "{server} failed offline validation: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[tokio::test]
 async fn config_test_does_not_contact_remote_providers() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
