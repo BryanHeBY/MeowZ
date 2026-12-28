@@ -1427,14 +1427,13 @@ fn test_api_server(secret: Option<&str>) -> Arc<meowz_api::ApiServer> {
     tunnel.update_proxies(proxies, Default::default());
     tunnel.update_rules_with_sub_rules(rules, sub_rules);
 
-    Arc::new(meowz_api::ApiServer::new(
+    Arc::new(meowz_api::ApiServer::new_with_lan_acl(
         tunnel,
         None,
         secret.map(str::to_owned),
         Default::default(),
         None,
         Arc::new(RwLock::new(raw)),
-        Default::default(),
         broadcast::channel(16).0,
         Arc::new(DashMap::new()),
         Arc::new(RwLock::new(HashMap::new())),
@@ -1472,7 +1471,7 @@ async fn api_server_run_on_and_serve_on_work_through_erased_listener() {
     conn.read_to_end(&mut buf).await.unwrap();
     let text = String::from_utf8_lossy(&buf);
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    assert!(text.contains("{\"hello\":\"meow\"}"), "{text}");
+    assert!(text.contains("{\"hello\":\"meowz\"}"), "{text}");
     tcp_task.abort();
 
     #[cfg(unix)]
@@ -1495,7 +1494,7 @@ async fn api_server_run_on_and_serve_on_work_through_erased_listener() {
         uconn.read_to_end(&mut ubuf).await.unwrap();
         let utext = String::from_utf8_lossy(&ubuf);
         assert!(utext.starts_with("HTTP/1.1 200"), "{utext}");
-        assert!(utext.contains("{\"hello\":\"meow\"}"), "{utext}");
+        assert!(utext.contains("{\"hello\":\"meowz\"}"), "{utext}");
         unix_task.abort();
     }
 }
@@ -1583,7 +1582,7 @@ async fn api_server_peer_gated_router_blocks_non_loopback_api_and_serves_ui() {
     )
     .await;
     assert!(local_ok.starts_with("HTTP/1.1 200"), "{local_ok}");
-    assert!(local_ok.contains("{\"hello\":\"meow\"}"), "{local_ok}");
+    assert!(local_ok.contains("{\"hello\":\"meowz\"}"), "{local_ok}");
 
     task.abort();
 }

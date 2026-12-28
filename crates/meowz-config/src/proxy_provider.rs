@@ -6482,10 +6482,9 @@ header:
             })),
             node_map(serde_json::json!({
                 "name": "broken",
-                "type": "vless",
+                "type": "http",
                 "server": "127.0.0.1",
-                "port": 443,
-                "uuid": "not-a-uuid"
+                "port": 70000
             })),
         ]));
         let map = HashMap::from([("bad".to_string(), bad.clone())]);
