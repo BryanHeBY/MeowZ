@@ -56,9 +56,7 @@ use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpCidr, IpEndpoint, IpListenEndpoint};
-use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
-use tokio::time::{timeout_at, Instant as TokioInstant};
 use tracing::{debug, info, trace, warn};
 
 use super::demux::{Action, PeerTable, Verdict};
@@ -68,7 +66,7 @@ use super::{
     WireGuardListenerHealth, RELEASE_TIMEOUT,
 };
 use crate::sniffer::SnifferRuntime;
-use crate::stream_sniff::{sniff_first_payload, STREAM_SNIFF_GATHER_MAX};
+use crate::stream_sniff::sniff_first_payload;
 use crate::wireguard::WireGuardListener;
 
 /// The lazy listen pool's bound: one placeholder socket per
@@ -467,7 +465,7 @@ impl WgActor {
     }
 
     async fn recover_endpoint(&mut self, cause: io::Error) -> io::Result<bool> {
-        let Some(wait) = self.recovery.start(TokioInstant::now()) else {
+        let Some(wait) = self.recovery.start(tokio::time::Instant::now()) else {
             return Err(io::Error::new(
                 cause.kind(),
                 format!("'{}': repeated UDP endpoint failures: {cause}", self.name),
@@ -1986,19 +1984,8 @@ impl WgActor {
             let mut prefix = prefix;
             if let Some(rt) = &sniffer {
                 crate::sniffer::prefill_host(&inner.resolver(), &mut metadata);
-                if rt.wants_tls(&metadata) {
-                    let deadline = TokioInstant::now() + rt.timeout();
-                    let mut chunk = [0u8; 2048];
-                    while prefix.len() < STREAM_SNIFF_GATHER_MAX
-                        && crate::sniffer::tls_record_incomplete(&prefix)
-                    {
-                        match timeout_at(deadline, stream.read(&mut chunk)).await {
-                            Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
-                            _ => break,
-                        }
-                    }
-                }
-                rt.sniff_bytes(&prefix, &mut metadata);
+                rt.sniff_stream(&mut stream, &mut prefix, &mut metadata)
+                    .await;
             }
             // Box as `dyn ProxyConn` so the tunnel's inbound
             // `WriteBytesView` probe (an `Any` downcast) finds the
