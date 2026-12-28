@@ -424,7 +424,15 @@ pub async fn resolv_conf_nameservers() -> Vec<SocketAddr> {
     scan_resolv_conf().await.servers
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
 fn filter_excluded(servers: Vec<SocketAddr>, excluded_ips: &[IpAddr]) -> Vec<SocketAddr> {
     if excluded_ips.is_empty() {
         return servers
