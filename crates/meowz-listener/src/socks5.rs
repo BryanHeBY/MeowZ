@@ -80,7 +80,7 @@ enum HandshakeOutcome {
     UdpAssociate {
         requested_ip: Option<IpAddr>,
         requested_port: u16,
-        in_user: Option<String>,
+        inbound: Metadata,
     },
 }
 
@@ -150,17 +150,8 @@ pub async fn handle_socks5(
         HandshakeOutcome::UdpAssociate {
             requested_ip,
             requested_port,
-            in_user,
+            inbound,
         } => {
-            let mut inbound = Metadata {
-                in_name: in_name.into(),
-                in_port,
-                in_user: in_user.as_deref().map(Into::into),
-                ..Default::default()
-            };
-            if let Some(ov) = route_override {
-                ov.apply(&mut inbound);
-            }
             if let Err(e) = crate::socks5_udp::handle_udp_associate(
                 tunnel,
                 stream,
@@ -290,10 +281,19 @@ async fn negotiate_socks5<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpi
     };
 
     if cmd == CMD_UDP_ASSOCIATE {
+        let mut inbound = Metadata {
+            in_name: in_name.into(),
+            in_port,
+            in_user: in_user.as_deref().map(Into::into),
+            ..Default::default()
+        };
+        if let Some(ov) = route_override {
+            ov.apply(&mut inbound);
+        }
         return Ok(HandshakeOutcome::UdpAssociate {
             requested_ip: dst_ip,
             requested_port: dst_port,
-            in_user,
+            inbound,
         });
     }
 
@@ -357,6 +357,53 @@ async fn negotiate_socks5<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handshake_buf_retains_udp_listener_override() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let input = [
+            SOCKS5_VERSION,
+            1,
+            NO_AUTH,
+            SOCKS5_VERSION,
+            CMD_UDP_ASSOCIATE,
+            0,
+            ATYP_IPV4,
+            127,
+            0,
+            0,
+            1,
+            0x12,
+            0x34,
+        ];
+        client.write_all(&input).await.unwrap();
+        let route_override = InboundRouteOverride::new(Some("fallback"), None);
+        let mut buf = HandshakeBuf::new();
+        let result = negotiate_socks5(
+            &mut server,
+            &mut buf,
+            "127.0.0.1:4567".parse().unwrap(),
+            None,
+            "mobile",
+            1080,
+            route_override.as_ref(),
+        )
+        .await
+        .unwrap();
+        let HandshakeOutcome::UdpAssociate {
+            requested_ip,
+            requested_port,
+            inbound,
+        } = result
+        else {
+            panic!("expected UDP association");
+        };
+        assert_eq!(requested_ip, Some(Ipv4Addr::LOCALHOST.into()));
+        assert_eq!(requested_port, 0x1234);
+        assert_eq!(inbound.in_name.as_str(), "mobile");
+        assert_eq!(inbound.in_port, 1080);
+        assert_eq!(inbound.special_route.as_deref(), route_override.as_ref());
+    }
 
     #[tokio::test]
     async fn handshake_buf_preserves_pipelined_payload_and_lowercases_domain() {
