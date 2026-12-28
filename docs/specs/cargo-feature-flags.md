@@ -19,6 +19,15 @@ the same ~11 MB binary as the default build because SS, Direct, Reject, and
 The actual work in M2.E is making these optional — the feature flag infra doesn't
 exist yet.
 
+### Regular-expression matching
+
+The `minimal` binary keeps the same regex syntax, Unicode tables, look-around
+support in provider filters and matching engines. It omits the optional
+Aho-Corasick literal prefilter. Long alternations may therefore take longer
+to match. Use `--no-default-features --features minimal,meowz-config/regex-perf`
+to restore this optimization on a custom build. Both `full` and
+`embedded-full` enable it.
+
 ## Feature flag taxonomy
 
 ### Protocol features (proposed; all default-on in the `full` bundle)

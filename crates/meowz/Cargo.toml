@@ -185,6 +185,7 @@ listener-tailscale = [
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
+    "meowz-config/regex-perf",
     "surge-module", "http-capture",
     "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "tuic", "anytls", "wireguard", "masque", "tailscale", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
@@ -199,6 +200,7 @@ full = [
     "adaptive",
 ]
 embedded-full = [
+    "meowz-config/regex-perf",
     "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "tuic", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",

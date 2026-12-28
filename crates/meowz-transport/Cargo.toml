@@ -245,7 +245,7 @@ md-5         = { workspace = true }
 # because it installs a process-global subscriber that cross-contaminates parallel test
 # binaries (each test file in tests/ is a separate binary).
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
-regex = { workspace = true }
+regex = { workspace = true, features = ["perf"] }
 base64 = { workspace = true }
 blake3 = { workspace = true }
 # Reference AEAD for the REALITY record layer's ChaCha20-Poly1305 suite test.

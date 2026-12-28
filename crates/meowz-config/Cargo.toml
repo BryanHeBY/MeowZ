@@ -10,10 +10,11 @@ homepage.workspace = true
 readme = "README.md"
 
 [features]
+regex-perf = ["regex/perf", "fancy-regex/perf"]
 http-capture = ["surge-module-core", "meowz-http/http-capture"]
 surge-module-core = ["dep:meowz-module", "dep:meowz-http", "dep:zeroize", "dep:boring"]
 surge-module = ["surge-module-core", "meowz-http/scripts"]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "adaptive", "dns-encrypted"]
+default = ["regex-perf", "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "adaptive", "dns-encrypted"]
 # Connection-level adaptive load balancing (`type: load-balance`, `strategy: adaptive`).
 # Default-on and in the app `full` bundle; excluded from `minimal`.
 adaptive = ["meowz-proxy/adaptive"]

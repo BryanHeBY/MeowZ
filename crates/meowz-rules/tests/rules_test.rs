@@ -259,6 +259,29 @@ fn domain_regex_match_cases() {
             443,
             false,
         ),
+        // Compact builds omit the literal prefilter. Character classes
+        // and ordered alternatives must still work in either engine.
+        (
+            "Unicode labels",
+            r"^(?:东京|香港|\p{Greek}+)\.example$",
+            "香港.example",
+            443,
+            true,
+        ),
+        (
+            "Greek script",
+            r"^(?:东京|香港|\p{Greek}+)\.example$",
+            "αβ.example",
+            443,
+            true,
+        ),
+        (
+            "Unicode suffix guard",
+            r"^(?:东京|香港|\p{Greek}+)\.example$",
+            "αβ.example.net",
+            443,
+            false,
+        ),
         // from `domain_regex_complex`
         (
             "complex: ads. label",
