@@ -136,7 +136,7 @@ impl std::fmt::Display for PolicyPath<'_> {
 /// What a dial-error line names: the rule's target and, behind a group,
 /// the node its dial went through (`Proxy → HK-01`), since the group's
 /// name alone hides which member failed.
-struct DialVia<'a> {
+pub struct DialVia<'a> {
     target: &'a str,
     leaf: Option<Arc<dyn Proxy>>,
 }
@@ -145,8 +145,8 @@ impl<'a> DialVia<'a> {
     /// `pick` is the member the dial's automatic group committed to
     /// ([`meowz_proxy::group::watch_dial_pick`]); without one (a selector
     /// over a node, or no group at all) the leaf is read the way
-    /// [`connection_chain`] reads it.
-    fn new(
+    /// `connection_chain` reads it.
+    pub fn new(
         adapter: &'a dyn ProxyAdapter,
         pick: Option<Arc<dyn Proxy>>,
         metadata: &Metadata,

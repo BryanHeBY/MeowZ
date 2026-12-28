@@ -526,6 +526,47 @@ Patch 20 — noise/mod.rs + handshake.rs: re-arm a stale in-flight
   and the post-resend dedup; `encapsulate_dedups_fresh_in_flight_
   initiation` pins the inside-REKEY_TIMEOUT `Done` on every feature
   set.
+
+Patch 21 — noise/timers.rs: downgrade session-expiry log levels (#1219)
+  Motivation: upstream logged both `CONNECTION_EXPIRED(REJECT_AFTER_TIME
+  * 3)` (540 s passive key-zeroing expiry) and
+  `CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)` (90 s of unanswered active
+  initiation retries) at `tracing::error!`. On an inbound WireGuard
+  responder (`listeners: - type: wireguard`), `REJECT_AFTER_TIME * 3`
+  fires routinely whenever a peer disconnects or sleeps (and once at
+  t = 540 s for configured peers that have not connected yet), emitting
+  context-free `ERROR` noise under `log-level: warn|error`. Meanwhile,
+  `REKEY_ATTEMPT_TIME` represents an unreachable peer during active
+  handshake retries and matches `HANDSHAKE(REKEY_TIMEOUT)`'s `warn`
+  severity rather than an internal daemon `error`.
+  Files:
+  * noise/timers.rs: `REJECT_AFTER_TIME` and `REKEY_ATTEMPT_TIME` made
+    `pub(crate)` for in-crate timer tests; `CONNECTION_EXPIRED(
+    REJECT_AFTER_TIME * 3)` changed from `tracing::error!` to
+    `tracing::debug!`; `CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)` changed
+    from `tracing::error!` to `tracing::warn!`. State transitions
+    (`set_expired()`, `clear_all()`, `Err(ConnectionExpired)`) are
+    unchanged.
+  Tests: `idle_reject_after_time_x3_expiry_logs_at_debug` and
+  `unanswered_rekey_attempt_time_expiry_logs_at_warn` (`mock-instant`,
+  in `noise/mod.rs`) pin both expiry transitions and their exact
+  `tracing::Level` verdicts.
+
+PATCH(22) — In-flight handshake and unanswered retry queries on `Tunn`
+  Problem: the outbound pump needs to exit and rebind its UDP socket /
+  re-resolve DNS once consecutive `REKEY_TIMEOUT` handshake retries go
+  unanswered, including retries driven by `PATCH(20)`'s packet-pressure
+  `encapsulate` path (`is_init_stale()`). Mirroring handshake state
+  outside `Tunn` can drift across `encapsulate` resends and simultaneous
+  inbound `HandshakeInit` completions.
+  Files:
+  * noise/mod.rs: `handshake_retries: u8` on `Tunn`, reset to `0` on a
+    fresh initiation (`!self.handshake.is_in_progress()`) and on
+    completed `handle_handshake_init` / `handle_handshake_response`, and
+    incremented (`saturating_add(1)`) on forced re-initiations while
+    `is_in_progress()`; `pub fn handshake_in_progress(&self) -> bool` and
+    `pub fn unanswered_handshake_retries(&self) -> u8`.
+  * noise/timers.rs: `clear_all` resets `self.handshake_retries = 0`.
 ```
 
 Notes on what did NOT need patching

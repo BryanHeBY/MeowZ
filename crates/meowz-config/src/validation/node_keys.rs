@@ -146,6 +146,10 @@ const ANYTLS_NODE_KEYS: &[&str] = &[
     "fingerprint",
     "name-cert-verify",
     "client-fingerprint",
+    "idle-session-check-interval",
+    "idle-session-timeout",
+    "min-idle-session",
+    "disable-reuse",
     // Rejected or warn-ignored by the adapter's own checks — consumed
     // keys, not unknown ones.
     "ech-opts",
@@ -155,10 +159,6 @@ const ANYTLS_NODE_KEYS: &[&str] = &[
     "restls-opts",
     "jls-opts",
     "client-metadata",
-    "idle-session-check-interval",
-    "idle-session-timeout",
-    "min-idle-session",
-    "disable-reuse",
 ];
 
 const HYSTERIA2_NODE_KEYS: &[&str] = &[

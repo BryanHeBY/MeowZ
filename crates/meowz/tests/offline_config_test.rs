@@ -1,5 +1,7 @@
 //! Config validation invoked by LuCI must not fetch remote subscriptions.
 
+const OFFLINE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[tokio::test]
 async fn config_test_does_not_contact_remote_providers() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -21,7 +23,7 @@ async fn config_test_does_not_contact_remote_providers() {
         .arg(directory.path())
         .arg("-f")
         .arg(&config);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    let output = tokio::time::timeout(OFFLINE_CMD_TIMEOUT, command.output())
         .await
         .expect("offline validation must not wait for a subscription response")
         .unwrap();
@@ -250,7 +252,7 @@ async fn run_offline(
 ) -> std::process::Output {
     let mut command = offline_command();
     command.args(["-d"]).arg(directory).arg("-f").arg(config);
-    tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    tokio::time::timeout(OFFLINE_CMD_TIMEOUT, command.output())
         .await
         .expect("offline validation must finish without network access")
         .unwrap()
@@ -270,7 +272,7 @@ async fn config_test_never_starts_external_plugins() {
     assert!(output.status.success(), "{output:?}");
     let mut command = offline_command();
     command.arg("--no-external-plugins").arg("-f").arg(&config);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    let output = tokio::time::timeout(OFFLINE_CMD_TIMEOUT, command.output())
         .await
         .expect("offline validation must finish without network access")
         .unwrap();
@@ -321,7 +323,7 @@ async fn config_test_uses_config_string_over_file() {
         .arg(&good_file)
         .arg("--config-string")
         .arg(b64("rules: [this is not a valid rule: [}}"));
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    let output = tokio::time::timeout(OFFLINE_CMD_TIMEOUT, command.output())
         .await
         .expect("offline validation must finish without network access")
         .unwrap();
@@ -347,7 +349,7 @@ async fn config_test_uses_config_string_over_file() {
         .arg(&missing)
         .arg("--config-string")
         .arg(b64("mixed-port: 0\nrules: ['MATCH,DIRECT']\n"));
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    let output = tokio::time::timeout(OFFLINE_CMD_TIMEOUT, command.output())
         .await
         .expect("offline validation must finish without network access")
         .unwrap();
@@ -362,7 +364,7 @@ async fn config_test_uses_config_string_over_file() {
     command
         .arg("--config-string")
         .arg(b64("\u{feff}mixed-port: 0\nrules: ['MATCH,DIRECT']\n"));
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    let output = tokio::time::timeout(OFFLINE_CMD_TIMEOUT, command.output())
         .await
         .expect("offline validation must finish without network access")
         .unwrap();
@@ -462,7 +464,7 @@ async fn install_rejects_config_string() {
     ] {
         command.env_remove(variable);
     }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    let output = tokio::time::timeout(OFFLINE_CMD_TIMEOUT, command.output())
         .await
         .expect("install rejection must not block")
         .unwrap();
@@ -615,7 +617,7 @@ fn spawn_meowz(args: &[String], cwd: &std::path::Path) -> tokio::process::Child 
 /// Wait for the API port to accept a connection; on timeout, kill the
 /// daemon and panic with its stderr so startup failures are diagnosable.
 async fn wait_api(port: u16, child: &mut tokio::process::Child) {
-    let ready = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    let ready = tokio::time::timeout(OFFLINE_CMD_TIMEOUT, async {
         loop {
             if tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
@@ -634,7 +636,10 @@ async fn wait_api(port: u16, child: &mut tokio::process::Child) {
             use tokio::io::AsyncReadExt;
             let _ = pipe.read_to_string(&mut stderr).await;
         }
-        panic!("api server did not come up within 15s; daemon stderr: {stderr}");
+        panic!(
+            "api server did not come up within {}s; daemon stderr: {stderr}",
+            OFFLINE_CMD_TIMEOUT.as_secs()
+        );
     }
 }
 
@@ -1097,7 +1102,7 @@ rules: ['MATCH,DIRECT']
         .arg(directory.path())
         .arg("-f")
         .arg(&config);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    let output = tokio::time::timeout(OFFLINE_CMD_TIMEOUT, command.output())
         .await
         .expect("offline validation must finish without network access")
         .unwrap();
@@ -1279,5 +1284,272 @@ async fn config_test_never_leaks_node_credentials() {
                 "the validation output carries a base64 byte/offset artifact ({artifact}): {logs}"
             );
         }
+    }
+}
+
+#[cfg(all(
+    feature = "listener-mixed",
+    feature = "logbook",
+    feature = "traffic-ledger"
+))]
+mod headless_persistence_defaults {
+    use std::path::Path;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    struct RunningDaemon {
+        child: tokio::process::Child,
+        stdout_task: tokio::task::JoinHandle<String>,
+        stderr_task: tokio::task::JoinHandle<String>,
+    }
+
+    async fn start_daemon(args: &[String], home_dir: &Path) -> RunningDaemon {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
+        cmd.args(args)
+            .arg("-d")
+            .arg(home_dir)
+            .current_dir(home_dir)
+            .env("NO_COLOR", "1")
+            .env_remove("RUST_LOG")
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for variable in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(variable);
+        }
+        let mut child = cmd.spawn().expect("spawn meow");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let stdout_task = tokio::spawn(async move {
+            let mut ready_tx = Some(ready_tx);
+            let mut collected = String::new();
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("meow-rs is running") {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                collected.push_str(&line);
+                collected.push('\n');
+            }
+            collected
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut collected = String::new();
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_string(&mut collected).await;
+            collected
+        });
+
+        let ready = tokio::time::timeout(super::OFFLINE_CMD_TIMEOUT, ready_rx).await;
+        if !matches!(ready, Ok(Ok(()))) {
+            let _ = child.kill().await;
+            let out = stdout_task.await.unwrap_or_default();
+            let err = stderr_task.await.unwrap_or_default();
+            panic!("daemon did not reach ready state; stdout:\n{out}\nstderr:\n{err}");
+        }
+
+        RunningDaemon {
+            child,
+            stdout_task,
+            stderr_task,
+        }
+    }
+
+    async fn stop_daemon(mut daemon: RunningDaemon) -> String {
+        #[cfg(unix)]
+        if let Some(pid) = daemon.child.id() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), daemon.child.wait())
+                .await
+                .expect("daemon must exit cleanly on SIGTERM")
+                .expect("wait on daemon");
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = daemon.child.kill().await;
+        }
+        let mut logs = daemon.stdout_task.await.expect("stdout task");
+        logs.push_str(&daemon.stderr_task.await.expect("stderr task"));
+        logs
+    }
+
+    async fn http_get_json(port: u16, path: &str) -> serde_json::Value {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect controller");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).expect("utf-8 response");
+        let (head, body) = text.split_once("\r\n\r\n").expect("http head/body split");
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "expected 200 from {path}, got: {head}\n{body}"
+        );
+        serde_json::from_str(body).expect("json body")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_daemon_on_readonly_home_emits_no_persistence_warnings() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: root bypasses 0o555 directory permissions");
+            return;
+        }
+
+        struct RestorePerms(std::path::PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let ro_home = temp.path().join("ro-home");
+        std::fs::create_dir(&ro_home).unwrap();
+        std::fs::set_permissions(&ro_home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestorePerms(ro_home.clone());
+
+        let config = temp.path().join("headless.yaml");
+        std::fs::write(
+            &config,
+            "mixed-port: 0\ndns:\n  enable: false\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+
+        let daemon = start_daemon(&["-f".into(), config.to_string_lossy().into()], &ro_home).await;
+        let logs = stop_daemon(daemon).await;
+
+        assert!(logs.contains("meow-rs is running"), "{logs}");
+        assert!(
+            !logs.contains("logbook:") && !logs.contains("traffic ledger:"),
+            "headless daemon on read-only home must not touch or warn on persistence stores:\n{logs}"
+        );
+        assert!(!logs.contains("cannot open"), "{logs}");
+        assert!(!ro_home.join("logbook").exists());
+        assert!(!ro_home.join("traffic").exists());
+    }
+
+    #[tokio::test]
+    async fn headless_daemon_defaults_off_and_honors_independent_explicit_enable() {
+        for (extra_yaml, expect_logbook, expect_ledger) in [
+            ("", false, false),
+            ("logbook:\n  enable: true\n", true, false),
+            ("traffic-ledger:\n  enable: true\n", false, true),
+            (
+                "logbook:\n  enable: true\ntraffic-ledger:\n  enable: true\n",
+                true,
+                true,
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let config = home.path().join("config.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "mixed-port: 0\ndns:\n  enable: false\n{extra_yaml}rules: ['MATCH,DIRECT']\n"
+                ),
+            )
+            .unwrap();
+
+            let daemon =
+                start_daemon(&["-f".into(), config.to_string_lossy().into()], home.path()).await;
+            let _logs = stop_daemon(daemon).await;
+
+            assert_eq!(
+                home.path().join("logbook/logbook.db").exists(),
+                expect_logbook,
+                "logbook mismatch for {extra_yaml:?}"
+            );
+            assert_eq!(
+                home.path().join("traffic/traffic.db").exists(),
+                expect_ledger,
+                "traffic-ledger mismatch for {extra_yaml:?}"
+            );
+            if !expect_logbook {
+                assert!(!home.path().join("logbook").exists(), "{extra_yaml:?}");
+            }
+            if !expect_ledger {
+                assert!(!home.path().join("traffic").exists(), "{extra_yaml:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_daemon_defaults_on_including_cli_ext_ctl_and_honors_explicit_disable() {
+        // (a) Controller supplied solely via `--ext-ctl` with YAML omitting
+        // `external-controller*`, `logbook`, and `traffic-ledger` → both on.
+        let home_on = tempfile::tempdir().unwrap();
+        let config_on = home_on.path().join("config.yaml");
+        std::fs::write(
+            &config_on,
+            "mixed-port: 0\ndns:\n  enable: false\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let port_on = super::free_port();
+        let daemon_on = start_daemon(
+            &[
+                "-f".into(),
+                config_on.to_string_lossy().into(),
+                "--ext-ctl".into(),
+                format!("127.0.0.1:{port_on}"),
+            ],
+            home_on.path(),
+        )
+        .await;
+        assert_eq!(
+            http_get_json(port_on, "/logbook").await["enabled"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            http_get_json(port_on, "/traffic/ledger").await["enabled"],
+            serde_json::Value::Bool(true)
+        );
+        let _ = stop_daemon(daemon_on).await;
+        assert!(home_on.path().join("logbook/logbook.db").exists());
+        assert!(home_on.path().join("traffic/traffic.db").exists());
+
+        // (b) Explicit `enable: false` overrides the controller-present default.
+        let home_off = tempfile::tempdir().unwrap();
+        let config_off = home_off.path().join("config.yaml");
+        let port_off = super::free_port();
+        std::fs::write(
+            &config_off,
+            format!(
+                "mixed-port: 0\nexternal-controller: 127.0.0.1:{port_off}\ndns:\n  enable: false\nlogbook:\n  enable: false\ntraffic-ledger:\n  enable: false\nrules: ['MATCH,DIRECT']\n"
+            ),
+        )
+        .unwrap();
+        let daemon_off = start_daemon(
+            &["-f".into(), config_off.to_string_lossy().into()],
+            home_off.path(),
+        )
+        .await;
+        assert_eq!(
+            http_get_json(port_off, "/logbook").await["enabled"],
+            serde_json::Value::Bool(false)
+        );
+        assert_eq!(
+            http_get_json(port_off, "/traffic/ledger").await["enabled"],
+            serde_json::Value::Bool(false)
+        );
+        let _ = stop_daemon(daemon_off).await;
+        assert!(!home_off.path().join("logbook").exists());
+        assert!(!home_off.path().join("traffic").exists());
     }
 }

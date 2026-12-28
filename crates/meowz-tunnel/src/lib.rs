@@ -106,7 +106,7 @@ pub use relay::{
 };
 pub use statistics::{ProxyTraffic, Statistics};
 pub use tcp::{
-    route_inbound_tcp, route_inbound_tcp_conn, route_inbound_tcp_owned, ConnectionGuard,
+    route_inbound_tcp, route_inbound_tcp_conn, route_inbound_tcp_owned, ConnectionGuard, DialVia,
 };
 pub use tunnel::{
     ConnectionOwnerLookup, DirectBypassPredicate, MatchedRule, OutboundFlush, PreHandleOutcome,
