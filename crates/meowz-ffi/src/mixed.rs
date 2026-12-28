@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use meowz_common::{AuthConfig, LanAcl, TcpKeepaliveConfig};
+use meowz_common::{AuthConfig, LanAclSlot, TcpKeepaliveConfig};
 use meowz_config::Config;
 use meowz_listener::mixed::{MixedListener, DEFAULT_MAX_CONNECTIONS};
 use meowz_tunnel::Tunnel;
@@ -10,13 +10,13 @@ use std::{
 };
 use tokio::net::TcpListener;
 
-/// Immutable, effective profile config for the mixed inbound of an Android attachment.
+/// Effective bind plan with a shared client ACL for the mixed inbound of an Android attachment.
 /// No routing changes, wildcard widening, or controller configuration happen here.
 #[derive(Clone)]
 pub(crate) struct MixedPlan {
     address: SocketAddr,
     auth: Arc<AuthConfig>,
-    acl: Arc<LanAcl>,
+    acl: LanAclSlot,
     keepalive: TcpKeepaliveConfig,
     max_connections: usize,
 }
@@ -34,7 +34,7 @@ impl MixedPlan {
         Ok(Some(Self {
             address: SocketAddr::new(address, port),
             auth: Arc::clone(&config.auth),
-            acl: Arc::clone(&config.listeners.lan_acl),
+            acl: Arc::clone(&config.listeners.lan_acl_slot),
             keepalive: config.listeners.tcp_keepalive,
             max_connections: config
                 .raw
@@ -52,7 +52,7 @@ impl MixedPlan {
         })?;
         let handler = MixedListener::new(tunnel, self.address, "mixed".to_owned())
             .with_auth(self.auth)
-            .with_lan_acl(self.acl)
+            .with_lan_acl_slot(self.acl)
             .with_tcp_keepalive(self.keepalive)
             .with_max_connections(self.max_connections);
         Ok(BoundMixed { handler, socket })
@@ -83,6 +83,19 @@ mod tests {
     async fn snapshot(yaml: &str) -> Option<MixedPlan> {
         let config = meowz_config::load_config_from_str(yaml).await.unwrap();
         MixedPlan::from_config(&config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mixed_shares_the_profile_acl_without_changing_the_bind_address() {
+        let config = meowz_config::load_config_from_str("mixed-port: 12345\nlan-allowed-ips: []\n")
+            .await
+            .unwrap();
+        let plan = MixedPlan::from_config(&config).unwrap().unwrap();
+        let peer = "192.0.2.42".parse().unwrap();
+        assert!(!plan.acl.read().allows(peer));
+        *config.listeners.lan_acl_slot.write() = Arc::new(meowz_common::LanAcl::allow_all());
+        assert!(plan.acl.read().allows(peer));
+        assert!(plan.address.ip().is_loopback());
     }
 
     #[tokio::test]

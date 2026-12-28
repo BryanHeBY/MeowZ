@@ -2129,7 +2129,9 @@ impl Tunnel {
     ) -> Self {
         Self::new_with_policy_and_owner(resolver, meowz_common::DirectPolicyCell::default(), lookup)
     }
-    fn new_with_policy_and_owner(
+    /// Embedded runtimes need both the profile's live DIRECT policy and
+    /// their host's connection-owner lookup. Neither may reset the other.
+    pub fn new_with_policy_and_owner(
         resolver: meowz_dns::ResolverSlot,
         direct_policy: meowz_common::DirectPolicyCell,
         lookup: Option<Arc<dyn ConnectionOwnerLookup>>,

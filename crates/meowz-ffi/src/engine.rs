@@ -483,8 +483,11 @@ async fn run(
     }
     #[cfg(target_os = "android")]
     let profile_mixed = crate::mixed::MixedPlan::from_config(&config)?;
-    let mut tunnel =
-        Tunnel::new_with_connection_owner(Arc::clone(&config.dns.resolver_slot), owner_lookup);
+    let mut tunnel = Tunnel::new_with_policy_and_owner(
+        Arc::clone(&config.dns.resolver_slot),
+        config.direct_policy.clone(),
+        owner_lookup,
+    );
     tunnel.set_dns_proxy_checks(options.dns_checks.proxy);
     let _resolver_lease = meowz_common::HostResolverLease::claim_optional(
         crate::runtime::host_resolver(&options.host, &config.dns),
@@ -563,7 +566,7 @@ async fn run(
             ));
             continue;
         }
-        let server = ApiServer::new(
+        let server = ApiServer::new_with_lan_acl(
             tunnel.clone(),
             Some(listener.local_addr()?),
             Some(credential),
@@ -577,9 +580,11 @@ async fn run(
             Arc::clone(&proxy_refresh),
             Vec::new(),
             None,
+            None,
             Arc::default(),
             config.provider_dialer_registry.clone(),
             None,
+            Arc::clone(&config.listeners.lan_acl_slot),
         )
         .with_managed_effective_config();
         controllers.spawn(async move { server.serve_on(listener).await });
