@@ -1532,13 +1532,36 @@ impl BridgedEndpoint {
     /// `recv_batch` discards kernel names, and a connected socket can
     /// only have received from that peer anyway.
     pub fn connected(socket: tokio::net::UdpSocket, peer: SocketAddr) -> io::Result<Self> {
-        Self::spawn(BatchEndpoint::connected(socket), Some(peer))
+        Self::connected_with_slot(socket, peer, BRIDGE_SLOT)
+    }
+
+    pub fn connected_with_slot(
+        socket: tokio::net::UdpSocket,
+        peer: SocketAddr,
+        slot_size: usize,
+    ) -> io::Result<Self> {
+        Self::spawn(
+            BatchEndpoint::connected(socket),
+            Some(peer),
+            slot_size.max(BRIDGE_SLOT),
+        )
     }
 
     /// Bridge an unconnected socket (the inbound listener): every
     /// datagram's real source rides the RX channel for peer demux.
     pub fn unconnected(socket: tokio::net::UdpSocket) -> io::Result<Self> {
-        Self::spawn(BatchEndpoint::unconnected(socket), None)
+        Self::unconnected_with_slot(socket, BRIDGE_SLOT)
+    }
+
+    pub fn unconnected_with_slot(
+        socket: tokio::net::UdpSocket,
+        slot_size: usize,
+    ) -> io::Result<Self> {
+        Self::spawn(
+            BatchEndpoint::unconnected(socket),
+            None,
+            slot_size.max(BRIDGE_SLOT),
+        )
     }
 
     fn is_terminal_connected_udp_send_error(e: &io::Error) -> bool {
@@ -1584,7 +1607,7 @@ impl BridgedEndpoint {
     /// Build the channel pair and spawn both bridge tasks. Must be
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
-    fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>) -> io::Result<Self> {
+    fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>, slot_size: usize) -> io::Result<Self> {
         let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         let ep = Arc::new(ep);
         let (wire_tx, wire_rx) = mpsc::channel(BRIDGE_RX_QUEUE);
@@ -1592,9 +1615,9 @@ impl BridgedEndpoint {
         let shutdown_tx = Arc::new(Notify::new());
 
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx)?;
+        let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx, slot_size)?;
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-        let (rx_join, shutdown_rx) = Self::spawn_rx(&runtime, &ep, peer, wire_tx);
+        let (rx_join, shutdown_rx) = Self::spawn_rx(&runtime, &ep, peer, wire_tx, slot_size);
 
         let tx_task = runtime.spawn({
             let ep = Arc::clone(&ep);
@@ -1711,6 +1734,7 @@ impl BridgedEndpoint {
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
+        slot_size: usize,
     ) -> io::Result<(RxJoin, RxStop)> {
         use std::os::fd::AsRawFd;
         // The wake socketpair lets `stop()` interrupt `poll`
@@ -1733,7 +1757,7 @@ impl BridgedEndpoint {
                     // a short batch really means dry and catches a
                     // straggler that landed mid-drain.
                     let mut staged: Vec<Vec<u8>> = (0..WIRE_DRAIN_BUDGET)
-                        .map(|_| Vec::with_capacity(BRIDGE_SLOT))
+                        .map(|_| Vec::with_capacity(slot_size))
                         .collect();
                     let mut staged_addrs: Vec<SocketAddr> =
                         vec![
@@ -1880,6 +1904,7 @@ impl BridgedEndpoint {
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
+        slot_size: usize,
     ) -> (RxJoin, RxStop) {
         let stop = RxStop::new();
         let shutdown = stop.clone();
@@ -1892,7 +1917,7 @@ impl BridgedEndpoint {
                 // source) — then one gated `try_recv*` tail clears the
                 // cached readiness the raw-fd batch can't touch.
                 let mut staged: Vec<Vec<u8>> = (0..WIRE_DRAIN_BUDGET)
-                    .map(|_| Vec::with_capacity(BRIDGE_SLOT))
+                    .map(|_| Vec::with_capacity(slot_size))
                     .collect();
                 let mut staged_addrs: Vec<SocketAddr> =
                     vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0); WIRE_DRAIN_BUDGET];

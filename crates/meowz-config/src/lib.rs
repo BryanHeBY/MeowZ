@@ -679,7 +679,7 @@ pub enum ListenerSpec {
 /// point shared by startup, `-t` and `PUT /configs` — no file I/O
 /// happens here; `certificate`/`private_key` stay as-written (PEM
 /// literal or path) for the app's bind-time resolution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AnytlsListenerConfig {
     /// SHA-256-keyed user table in declaration order. EMPTY is a legal
     /// shape — "authenticate nothing", the upstream reject-all state
@@ -704,6 +704,25 @@ pub struct AnytlsListenerConfig {
     pub addresses: Vec<ListenerBind>,
 }
 
+impl std::fmt::Debug for AnytlsListenerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnytlsListenerConfig")
+            .field("users", &self.users)
+            .field("certificate", &self.certificate.as_ref().map(|_| "<set>"))
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allow_insecure", &self.allow_insecure)
+            .field(
+                "padding_scheme",
+                &self.padding_scheme.as_ref().map(|_| "<set>"),
+            )
+            .field("addresses", &self.addresses)
+            .finish()
+    }
+}
+
 /// One normalized `(ip, port)` bind target inside a multi-address
 /// `type: anytls` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,11 +734,20 @@ pub struct ListenerBind {
 /// One `users:` entry: the username verbatim plus its wire credential —
 /// `SHA256(password)`, the key the auth preface looks up (upstream
 /// `userMap` semantics).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnytlsUser {
     pub name: String,
     #[serde(with = "digest_serde")]
     pub password_sha256: [u8; 32],
+}
+
+impl std::fmt::Debug for AnytlsUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnytlsUser")
+            .field("name", &self.name)
+            .field("password_sha256", &"<redacted>")
+            .finish()
+    }
 }
 
 /// `[u8; 32]` serde as a lowercase hex string — keeps `PUT /configs`
@@ -1078,13 +1106,24 @@ pub(crate) fn decode_padded_short_id(s: &str) -> Result<[u8; 8], String> {
 /// `udp` defaults to `true` (matching upstream `ShadowSocksOption{UDP: true}`).
 /// `simple_obfs` enables the SIP004 HTTP/TLS obfuscation wrapper; the server
 /// codec lives in `meowz_transport::simple_obfs::server`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsListenerConfig {
     pub cipher: String,
     pub password: String,
     #[serde(default = "default_ss_udp")]
     pub udp: bool,
     pub simple_obfs: Option<SimpleObfsConfig>,
+}
+
+impl std::fmt::Debug for SsListenerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsListenerConfig")
+            .field("cipher", &self.cipher)
+            .field("password", &"[REDACTED]")
+            .field("udp", &self.udp)
+            .field("simple_obfs", &self.simple_obfs)
+            .finish()
+    }
 }
 
 fn default_ss_udp() -> bool {
@@ -1476,24 +1515,39 @@ fn normalize_external_ui_name(name: Option<&str>) -> Option<String> {
 
 /// Resolve `external-ui` against `cache_dir` (which prefers `-d`, then the
 /// config file's directory, then XDG home) rather than the process CWD.
-fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> PathBuf {
+fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
     let path = PathBuf::from(base);
-    if path.is_absolute() {
-        return path;
+    let root = cache_dir.map_or_else(meowz_common::resolved_home_dir, Path::to_path_buf);
+    let is_plain_relative = !path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    if is_plain_relative
+        && meowz_common::meow_home_dir().is_none()
+        && !root.join(&path).is_dir()
+        && path.is_dir()
+    {
+        let cwd = std::env::current_dir()
+            .map_err(|e| anyhow::anyhow!("external-ui: cannot resolve current directory: {e}"))?;
+        return safe_path::resolve_contained(&cwd, &path)
+            .map_err(|e| anyhow::anyhow!("external-ui: {e}"));
     }
-    let primary = match cache_dir {
-        Some(dir) => dir.join(&path),
-        None => meowz_common::resolved_home_dir().join(&path),
+    safe_path::resolve_contained(&root, &path).map_err(|e| anyhow::anyhow!("external-ui: {e}"))
+}
+
+pub fn validate_external_ui_path(
+    raw: Option<&str>,
+    cache_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let Some(base) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
     };
     // Backwards-compatibility fallback when `-d` was not specified and the user
     // launched from a working directory containing a pre-extracted `external-ui`
     // while `primary` does not exist yet. Auto-download still targets `primary`
     // when neither exists on disk.
-    if meowz_common::meow_home_dir().is_none() && !primary.is_dir() && path.is_dir() {
-        path
-    } else {
-        primary
-    }
+    resolve_external_ui_dir(base, cache_dir)?;
+    Ok(())
 }
 
 /// Validate a TUN section against the candidate DNS configuration before
@@ -3378,11 +3432,11 @@ pub async fn parse_dns_from_raw_with_fallback_geoip(
         prepared.check_config(raw)?;
     }
     dns_parser::validate_node_policy_sources(raw)?;
-    let geo = geodata::parse_geodata(raw)?;
+    let geo = geodata::parse_geodata_with_base(raw, cache_dir)?;
     let empty = rule_provider::PrefetchedPayloads::default();
     let scan_payloads: &rule_provider::PrefetchedPayloads =
         prefetched_payloads.map_or(&empty, Arc::as_ref);
-    let ctx = build_parser_context_from_raw(raw, scan_payloads)?;
+    let ctx = build_parser_context_with_geo(raw, &geo, scan_payloads)?;
     let rule_providers = if dns_parser::dns_needs_rule_providers(raw) {
         match rule_providers {
             Some(shared) => shared.clone(),
@@ -3503,6 +3557,39 @@ fn bindable_leaf_name(block: &HashMap<String, serde_json::Value>) -> Option<&str
     }
 }
 
+/// Rejects self-references and leaf cycles in `dialer-proxy` edges (group cycles are checked post-group-build).
+fn reject_dialer_leaf_cycles(edges: &[(SmolStr, SmolStr)]) -> Result<(), anyhow::Error> {
+    if edges.is_empty() {
+        return Ok(());
+    }
+    for (name, dialer) in edges {
+        if dialer == name {
+            anyhow::bail!("proxy '{name}': dialer-proxy points to itself");
+        }
+    }
+    let mut live: std::collections::HashSet<&SmolStr> = edges.iter().map(|(n, _)| n).collect();
+    loop {
+        let before = live.len();
+        for (name, dialer) in edges {
+            if live.contains(name) && !live.contains(dialer) {
+                live.remove(name);
+            }
+        }
+        if live.is_empty() || live.len() == before {
+            break;
+        }
+    }
+    if !live.is_empty() {
+        let cycle: Vec<String> = edges
+            .iter()
+            .filter(|(name, _)| live.contains(name))
+            .map(|(name, dialer)| format!("{name} -> {dialer}"))
+            .collect();
+        anyhow::bail!("dialer-proxy cycle detected: {}", cycle.join(", "));
+    }
+    Ok(())
+}
+
 /// Collect proxy -> dialer edges from the raw `proxies:` list, before any
 /// leaf is built.
 ///
@@ -3540,9 +3627,7 @@ fn collect_dialer_edges(
         let Some(name) = bindable_leaf_name(raw_proxy) else {
             continue;
         };
-        if !seen_names.insert(name) {
-            continue;
-        }
+        let is_last_for_name = seen_names.insert(name);
         // Entries shadowing a built-in are dropped by `insert_parsed_leaves`;
         // collecting their edge would wrap the *built-in* in a
         // `DialerProxyAdapter` (or replace it via re-parse), chaining global
@@ -3592,42 +3677,12 @@ fn collect_dialer_edges(
                 }
             },
         };
-        if dialer.as_str() == name {
-            anyhow::bail!("proxy '{name}': dialer-proxy points to itself");
-        }
-        declared.push((SmolStr::from(name), dialer.clone()));
-        by_index.insert(index, dialer);
-    }
-    if declared.is_empty() {
-        return Ok(DialerEdges { declared, by_index });
-    }
-
-    // Peel every edge whose dialer declares no dialer of its own. What survives
-    // is on a cycle or feeds one, and late binding would recurse forever on it.
-    // The check only needs the declared name graph — a dialer naming a group
-    // or a leaf that never declares an edge has no outgoing edge and peels
-    // away — so it runs here, ahead of the leaf build, exactly as it did in
-    // the old post-collection pass.
-    let mut live: std::collections::HashSet<&SmolStr> = declared.iter().map(|(n, _)| n).collect();
-    loop {
-        let before = live.len();
-        for (name, dialer) in &declared {
-            if live.contains(name) && !live.contains(dialer) {
-                live.remove(name);
-            }
-        }
-        if live.is_empty() || live.len() == before {
-            break;
+        by_index.insert(index, dialer.clone());
+        if is_last_for_name {
+            declared.push((SmolStr::from(name), dialer));
         }
     }
-    if !live.is_empty() {
-        let cycle: Vec<String> = declared
-            .iter()
-            .filter(|(name, _)| live.contains(name))
-            .map(|(name, dialer)| format!("{name} -> {dialer}"))
-            .collect();
-        anyhow::bail!("dialer-proxy cycle detected: {}", cycle.join(", "));
-    }
+    reject_dialer_leaf_cycles(&declared)?;
 
     Ok(DialerEdges { declared, by_index })
 }
@@ -4310,7 +4365,6 @@ fn parse_dialered_leaf(
     index: usize,
     dialer: &SmolStr,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
-    placeholder_names: &std::collections::HashSet<SmolStr>,
     resolver: Option<&meowz_dns::ResolverSlot>,
     ipv6: bool,
     strict: bool,
@@ -4329,6 +4383,38 @@ fn parse_dialered_leaf(
     let target = meowz_proxy::dialer::DialerTarget::new(dialer.clone(), registry);
     let proxy_dialer: Arc<dyn meowz_proxy::dialer::TcpDialer> =
         Arc::new(meowz_proxy::dialer::NamedProxyDialer::new(target.clone()).owned_by(key.clone()));
+    #[inline(never)]
+    fn bind_failed_leaf(
+        index: usize,
+        name: &str,
+        key: &SmolStr,
+        dialer: &str,
+        raw_proxy: &HashMap<String, serde_json::Value>,
+        proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+        err: &proxy_parser::StaticProxyError,
+    ) -> anyhow::Result<Option<(Arc<dyn Proxy>, bool)>> {
+        let (cause, reason) = static_leaf_failure(raw_proxy, err);
+        let msg = reason.as_str();
+        if crate::is_offline_validate() {
+            return Err(static_leaf_terminal_error(index, name, raw_proxy, msg));
+        }
+        if proxies.contains_key(key) {
+            debug!(
+                "proxy '{name}': dialer-proxy '{dialer}' not applied ({msg}), leaving earlier binding untouched"
+            );
+            Ok(None)
+        } else {
+            let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
+            warn!(
+                "proxies: '{name}' failed to parse ({msg}); keeping the name bound \
+                 to an unavailable node so no dial can fall back past it"
+            );
+            Ok(Some((
+                unavailable_placeholder(name, msg, declared, cause),
+                true,
+            )))
+        }
+    }
     match proxy_parser::parse_proxy_with_dialer_and_fp_typed(
         raw_proxy,
         &proxy_dialer,
@@ -4336,98 +4422,54 @@ fn parse_dialered_leaf(
         global_client_fingerprint,
         Some(dns_cell),
         Some(direct_policy),
-    )
-    .map_err(proxy_parser::StaticProxyError::into_message)
-    {
-        // The `ChainedProxy` marker pins the #969 fail-closed verdict on
-        // injected entries: unlike the relay-based wrapper below, an
-        // injected leaf carries no `DialerProxyAdapter` to report the
-        // configured chain, so the UDP probe would otherwise read it as a
-        // plain `udp: false` node and slide a matched flow to a later rule.
-        Ok(built) => Ok(Some((
-            Arc::new(proxy_parser::ChainedProxy::new(built)) as Arc<dyn Proxy>,
-            false,
-        ))),
-        Err(chain_err) if strict => {
-            // Under `strict` the dial-time failure the relay wrapper defers
-            // to is not acceptable — surface it at load, exactly as the old
-            // post-build pass did.
-            let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
-            Err(anyhow::anyhow!(
-                "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
-                 (strict mode): {chain_err}"
-            ))
+    ) {
+        // `WrappedProxy::dialing_through` sets `chained = true` for `is_dialer_proxy_non_transparent`.
+        Ok(built) => Ok(Some((built, false))),
+        Err(chain_err) if strict => Err(anyhow::anyhow!(
+            "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
+                 (strict mode): {}",
+            redact_sensitive_values(chain_err.message(), raw_proxy)
+        )),
+        Err(chain_err) if chain_err.no_relay_fallback() => {
+            bind_failed_leaf(index, name, &key, dialer, raw_proxy, proxies, &chain_err)
         }
-        Err(chain_err) => match proxy_parser::parse_static_proxy(
-            raw_proxy,
-            ipv6,
-            resolver,
-            global_client_fingerprint,
-            Some(dns_cell),
-            Some(direct_policy),
-        ) {
-            Ok(inner) => {
-                let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
-                warn!(
-                    "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
-                     ({chain_err}); falling back to the relay-based wrapper"
-                );
-                let wrapped: Arc<dyn Proxy> =
-                    Arc::new(meowz_proxy::DialerProxyAdapter::new(inner, target));
-                Ok(Some((wrapped, false)))
-            }
-            Err(parse_err) => {
-                let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
-                let parse_err_display = redact_sensitive_values(parse_err.message(), raw_proxy);
-                if crate::is_offline_validate() {
-                    return Err(static_leaf_terminal_error(
-                        index,
-                        name,
-                        raw_proxy,
-                        parse_err.message(),
-                    ));
-                }
-                if let Some(existing) = proxies.get(&key) {
-                    if placeholder_names.contains(&key) {
-                        debug!(
-                            "proxy '{name}': dialer-proxy '{dialer}' not applied; \
-                             the node is an unavailable placeholder \
-                             ({chain_err}); the block itself also failed to parse \
-                             ({parse_err_display})"
-                        );
-                        Ok(None)
-                    } else {
-                        warn!(
-                            "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
-                             ({chain_err}); the block itself also failed to parse \
-                             ({parse_err_display}); falling back to the relay-based \
-                             wrapper over the earlier same-name binding"
-                        );
-                        let wrapped: Arc<dyn Proxy> = Arc::new(
-                            meowz_proxy::DialerProxyAdapter::new(Arc::clone(existing), target),
-                        );
-                        Ok(Some((wrapped, false)))
-                    }
-                } else {
-                    let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                    let (cause, reason) = static_leaf_failure(raw_proxy, &parse_err);
+        Err(chain_err) => {
+            let chain_err = redact_sensitive_values(chain_err.message(), raw_proxy);
+            match proxy_parser::parse_static_proxy(
+                raw_proxy,
+                ipv6,
+                resolver,
+                global_client_fingerprint,
+                Some(dns_cell),
+                Some(direct_policy),
+            ) {
+                Ok(inner) => {
                     warn!(
-                        "proxies: '{name}' failed to parse ({parse_err_display}); keeping the name bound \
-                         to an unavailable node so no dial can fall back past it"
+                        "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
+                         ({chain_err}); falling back to the relay-based wrapper"
                     );
-                    Ok(Some((
-                        unavailable_placeholder(name, &reason, declared, cause),
-                        true,
-                    )))
+                    let wrapped: Arc<dyn Proxy> =
+                        Arc::new(meowz_proxy::DialerProxyAdapter::new(inner, target));
+                    Ok(Some((wrapped, false)))
+                }
+                Err(parse_err) => {
+                    bind_failed_leaf(index, name, &key, dialer, raw_proxy, proxies, &parse_err)
                 }
             }
-        },
+        }
     }
 }
 
-/// Parse every `proxies:` leaf into the registry under its configured name.
-/// `static_proxy_names` records the same keys for `include-all-proxies`
-/// expansion and membership cycle checks.
+/// Inserts `proxies:` keyed by YAML `name:` (not `proxy.name()`, which is hardcoded to `"DIRECT"` on `DirectAdapter`).
+#[cfg(test)]
+
+/// Parse every `proxies:` leaf entry into `proxies`, keyed by its YAML `name:`
+/// (`proxy.name()` only as fallback — `DirectAdapter::name()` is hardcoded to
+/// "DIRECT" and would overwrite the built-in, hiding a user-named direct proxy
+/// from groups). `static_proxy_names` collects the same keys so the caller can
+/// distinguish static leaves from group/provider members when modelling
+/// `include-all-proxies` and membership cycles. Factored out of
+/// `build_proxy_layer` so the key derivation lives in exactly one place.
 ///
 /// `dialer_edges` maps each block index [`collect_dialer_edges`] assigned a
 /// `dialer-proxy` edge to the dialer name; those blocks go through
@@ -4456,7 +4498,50 @@ fn insert_parsed_leaves(
     dns_cell: &meowz_dns::DnsOutboundCell,
     direct_policy: &meowz_common::DirectPolicyCell,
 ) -> Result<std::collections::HashSet<SmolStr>, anyhow::Error> {
+    insert_parsed_leaves_with_edges(
+        proxies,
+        static_proxy_names,
+        raw_proxies,
+        resolver,
+        ipv6,
+        strict,
+        registry,
+        dialer_edges,
+        global_client_fingerprint,
+        dns_cell,
+        direct_policy,
+    )
+    .map(|inserted| inserted.placeholder_names)
+}
+
+struct InsertedLeaves {
+    placeholder_names: std::collections::HashSet<SmolStr>,
+    effective_edges: Vec<(SmolStr, SmolStr)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_parsed_leaves_with_edges(
+    proxies: &mut HashMap<SmolStr, Arc<dyn Proxy>>,
+    static_proxy_names: &mut std::collections::HashSet<SmolStr>,
+    raw_proxies: &[HashMap<String, serde_json::Value>],
+    resolver: Option<&meowz_dns::ResolverSlot>,
+    ipv6: bool,
+    strict: bool,
+    registry: &meowz_proxy::dialer::ProxyRegistry,
+    dialer_edges: &HashMap<usize, SmolStr>,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: &meowz_dns::DnsOutboundCell,
+    direct_policy: &meowz_common::DirectPolicyCell,
+) -> Result<InsertedLeaves, anyhow::Error> {
     let mut placeholder_names = std::collections::HashSet::new();
+    let mut effective_edges: Vec<(SmolStr, SmolStr)> = Vec::new();
+    let set_winning_edge = |edges: &mut Vec<(SmolStr, SmolStr)>, key: SmolStr, dialer: SmolStr| {
+        if let Some((_, existing)) = edges.iter_mut().find(|(k, _)| k == &key) {
+            *existing = dialer;
+        } else {
+            edges.push((key, dialer));
+        }
+    };
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
         // Only a block with a usable string name may bind — the same
         // determination [`collect_dialer_edges`] and the declared-side
@@ -4479,7 +4564,6 @@ fn insert_parsed_leaves(
                 index,
                 dialer,
                 proxies,
-                &placeholder_names,
                 resolver,
                 ipv6,
                 strict,
@@ -4569,7 +4653,10 @@ fn insert_parsed_leaves(
             // later duplicate must not shadow a live earlier binding.
             if let std::collections::hash_map::Entry::Vacant(slot) = proxies.entry(key.clone()) {
                 slot.insert(proxy);
-                placeholder_names.insert(key);
+                placeholder_names.insert(key.clone());
+                if let Some(dialer) = dialer_edges.get(&index) {
+                    set_winning_edge(&mut effective_edges, key, dialer.clone());
+                }
             } else if repeated {
                 warn!(
                     "duplicate proxy name '{key}': the unparseable later \
@@ -4585,10 +4672,18 @@ fn insert_parsed_leaves(
             // later same-named edged block would mistake it for a bound
             // placeholder and leave it unwrapped.
             placeholder_names.remove(&key);
+            if let Some(dialer) = dialer_edges.get(&index) {
+                set_winning_edge(&mut effective_edges, key.clone(), dialer.clone());
+            } else {
+                effective_edges.retain(|(k, _)| k != &key);
+            }
             proxies.insert(key, proxy);
         }
     }
-    Ok(placeholder_names)
+    Ok(InsertedLeaves {
+        placeholder_names,
+        effective_edges,
+    })
 }
 
 /// Materialize the proxy-provider set for one candidate build (issue #533
@@ -4875,7 +4970,10 @@ fn build_proxy_layer(
     // not a runtime global, so a `PUT /configs` flip rebuilds cleanly.
     let global_fp =
         proxy_parser::normalize_client_fingerprint(raw.global_client_fingerprint.as_deref());
-    let placeholder_names = insert_parsed_leaves(
+    let InsertedLeaves {
+        placeholder_names,
+        effective_edges: effective_dialer_edges,
+    } = insert_parsed_leaves_with_edges(
         &mut proxies,
         &mut static_proxy_names,
         raw_proxies,
@@ -4888,6 +4986,8 @@ fn build_proxy_layer(
         dns_cell,
         direct_policy,
     )?;
+    // Re-check cycles on surviving edges (an earlier chained duplicate may survive a failed later one).
+    reject_dialer_leaf_cycles(&effective_dialer_edges)?;
 
     let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
 
@@ -4919,23 +5019,18 @@ fn build_proxy_layer(
     // leaf pass — groups built afterwards clone the finished (chained or
     // wrapped) members eagerly, which is what keeps a grouped node from
     // bypassing its chain (issue #513).
-    apply_dialer_proxies_validate(&proxies, &dialer_edges.declared, raw_groups)?;
+    apply_dialer_proxies_validate(&proxies, &effective_dialer_edges, raw_groups)?;
 
-    // Mihomo expands `include-all-proxies` from the top-level `proxies:`
-    // entries only. Capture those adapters after dialer chaining but before
-    // any groups enter the registry, and keep mihomo's name-sorted order.
-    let mut include_all_proxies: Vec<(SmolStr, Arc<dyn Proxy>)> = static_proxy_names
+    // Expand `include-all-proxies` from top-level `proxies:` only, in sorted order.
+    let mut include_all_names: Vec<&str> = static_proxy_names
         .iter()
-        .filter_map(|name| {
-            proxies
-                .get(name.as_str())
-                .map(|proxy| (name.clone(), Arc::clone(proxy)))
-        })
+        .map(SmolStr::as_str)
+        .filter(|name| proxies.contains_key(*name))
         .collect();
-    include_all_proxies.sort_by(|(left, _), (right, _)| left.cmp(right));
-    let include_all_proxies: Vec<Arc<dyn Proxy>> = include_all_proxies
+    include_all_names.sort_unstable();
+    let include_all_proxies: Vec<Arc<dyn Proxy>> = include_all_names
         .into_iter()
-        .map(|(_, proxy)| proxy)
+        .map(|name| Arc::clone(&proxies[name]))
         .collect();
 
     // A statically known `type: rematch` or `type: dns` hop can never
@@ -5245,7 +5340,7 @@ fn build_proxy_layer(
     // first dial report it late. Lenient-mode malformed-value sentinels are
     // exempt: they are deliberately unresolvable so the node's dials fail
     // loudly at dial time rather than here at load.
-    for (name, dialer) in &dialer_edges.declared {
+    for (name, dialer) in &effective_dialer_edges {
         if !proxies.contains_key(dialer.as_str()) && !dialer.starts_with(MALFORMED_DIALER_PREFIX) {
             anyhow::bail!(
                 "proxy '{name}': dialer-proxy '{dialer}' is declared but did \
@@ -5258,14 +5353,14 @@ fn build_proxy_layer(
     // failed GLOBAL that the auto-create just backstopped — are only decidable
     // now that the registry is finished.
     reject_group_membership_cycles(
-        &dialer_edges.declared,
+        &effective_dialer_edges,
         raw_groups,
         &proxies,
         &static_proxy_names,
         global_auto_created,
     )?;
 
-    seed_chain_owners(&dialer_edges.declared, &proxies);
+    seed_chain_owners(&effective_dialer_edges, &proxies);
 
     Ok((proxies, placeholder_names))
 }
@@ -5292,6 +5387,9 @@ fn seed_chain_owners(
         {
             continue;
         }
+        let Some(front) = meowz_proxy::group::active_chain_front(Arc::clone(front)) else {
+            continue;
+        };
         let Some(chain) = front.chain_health() else {
             continue;
         };
@@ -5635,7 +5733,7 @@ fn rebuild_from_raw_impl(
     let ctx = match shared_ctx {
         Some(c) => c,
         None => {
-            let geo = geodata::parse_geodata(raw)?;
+            let geo = geodata::parse_geodata_with_base(raw, cache_dir)?;
             if fetch_geodata {
                 ensure_geodata_blocking(
                     raw,
@@ -6408,7 +6506,7 @@ fn reaches_dialer_chain(
             );
         } else if let Some(p) = statics
             .iter()
-            .find(|p| p.get("name").and_then(serde_json::Value::as_str) == Some(name))
+            .rfind(|p| p.get("name").and_then(serde_json::Value::as_str) == Some(name))
         {
             if chained(p) {
                 return true;
@@ -6596,17 +6694,6 @@ fn ensure_geodata_blocking(
             rule_provider::panic_message(payload.as_ref())
         ),
     }
-}
-
-/// Parse geodata paths from `raw.geodata` and build a `ParserContext` that
-/// respects any explicit path overrides. Used by both `build_config` and
-/// `rebuild_from_raw_impl` so all code paths honour the same config.
-fn build_parser_context_from_raw(
-    raw: &raw::RawConfig,
-    provider_payloads: &rule_provider::PrefetchedPayloads,
-) -> Result<meowz_rules::ParserContext, anyhow::Error> {
-    let geo = geodata::parse_geodata(raw)?;
-    build_parser_context_with_geo(raw, &geo, provider_payloads)
 }
 
 fn build_parser_context_with_geo(
@@ -7455,10 +7542,10 @@ fn build_ss_listener_spec(raw_l: &raw::RawListener) -> Result<SsListenerConfig, 
     })?;
 
     let simple_obfs = match raw_l.simple_obfs.as_ref() {
-        Some(o) if o.enable => {
-            let mode = o.mode.as_deref().unwrap_or("");
+        Some(o) if o.enable == Some(true) => {
+            let mode = o.mode.as_deref().unwrap_or("").trim().to_ascii_lowercase();
             Some(SimpleObfsConfig {
-                mode: match mode {
+                mode: match mode.as_str() {
                     "http" => ObfsMode::Http,
                     "tls" => ObfsMode::Tls,
                     other => anyhow::bail!(
@@ -7467,6 +7554,14 @@ fn build_ss_listener_spec(raw_l: &raw::RawListener) -> Result<SsListenerConfig, 
                     ),
                 },
             })
+        }
+        Some(o) if o.enable.is_none() && o.mode.is_some() => {
+            warn!(
+                "listeners[{}].simple-obfs: `mode` is set without `enable: true`, \
+                 obfs stays disabled; set `enable: true` to activate it",
+                raw_l.name
+            );
+            None
         }
         _ => None,
     };
@@ -7674,6 +7769,12 @@ fn build_wg_listener_spec(raw_l: &raw::RawListener) -> Result<WgListenerConfig, 
             rp.public_key.as_deref(),
             &format!("listeners[{}].peers[{i}].public-key", raw_l.name),
         )?;
+        if public_key == [0u8; 32] {
+            anyhow::bail!(
+                "listeners[{}].peers[{i}].public-key: the all-zero key is not a valid WireGuard key",
+                raw_l.name
+            );
+        }
         if !seen_keys.insert(public_key) {
             anyhow::bail!(
                 "listeners[{}].peers[{i}].public-key: duplicates an earlier peer",
@@ -8186,11 +8287,6 @@ const MAX_TLS_IDENTITY_FILE_BYTES: u64 = 1 << 20;
 fn read_tls_identity_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>, anyhow::Error> {
     use std::io::Read as _;
 
-    let meta = std::fs::metadata(path)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot stat PEM file: {e}"))?;
-    if !meta.is_file() {
-        anyhow::bail!("{what}: not a regular file");
-    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -8198,6 +8294,12 @@ fn read_tls_identity_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>,
     let file = opts
         .open(path)
         .map_err(|e| anyhow::anyhow!("{what}: cannot open PEM file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("{what}: cannot stat PEM file: {e}"))?;
+    if !meta.is_file() {
+        anyhow::bail!("{what}: not a regular file");
+    }
     let mut buf = Vec::new();
     file.take(MAX_TLS_IDENTITY_FILE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -8454,6 +8556,19 @@ fn parse_vless_reality_mimic(
     serde_json::from_value(value.clone()).map_err(|e| anyhow::anyhow!("{mctx}: {e}"))
 }
 
+/// Tolerates non-canonical trailing bits in Go `RawURLEncoding` keys seen in 3x-ui/Xray configs.
+pub(crate) fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::{alphabet, Engine};
+    let engine = GeneralPurpose::new(
+        &alphabet::URL_SAFE,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    engine.decode(s).ok()
+}
+
 /// Build the `reality-config` block of a `type: vless` listener. Every
 /// key rule follows the mihomo `RealityConfig` shape as the spec
 /// adjudicates it: `dest`/`private-key`/`short-id`/`server-names`
@@ -8533,16 +8648,13 @@ fn build_vless_reality_config(
     // X25519 private key; never a PEM block or a path.
     let private_key_str = reality_required_string(obj, "private-key", &ctx)?;
     let private_key = {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(private_key_str.as_bytes())
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "{ctx}.private-key: must be unpadded URL-safe base64 of the 32-byte \
-                     X25519 private key (as `xray x25519` prints it) — not PEM, hex, \
-                     or a file path"
-                )
-            })?;
+        let bytes = decode_raw_url_base64_lenient(private_key_str).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{ctx}.private-key: must be unpadded URL-safe base64 of the 32-byte \
+                 X25519 private key (as `xray x25519` prints it) — not PEM, hex, \
+                 or a file path"
+            )
+        })?;
         <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
             anyhow::anyhow!(
                 "{ctx}.private-key: must decode to exactly 32 bytes (an X25519 private key)"
@@ -9710,12 +9822,8 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
         }
         if let Some(dialer) = edges.by_index.get(&index) {
             let mut prior = HashMap::new();
-            let mut placeholder_names = std::collections::HashSet::new();
-            if let Some((proxy, placeholder)) = &bound {
+            if let Some((proxy, _)) = &bound {
                 prior.insert(key.clone(), Arc::clone(proxy));
-                if *placeholder {
-                    placeholder_names.insert(key.clone());
-                }
             }
             let direct_policy = meowz_common::DirectPolicyCell::default();
             match parse_dialered_leaf(
@@ -9723,7 +9831,6 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 index,
                 dialer,
                 &prior,
-                &placeholder_names,
                 None,
                 ipv6,
                 strict,
@@ -9732,7 +9839,11 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 &dns_cell,
                 &direct_policy,
             ) {
-                Ok(Some(b)) => bound = Some(b),
+                Ok(Some((p, placeholder))) => {
+                    if !placeholder || bound.is_none() {
+                        bound = Some((p, placeholder));
+                    }
+                }
                 // Skipped — the earlier same-name binding stands.
                 Ok(None) => {}
                 Err(_) => return None,
@@ -10448,6 +10559,12 @@ fn build_named_listeners(
                 ("udp", raw_l.udp.is_some()),
                 ("cipher", raw_l.cipher.is_some()),
                 ("password", raw_l.password.is_some()),
+                ("simple-obfs", raw_l.simple_obfs.is_some()),
+                ("shadow-tls", raw_l.shadow_tls.is_some()),
+                ("res-tls", raw_l.res_tls.is_some()),
+                ("jls-config", raw_l.jls_config.is_some()),
+                ("kcp-tun", raw_l.kcp_tun.is_some()),
+                ("mux-option", raw_l.mux_option.is_some()),
                 ("private-key", raw_l.private_key.is_some()),
                 ("peers", raw_l.peers.is_some()),
                 // No inbound socket exists to mark — the ingress
@@ -10525,18 +10642,50 @@ fn build_named_listeners(
                 );
             }
         }
-        if raw_l.firewall.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].firewall: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        #[inline(never)]
+        fn warn_fields_only_on(name: &str, only_on: &str, fields: &[(&str, bool)]) {
+            for &(key, set) in fields {
+                if set {
+                    warn!(
+                        "listeners[{name}].{key}: only meaningful on {only_on}, ignored; \
+                         remove it to suppress this warning"
+                    );
+                }
+            }
+        }
+        if !matches!(spec, ListenerSpec::TProxy { .. }) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: tproxy`",
+                &[
+                    ("firewall", raw_l.firewall.is_some()),
+                    ("tproxy-sni", raw_l.tproxy_sni.is_some()),
+                    ("transparent", raw_l.transparent.is_some()),
+                ],
             );
         }
-        if raw_l.tproxy_sni.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].tproxy-sni: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !is_redir
+            && matches!(
+                spec,
+                ListenerSpec::Mixed
+                    | ListenerSpec::Http
+                    | ListenerSpec::Socks5
+                    | ListenerSpec::TProxy { .. }
+            )
+        {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: shadowsocks`",
+                &[
+                    ("cipher", raw_l.cipher.is_some()),
+                    ("password", raw_l.password.is_some()),
+                    ("simple-obfs", raw_l.simple_obfs.is_some()),
+                    ("shadow-tls", raw_l.shadow_tls.is_some()),
+                    ("res-tls", raw_l.res_tls.is_some()),
+                    ("jls-config", raw_l.jls_config.is_some()),
+                    ("kcp-tun", raw_l.kcp_tun.is_some()),
+                    ("mux-option", raw_l.mux_option.is_some()),
+                ],
             );
         }
         match (&spec, raw_l.udp_timeout) {
@@ -10553,60 +10702,11 @@ fn build_named_listeners(
                  remove it to suppress this warning",
                 raw_l.name
             ),
-            (_, Some(_)) => warn!(
-                "listeners[{}].udp-timeout: only meaningful on `type: tproxy`/`wireguard`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
-            ),
-        }
-        // `udp` is meaningful on tproxy (issue #564), shadowsocks,
-        // wireguard and vless (XUDP gate); `type: anytls` diagnoses the
-        // key itself inside `build_anytls_listener_spec` (`true`
-        // redundant, `false` a hard error). Any other listener type
-        // ignoring it is warned about.
-        if raw_l.udp.is_some()
-            && !matches!(
-                spec,
-                ListenerSpec::TProxy { .. }
-                    | ListenerSpec::Shadowsocks(_)
-                    | ListenerSpec::WireGuard(_)
-                    | ListenerSpec::Anytls(_)
-                    | ListenerSpec::Vless(_)
-            )
-        {
-            warn!(
-                "listeners[{}].udp: only meaningful on `type: tproxy`/`shadowsocks`/`wireguard`/`vless`, \
-                 ignored; remove it to suppress this warning",
-                raw_l.name
-            );
-        }
-        // WireGuard/TUN-only fields set on another listener type warn —
-        // the same shape as the `firewall`/`tproxy-sni` checks above
-        // (`type: tun` consumed them in its own arm above and never
-        // reaches here).
-        // `private-key` is shared with `type: anytls`/`vless` (TLS
-        // material) — `mtu`/`peers` remain WG/TUN-only and warn there too.
-        if raw_l.private_key.is_some()
-            && !matches!(
-                spec,
-                ListenerSpec::WireGuard(_) | ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)
-            )
-        {
-            warn!(
-                "listeners[{}].private-key: only meaningful on `type: wireguard`/`anytls`/`vless`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
-            );
-        }
-        for (key, set) in [
-            ("mtu", raw_l.mtu.is_some()),
-            ("peers", raw_l.peers.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::WireGuard(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: wireguard`/`tun`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
+            (_, Some(_)) => {
+                warn_fields_only_on(
+                    &raw_l.name,
+                    "`type: tproxy`/`wireguard`",
+                    &[("udp-timeout", true)],
                 );
             }
         }
@@ -10614,104 +10714,114 @@ fn build_named_listeners(
         // type warn — same shape as the wireguard check above. `users` and
         // the certificate pair are consumed by both types (in their own
         // shapes); `padding-scheme` stays AnyTLS-only.
-        for (key, set) in [
-            ("users", raw_l.users.is_some()),
-            ("certificate", raw_l.certificate.is_some()),
-            ("client-auth-type", raw_l.client_auth_type.is_some()),
-            ("client-auth-cert", raw_l.client_auth_cert.is_some()),
-            ("ech-key", raw_l.ech_key.is_some()),
-            ("allow-insecure", raw_l.allow_insecure.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: anytls`/`vless`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        if raw_l.padding_scheme.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
-            warn!(
-                "listeners[{}].padding-scheme: only meaningful on `type: anytls`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(
+            spec,
+            ListenerSpec::TProxy { .. }
+                | ListenerSpec::Shadowsocks(_)
+                | ListenerSpec::WireGuard(_)
+                | ListenerSpec::Anytls(_)
+                | ListenerSpec::Vless(_)
+        ) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: tproxy`/`shadowsocks`/`wireguard`/`vless`",
+                &[("udp", raw_l.udp.is_some())],
             );
         }
         // VLESS-only fields set on another listener type warn — same
         // shape. (`type: vless` validates these keys inside its own
         // builder; every other type has no use for them.)
-        for (key, set) in [
-            ("decryption", raw_l.decryption.is_some()),
-            ("alpn", raw_l.alpn.is_some()),
-            ("reality-config", raw_l.reality_config.is_some()),
-        ] {
-            if set && !matches!(spec, ListenerSpec::Vless(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: vless`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        // `enable` is meaningful on `type: anytls` (diagnosed inside its
-        // builder) and hard-errors on `type: tun` above; elsewhere it is
-        // a silently-dead key unless warned about here.
-        if raw_l.enable.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
-            warn!(
-                "listeners[{}].enable: only meaningful on `type: anytls`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(
+            spec,
+            ListenerSpec::WireGuard(_) | ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)
+        ) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: wireguard`/`anytls`/`vless`",
+                &[("private-key", raw_l.private_key.is_some())],
             );
         }
         // Named-TUN-only fields set on another listener type warn —
         // same shape as the wireguard-field check above.
-        for (key, set) in [
-            ("device", raw_l.device.is_some()),
-            ("stack", raw_l.stack.is_some()),
-            ("dns-hijack", raw_l.dns_hijack.is_some()),
-            ("auto-route", raw_l.auto_route.is_some()),
-            ("outbound-interface", raw_l.outbound_interface.is_some()),
-            ("inet4-address", raw_l.inet4_address.is_some()),
-            ("inet6-address", raw_l.inet6_address.is_some()),
-            ("dns-mode", raw_l.dns_mode.is_some()),
-            ("strict-route", raw_l.strict_route.is_some()),
-            (
-                "auto-detect-interface",
-                raw_l.auto_detect_interface.is_some(),
-            ),
-            ("auto-redirect", raw_l.auto_redirect.is_some()),
-            (
-                "endpoint-independent-nat",
-                raw_l.endpoint_independent_nat.is_some(),
-            ),
-            ("mtu-v6", raw_l.mtu_v6.is_some()),
-            ("route-address", raw_l.route_address.is_some()),
-            (
-                "route-exclude-address",
-                raw_l.route_exclude_address.is_some(),
-            ),
-            ("include-uid", raw_l.include_uid.is_some()),
-            ("exclude-uid", raw_l.exclude_uid.is_some()),
-            ("gso", raw_l.gso.is_some()),
-            ("file-descriptor", raw_l.file_descriptor.is_some()),
-        ] {
-            if set {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: tun`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
-        }
-        // `transparent` is tproxy-only — on `type: redir` it already
-        // warned at spec-parse, so non-TProxy specs are all that remain.
-        if raw_l.transparent.is_some() && !matches!(spec, ListenerSpec::TProxy { .. }) {
-            warn!(
-                "listeners[{}].transparent: only meaningful on `type: tproxy`, ignored; \
-                 remove it to suppress this warning",
-                raw_l.name
+        if !matches!(spec, ListenerSpec::WireGuard(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: wireguard`/`tun`",
+                &[
+                    ("mtu", raw_l.mtu.is_some()),
+                    ("peers", raw_l.peers.is_some()),
+                ],
             );
         }
+        if !matches!(spec, ListenerSpec::Anytls(_) | ListenerSpec::Vless(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: anytls`/`vless`",
+                &[
+                    ("users", raw_l.users.is_some()),
+                    ("certificate", raw_l.certificate.is_some()),
+                    ("client-auth-type", raw_l.client_auth_type.is_some()),
+                    ("client-auth-cert", raw_l.client_auth_cert.is_some()),
+                    ("ech-key", raw_l.ech_key.is_some()),
+                    ("allow-insecure", raw_l.allow_insecure.is_some()),
+                ],
+            );
+        }
+        if !matches!(spec, ListenerSpec::Anytls(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: anytls`",
+                &[
+                    ("padding-scheme", raw_l.padding_scheme.is_some()),
+                    ("enable", raw_l.enable.is_some()),
+                ],
+            );
+        }
+        if !matches!(spec, ListenerSpec::Vless(_)) {
+            warn_fields_only_on(
+                &raw_l.name,
+                "`type: vless`",
+                &[
+                    ("decryption", raw_l.decryption.is_some()),
+                    ("alpn", raw_l.alpn.is_some()),
+                    ("reality-config", raw_l.reality_config.is_some()),
+                ],
+            );
+        }
+        warn_fields_only_on(
+            &raw_l.name,
+            "`type: tun`",
+            &[
+                ("device", raw_l.device.is_some()),
+                ("stack", raw_l.stack.is_some()),
+                ("dns-hijack", raw_l.dns_hijack.is_some()),
+                ("auto-route", raw_l.auto_route.is_some()),
+                ("outbound-interface", raw_l.outbound_interface.is_some()),
+                ("inet4-address", raw_l.inet4_address.is_some()),
+                ("inet6-address", raw_l.inet6_address.is_some()),
+                ("dns-mode", raw_l.dns_mode.is_some()),
+                ("strict-route", raw_l.strict_route.is_some()),
+                (
+                    "auto-detect-interface",
+                    raw_l.auto_detect_interface.is_some(),
+                ),
+                ("auto-redirect", raw_l.auto_redirect.is_some()),
+                (
+                    "endpoint-independent-nat",
+                    raw_l.endpoint_independent_nat.is_some(),
+                ),
+                ("mtu-v6", raw_l.mtu_v6.is_some()),
+                ("route-address", raw_l.route_address.is_some()),
+                (
+                    "route-exclude-address",
+                    raw_l.route_exclude_address.is_some(),
+                ),
+                ("include-uid", raw_l.include_uid.is_some()),
+                ("exclude-uid", raw_l.exclude_uid.is_some()),
+                ("gso", raw_l.gso.is_some()),
+                ("file-descriptor", raw_l.file_descriptor.is_some()),
+            ],
+        );
         let listen_raw = raw_l.listen.as_deref().unwrap_or_else(|| {
             // A `type: redir` or `transparent: true` entry only ever sees
             // PREROUTING-steered traffic, which the kernel delivers to the
@@ -10948,7 +11058,7 @@ async fn build_config_inner(
     );
     // Geodata config — `geox-url` is the mihomo top-level alias, merged
     // per-key under the explicit `geodata.url.*` values.
-    let geodata = geodata::parse_geodata(&raw)?;
+    let geodata = geodata::parse_geodata_with_base(&raw, cache_dir)?;
     // `mode` is a shape check too — under `strict` an unknown value
     // hard-fails.
     let mode = match raw.mode.as_deref().unwrap_or("rule").parse::<TunnelMode>() {
@@ -11231,8 +11341,10 @@ async fn build_config_inner(
     let external_ui = raw
         .external_ui
         .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|base| resolve_external_ui_dir(base, cache_dir));
+        .map(|base| resolve_external_ui_dir(base, cache_dir))
+        .transpose()?;
     // `external-controller-{tls,unix,pipe}` keep their strings: `-t` must
     // validate shape only, and each is resolved at endpoint bind (like
     // upstream, which never parses them into SockAddrs). `""` disables.

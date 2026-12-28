@@ -1303,7 +1303,7 @@ mod headless_persistence_defaults {
     }
 
     async fn start_daemon(args: &[String], home_dir: &Path) -> RunningDaemon {
-        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_meowz"));
         cmd.args(args)
             .arg("-d")
             .arg(home_dir)
@@ -1333,7 +1333,7 @@ mod headless_persistence_defaults {
             let mut collected = String::new();
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if line.contains("meow-rs is running") {
+                if line.contains("MeowZ is running") {
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(());
                     }
@@ -1435,7 +1435,7 @@ mod headless_persistence_defaults {
         let daemon = start_daemon(&["-f".into(), config.to_string_lossy().into()], &ro_home).await;
         let logs = stop_daemon(daemon).await;
 
-        assert!(logs.contains("meow-rs is running"), "{logs}");
+        assert!(logs.contains("MeowZ is running"), "{logs}");
         assert!(
             !logs.contains("logbook:") && !logs.contains("traffic ledger:"),
             "headless daemon on read-only home must not touch or warn on persistence stores:\n{logs}"

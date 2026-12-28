@@ -27,18 +27,9 @@ use tokio::time::{sleep_until, timeout, Instant};
 pub use meowz_transport::h2_common::H2Stream as Stream;
 use meowz_transport::h2_common::{RecvState, StatusPolicy};
 
-/// Timeout for the CONNECT response; mirrors sing-mux's `TCPTimeout`
-/// (5 s).  The deadline is armed when the stream is opened, but it is
-/// only *checked* while a read is being polled (`RecvState` resolves the
-/// response lazily on the first read), so a stream that is never read
-/// never times out.  On expiry the read side fails with TimedOut (the
-/// caller tears the stream down).
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Timeout for acquiring send readiness (h2 `poll_ready`).  Without this,
 /// a peer whose `SETTINGS_MAX_CONCURRENT_STREAMS` is exhausted can park
-/// `open_stream` indefinitely — `RESPONSE_TIMEOUT` only covers the
-/// response, not the open.  Mirrors `SESSION_SETUP_TIMEOUT` (5 s).
+/// `open_stream` indefinitely.  Mirrors `SESSION_SETUP_TIMEOUT` (5 s).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -192,9 +183,8 @@ impl Session {
             .map_err(h2_to_io)?;
         Ok(Stream::new(
             send_stream,
-            RecvState::with_timeout(
+            RecvState::with_status(
                 response_future,
-                RESPONSE_TIMEOUT,
                 StatusPolicy::Exact(StatusCode::OK),
                 "h2mux",
             ),

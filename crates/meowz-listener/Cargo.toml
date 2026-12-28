@@ -53,6 +53,7 @@ listener-tun = [
 listener-shadowsocks = [
     "dep:bytes",
     "dep:shadowsocks",
+    "shadowsocks/security-replay-attack-detect",
     "dep:meowz-transport",
     "meowz-transport/simple-obfs",
     "meowz-proxy/ss",

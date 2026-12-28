@@ -711,8 +711,8 @@ impl ProxyProvider {
             refresh_lock: tokio::sync::Mutex::new(()),
             derived: RwLock::new(Vec::new()),
             def: Self::def_identity(raw),
-            content_hash: Mutex::new(None), // see field docs
-            last_payload: Mutex::new(None), // see field docs
+            content_hash: Mutex::new(None),
+            last_payload: Mutex::new(None),
             subscription_userinfo: Mutex::new(None),
         })
     }
@@ -1548,6 +1548,10 @@ impl ProxyProvider {
                 );
                 continue;
             }
+            if is_remote_http && proxy_parser::node_has_plugin_cert_path(raw_map) {
+                warn_dropped_plugin_cert_path(&self.name, idx, raw_name);
+                continue;
+            }
 
             // mihomo applies `override:` after the name filters and before
             // parsing (`provider.go`: filter, then `OverrideSchema.Apply`,
@@ -1583,6 +1587,13 @@ impl ProxyProvider {
                     label,
                     plugin
                 );
+                continue;
+            }
+            if is_remote_http
+                && overridden.is_some()
+                && proxy_parser::node_has_plugin_cert_path(node_map)
+            {
+                warn_dropped_plugin_cert_path(&self.name, idx, node_name);
                 continue;
             }
 
@@ -1855,7 +1866,8 @@ impl ProxyProvider {
             // `DialerProxyAdapter` to report the configured chain, so the
             // UDP probe would otherwise read it as a plain `udp: false`
             // node and slide a matched flow to a later rule.
-            Ok(proxy) => Arc::new(proxy_parser::ChainedProxy::new(proxy)) as Arc<dyn Proxy>,
+            Ok(proxy) => proxy,
+            Err(e) if e.no_relay_fallback() => return Err(e),
             Err(e) => {
                 // The adapter type cannot carry an injected dialer — or the
                 // node is unparseable, in which case the direct re-parse
@@ -2278,6 +2290,18 @@ pub(crate) fn record_failure(name: &str, error: &str) {
     .field("error", error)
     .coalesce()
     .record();
+}
+
+#[inline(never)]
+fn warn_dropped_plugin_cert_path(provider: &str, idx: usize, name: &str) {
+    let label = if name.is_empty() { "?" } else { name };
+    warn!(
+        provider = %provider,
+        "proxy-provider '{}' [{}]: dropping ss node '{}' with file-path plugin certificate/private-key — remote HTTP providers may only supply inline PEM",
+        provider,
+        idx,
+        label
+    );
 }
 
 /// How [`ProxyProvider::ingest`] treats DNS-sourced ECH configs while
@@ -2908,7 +2932,7 @@ mod tests {
             RawProxyProvider {
                 provider_type: "http".to_string(),
                 url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
-                path: None, // implicit cache location from the name
+                path: None,
                 interval: None,
                 filter: None,
                 exclude_filter: None,

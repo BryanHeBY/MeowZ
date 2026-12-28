@@ -4,10 +4,10 @@
 //! WireGuard, HTTP, SOCKS5, Direct, and Reject, plus Selector, URLTest,
 //! Fallback, LoadBalance, and Relay groups.
 
-/// BoringSSL record-layer AEAD shared by Snell, VMess and VLESS encryption.
 #[cfg(any(feature = "snell", feature = "vmess", feature = "vless-encryption"))]
 mod aead;
 #[cfg(any(
+    feature = "ss-v2ray-plugin",
     feature = "gost-plugin",
     feature = "shadow-tls",
     feature = "restls",
@@ -28,7 +28,7 @@ pub mod reject;
 pub mod rematch;
 pub mod socks5_adapter;
 pub mod stream_conn;
-#[cfg(any(feature = "vmess", feature = "vless-encryption"))]
+#[cfg(feature = "vmess")]
 pub(crate) mod tasked_duplex;
 pub mod transport_chain;
 #[cfg(feature = "trusttunnel")]
@@ -66,8 +66,7 @@ pub(crate) fn install_capture_fallback() {
     });
 }
 
-// Windows `libc` errno constants belong to the MSVC CRT, while socket
-// errors use the Winsock namespace.
+// Windows socket errors use Winsock codes rather than MSVC CRT errno.
 #[cfg(all(
     test,
     any(unix, windows),
@@ -90,9 +89,7 @@ mod test_socket_errno {
     pub(crate) const SOCKET_EMSGSIZE: i32 = 10040;
 }
 
-/// Thread-local allocation counter for regression tests that must prove a
-/// hot path is allocation-free. Counting is opt-in per thread, so parallel
-/// unit tests do not contaminate one another.
+/// Opt-in per-thread counter so parallel tests do not contaminate one another.
 #[cfg(all(
     test,
     any(
@@ -146,9 +143,8 @@ pub mod gost_plugin;
 pub mod jls_plugin;
 #[cfg(feature = "kcptun")]
 pub mod kcptun_plugin;
-// The shared SIP003 opts helpers are consumed only by the built-in plugin
-// transports — each an opt-in feature on top of `ss`.
 #[cfg(any(
+    feature = "ss-obfs",
     feature = "ss-v2ray-plugin",
     feature = "gost-plugin",
     feature = "shadow-tls",
@@ -169,8 +165,6 @@ pub mod shadowsocks_fast;
 #[cfg(feature = "ss-v2ray-plugin")]
 pub mod v2ray_plugin;
 
-/// `uot.AddrParser` per-packet address headers — shared by the anytls and
-/// kcptun UDP-over-TCP relays.
 #[cfg(any(feature = "anytls", feature = "kcptun"))]
 mod uot;
 
@@ -197,15 +191,10 @@ pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
 pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 #[cfg(feature = "hysteria2")]
 pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
-/// Cloudflare WARP MASQUE outbound (`type: masque`) — cf-connect-ip inner
-/// IP packets as QUIC DATAGRAM payloads; opt-in feature `masque`
-/// (issue #1043).
 #[cfg(feature = "masque")]
 pub mod masque;
 #[cfg(feature = "masque")]
 pub use masque::{MasqueAdapter, MasqueConfig};
-/// WireGuard outbound (`type: wireguard`), userspace boringtun + smoltcp —
-/// opt-in feature `wireguard` (issue #899 Phase-1).
 #[cfg(feature = "wireguard")]
 pub mod wireguard;
 #[cfg(feature = "wireguard")]
@@ -246,9 +235,6 @@ pub use vless_adapter::{VlessAdapter, VlessFlow};
 #[cfg(feature = "vless")]
 pub use vless::encryption_format::validate_client_encryption_format as validate_vless_client_encryption_format;
 
-/// Inbound (server-side) VLESS Vision protocol surface: bounded request
-/// decoder, constant response header and the role-separated server padding
-/// codec.  Internal modules stay crate-private behind it.
 #[cfg(feature = "vless-vision")]
 pub use vless::inbound as vless_inbound;
 
@@ -257,16 +243,7 @@ pub use vless::encryption::{parse_client_encryption, ClientInstance as VlessEncr
 #[cfg(feature = "vmess")]
 pub use vmess::VmessAdapter;
 
-// ─── Stream-desync poison ────────────────────────────────────────────────────
-
-/// Drop guard shared by stream-framed UDP packet conns (trojan, vless,
-/// vmess, anytls-uot, kcptun-uot, snell).
-/// Unless `complete` is set, dropping the guard — via an early `?` return
-/// OR the future being cancelled mid-frame — marks the conn desynced:
-/// consumed read bytes cannot be un-read and a partially written frame
-/// leaves the peer parsing garbage, so either way the only safe recovery
-/// is to fail fast and let the tunnel tear the session down and re-dial
-/// (issue #514).
+/// Marks the conn desynced on drop unless `complete` is set; a partial frame leaves the stream unrecoverable.
 #[cfg(any(
     feature = "trojan",
     feature = "vless",
@@ -313,12 +290,7 @@ impl Drop for PoisonOnIncomplete<'_> {
     }
 }
 
-/// Fail-fast check shared by the stream-framed packet conns. Every consumer
-/// calls it at `read_packet`/`write_packet` entry; consumers whose parked
-/// operations could otherwise miss the poison re-check after acquiring the
-/// direction lock. Consumers that cannot tear their direction's framing
-/// skip the re-check deliberately (e.g. snell/vless reads — the codec keeps
-/// mid-frame state internally; see call sites).
+/// Fails fast if an incomplete frame poisoned the stream; stateless callers re-check after locking.
 #[cfg(any(
     feature = "trojan",
     feature = "vless",

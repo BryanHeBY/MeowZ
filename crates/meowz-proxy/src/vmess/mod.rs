@@ -268,6 +268,7 @@ async fn write_header(
         .write_all(&sealed.bytes)
         .await
         .map_err(MeowZError::Io)?;
+    stream.flush().await.map_err(MeowZError::Io)?;
     Ok(stream)
 }
 

@@ -1299,16 +1299,66 @@ fn test_serialize_plugin_opts_token_smuggling_guard() {
     // A `;`/`=`/`:` inside a serialized name or value would split into
     // extra SIP003 tokens — entries containing them are dropped.
     let yaml: serde_json::Value = serde_saphyr::from_str(
-        "mode: websocket\nheaders:\n  \"x;skip-cert-verify\": true\n  Good: ok\n\
-             weird;key: v\nfine: a;b\n",
+        "mode: websocket\nheaders:\n  \"x;skip-cert-verify\": true\n  Good: ok\n  Cookie: a=1;b=2\n\
+         weird;key: v\nfine: a;b\n",
     )
     .unwrap();
     let result = serialize_plugin_opts(&yaml).unwrap();
-    let mut tokens = result.split(';');
-    // BTreeMap key order: `headers` sorts before `mode`.
-    assert_eq!(tokens.next(), Some("header=Good:ok"));
-    assert_eq!(tokens.next(), Some("mode=websocket"));
-    assert!(tokens.next().is_none(), "smuggled tokens leaked: {result}");
+    assert!(
+        !result.contains("skip-cert-verify"),
+        "smuggled key leaked: {result}"
+    );
+    assert!(!result.contains("weird"), "smuggled key leaked: {result}");
+    let parsed = parse_sip003_string_opts(&result);
+    assert_eq!(
+        parsed,
+        vec![
+            ("fine".to_string(), Some("a;b".to_string())),
+            ("header".to_string(), Some("Cookie:a=1;b=2".to_string())),
+            ("header".to_string(), Some("Good:ok".to_string())),
+            ("mode".to_string(), Some("websocket".to_string())),
+        ]
+    );
+}
+
+#[cfg(feature = "ss")]
+#[test]
+fn test_ss_parse_hardening_and_cert_path_detection() {
+    let dialer: Arc<dyn meowz_proxy::dialer::TcpDialer> =
+        Arc::new(meowz_proxy::dialer::DirectDialer);
+    let bad_udp = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\nudp: \"yes\"\n",
+    );
+    assert!(parse_proxy_with_dialer(&bad_udp, &dialer, false).is_err());
+
+    let empty_server = proxy_config(
+        "name: s\ntype: ss\nserver: \"   \"\nport: 8388\ncipher: aes-256-gcm\npassword: p\n",
+    );
+    assert!(parse_proxy_with_dialer(&empty_server, &dialer, false).is_err());
+
+    let bad_opts = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
+         plugin: obfs\nplugin-opts: 12345\n",
+    );
+    assert!(parse_proxy_with_dialer(&bad_opts, &dialer, false).is_err());
+
+    let map_path = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
+         plugin: v2ray-plugin\nplugin-opts:\n  certificate: /etc/passwd\n",
+    );
+    assert!(node_has_plugin_cert_path(&map_path));
+
+    let str_path = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
+         plugin: v2ray-plugin\nplugin-opts: \"mode=websocket;private-key=/etc/shadow\"\n",
+    );
+    assert!(node_has_plugin_cert_path(&str_path));
+
+    let inline_pem = proxy_config(
+        "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: p\n\
+         plugin: v2ray-plugin\nplugin-opts:\n  certificate: \"-----BEGIN CERTIFICATE-----\\nABC\"\n",
+    );
+    assert!(!node_has_plugin_cert_path(&inline_pem));
 }
 
 #[cfg(feature = "ss")]
@@ -2240,26 +2290,29 @@ fn hysteria2_ports_only_chain_records_the_hop() {
     let dialer: Arc<dyn meowz_proxy::dialer::TcpDialer> =
         Arc::new(NamedProxyDialer::new(DialerTarget::new("front", &registry)));
     for yaml in [
-            "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: '443,8443-8446'\npassword: secret\n",
-            "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nport: '0'\nports: '443,8443'\npassword: secret\n",
-        ] {
-            let cfg = hy2_config(yaml);
-            let parsed = super::parse_proxy_with_dialer(&cfg, &dialer, true)
-                .unwrap_or_else(|e| panic!("ports-only chain must parse: {e}"));
-            assert!(
-                parsed.has_configured_dialer(),
-                "the declared chain must survive a `ports`-only config"
-            );
-            let wrapped = parsed
-                .as_any()
-                .and_then(|any| any.downcast_ref::<WrappedProxy>())
-                .expect("a parsed leaf sits behind WrappedProxy");
-            assert_eq!(
-                wrapped.hop.as_ref().map(|hop| hop.port),
-                Some(443),
-                "the hop endpoint is the range's first port"
-            );
-        }
+        "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nports: '443,8443-8446'\npassword: secret\n",
+        "name: jp-hy2\ntype: hysteria2\nserver: 1.2.3.4\nport: '0'\nports: '443,8443'\npassword: secret\n",
+    ] {
+        let cfg = hy2_config(yaml);
+        let parsed = super::parse_proxy_with_dialer(&cfg, &dialer, true)
+            .unwrap_or_else(|e| panic!("ports-only chain must parse: {e}"));
+        assert!(
+            parsed.has_configured_dialer(),
+            "the declared chain must survive a `ports`-only config"
+        );
+        let wrapped = parsed
+            .as_any()
+            .and_then(|any| any.downcast_ref::<WrappedProxy>())
+            .expect("a parsed leaf sits behind WrappedProxy");
+        assert_eq!(
+            wrapped
+                .hop
+                .as_ref()
+                .and_then(|hop| hop.endpoint.as_ref().map(|(_, port)| *port)),
+            Some(443),
+            "the hop endpoint is the range's first port"
+        );
+    }
 }
 
 /// An explicit `port:` always wins over the `ports:` range — the hop
@@ -2281,7 +2334,13 @@ fn hysteria2_explicit_port_beats_ports_range_for_the_hop() {
         .as_any()
         .and_then(|any| any.downcast_ref::<WrappedProxy>())
         .expect("a parsed leaf sits behind WrappedProxy");
-    assert_eq!(wrapped.hop.as_ref().map(|hop| hop.port), Some(9443));
+    assert_eq!(
+        wrapped
+            .hop
+            .as_ref()
+            .and_then(|hop| hop.endpoint.as_ref().map(|(_, port)| *port)),
+        Some(9443)
+    );
 }
 
 #[cfg(feature = "hysteria2")]
@@ -2432,57 +2491,46 @@ fn parse_hysteria2_rejects_absurd_hop_interval_and_ports() {
 /// views have observable values; a leaf inner answers `None` for those
 /// either way and would prove nothing about the delegation.
 #[test]
-fn chained_proxy_delegates_alive_and_member_proxies() {
-    let member: Arc<dyn Proxy> = Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
-    let group = SelectorGroup::new("front", vec![Arc::clone(&member)]);
-    let chained = ChainedProxy::new(Arc::new(group));
+fn wrapped_proxy_dialing_through_pins_non_transparent_verdict() {
+    let front: Arc<dyn Proxy> = Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
+    let registry = meowz_proxy::dialer::ProxyRegistry::default();
+    let mut map = HashMap::new();
+    map.insert(SmolStr::from("front"), front);
+    registry.publish(Arc::new(map));
+    let dialer: Arc<dyn meowz_proxy::dialer::TcpDialer> =
+        Arc::new(meowz_proxy::dialer::NamedProxyDialer::new(
+            meowz_proxy::dialer::DialerTarget::new("front", &registry),
+        ));
 
-    assert!(chained.alive(), "delegated liveness starts alive");
-    member.health().set_alive(false);
-    assert!(
-        !chained.alive(),
-        "a dead inner must read dead through the marker"
+    let http = HttpAdapter::new(
+        "h",
+        "192.0.2.1",
+        8080,
+        None,
+        false,
+        false,
+        Vec::new(),
+        Arc::clone(&dialer),
     );
-    assert!(!chained.alive_for_url("http://x"));
-    member.health().record_delay(321);
-    assert_eq!(chained.last_delay(), 321, "delay delegates");
-    assert_eq!(chained.delay_history().len(), 1, "history delegates");
+    let wrapped_http = WrappedProxy::new(Box::new(http)).dialing_through(&dialer);
+    assert!(wrapped_http.has_configured_dialer());
+    assert!(!wrapped_http.support_udp());
+    assert!(wrapped_http.is_dialer_proxy_non_transparent());
 
-    assert_eq!(
-        chained.members().expect("members delegate"),
-        vec!["DIRECT".to_string()]
-    );
-    let members = chained.member_proxies().expect("member_proxies delegate");
-    assert_eq!(members.len(), 1);
-    assert!(
-        Arc::ptr_eq(&members[0], &member),
-        "the marker must hand back the inner's own member list"
-    );
-    assert_eq!(chained.current().as_deref(), Some("DIRECT"));
-
-    // Verbatim delegation, not invention: the inner's capability,
-    // group-only views and `as_any` target all survive the wrap —
-    // `as_any` still resolves the *inner* concrete type.
-    assert!(
-        chained.support_udp(),
-        "support_udp propagates the inner advertisement"
-    );
-    assert!(!chained.has_configured_dialer());
-    assert!(chained.selection().is_some(), "selection delegates");
-    assert!(
-        chained
-            .as_any()
-            .and_then(|any| any.downcast_ref::<SelectorGroup>())
-            .is_some(),
-        "as_any must reach the inner SelectorGroup, not the marker"
-    );
-
-    // The marker's single verdict (issue #969): the chained entry
-    // reports `!inner.support_udp()` — this inner advertises UDP, so
-    // the marker is `false` (a UDP flow rides the chain; there is
-    // nothing to fail closed on). A UDP-incapable inner marks `true`
-    // — see the leaf-level tests for that half.
-    assert!(!chained.is_dialer_proxy_non_transparent());
+    let socks = Socks5Adapter::new(
+        "s",
+        "192.0.2.1",
+        1080,
+        None,
+        false,
+        false,
+        Arc::clone(&dialer),
+    )
+    .with_udp(true);
+    let wrapped_socks = WrappedProxy::new(Box::new(socks)).dialing_through(&dialer);
+    assert!(wrapped_socks.has_configured_dialer());
+    assert!(wrapped_socks.support_udp());
+    assert!(!wrapped_socks.is_dialer_proxy_non_transparent());
 }
 
 // ─── Load-balance strategy parser (F1-F7) ────────────────────────────────
@@ -4186,10 +4234,14 @@ async fn wrapped_connect_over_installs_the_scope() {
 /// leaf's resolved opts, never the empty defaults a re-scope would
 /// leave (issue #974 review).
 #[tokio::test]
-async fn chained_proxy_delegates_without_rescoping() {
+async fn wrapped_chained_leaf_preserves_node_dialer_opts_scope() {
     let seen: Seen = Default::default();
-    let inner: Arc<dyn Proxy> = Arc::new(scoped_leaf(&seen));
-    let chained = ChainedProxy::new(inner);
+    let registry = meowz_proxy::dialer::ProxyRegistry::default();
+    let dialer: Arc<dyn meowz_proxy::dialer::TcpDialer> =
+        Arc::new(meowz_proxy::dialer::NamedProxyDialer::new(
+            meowz_proxy::dialer::DialerTarget::new("front", &registry),
+        ));
+    let chained = scoped_leaf(&seen).dialing_through(&dialer);
     let metadata = test_metadata();
     assert!(chained.dial_tcp(&metadata).await.is_err());
     {
@@ -4607,10 +4659,6 @@ fn automatic_groups_validate_chain_url_and_extract_specs() {
             built_group.chain_url(),
             Some("http://probe.example/generate_204")
         );
-        assert_eq!(
-            ChainedProxy::new(Arc::clone(&built_group)).chain_url(),
-            Some("http://probe.example/generate_204")
-        );
         let without_chain_url = crate::raw::RawProxyGroup {
             chain_url: None,
             ..valid.clone()
@@ -4665,5 +4713,306 @@ fn automatic_groups_validate_chain_url_and_extract_specs() {
                 invalid.name
             );
         }
+    }
+}
+
+#[cfg(feature = "ss")]
+#[test]
+fn plugin_cert_path_bypasses_are_blocked() {
+    // Whitespace-padded keys must be caught by both remote-feed filter and confinement.
+    let padded: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "p",
+        "type": "ss",
+        "plugin": "v2ray-plugin",
+        "plugin-opts": {
+            "mode": "websocket",
+            "tls": true,
+            " certificate ": "/etc/ssl/certs/fake.pem",
+            " private-key ": "/etc/ssl/private/fake.key"
+        }
+    }))
+    .unwrap();
+    assert!(node_has_plugin_cert_path(&padded));
+    assert!(serialize_and_confine_plugin_opts(&padded["plugin-opts"]).is_err());
+
+    // Array and bare-string cert values must also be caught.
+    let arr: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "p",
+        "type": "ss",
+        "plugin": "v2ray-plugin",
+        "plugin-opts": {
+            "mode": "websocket",
+            "tls": true,
+            "certificate": ["server.crt"]
+        }
+    }))
+    .unwrap();
+    assert!(node_has_plugin_cert_path(&arr));
+    let bare: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "p",
+        "type": "ss",
+        "plugin": "v2ray-plugin",
+        "plugin-opts": "mode=websocket;tls=true;certificate"
+    }))
+    .unwrap();
+    assert!(node_has_plugin_cert_path(&bare));
+
+    // Escaped-key smuggling in string plugin-opts must be re-escaped on serialization.
+    let smuggled = serde_json::json!(
+        "mode=websocket;tls=true;certificate=ok.pem;x\\;certificate=/etc/ssl/evil.pem"
+    );
+    let confined = serialize_and_confine_plugin_opts(&smuggled)
+        .expect("ok.pem inside home resolves")
+        .expect("non-empty opts");
+    assert!(
+        confined.contains(r"x\;certificate="),
+        "escaped semicolon in key must remain escaped: {confined}"
+    );
+
+    // Trailing backslash in YAML object key must be dropped rather than escaping `=`.
+    let trailing_bs = serde_json::json!({ "foo\\": "bar", "mode": "websocket" });
+    let ser = serialize_plugin_opts(&trailing_bs).unwrap();
+    assert_eq!(ser, "mode=websocket");
+}
+
+#[cfg(feature = "vmess")]
+#[test]
+fn parse_vmess_ws_rejects_authority_smuggling_and_reserved_headers() {
+    let mut base: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "v",
+        "type": "vmess",
+        "server": "127.0.0.1",
+        "port": 443,
+        "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "cipher": "auto",
+        "network": "ws",
+        "ws-opts": { "path": "@evil.com/ws" }
+    }))
+    .unwrap();
+    assert!(parse_proxy(&base).is_err(), "non-origin path must error");
+
+    base.insert(
+        "ws-opts".into(),
+        serde_json::json!({
+            "path": "/ws",
+            "headers": { "Content-Length": "42" }
+        }),
+    );
+    assert!(
+        parse_proxy(&base).is_err(),
+        "reserved framing header must error"
+    );
+}
+
+#[cfg(feature = "ss")]
+#[test]
+fn external_plugin_with_dialer_proxy_never_falls_back_to_relay_wrapper() {
+    let raw = crate::raw::RawConfig {
+        proxies: Some(vec![serde_json::from_value(serde_json::json!({
+            "name": "ext-chained",
+            "type": "ss",
+            "server": "127.0.0.1",
+            "port": 8388,
+            "cipher": "aes-128-gcm",
+            "password": "pw",
+            "plugin": "nonexistent-external-sip003-bin",
+            "dialer-proxy": "DIRECT"
+        }))
+        .unwrap()]),
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    };
+    let built = crate::rebuild_from_raw(&raw).expect("lenient rebuild succeeds");
+    let node = built.proxies.get("ext-chained").expect("placeholder bound");
+    assert_eq!(
+        node.adapter_type(),
+        AdapterType::Shadowsocks,
+        "unavailable placeholder preserves declared type without spawning DialerProxyAdapter"
+    );
+    assert!(
+        node.addr().is_empty(),
+        "must be an unavailable placeholder, not a live DialerProxyAdapter"
+    );
+}
+
+#[test]
+fn non_ss_parsers_fail_closed_on_tls_policies_and_non_bools() {
+    let mut http: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "h",
+        "type": "http",
+        "server": "proxy.example.com",
+        "port": 443,
+        "tls": "true"
+    }))
+    .unwrap();
+    assert!(parse_proxy(&http).is_err(), "non-bool tls must error");
+
+    http.insert("tls".into(), serde_json::json!(true));
+    http.insert("sni".into(), serde_json::json!("sni.example.com"));
+    assert!(parse_proxy(&http).is_ok(), "http tls with sni should parse");
+
+    for bad in [
+        "fingerprint",
+        "cert-fingerprint",
+        "ca",
+        "ca-str",
+        "certificate",
+        "private-key",
+        "reality-opts",
+        "client-fingerprint",
+        "alpn",
+    ] {
+        let mut cfg = http.clone();
+        cfg.insert(bad.into(), serde_json::json!("val"));
+        assert!(parse_proxy(&cfg).is_err(), "http must fail closed on {bad}");
+    }
+
+    let mut socks: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+        "name": "s",
+        "type": "socks5",
+        "server": "proxy.example.com",
+        "port": 1080,
+        "tls": true,
+        "skip-cert-verify": true,
+        "fingerprint": "deadbeef"
+    }))
+    .unwrap();
+    assert!(
+        parse_proxy(&socks).is_err(),
+        "socks5 skip-cert-verify + fingerprint must fail closed"
+    );
+    socks.remove("fingerprint");
+    socks.insert("udp".into(), serde_json::json!("true"));
+    assert!(
+        parse_proxy(&socks).is_err(),
+        "socks5 non-bool udp must error"
+    );
+
+    #[cfg(feature = "trojan")]
+    {
+        let mut trojan: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "name": "t",
+                "type": "trojan",
+                "server": "t.example.com",
+                "port": 443,
+                "password": "pw",
+                "alpn": ["h2", "http/1.1"],
+                "client-fingerprint": "chrome"
+            }))
+            .unwrap();
+        assert!(parse_proxy(&trojan).is_ok());
+        trojan.insert("fingerprint".into(), serde_json::json!("deadbeef"));
+        assert!(
+            parse_proxy(&trojan).is_err(),
+            "trojan must fail closed on fingerprint"
+        );
+        trojan.remove("fingerprint");
+        trojan.insert(
+            "reality-opts".into(),
+            serde_json::json!({"public-key": "k"}),
+        );
+        assert!(
+            parse_proxy(&trojan).is_err(),
+            "trojan must fail closed on reality-opts"
+        );
+    }
+
+    #[cfg(feature = "vmess")]
+    {
+        let mut vmess: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "name": "v",
+                "type": "vmess",
+                "server": "v.example.com",
+                "port": 443,
+                "uuid": "22222222-3333-4444-5555-666666666666",
+                "tls": true,
+                "skip-cert-verify": true,
+                "fingerprint": "deadbeef"
+            }))
+            .unwrap();
+        assert!(
+            parse_proxy(&vmess).is_err(),
+            "vmess must fail closed on fingerprint"
+        );
+        vmess.remove("fingerprint");
+        vmess.insert("tls".into(), serde_json::json!("true"));
+        assert!(
+            parse_proxy(&vmess).is_err(),
+            "vmess non-bool tls must error"
+        );
+    }
+
+    #[cfg(feature = "hysteria2")]
+    {
+        let mut hy2 = hy2_config(
+            "name: h2\ntype: hysteria2\nserver: 1.2.3.4\nport: 443\npassword: pw\n\
+             skip-cert-verify: true\nfingerprint: 12345\n",
+        );
+        assert!(
+            parse_proxy(&hy2).is_err(),
+            "non-string hy2 fingerprint must fail closed"
+        );
+        hy2.insert(
+            "fingerprint".into(),
+            serde_json::json!(format!("sha256:{}", "aa".repeat(32))),
+        );
+        assert!(parse_proxy(&hy2).is_ok(), "sha256: prefix must parse");
+        hy2.insert(
+            "fingerprint".into(),
+            serde_json::json!(format!("md5={}", "aa".repeat(32))),
+        );
+        assert!(parse_proxy(&hy2).is_err(), "md5= prefix must be rejected");
+        hy2.remove("fingerprint");
+        hy2.insert("cert-fingerprint".into(), serde_json::json!("aa"));
+        assert!(
+            parse_proxy(&hy2).is_err(),
+            "cert-fingerprint must be rejected"
+        );
+        hy2.remove("cert-fingerprint");
+        hy2.insert(
+            "max-connection-receive-window".into(),
+            serde_json::json!(4_000_000_000u64),
+        );
+        assert!(
+            parse_proxy(&hy2).is_err(),
+            "oversized hy2 receive window must be rejected"
+        );
+    }
+
+    #[cfg(feature = "snell")]
+    {
+        let snell: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "name": "sn",
+            "type": "snell",
+            "server": "s.example.com",
+            "port": 443,
+            "psk": "secret",
+            "obfs-opts": "http"
+        }))
+        .unwrap();
+        assert!(
+            parse_proxy(&snell).is_err(),
+            "non-mapping snell obfs-opts must error"
+        );
+    }
+
+    #[cfg(feature = "anytls")]
+    {
+        let anytls: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "name": "a",
+                "type": "anytls",
+                "server": "a.example.com",
+                "port": 443,
+                "password": "pw",
+                "min-idle-session": 1000
+            }))
+            .unwrap();
+        assert!(
+            parse_proxy(&anytls).is_err(),
+            "excessive min-idle-session must error"
+        );
     }
 }

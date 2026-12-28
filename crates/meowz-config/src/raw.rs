@@ -1767,8 +1767,8 @@ pub struct RawWgPeer {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawSimpleObfs {
-    #[serde(default)]
-    pub enable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
@@ -2196,10 +2196,10 @@ pub struct RawHealthCheck {
 #[serde(rename_all = "kebab-case")]
 pub struct RawRuleProvider {
     #[serde(rename = "type")]
-    pub provider_type: String, // "http" | "file" | "inline"
-    pub behavior: String, // "domain" | "ipcidr" | "classical"
+    pub provider_type: String,
+    pub behavior: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>, // "yaml" (default) | "text" | "mrs"
+    pub format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

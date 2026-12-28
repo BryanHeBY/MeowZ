@@ -20,22 +20,25 @@ pub(crate) mod tls13;
 
 use crate::{Result, Stream, TransportError};
 
-/// Resolved jls configuration (SIP003 `plugin-opts` in `meowz-proxy`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JlsConfig {
-    /// Cover SNI — also the certificate DNS name on the unauthenticated
-    /// (fallback) path (`host` option; upstream `ServerName`).
     pub server_name: String,
-    /// jls username — feeds the auth nonce (`user_iv` in rustls-jls terms).
     pub username: String,
-    /// jls password — feeds the auth key (`user_pwd`).
     pub password: String,
-    /// ALPN protocols; upstream default `["h2", "http/1.1"]` applies when
-    /// empty.
     pub alpn: Vec<String>,
-    /// Extra CA roots (DER) for the unauthenticated cert check — not in
-    /// upstream's option set; exists so e2e tests can pin a self-signed CA.
     pub additional_roots: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for JlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JlsConfig")
+            .field("server_name", &self.server_name)
+            .field("username", &"[redacted]")
+            .field("password", &"[redacted]")
+            .field("alpn", &self.alpn)
+            .field("additional_roots", &self.additional_roots.len())
+            .finish()
+    }
 }
 
 /// Dial through `inner` and return the post-handshake stream.
@@ -47,7 +50,7 @@ pub async fn dial<S>(inner: S, config: &JlsConfig) -> Result<Box<dyn Stream>>
 where
     S: Stream,
 {
-    if config.server_name.is_empty() {
+    if config.server_name.trim().is_empty() {
         return Err(TransportError::Config(
             "jls: server name is required".into(),
         ));

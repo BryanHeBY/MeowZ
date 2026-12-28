@@ -387,6 +387,27 @@ pub fn listener_gate() -> ListenerGate {
         .unwrap_or(permissive_listener_gate)
 }
 
+pub type ListenerValidator = fn(&[meowz_config::NamedListener]) -> Result<(), anyhow::Error>;
+
+pub fn permissive_listener_validator(
+    _listeners: &[meowz_config::NamedListener],
+) -> Result<(), anyhow::Error> {
+    Ok(())
+}
+
+static LISTENER_VALIDATOR: std::sync::OnceLock<ListenerValidator> = std::sync::OnceLock::new();
+
+pub fn set_listener_validator(validator: ListenerValidator) {
+    let _ = LISTENER_VALIDATOR.set(validator);
+}
+
+pub fn listener_validator() -> ListenerValidator {
+    LISTENER_VALIDATOR
+        .get()
+        .copied()
+        .unwrap_or(permissive_listener_validator)
+}
+
 /// Fail when `named` declares a listener type the running binary cannot
 /// serve, per `gate`.
 ///

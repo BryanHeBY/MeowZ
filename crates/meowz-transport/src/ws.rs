@@ -130,20 +130,27 @@ pub struct WsLayer {
     config: WsConfig,
 }
 
+#[inline(never)]
+fn invalid_ws_config(detail: &str) -> TransportError {
+    TransportError::Config(format!("ws: invalid request config: {detail}"))
+}
+
+fn is_reserved_ws_header(name: &str) -> bool {
+    [
+        "connection",
+        "upgrade",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "sec-websocket-extensions",
+        "sec-websocket-protocol",
+        "content-length",
+        "transfer-encoding",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
+}
+
 impl WsLayer {
-    /// Create a `WsLayer` from the given configuration.
-    ///
-    /// Returns `Err` if:
-    /// - `host_header` is `None` — normalization (fallback to the proxy's
-    ///   `server:` address) is the caller's responsibility; `meowz-transport`
-    ///   does not infer values from context it cannot see (ADR-0001 §1).
-    /// - any key/value in `extra_headers` is not a valid HTTP header name/value —
-    ///   caught here at construction time so the error surfaces as a config
-    ///   error rather than a panic mid-connection.
-    ///
-    /// Logs a `warn!` if both `host_header` and a `Host` entry in
-    /// `extra_headers` are set — the conflict is detectable at construction
-    /// time and warning once here avoids per-connection spam.
     pub fn new(config: WsConfig) -> Result<Self> {
         // F1: require host_header (ADR-0001 §1 — transport never infers values).
         if config.host_header.is_none() {
@@ -152,6 +159,24 @@ impl WsLayer {
                  fall back to the proxy server address in the config layer"
                     .into(),
             ));
+        }
+
+        if !config.path.starts_with('/')
+            || config.path.starts_with("//")
+            || config
+                .path
+                .bytes()
+                .any(|b| b <= b' ' || b == 0x7f || b == b'#')
+        {
+            return Err(invalid_ws_config("invalid origin-form path"));
+        }
+
+        if config
+            .extra_headers
+            .iter()
+            .any(|(k, _)| is_reserved_ws_header(k))
+        {
+            return Err(invalid_ws_config("reserved WebSocket/framing header"));
         }
 
         let host = config
@@ -163,6 +188,17 @@ impl WsLayer {
             .early_data_header_name
             .as_deref()
             .unwrap_or("Sec-WebSocket-Protocol");
+        if early_header.eq_ignore_ascii_case("host")
+            || (is_reserved_ws_header(early_header)
+                && !early_header.eq_ignore_ascii_case("sec-websocket-protocol"))
+            || (config.max_early_data > 0
+                && config
+                    .extra_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(early_header)))
+        {
+            return Err(invalid_ws_config("invalid early-data header"));
+        }
         let early_value = if config.max_early_data > 0 {
             "ZWFybHk"
         } else {
@@ -170,9 +206,6 @@ impl WsLayer {
         };
 
         // F2: validate the actual request shape at construction time.
-        // build_request can fail on InvalidUri, InvalidHeaderName, or
-        // InvalidHeaderValue; catching it here means begin_upgrade cannot panic
-        // on deferred early-data connections.
         build_request(&uri, host, &config.extra_headers, early_header, early_value)
             .map_err(|e| TransportError::Config(format!("ws: invalid request config: {e}")))?;
 
@@ -437,6 +470,8 @@ struct ConnectedState {
     /// is re-observed on the next flush drive, keeping the read side
     /// terminal instead of silently clean.
     pending_read_flush_error: Option<io::Error>,
+    /// Local write half closed via `poll_shutdown` after emitting RFC 6455 Close.
+    write_closed: bool,
 }
 
 enum WsInner {
@@ -460,6 +495,7 @@ impl WsStream {
                 flush_pending: false,
                 parked_write_waker: None,
                 pending_read_flush_error: None,
+                write_closed: false,
             })),
         }
     }
@@ -565,6 +601,7 @@ fn poll_upgrade(inner: &mut WsInner, cx: &mut Context<'_>) -> Poll<io::Result<()
                 flush_pending: false,
                 parked_write_waker: None,
                 pending_read_flush_error: None,
+                write_closed: false,
             }));
             Poll::Ready(Ok(()))
         }
@@ -865,6 +902,12 @@ impl AsyncWrite for WsStream {
                     }
                 }
                 WsInner::Connected(state) => {
+                    if state.write_closed {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "ws: write after shutdown",
+                        )));
+                    }
                     // Drain the previously accepted frame before queuing
                     // another. Sink readiness alone can accept small frames
                     // while the socket is blocked, filling the bounded buffer.
@@ -956,6 +999,8 @@ impl AsyncWrite for WsStream {
                 WsInner::Connected(state) => match Pin::new(&mut state.ws).poll_close(cx) {
                     Poll::Ready(Ok(())) => {
                         state.flush_pending = false;
+                        state.write_closed = true;
+                        wake_parked_write_waker_write_side(state, cx);
                         return Poll::Ready(Ok(()));
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
@@ -2060,5 +2105,106 @@ mod io_preserve_tests {
         let io = tung_to_io(tokio_tungstenite::tungstenite::Error::ConnectionClosed);
         assert_eq!(io.raw_os_error(), None);
         assert_eq!(io.kind(), io::ErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn ws_poll_shutdown_sends_close_frame_and_rejects_subsequent_writes() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap();
+            assert_eq!(first, Message::Binary(Bytes::from_static(b"req")));
+            let next = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("server must observe Close frame before client Drop");
+            assert!(
+                matches!(next, Some(Ok(Message::Close(_)))),
+                "expected RFC 6455 Close frame, got {next:?}"
+            );
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let layer = WsLayer::new(WsConfig {
+            path: "/".into(),
+            host_header: Some("example.com".into()),
+            ..WsConfig::default()
+        })
+        .unwrap();
+        let mut stream = layer.connect(Box::new(tcp)).await.unwrap();
+        stream.write_all(b"req").await.unwrap();
+        stream.shutdown().await.unwrap();
+        // Post-shutdown writes must fail with BrokenPipe while the server observes Close before Drop.
+        let err = stream.write(b"late").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        server.await.unwrap();
+        drop(stream);
+    }
+
+    #[test]
+    fn ws_new_rejects_reserved_headers_and_non_origin_paths() {
+        for bad_path in ["", "relative", "@evil.com/ws", "//evil.com/ws", "/ws#frag"] {
+            let err = WsLayer::new(WsConfig {
+                path: bad_path.into(),
+                host_header: Some("example.com".into()),
+                extra_headers: Vec::new(),
+                max_early_data: 0,
+                early_data_header_name: None,
+            })
+            .err()
+            .unwrap_or_else(|| panic!("{bad_path} must fail"));
+            assert!(
+                matches!(err, TransportError::Config(_)),
+                "{bad_path}: {err:?}"
+            );
+        }
+        for reserved in [
+            "Connection",
+            "Upgrade",
+            "Sec-WebSocket-Key",
+            "Sec-WebSocket-Version",
+            "Sec-WebSocket-Extensions",
+            "Sec-WebSocket-Protocol",
+            "Content-Length",
+            "Transfer-Encoding",
+        ] {
+            let err = WsLayer::new(WsConfig {
+                path: "/ws".into(),
+                host_header: Some("example.com".into()),
+                extra_headers: vec![(reserved.into(), "v".into())],
+                max_early_data: 0,
+                early_data_header_name: None,
+            })
+            .err()
+            .unwrap_or_else(|| panic!("{reserved} must fail"));
+            assert!(
+                matches!(err, TransportError::Config(_)),
+                "{reserved}: {err:?}"
+            );
+        }
+        for bad_ed in [
+            "Host",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Sec-WebSocket-Key",
+        ] {
+            let err = WsLayer::new(WsConfig {
+                path: "/ws".into(),
+                host_header: Some("example.com".into()),
+                extra_headers: Vec::new(),
+                max_early_data: 64,
+                early_data_header_name: Some(bad_ed.into()),
+            })
+            .err()
+            .unwrap_or_else(|| panic!("{bad_ed} must fail"));
+            assert!(
+                matches!(err, TransportError::Config(_)),
+                "{bad_ed}: {err:?}"
+            );
+        }
     }
 }
