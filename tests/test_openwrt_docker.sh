@@ -117,7 +117,7 @@ IMAGE="openwrt/rootfs:${OW_TAG}-${OPENWRT_VERSION}"
 # Linux hosts can load modules explicitly; on Docker Desktop/remote servers,
 # the nft rule insertion below checks the actual server kernel instead.
 if [ "$(uname -s)" = Linux ]; then
-    for m in nf_tables nft_tproxy nft_socket nft_chain_nat nft_nat nft_redir nft_masq nft_fib nft_fib_inet nft_fib_ipv4 nf_nat nf_conntrack; do
+    for m in nf_tables nft_tproxy nft_socket nft_chain_nat nft_nat nft_redir nft_masq nft_fib nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nf_nat nf_conntrack; do
         sudo -n modprobe "$m" 2>/dev/null || modprobe "$m" 2>/dev/null || true
     done
 fi
@@ -179,7 +179,9 @@ docker run -d "${NO_PROXY_ENV[@]}" --name "$ROUTER" --hostname router --platform
     --network "$NET_WAN" --ip "$ROUTER_WAN" \
     --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN --tmpfs /tmp \
     --sysctl net.ipv4.ip_forward=1 \
-    --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+    --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+    --sysctl net.ipv6.conf.lo.disable_ipv6=0 \
+    --sysctl net.ipv6.conf.all.forwarding=1 \
     "$IMAGE" /sbin/init >/dev/null
 docker network connect --ip "$ROUTER_LAN" "$NET_LAN" "$ROUTER"
 
@@ -341,9 +343,34 @@ check "LuCI bridge rejects arbitrary destinations" "REJECTED" rexec 'if /usr/lib
 rexec "/usr/libexec/meowz-api PATCH /configs '{\"mode\":\"direct\"}'"
 check "LuCI API bridge changes mode" '"mode":"direct"' rexec '/usr/libexec/meowz-api GET /configs'
 rexec "/usr/libexec/meowz-api PATCH /configs '{\"mode\":\"rule\"}'"
-rexec 'uci set meowz.main.secret=container-test-secret; uci commit meowz; /etc/init.d/meowz restart'
+restart_meowz_and_wait() {
+    local old_pids new_pid
+    old_pids=$(rexec 'pidof meowz' 2>/dev/null | tr -d '\r\n' || true)
+    rexec '/etc/init.d/meowz restart' || return 1
+    for _ in $(seq 1 30); do
+        new_pid=$(rexec 'pidof meowz' 2>/dev/null | tr -d '\r\n' || true)
+        # Require a single numeric PID distinct from all pre-restart PIDs so an
+        # overlapping dying process cannot satisfy the readiness probe.
+        case "$new_pid" in
+            ''|*[!0-9]*) sleep 1; continue ;;
+        esac
+        case " $old_pids " in
+            *" $new_pid "*) sleep 1; continue ;;
+        esac
+        if rexec '/usr/libexec/meowz-api GET /version' >/dev/null 2>&1; then
+            echo READY
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+rexec 'uci set meowz.main.secret=container-test-secret; uci commit meowz'
+check "meowz restarted with configured secret" "READY" restart_meowz_and_wait
 check "LuCI API bridge uses configured secret" "version" rexec '/usr/libexec/meowz-api GET /version'
-rexec 'uci set meowz.main.secret=""; uci commit meowz; /etc/init.d/meowz restart'
+rexec 'uci set meowz.main.secret=""; uci commit meowz'
+check "meowz restarted with empty secret" "READY" restart_meowz_and_wait
 check "empty secret restricts API to loopback" "LOOPBACK_ONLY" docker exec "$C1" sh -c "if wget -q -T 2 -O /dev/null http://$ROUTER_LAN:9090/configs; then exit 1; else echo LOOPBACK_ONLY; fi"
 
 # Both Ethernet and ARP targets must be the selected MAC, never broadcast.
@@ -359,12 +386,19 @@ check "unselected client keeps gateway MAC" "02:00:00:00:00:fe" docker exec "$C2
 rexec 'uci set meowz.arp.interval=bad; uci commit meowz'
 check "ARP interval rejected" "REJECTED" rexec 'if /usr/share/meowz/arp-hijack.sh once; then exit 1; else echo REJECTED; fi'
 rexec 'uci set meowz.arp.interval=2; uci commit meowz'
-rexec 'uci set meowz.tproxy.ipv6=1; uci commit meowz'
-check "raw UCI IPv6 tproxy rejected" "REJECTED" rexec 'if /usr/share/meowz/gateway.sh up; then exit 1; else echo REJECTED; fi'
-rexec 'uci set meowz.tproxy.ipv6=0; uci set meowz.tproxy.tproxy_port="7893; flush ruleset"; uci commit meowz'
+rexec 'uci set meowz.tproxy.ipv6=1; uci set meowz.tproxy.fake_ip_range6=fdfe:dcba:9876::/64; uci commit meowz'
+check "IPv6 UDP tproxy rules install cleanly" "tproxy ip6 to :7893" rexec '/usr/share/meowz/gateway.sh up && nft list chain inet meowz_gateway mangle_tproxy'
+check "IPv6 UDP tproxy omits socket-transparent divert" "NO_DIVERT" rexec 'out=$(nft list chain inet meowz_gateway mangle_tproxy) && ! printf "%s\n" "$out" | grep -q "socket transparent" && echo NO_DIVERT'
+check "IPv6 UDP tproxy installs ip -6 fwmark rule" "lookup 233" rexec 'ip -6 rule show | grep "0x2333"'
+check "IPv6 DNS hijack bypasses link-local/multicast first" "BYPASS_FIRST" rexec 'nft list chain inet meowz_gateway dstnat | awk "/fe80::\/10/{l=NR} /ff00::\/8/{m=NR} /nfproto ipv6.*dport 53/{d=NR} END{if (l && m && d && l < d && m < d) print \"BYPASS_FIRST\"}"'
+check "IPv6 ULA fake-ip pool captured before reserved6" "FAKE6_FIRST" rexec 'nft list chain inet meowz_gateway mangle_tproxy | awk "/fdfe:dcba:9876::\/64/{f=NR} /@reserved6/{r=NR} END{if (f && r && f < r) print \"FAKE6_FIRST\"}"'
+rexec 'uci set meowz.tproxy.fake_ip_range6="not-v6"; uci commit meowz'
+check "invalid fake_ip_range6 rejected" "REJECTED" rexec 'if /usr/share/meowz/gateway.sh up; then exit 1; else echo REJECTED; fi'
+rexec 'uci delete meowz.tproxy.fake_ip_range6; uci set meowz.tproxy.ipv6=0; uci set meowz.tproxy.tproxy_port="7893; flush ruleset"; uci commit meowz'
 check "raw UCI port injection rejected" "REJECTED" rexec 'if /usr/share/meowz/gateway.sh up; then exit 1; else echo REJECTED; fi'
 rexec 'uci set meowz.tproxy.tproxy_port=7893; uci commit meowz'
 check "invalid settings preserve active rules" "meowz_gateway" rexec 'nft list table inet meowz_gateway'
+rexec '/usr/share/meowz/gateway.sh up'
 # Per-client bypass (LuCI Clients tab): MAC set checked before DNS hijack.
 CLIENT_MAC_UC=$(echo "$CLIENT_MAC" | tr 'a-f' 'A-F')
 rexec "uci add_list meowz.tproxy.bypass_mac=$CLIENT_MAC_UC; uci commit meowz; /usr/share/meowz/gateway.sh up"

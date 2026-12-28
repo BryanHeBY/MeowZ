@@ -105,7 +105,8 @@ pub use relay::{
 pub use statistics::{ProxyTraffic, Statistics};
 pub use tcp::{route_inbound_tcp, ConnectionGuard};
 pub use tunnel::{
-    ConnectionOwnerLookup, DirectBypassPredicate, MatchedRule, OutboundFlush, PreHandleVerdict,
-    ResolvedTarget, TrackedTcp, TunHandle, TunOwner, Tunnel, TunnelInner, UsingProxy,
+    ConnectionOwnerLookup, DirectBypassPredicate, MatchedRule, OutboundFlush, PreHandleOutcome,
+    PreHandleVerdict, ResolvedTarget, TrackedTcp, TunHandle, TunOwner, Tunnel, TunnelInner,
+    UsingProxy,
 };
 pub use udp::UdpFlushWatch;

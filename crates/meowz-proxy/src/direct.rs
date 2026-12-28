@@ -529,9 +529,10 @@ impl PollPacketConn for DirectPacketConn {
         match self {
             Self::Single { socket, .. } => {
                 let mut rb = tokio::io::ReadBuf::new(buf);
-                socket
-                    .poll_recv_from(cx, &mut rb)
-                    .map(|r| r.map(|src| (rb.filled().len(), src)).map_err(MeowZError::Io))
+                socket.poll_recv_from(cx, &mut rb).map(|r| {
+                    r.map(|src| (rb.filled().len(), src))
+                        .map_err(MeowZError::Io)
+                })
             }
             Self::MultiCandidate(multi) => multi.poll_read_packet(cx, buf),
         }

@@ -472,7 +472,9 @@ impl ShadowsocksAdapter {
                     };
                     meowz_common::resolve_host_all(&host, port)
                         .await
-                        .map_err(|e| MeowZError::io_with(&format!("ss udp lookup {host}:{port}"), e))
+                        .map_err(|e| {
+                            MeowZError::io_with(&format!("ss udp lookup {host}:{port}"), e)
+                        })
                 }
             },
         )

@@ -503,6 +503,18 @@ impl TunnelInner {
     ///   `replaceDomain` clears the IP too; a snooped name and real
     ///   addresses keep their literal.
     pub fn pre_handle_metadata(&self, metadata: &mut Metadata) -> PreHandleVerdict {
+        match self.pre_handle_metadata_with_provenance(metadata) {
+            PreHandleOutcome::Drop => PreHandleVerdict::Drop,
+            PreHandleOutcome::Continue
+            | PreHandleOutcome::FakeIpPool(_)
+            | PreHandleOutcome::FakeRangeCacheHit(_) => PreHandleVerdict::Continue,
+        }
+    }
+
+    /// Like [`Self::pre_handle_metadata`], returning reverse-lookup provenance
+    /// atomically from the same lookup when an in-fake-range destination is
+    /// rewritten (issue #1074).
+    pub fn pre_handle_metadata_with_provenance(&self, metadata: &mut Metadata) -> PreHandleOutcome {
         // `fixMetadata` parity: an IP literal in `host` IS the
         // destination, not a name — fold it into `dst_ip` so a
         // domain-typed literal cannot slip past the range check below.
@@ -525,12 +537,12 @@ impl TunnelInner {
                 "Destination {:?} is not a hostname; dropped",
                 metadata.host
             );
-            return PreHandleVerdict::Drop;
+            return PreHandleOutcome::Drop;
         }
         // Unmap `::ffff:a.b.c.d` so a mapped literal still hits the
         // fake-IP range check and v4 rules (`fixMetadata` parity).
         let Some(ip) = metadata.dst_ip.map(|ip| ip.to_canonical()) else {
-            return PreHandleVerdict::Continue;
+            return PreHandleOutcome::Continue;
         };
         metadata.dst_ip = Some(ip);
         let resolver = self.resolver();
@@ -540,9 +552,10 @@ impl TunnelInner {
                     debug!("pre_handle_metadata: drop fake-ip {ip} → non-hostname {host:?}");
                     conn_note!(
                         Dns,
-                        "Fake IP {ip} maps to {host:?}, which is not a hostname; dropped"
+                        "Fake IP {ip} maps to {:?}, which is not a hostname; dropped",
+                        host
                     );
-                    return PreHandleVerdict::Drop;
+                    return PreHandleOutcome::Drop;
                 }
                 Some((host, source)) => {
                     debug!("pre_handle_metadata: fake-ip {ip} → {host}");
@@ -559,6 +572,12 @@ impl TunnelInner {
                     metadata.host = host;
                     metadata.host_source = source;
                     metadata.dst_ip = None;
+                    return match source {
+                        meowz_common::metadata::HostSource::FakeIp => {
+                            PreHandleOutcome::FakeIpPool(ip)
+                        }
+                        _ => PreHandleOutcome::FakeRangeCacheHit(ip),
+                    };
                 }
                 None => {
                     // In range with no live allocation — a stale pool row
@@ -588,7 +607,7 @@ impl TunnelInner {
                             "Fake IP {ip} has no live mapping and the flow carries no \
                              name; dropped"
                         );
-                        return PreHandleVerdict::Drop;
+                        return PreHandleOutcome::Drop;
                     }
                     conn_note!(
                         Dns,
@@ -598,7 +617,7 @@ impl TunnelInner {
                     metadata.dst_ip = None;
                 }
             }
-            return PreHandleVerdict::Continue;
+            return PreHandleOutcome::Continue;
         }
         // Outside fake-IP mode — also fold in a snooping-cache hostname
         // if metadata.host is currently empty. Preserves the upstream
@@ -644,7 +663,7 @@ impl TunnelInner {
             metadata.host_source = meowz_common::metadata::HostSource::Sniff;
             metadata.dst_ip = None;
         }
-        PreHandleVerdict::Continue
+        PreHandleOutcome::Continue
     }
 
     /// Whether [`Self::pre_handle_metadata`] can route `metadata` only by a
@@ -1738,6 +1757,22 @@ pub struct ResolvedTarget {
     /// the dial (`route: _route`) — dropping it early re-opens the reload
     /// race this type exists to close.
     pub route: Arc<RouteTable>,
+}
+
+/// Outcome from [`TunnelInner::pre_handle_metadata_with_provenance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a Drop outcome must abort the flow — ignoring it dials a stale fake IP (issue #618)"]
+pub enum PreHandleOutcome {
+    /// Proceed without an in-fake-range reverse-lookup rewrite.
+    Continue,
+    /// An in-fake-range literal was rewritten from a live fake-IP pool
+    /// allocation.
+    FakeIpPool(std::net::IpAddr),
+    /// An in-fake-range literal was rewritten from the ordinary DNS reverse
+    /// cache rather than a live fake-IP pool allocation.
+    FakeRangeCacheHit(std::net::IpAddr),
+    /// Drop the flow (invalid host or unmapped fake IP with no name).
+    Drop,
 }
 
 /// Verdict from [`TunnelInner::pre_handle_metadata`].
@@ -7286,5 +7321,76 @@ rules:
                 "the valid sibling rule keeps the provider alive"
             );
         }
+    }
+
+    /// Issue #1074: `pre_handle_metadata_with_provenance` reports whether an
+    /// in-fake-range rewrite came from a live fake-IP pool allocation or the
+    /// ordinary DNS reverse cache from the same lookup.
+    #[test]
+    fn pre_handle_metadata_with_provenance_distinguishes_pool_and_cache() {
+        let mut resolver = meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::FakeIp,
+            meowz_trie::DomainTrie::new(),
+            true,
+            true,
+        );
+        let pool = Arc::new(
+            meowz_dns::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(meowz_dns::fakeip::MemoryStore::new(256)),
+            )
+            .unwrap(),
+        );
+        let pool_ip = pool.lookup("pool.test");
+        resolver.set_fakeip_v4(pool);
+        let cache_ip: std::net::IpAddr = "198.18.9.9".parse().unwrap();
+        resolver.restore_reverse_cache([meowz_dns::ReverseSnapshotEntry {
+            ip: cache_ip,
+            domain: "cache.test".into(),
+            remaining: std::time::Duration::from_secs(60),
+        }]);
+        let tunnel = Tunnel::new(Arc::new(resolver));
+
+        let mut md_pool = Metadata {
+            dst_ip: Some(pool_ip),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            tunnel
+                .inner()
+                .pre_handle_metadata_with_provenance(&mut md_pool),
+            PreHandleOutcome::FakeIpPool(pool_ip)
+        );
+        assert_eq!(md_pool.host, "pool.test");
+        assert_eq!(md_pool.dst_ip, None);
+
+        let mut md_cache = Metadata {
+            dst_ip: Some(cache_ip),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            tunnel
+                .inner()
+                .pre_handle_metadata_with_provenance(&mut md_cache),
+            PreHandleOutcome::FakeRangeCacheHit(cache_ip)
+        );
+        assert_eq!(md_cache.host, "cache.test");
+        assert_eq!(md_cache.dst_ip, None);
+
+        let mut md_unmapped = Metadata {
+            dst_ip: Some("198.18.9.10".parse().unwrap()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            tunnel
+                .inner()
+                .pre_handle_metadata_with_provenance(&mut md_unmapped),
+            PreHandleOutcome::Drop
+        );
     }
 }
