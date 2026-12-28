@@ -38,6 +38,7 @@ const TROJAN_NODE_KEYS: &[&str] = &[
     "udp",
     "smux",
     "mux",
+    "ech-opts",
 ];
 
 const VLESS_NODE_KEYS: &[&str] = &[
@@ -72,6 +73,7 @@ const HTTP_NODE_KEYS: &[&str] = &[
     "username",
     "password",
     "headers",
+    "ech-opts",
 ];
 
 const SOCKS5_NODE_KEYS: &[&str] = &[
@@ -82,6 +84,7 @@ const SOCKS5_NODE_KEYS: &[&str] = &[
     "username",
     "password",
     "udp",
+    "ech-opts",
 ];
 
 const DIRECT_NODE_KEYS: &[&str] = &["connect-timeout", "dns"];
@@ -262,6 +265,7 @@ const VMESS_NODE_KEYS: &[&str] = &[
     "ws-opts",
     "smux",
     "mux",
+    "ech-opts",
 ];
 
 /// The known-key inventory for a `proxies:` entry's `type`, or `None`

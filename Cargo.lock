@@ -2761,7 +2761,6 @@ dependencies = [
  "tokio",
  "tokio-boring",
  "tracing",
- "webpki-root-certs",
  "windows-sys 0.60.2",
 ]
 
@@ -3050,6 +3049,7 @@ dependencies = [
  "socket2 0.5.10",
  "tokio",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

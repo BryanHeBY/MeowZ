@@ -2314,6 +2314,7 @@ mod tests {
             short_id,
             support_x25519_mlkem768: hybrid,
             protocol_clock: Some(fixed_system_time),
+            mldsa65_verify: None,
         });
         config
     }
@@ -2993,6 +2994,7 @@ mod tests {
             short_id: SHORT_ID,
             support_x25519_mlkem768: false,
             protocol_clock: Some(fixed_system_time),
+            mldsa65_verify: None,
         };
         build_reality_client_hello(
             SERVER_NAME,
@@ -3025,6 +3027,7 @@ mod tests {
             short_id: SHORT_ID,
             support_x25519_mlkem768: true,
             protocol_clock: Some(fixed_system_time),
+            mldsa65_verify: None,
         };
         let (hello, auth_key) = build_reality_client_hello(
             SERVER_NAME,

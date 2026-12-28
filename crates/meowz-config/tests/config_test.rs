@@ -1295,6 +1295,7 @@ dns:
 /// the config is refused (ADR-0002 Class A) instead of silently serving plain
 /// HTTP/1.1 DoH; with it, `https://` entries carry the policy into the
 /// resolver's labels.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_prefer_h3_requires_the_feature_and_applies() {
     let yaml = r#"
@@ -1342,6 +1343,7 @@ dns:
 
 /// A bare `?h3=true` entry is the same verdict as `prefer-h3`: no silent
 /// downgrade to HTTP/1.1 on a build without the feature.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_per_entry_h3_requires_the_feature() {
     let yaml = r#"
@@ -1365,6 +1367,7 @@ dns:
 /// `prefer-h3` and DoH upstreams only under `nameserver-policy`, inspecting
 /// the raw strings misses the rewrite and a panic reaches client
 /// construction on a build without `dns-quic`.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_prefer_h3_policy_only_is_gated() {
     let yaml = r#"
@@ -2077,7 +2080,7 @@ async fn test_proxy_parsing_ss_with_gost_plugin() {
         Case {
             label: "nested ech-opts map",
             name: "ss-gost-ech",
-            plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      tls: true\n      ech-opts:\n        enable: true\n        config: \"QUJD\"\n",
+            plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      tls: true\n      ech-opts:\n        enable: true\n        config: \"AEH+DQA9AQAgACAREREREREREREREREREREREREREREREREREREREREREQAEAAEAASAOcHVibGljLmV4YW1wbGUAAA==\"\n",
             expect_live: true,
         },
         Case {

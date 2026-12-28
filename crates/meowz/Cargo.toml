@@ -107,7 +107,7 @@ dns-encrypted = ["meowz-config/dns-encrypted", "meowz-dns/encrypted"]
 # first code to actually link `h2` into the binary — the crate is already
 # in the dependency graph via meowz-config's `meowz-transport/{grpc,h2,xhttp}`
 # features but dead-stripped today (ADR-0007 binary-size caps).
-dns-doh-h2 = ["meowz-dns/doh-h2"]
+dns-doh-h2 = ["dns-encrypted", "meowz-dns/doh-h2"]
 # DNS over QUIC (`quic://`) and DoH over HTTP/3 (`dns.prefer-h3` / `?h3=`).
 # In the `full` bundle; `minimal` leaves quiche out (ADR-0007 size caps).
 dns-quic = ["meowz-config/dns-quic", "meowz-dns/quic-dns"]
