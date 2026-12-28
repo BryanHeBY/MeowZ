@@ -22,6 +22,7 @@ pub mod geodata;
 pub mod internal_http;
 mod private_file;
 pub use private_file::{ConfigFileChanged, ConfigFileRevision};
+pub mod persist;
 mod provider_payload;
 pub mod proxy_parser;
 pub mod proxy_provider;

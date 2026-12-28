@@ -809,3 +809,57 @@ async fn a_saved_snapshot_does_not_authorize_its_stale_clones() {
     assert!(reloaded.extra.contains_key("x-original"));
     assert!(reloaded.extra.contains_key("x-external"));
 }
+
+#[test]
+fn save_omits_unset_null_fields_on_config_and_listeners() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let path_str = path.to_str().unwrap();
+
+    let source = "\
+external-controller: 127.0.0.1:9090
+secret: ''
+mode: rule
+listeners:
+  - name: tproxy-lan
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7893
+    udp: false
+    firewall: false
+    max-connections: 4096
+  - name: ss
+    type: shadowsocks
+    port: 11080
+    listen: '::'
+    password: test
+rules:
+  - MATCH,DIRECT
+";
+    let raw = meowz_config::parse_raw_yaml(source).unwrap();
+    save_raw_config(path_str, &raw).unwrap();
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("null"), "{saved}");
+    let reloaded = meowz_config::parse_raw_yaml(&saved).unwrap();
+    assert_eq!(reloaded, raw);
+}
+
+#[test]
+fn explicit_merge_preserves_new_listener_unknown_fields_and_ordered_maps() {
+    use meowz_config::persist::{merge_raw_config, raw_config_exact_eq};
+    let base =
+        meowz_config::parse_raw_yaml("mode: rule\nhosts: {a.test: 192.0.2.1, b.test: 192.0.2.2}\n")
+            .unwrap();
+    let mut live = base.clone();
+    live.mode = Some("global".into());
+    let disk = meowz_config::parse_raw_yaml(
+        "mode: rule\nhosts: {b.test: 192.0.2.2, a.test: 192.0.2.1}\nx-user: keep\nlisteners: [{name: extra, type: socks, port: 17890}]\n",
+    ).unwrap();
+    let mut expected = disk.clone();
+    expected.mode = live.mode.clone();
+    let merged = merge_raw_config(&base, disk, &live);
+    assert!(raw_config_exact_eq(&merged, &expected));
+    expected.hosts = base.hosts.clone();
+    assert!(!raw_config_exact_eq(&merged, &expected));
+}
