@@ -223,6 +223,29 @@ const SNELL_NODE_KEYS: &[&str] = &[
     "mode",
 ];
 
+const MASQUE_NODE_KEYS: &[&str] = &[
+    "server",
+    "port",
+    "private-key",
+    "public-key",
+    "ip",
+    "ipv6",
+    "mtu",
+    "udp",
+    "network",
+    "sni",
+    "ip-stack",
+    "congestion-controller",
+    "bbr-profile",
+    "handshake-timeout",
+    "remote-dns-resolve",
+    "dns",
+    "uri",
+    "skip-cert-verify",
+    "name-cert-verify",
+    "cwnd",
+];
+
 const VMESS_NODE_KEYS: &[&str] = &[
     "server",
     "port",
@@ -258,6 +281,7 @@ pub(super) fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str
         "anytls" => ANYTLS_NODE_KEYS,
         "hysteria2" => HYSTERIA2_NODE_KEYS,
         "vmess" => VMESS_NODE_KEYS,
+        "masque" => MASQUE_NODE_KEYS,
         "snell" => SNELL_NODE_KEYS,
         "wireguard" | "WireGuard" => WIREGUARD_NODE_KEYS,
         _ => return None,

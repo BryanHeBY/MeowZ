@@ -72,6 +72,17 @@ pub mod tun;
 #[cfg(any(feature = "listener-anytls", feature = "listener-vless"))]
 pub(crate) mod udp_assoc;
 #[cfg(any(
+    feature = "listener-anytls",
+    feature = "listener-vless",
+    feature = "listener-socks5",
+    feature = "listener-shadowsocks",
+    feature = "listener-tproxy",
+    feature = "listener-tun",
+    feature = "listener-tun-embedded",
+    feature = "listener-wireguard",
+))]
+pub(crate) mod udp_guard;
+#[cfg(any(
     feature = "listener-socks5",
     feature = "listener-tun-embedded",
     feature = "listener-tproxy"

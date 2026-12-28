@@ -298,6 +298,7 @@ pub(super) mod flow {
             (conn, dst_addr, flush)
         };
 
+        let _conn_guard = crate::udp_guard::ConnGuard(Arc::clone(&conn));
         // Dedicated reader task holding one persistent buffer — reads are
         // never cancelled, so a stream-framed conn (e.g. Trojan UoT) cannot
         // lose a partially consumed frame to a dropped mid-flight read
@@ -319,6 +320,7 @@ pub(super) mod flow {
                 }
             }
         });
+        let _reply_guard = crate::udp_guard::AbortOnDrop(reply_task.abort_handle());
 
         let idle = sleep_until(next_deadline(udp_timeout));
         tokio::pin!(idle);
@@ -388,8 +390,7 @@ pub(super) mod flow {
             }
         };
 
-        reply_task.abort();
-        let _ = conn.close();
+        drop(_reply_guard);
         result
     }
 

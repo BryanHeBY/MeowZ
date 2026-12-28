@@ -150,6 +150,7 @@ impl HttpAdapter {
             .write_all(request.as_bytes())
             .await
             .map_err(MeowZError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
 
         // ── Read status line ─────────────────────────────────────────────────
         let status_line = read_line(stream).await?;

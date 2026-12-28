@@ -420,3 +420,40 @@ pub(crate) fn validate_and_warn(raw: &crate::raw::RawConfig) {
         emit_unknown_keys_warn(&format!("subscription '{}'", sub.name), &unknown);
     }
 }
+
+#[cfg(test)]
+mod masque_validation_tests {
+    use super::*;
+
+    #[test]
+    fn known_node_keys_covers_masque() {
+        let keys = known_node_keys("masque").expect("masque must be in known_node_keys");
+        for expected in [
+            "server",
+            "port",
+            "private-key",
+            "public-key",
+            "ip",
+            "ipv6",
+            "mtu",
+            "udp",
+            "network",
+            "sni",
+            "ip-stack",
+            "congestion-controller",
+            "bbr-profile",
+            "handshake-timeout",
+            "remote-dns-resolve",
+            "dns",
+            "uri",
+            "skip-cert-verify",
+            "name-cert-verify",
+            "cwnd",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "MASQUE_NODE_KEYS missing '{expected}'"
+            );
+        }
+    }
+}
