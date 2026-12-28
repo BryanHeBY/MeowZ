@@ -54,7 +54,6 @@ listener-shadowsocks = [
     "dep:shadowsocks",
     "dep:meowz-transport",
     "meowz-transport/simple-obfs",
-    "dep:meowz-proxy",
     "meowz-proxy/ss",
 ]
 # WireGuard inbound (`listeners: - type: wireguard`): meowz is the WG
@@ -95,7 +94,6 @@ listener-vless = [
     "dep:meowz-transport",
     "meowz-transport/tls",
     "meowz-transport/reality",
-    "dep:meowz-proxy",
     "dep:bytes",
     "meowz-proxy/vless-vision",
     # The XUDP server codec lives in meowz-proxy's `mux` module (it shares
@@ -154,9 +152,11 @@ meowz-anytls = { workspace = true, optional = true }
 # endpoint keeps).
 meowz-config = { workspace = true, optional = true }
 meowz-transport = { workspace = true, optional = true }
-# listener-vless: the narrow server-side VLESS/Vision codec surface
-# (`vless_inbound`) — no outbound adapter is linked through this edge.
-meowz-proxy = { workspace = true, optional = true }
+# udp_route primes nested UDP group selections through meowz-proxy's
+# featureless group machinery. Listener protocol features opt into only the
+# narrow codec/adapter features they need (the workspace edge is
+# default-features = false).
+meowz-proxy = { workspace = true }
 parking_lot.workspace = true
 anyhow = { workspace = true }
 

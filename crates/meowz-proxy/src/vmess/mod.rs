@@ -343,6 +343,9 @@ impl ProxyAdapter for VmessAdapter {
                 .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
             metadata.dst_port,
         );
+        // VMess encodes any nonempty host as the request target, even when
+        // rule matching also populated dst_ip.
+        let delegated = !metadata.host.is_empty();
         // A user dial straight to the server shares a multiplexed
         // (gRPC/xhttp) connection like `dial_vmess` — a UDP-over-TCP tunnel
         // is a plain bidirectional stream, so it multiplexes identically
@@ -356,6 +359,7 @@ impl ProxyAdapter for VmessAdapter {
                     &sealed,
                     self.security,
                     remote,
+                    delegated,
                 )));
             }
         }
@@ -370,6 +374,7 @@ impl ProxyAdapter for VmessAdapter {
             &sealed,
             self.security,
             remote,
+            delegated,
         )))
     }
 

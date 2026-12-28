@@ -135,6 +135,10 @@ impl ProxyPacketConn for CountedPacketConn {
         self.conn.local_udp_destination(requested)
     }
 
+    fn udp_target_is_delegated(&self) -> bool {
+        self.conn.udp_target_is_delegated()
+    }
+
     fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {
         self.fast.as_ref()?;
         Some(self)

@@ -264,6 +264,9 @@ impl DnsServer {
         self.bind().await?.run().await
     }
 
+    /// Build a full DNS response. Datagram callers apply the client and
+    /// transport payload limits at delivery, once per reply. TCP and scoped
+    /// wire callers must not inherit a UDP truncation limit here.
     pub async fn handle_query(
         data: &[u8],
         resolver: &Resolver,
@@ -480,15 +483,15 @@ impl DnsServer {
                 // The hot address path normally never hickory-decodes the
                 // inbound packet. Relaying needs the question and EDNS for
                 // per-hop rewriting; this cold error path can afford that
-                // decode. If it fails, keep the pre-existing local SERVFAIL
-                // rather than guessing at the client's question echo.
-                match Message::from_vec(data) {
+                // decode. Preserve malformed input and unsupported EDNS
+                // version diagnostics before relaying the upstream error.
+                match Self::parse_request(data, question_len) {
                     Ok(req) => {
                         Self::relay_upstream_response(message.as_ref().clone(), &req, resolver)
                             .to_vec()
                             .unwrap_or_else(|_| Self::build_servfail(id, data, flags, question_len))
                     }
-                    Err(_) => Self::build_servfail(id, data, flags, question_len),
+                    Err(response) => response,
                 }
             }
             AddressLookupResult::Failed => Self::build_servfail(id, data, flags, question_len),
@@ -3641,6 +3644,145 @@ mod tests {
         }
     }
 
+    /// A system upstream that truncates every UDP answer, then serves a
+    /// large REFUSED over TCP. The two query types keep the two listener
+    /// probes below in separate cache buckets.
+    async fn resolver_with_truncating_system_refused() -> crate::resolver::Resolver {
+        use hickory_proto::rr::rdata::TXT;
+        use hickory_proto::rr::{Name, RData};
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(("127.0.0.1", addr.port())).await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_queries(request.queries.iter().cloned());
+                response.metadata.truncation = true;
+                udp.send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let len = stream.read_u16().await.unwrap() as usize;
+                let mut wire = vec![0u8; len];
+                stream.read_exact(&mut wire).await.unwrap();
+                let request = Message::from_bytes(&wire).unwrap();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_queries(request.queries.iter().cloned());
+                response.metadata.response_code = ResponseCode::Refused;
+                for i in 0..24u8 {
+                    response.add_additional(Record::from_rdata(
+                        Name::from_ascii(format!("extra{i}.example.")).unwrap(),
+                        60,
+                        RData::TXT(
+                            TXT::try_new([b"large-upstream-error-section".to_vec()].into_iter())
+                                .unwrap(),
+                        ),
+                    ));
+                }
+                let wire = response.to_bytes().unwrap();
+                assert!(
+                    wire.len() > 512,
+                    "fixture must exceed the classic UDP bound"
+                );
+                stream.write_u16(wire.len() as u16).await.unwrap();
+                stream.write_all(&wire).await.unwrap();
+            }
+        });
+        crate::system::update_system_nameservers(Some(vec![addr]));
+        crate::resolver::Resolver::new_with_bootstrap(
+            vec![crate::NameServerUrl::System],
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meowz_trie::DomainTrie::new(),
+            false,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn udp_error_relay_is_truncated_but_tcp_stays_full_sized() {
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        let resolver = resolver_with_truncating_system_refused().await;
+
+        // Exercise the delivery boundary. In MeowZ a raw handle_query
+        // response can also be consumed by a transport with its own limit.
+        let bound = DnsServer::new(Arc::new(resolver), "127.0.0.1:0".parse().unwrap())
+            .bind()
+            .await
+            .unwrap();
+        let addr = bound.local_addr().unwrap();
+        let listener = tokio::spawn(bound.run());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            udp.send_to(&sample_query(7, u16::from(RecordType::A)), addr)
+                .await
+                .unwrap();
+            let mut buf = [0; 4096];
+            let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(peer, addr);
+            assert!(len <= CLASSIC_UDP_REPLY);
+            let reply = Message::from_vec(&buf[..len]).unwrap();
+            assert_eq!(reply.metadata.id, 7);
+            assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
+            assert!(reply.metadata.truncation);
+            assert!(reply.additionals.is_empty());
+
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp_frame(&mut tcp, &sample_query(8, u16::from(RecordType::AAAA))).await;
+            let full = tcp_reply(&mut tcp).await;
+            assert_eq!(full.metadata.id, 8);
+            assert_eq!(full.metadata.response_code, ResponseCode::Refused);
+            assert!(!full.metadata.truncation);
+            assert_eq!(full.additionals.len(), 24);
+            assert!(full.to_vec().unwrap().len() > CLASSIC_UDP_REPLY);
+        })
+        .await
+        .expect("bounded loopback DNS error relay");
+        listener.abort();
+        let _ = listener.await;
+    }
+
+    #[tokio::test]
+    async fn address_error_relay_preserves_badvers_validation() {
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        let resolver = resolver_with_system_upstream_message(|response| {
+            response.metadata.response_code = ResponseCode::Refused;
+        })
+        .await;
+        let mut query = Message::from_vec(&sample_edns_query(7, RecordType::A, false)).unwrap();
+        query.edns.as_mut().unwrap().set_version(1);
+        let query = query.to_vec().unwrap();
+
+        let response = DnsServer::handle_query(&query, &resolver).await.unwrap();
+        let response = Message::from_vec(&response).unwrap();
+        assert!(
+            matches!(
+                response.metadata.response_code,
+                ResponseCode::BADVERS | ResponseCode::BADSIG
+            ),
+            "EDNS version validation must win over relaying REFUSED, got {:?}",
+            response.metadata.response_code
+        );
+        assert_eq!(response.edns.unwrap().version(), 0);
+    }
+
     #[tokio::test]
     async fn handle_query_generic_preserves_txt_answer() {
         use hickory_proto::rr::rdata::TXT;
@@ -5809,6 +5951,32 @@ mod tests {
         let msg = Message::from_vec(&reply).unwrap();
         assert_eq!(msg.metadata.id, 0x77);
         assert_eq!(msg.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    /// A large error relay keeps the question and rcode. MeowZ strips
+    /// whole sections in a single pass, without retaining a partial RRset.
+    #[test]
+    fn fit_udp_response_truncates_large_error_without_partial_sections() {
+        use hickory_proto::rr::rdata::A;
+        use std::str::FromStr;
+        let query = Message::from_vec(&sample_query(42, 1)).unwrap();
+        let mut response = DnsServer::response_message(&query, ResponseCode::Refused);
+        for i in 0..1200u32 {
+            response.add_additional(Record::from_rdata(
+                hickory_proto::rr::Name::from_str(&format!("a{i}.example.com.")).unwrap(),
+                300,
+                RData::A(A::new(192, 0, 2, (i % 250 + 1) as u8)),
+            ));
+        }
+        let response = response.to_vec().unwrap();
+        assert!(response.len() > MAX_UDP_REPLY);
+        let fitted = fit_udp_response(udp_payload_bound(&query), response).unwrap();
+        assert!(fitted.len() <= CLASSIC_UDP_REPLY);
+        let msg = Message::from_vec(&fitted).unwrap();
+        assert!(msg.metadata.truncation);
+        assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        assert_eq!(msg.queries, query.queries);
+        assert!(msg.additionals.is_empty());
     }
 
     /// `fit_udp_response` honours the advertised EDNS bound — an oversize
