@@ -69,6 +69,7 @@ pub async fn run_loop(
             let tunnel = Tunnel::from_inner(inner);
             let mut snapshot = raw.read().clone();
             snapshot.module = candidate.module;
+            snapshot.meowz_modules = candidate.meowz_modules;
             snapshot.mitm = candidate.mitm;
             let resolver = tunnel.resolver_slot();
             let selection = tunnel.selection_backing();
@@ -89,15 +90,21 @@ pub async fn run_loop(
                         Some(live_rulesets),
                         &selection,
                     )?;
-                    Ok::<_, anyhow::Error>((snapshot.module, snapshot.mitm, rebuilt))
+                    Ok::<_, anyhow::Error>((
+                        snapshot.module,
+                        snapshot.meowz_modules,
+                        snapshot.mitm,
+                        rebuilt,
+                    ))
                 })
             })
             .await;
             match result {
-                Ok(Ok((modules, mitm, rebuilt))) => {
+                Ok(Ok((modules, named, mitm, rebuilt))) => {
                     {
                         let mut live = raw.write();
                         live.module = modules;
+                        live.meowz_modules = named;
                         live.mitm = mitm;
                         tunnel.update_rules_with_https(
                             rebuilt.rules,

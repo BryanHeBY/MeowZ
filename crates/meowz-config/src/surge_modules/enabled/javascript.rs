@@ -1,10 +1,8 @@
 //! Resolve source names only while preparing a profile. A warm rebuild
 //! reuses the exact admitted bytes, even if files changed on disk.
-use super::{read_local, validate_url, Mitm, Source};
-use crate::surge_modules::{PendingCache, ScriptList};
-use crate::{
-    internal_http, is_offline_validate, private_file, raw::RawConfig, safe_path, sha256_bytes,
-};
+use super::{read_local, Mitm, Source};
+use crate::surge_modules::{digest, validate_url, PendingCache, ScriptList};
+use crate::{internal_http, is_offline_validate, private_file, raw::RawConfig, safe_path};
 use anyhow::{anyhow, ensure, Context, Result};
 use meowz_http::script::Storage;
 use meowz_module::{Script, MAX_BYTES};
@@ -28,12 +26,6 @@ pub(crate) struct SourceFile {
     text: Arc<str>,
     interval: Duration,
     last_attempt: Mutex<SystemTime>,
-}
-
-fn digest(text: &str) -> String {
-    sha256_bytes(text.as_bytes())
-        .map(|b| format!("{b:02x}"))
-        .concat()
 }
 
 struct Store {
@@ -152,7 +144,7 @@ impl SourceFile {
 
 fn declarations(raw: &RawConfig) -> Result<BTreeMap<String, (usize, Duration)>> {
     let mut paths = BTreeMap::new();
-    let modules = raw.module.iter().flatten().flat_map(|entry| {
+    let modules = raw.module_entries().iter().flat_map(|entry| {
         entry
             .scripts()
             .iter()

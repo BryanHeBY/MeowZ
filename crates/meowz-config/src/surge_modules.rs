@@ -4,12 +4,13 @@
 use crate::raw::RawConfig;
 use anyhow::Result;
 use meowz_common::Rule;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "surge-module-core")]
 mod enabled;
 #[cfg(feature = "surge-module-core")]
-pub(crate) use enabled::{compile, deserialize_entries};
+pub(crate) use enabled::{compile, deserialize_named_entries};
 #[cfg(feature = "surge-module-core")]
 pub use enabled::{mitm_certificate, prepare, Entry, Mitm, Refresh};
 #[cfg(feature = "surge-module-core")]
@@ -33,12 +34,32 @@ pub(crate) struct Compiled {
 }
 
 impl RawConfig {
+    pub(crate) fn check_module_sources(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.module.is_none() || self.meowz_modules.is_none(),
+            "choose either module or meowz-modules to define one ordered list"
+        );
+        Ok(())
+    }
+    #[cfg(feature = "surge-module-core")]
+    fn module_entries(&self) -> &[Entry] {
+        self.module
+            .as_deref()
+            .or(self.meowz_modules.as_deref())
+            .unwrap_or_default()
+    }
+    #[cfg(feature = "surge-module-core")]
+    fn module_entries_mut(&mut self) -> &mut [Entry] {
+        self.module
+            .as_deref_mut()
+            .or(self.meowz_modules.as_deref_mut())
+            .unwrap_or_default()
+    }
     pub fn module_rule_count(&self) -> usize {
         #[cfg(feature = "surge-module-core")]
         let prefix = self
-            .module
+            .module_entries()
             .iter()
-            .flatten()
             .map(Entry::rule_count)
             .sum::<usize>();
         #[cfg(not(feature = "surge-module-core"))]
@@ -86,21 +107,93 @@ impl PendingCache {
 }
 
 #[cfg(not(feature = "surge-module-core"))]
-pub type Entry = serde_json::Value;
+/// The profile stores only the URL. The admitted snapshot stays in memory.
+#[derive(Clone, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Entry {
+    url: String,
+    name: String,
+}
 
 #[cfg(not(feature = "surge-module-core"))]
+impl TryFrom<String> for Entry {
+    type Error = &'static str;
+
+    fn try_from(url: String) -> Result<Self, Self::Error> {
+        validate_url(&url)?;
+        // Keep URL credentials and query strings out of logs and script labels.
+        let name = format!("url-{}", &digest(&url)[..24]);
+        Ok(Self { url, name })
+    }
+}
+
+#[cfg(not(feature = "surge-module-core"))]
+impl Serialize for Entry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde_saphyr::DoubleQuoted(&self.url).serialize(serializer)
+    }
+}
+
+#[cfg(not(feature = "surge-module-core"))]
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url
+    }
+}
+
+#[cfg(not(feature = "surge-module-core"))]
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Module")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(crate) fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<Entry>>, D::Error> {
-    use serde::Deserialize;
-    match Option::<Entry>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(Entry::Array(entries)) => Ok(Some(entries)),
-        Some(_) => Err(serde::de::Error::custom(
-            "module requires the surge-module Cargo feature",
-        )),
+    let entries = Option::<Vec<Entry>>::deserialize(deserializer)?;
+    if entries.is_none() {
+        return Err(serde::de::Error::custom(
+            "expected a list of HTTP(S) module URLs",
+        ));
+    }
+    Ok(entries)
+}
+
+pub(crate) fn serialize_entries<S: serde::Serializer>(
+    entries: &Option<Vec<Entry>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    entries
+        .as_ref()
+        .map(serde_saphyr::FlowSeq)
+        .serialize(serializer)
+}
+
+fn validate_url(url: &str) -> Result<(), &'static str> {
+    if !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        && url.split_once("://").is_some_and(|(scheme, rest)| {
+            !rest.starts_with('/')
+                && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        })
+        && url::Url::parse(url).is_ok_and(|u| u.host().is_some())
+    {
+        Ok(())
+    } else {
+        Err("expected an HTTP(S) module URL")
     }
 }
+
+fn digest(text: &str) -> String {
+    crate::sha256_bytes(text.as_bytes())
+        .map(|b| format!("{b:02x}"))
+        .concat()
+}
+
+#[cfg(not(feature = "surge-module-core"))]
+pub(crate) use deserialize_entries as deserialize_named_entries;
 
 #[cfg(not(feature = "surge-module-core"))]
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -127,6 +220,7 @@ pub async fn prepare(raw: &mut RawConfig, _: Option<&Path>) -> Result<PendingCac
 fn check_disabled(raw: &RawConfig) -> Result<()> {
     anyhow::ensure!(
         raw.module.as_ref().is_none_or(Vec::is_empty)
+            && raw.meowz_modules.as_ref().is_none_or(Vec::is_empty)
             && raw
                 .script
                 .as_ref()

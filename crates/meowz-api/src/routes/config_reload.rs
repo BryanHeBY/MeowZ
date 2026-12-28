@@ -1906,6 +1906,7 @@ pub(super) async fn put_configs(
             let committed = state.raw_config.read();
             if committed.mitm != raw_config.mitm
                 || committed.module != raw_config.module
+                || committed.meowz_modules != raw_config.meowz_modules
                 || committed.script != raw_config.script
             {
                 return reload_rejected(
@@ -1917,6 +1918,9 @@ pub(super) async fn put_configs(
             // the snapshots and refresh timers that belong to the live route.
             raw_config.mitm.clone_from(&committed.mitm);
             raw_config.module.clone_from(&committed.module);
+            raw_config
+                .meowz_modules
+                .clone_from(&committed.meowz_modules);
             let profile_changed = meowz_config::resolve_profile(&committed)
                 != meowz_config::resolve_profile(&raw_config);
             let keepalive_changed = match (

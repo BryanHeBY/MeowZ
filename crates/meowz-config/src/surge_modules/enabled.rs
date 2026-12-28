@@ -1,4 +1,4 @@
-use super::{Compiled, Path, PathBuf, PendingCache, RawConfig, Result};
+use super::{digest, validate_url, Compiled, Path, PathBuf, PendingCache, RawConfig, Result};
 use crate::{internal_http, is_offline_validate, rule_parser, safe_path, sha256_bytes};
 use anyhow::{anyhow, ensure, Context};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -162,7 +162,7 @@ enum SourceEntry {
 
 /// A pasted local [Module] URL list normalizes to the same sequence as YAML.
 /// Only the profile can declare sources. Downloaded modules cannot add feeds.
-pub(crate) fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_named_entries<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<Entry>>, D::Error> {
     use serde::de::Error;
@@ -210,11 +210,18 @@ pub(crate) fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Clone, Deserialize)]
-#[serde(try_from = "SourceEntry")]
+#[serde(try_from = "String")]
 pub struct Entry {
     config: Declaration,
     shorthand: bool,
     loaded: Option<Arc<Loaded>>,
+}
+
+impl TryFrom<String> for Entry {
+    type Error = &'static str;
+    fn try_from(url: String) -> Result<Self, Self::Error> {
+        Self::try_from(SourceEntry::Url(url))
+    }
 }
 
 impl TryFrom<SourceEntry> for Entry {
@@ -227,8 +234,7 @@ impl TryFrom<SourceEntry> for Entry {
             SourceEntry::Url(url) => {
                 validate_url(&url)?;
                 // Do not expose URL credentials or query strings in diagnostics.
-                let digest = sha256_bytes(url.as_bytes());
-                let id = digest.map(|b| format!("{b:02x}")).concat();
+                let id = digest(&url);
                 let id = &id[..24];
                 Declaration {
                     name: format!("url-{id}"),
@@ -262,7 +268,7 @@ impl Serialize for Entry {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if self.shorthand {
             if let Source::Http { url, .. } = &self.config.source {
-                return serializer.serialize_str(url);
+                return serde_saphyr::DoubleQuoted(url).serialize(serializer);
             }
         }
         self.config.serialize(serializer)
@@ -284,33 +290,37 @@ impl std::fmt::Debug for Entry {
     }
 }
 
-fn validate_url(url: &str) -> Result<(), &'static str> {
-    if !url.contains(char::is_whitespace)
-        && url.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
-        })
-        && url::Url::parse(url).is_ok_and(|u| u.host().is_some())
-    {
-        Ok(())
-    } else {
-        Err("expected an HTTP(S) module URL")
-    }
-}
-
-fn cache_path(dir: Option<&Path>, name: &str, url: &str) -> Result<Option<PathBuf>> {
+fn cache_path(
+    dir: Option<&Path>,
+    name: &str,
+    url: &str,
+    shorthand: bool,
+) -> Result<Option<PathBuf>> {
     validate_url(url).map_err(anyhow::Error::msg)?;
     let Some(dir) = dir else {
         return Ok(None);
     };
     // The same URL can be admitted under different names and arguments.
     // A refresh accepted by one entry must not overwrite the other's cache.
-    let key = sha256_bytes(format!("{name}\0{url}").as_bytes())
-        .map(|byte| format!("{byte:02x}"))
-        .concat();
-    let path = PathBuf::from("surge-modules").join(format!("{key}.sgmodule"));
-    safe_path::resolve_contained(dir, &path)
-        .map(Some)
-        .map_err(anyhow::Error::msg)
+    let resolve = |key: &str| {
+        let path = PathBuf::from("surge-modules").join(format!("{key}.sgmodule"));
+        safe_path::resolve_contained(dir, &path).map_err(anyhow::Error::msg)
+    };
+    let named = || resolve(&digest(&format!("{name}\0{url}")));
+    if !shorthand {
+        return named().map(Some);
+    }
+    // A pre-upgrade URL entry used its generated name in the cache key.
+    // Keep its last admitted bytes usable offline. Never fall back on a
+    // read/parse error or when the new cache already exists.
+    let path = resolve(&digest(url))?;
+    if !path.try_exists()? {
+        let previous = named()?;
+        if previous.try_exists()? {
+            return Ok(Some(previous));
+        }
+    }
+    Ok(Some(path))
 }
 
 fn read_local(path: &Path) -> std::io::Result<(Vec<u8>, SystemTime)> {
@@ -366,7 +376,7 @@ impl Declaration {
 
     // The same local-only path is used by offline validation and synchronous
     // rebuilds of fresh documents. Warm rebuilds use the admitted snapshot.
-    fn local(&self, dir: Option<&Path>) -> Result<Option<Arc<Loaded>>> {
+    fn local(&self, dir: Option<&Path>, shorthand: bool) -> Result<Option<Arc<Loaded>>> {
         let path = match &self.source {
             Source::Inline { content } => {
                 return self.parse(content.as_bytes(), SystemTime::now()).map(Some)
@@ -376,7 +386,7 @@ impl Declaration {
                 safe_path::resolve_contained(base, path).map_err(anyhow::Error::msg)?
             }
             Source::Http { url, .. } => {
-                let Some(path) = cache_path(dir, &self.name, url)? else {
+                let Some(path) = cache_path(dir, &self.name, url, shorthand)? else {
                     return Ok(None);
                 };
                 path
@@ -443,7 +453,7 @@ impl Entry {
         let Source::Http { url, .. } = &self.config.source else {
             return Ok(None);
         };
-        let path = cache_path(dir, self.name(), url)?;
+        let path = cache_path(dir, self.name(), url, self.shorthand)?;
         let bytes = internal_http::fetch_capped(url, None, &[], MAX_BYTES, false)
             .await
             .map_err(|_| anyhow!("module download failed"))?
@@ -502,7 +512,16 @@ impl Entry {
 
 fn validate(entries: &[Entry]) -> Result<()> {
     let mut names = HashSet::new();
+    let mut urls = HashSet::new();
     for entry in entries {
+        if let Source::Http { url, .. } = &entry.config.source {
+            validate_url(url).map_err(anyhow::Error::msg)?;
+            ensure!(
+                !entry.shorthand || urls.insert(url),
+                "duplicate module URL ({})",
+                entry.name()
+            );
+        }
         ensure!(
             !entry.name().trim().is_empty() && names.insert(entry.name()),
             "module entries require unique, non-empty names"
@@ -528,7 +547,7 @@ impl Refresh {
     pub fn poll(raw: &RawConfig) -> (Duration, Vec<Self>) {
         let mut next = Duration::MAX;
         let mut due = Vec::new();
-        for entry in raw.module.iter().flatten() {
+        for entry in raw.module_entries() {
             if let Some(delay) = entry.poll_refresh() {
                 if delay.is_zero() {
                     due.push(Self(Resource::Module(entry.clone())));
@@ -549,7 +568,7 @@ impl Refresh {
 
     pub fn current(&self, raw: &RawConfig) -> bool {
         match &self.0 {
-            Resource::Module(old) => raw.module.iter().flatten().any(|e| e.same_generation(old)),
+            Resource::Module(old) => raw.module_entries().iter().any(|e| e.same_generation(old)),
             #[cfg(all(
                 feature = "surge-module",
                 not(target_env = "ohos"),
@@ -568,7 +587,7 @@ impl Refresh {
                 let Source::Http { url, .. } = &entry.config.source else {
                     return Ok(());
                 };
-                cache_path(Some(dir), entry.name(), url)?
+                cache_path(Some(dir), entry.name(), url, entry.shorthand)?
             }
             #[cfg(all(
                 feature = "surge-module",
@@ -597,9 +616,8 @@ impl Refresh {
                     return Ok(None);
                 };
                 let Some(slot) = raw
-                    .module
+                    .module_entries_mut()
                     .iter_mut()
-                    .flatten()
                     .find(|e| e.same_generation(old))
                 else {
                     return Ok(None);
@@ -643,18 +661,21 @@ pub async fn prepare(raw: &mut RawConfig, dir: Option<&Path>) -> Result<PendingC
                 .await??,
         );
     }
-    let entries = raw.module.as_deref_mut().unwrap_or_default();
+    raw.check_module_sources()?;
+    let entries = raw.module_entries_mut();
     validate(entries)?;
     for entry in entries
         .iter_mut()
         .filter(|e| e.config.enabled != Some(false))
     {
         let config = entry.config.clone();
+        let shorthand = entry.shorthand;
         let root = dir.map(Path::to_owned);
-        entry.loaded =
-            crate::spawn_blocking_with_current_dispatcher(move || config.local(root.as_deref()))
-                .await?
-                .map_err(|e| anyhow!("module '{}': {e:#}", entry.name()))?;
+        entry.loaded = crate::spawn_blocking_with_current_dispatcher(move || {
+            config.local(root.as_deref(), shorthand)
+        })
+        .await?
+        .map_err(|e| anyhow!("module '{}': {e:#}", entry.name()))?;
         if entry.loaded.is_none() {
             if is_offline_validate() {
                 warn!(
@@ -695,7 +716,8 @@ pub(crate) fn compile(
     _proxies: Option<&super::ScriptProxies>,
     policy_exists: impl Fn(&str) -> bool,
 ) -> Result<Compiled> {
-    let entries = raw.module.as_deref().unwrap_or_default();
+    raw.check_module_sources()?;
+    let entries = raw.module_entries();
     validate(entries)?;
     let mut rules = Vec::new();
     let mut policy = meowz_http::PolicyBuilder::default();
@@ -717,7 +739,7 @@ pub(crate) fn compile(
             Some(loaded) => Arc::clone(loaded),
             None => match entry
                 .config
-                .local(dir)
+                .local(dir, entry.shorthand)
                 .map_err(|e| anyhow!("module '{name}': {e:#}"))?
             {
                 Some(loaded) => loaded,

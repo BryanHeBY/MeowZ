@@ -2711,6 +2711,11 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot spawn YAML parse thread: {e}"))??;
+    anyhow::ensure!(
+        !raw.extra.contains_key("surge-modules"),
+        "unsupported key 'surge-modules': use 'module' for HTTP(S) URLs or 'meowz-modules' for named sources"
+    );
+    raw.check_module_sources()?;
     // Alias-conflict warnings are scoped to the document admission — this
     // parse — not to the rebuild passes it later fans out to (issue #974).
     validation::warn_store_fake_ip_alias(&raw);

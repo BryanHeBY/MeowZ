@@ -1013,11 +1013,19 @@ pub struct RawConfig {
     pub rules: Option<Vec<String>>,
     #[serde(
         default,
-        alias = "surge-modules",
+        serialize_with = "crate::surge_modules::serialize_entries",
         deserialize_with = "crate::surge_modules::deserialize_entries",
         skip_serializing_if = "Option::is_none"
     )]
     pub module: Option<Vec<crate::surge_modules::Entry>>,
+    /// Explicit opt-in for local files, inline modules and named feeds.
+    /// Never accept these inputs on the portable URL-only module list.
+    #[serde(
+        default,
+        deserialize_with = "crate::surge_modules::deserialize_named_entries",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub meowz_modules: Option<Vec<crate::surge_modules::Entry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script: Option<crate::surge_modules::ScriptList>,
     #[serde(alias = "surge-mitm", skip_serializing_if = "Option::is_none")]

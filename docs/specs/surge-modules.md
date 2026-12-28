@@ -34,38 +34,40 @@ the other. On Linux, macOS and iOS, `surge-module` runs HTTP scripts for hosts
 selected by the active `mitm` policy.
 
 ```yaml
-module:
-  - https://example.org/first.sgmodule
-  - https://example.org/second.sgmodule
+module: ["https://example.org/first.sgmodule", "https://example.org/second.sgmodule"]
 script:
   - 'inspect = type=http-request, pattern=^https://api\.example\.org/, script-path=inspect.js'
   - 'inspect = type=http-response, pattern=^https://api\.example\.org/, script-path=reply.js, requires-body=true'
 ```
 
-The local profile also accepts a `[Module]` URL list and a pasted `[Script]`
-section from a Surge expanded profile. Keep one declaration per line. A
-literal block or a quoted YAML item preserves the `#!FROM-MODULE:` comment.
+Use a single array of distinct HTTP(S) URL strings. MeowZ saves the array
+on one line and keeps downloaded rules and scripts in the cache. Module
+rules run in URL order before the profile's `rules`. The first matching rule
+wins. `GET /rules` shows the effective order and hit counts. Use those
+indexes to edit, delete or reorder base rules. Edit module rules at their source.
+
+The standalone `script` key also accepts a pasted `[Script]` section from a
+Surge expanded profile. A literal block or a quoted YAML item preserves
+the `#!FROM-MODULE:` comment.
 
 ```yaml
-module: |
-  [Module]
-  https://example.org/first.sgmodule
-  https://example.org/second.sgmodule
 script: |
   [Script]
   inspect = type=http-response, pattern=^https://api\.example\.org/, script-path=reply.js, requires-body=true #!FROM-MODULE:Example
 ```
 
-The `module` list accepts HTTP(S) URLs and named sources in the same sequence.
-Each bare URL uses a stable digest as its name. Use named entries for
-different arguments on the same URL. The earlier `surge-modules` key is
-accepted as an alias. Saving emits a `module` sequence and preserves the
-standalone `script` source. Expanded scripts stay out of the saved profile.
+## MeowZ named and local sources
 
-## Named sources
+For a profile with inline content, local files, arguments, custom intervals,
+or a pasted `[Module]` block, move the **whole** list to `meowz-modules`.
+It can include ordinary URLs. Combining both keys is an error so reloads
+and saves always have a single ordering. Migrate the old `surge-modules`
+spelling to `module` for URL arrays or to `meowz-modules` for other inputs.
+A downloaded module cannot introduce a new local file source.
+
 
 ```yaml
-module:
+meowz-modules:
   - name: Local blocklist
     type: inline
     arguments:
@@ -113,10 +115,10 @@ rules.
 
 Inside a module, each named `[Script]` entry adds one item to
 `meowz_module::Module::scripts`. After preparation, `RawConfig::scripts()`
-iterates enabled modules in profile order and then standalone scripts.
+iterates modules in profile order and then standalone scripts.
 `Entry::scripts()` exposes one module. Both preserve declaration order
 and repeated names. `Script::from_module` reports the expanded profile's
-`#!FROM-MODULE:` label, falling back to the module's `#!name` or entry name.
+`#!FROM-MODULE:` label, falling back to the module's `#!name` or a stable digest of its URL.
 Standalone declarations without a label have no module attribution.
 Module expansion ends at configuration load or refresh. The tunnel receives
 the merged routing rules and an HTTPS policy with hostname matchers, header
@@ -357,17 +359,19 @@ Meow also accepts `surge-mitm` on input and saves the section as `mitm`.
 mitm:
   ca-p12: "<Base64 PKCS#12>"
   ca-passphrase: "<passphrase>"
-module:
-  - name: Example
-    type: inline
-    content: |
-      [MITM]
-      hostname = %APPEND% api.example.org, dev.example.org:8443
-      [Header Rewrite]
-      http-request ^https://api\.example\.org/probe header-add X-Probe meowz
-      http-response ^https://api\.example\.org/probe header-del X-Internal
+module: ["https://example.org/probe.sgmodule"]
 rules:
   - MATCH,DIRECT
+```
+
+The module at `https://example.org/probe.sgmodule` can contain the following directives.
+
+```ini
+[MITM]
+hostname = %APPEND% api.example.org, dev.example.org:8443
+[Header Rewrite]
+http-request ^https://api\.example\.org/probe header-add X-Probe meow
+http-response ^https://api\.example\.org/probe header-del X-Internal
 ```
 
 To create a CA, omit both fields and run
@@ -430,7 +434,7 @@ Local script paths follow the same directory policy. Reload the profile to
 pick up edits, including scripts with `debug=1`. Relative script references in
 downloaded modules resolve against the module URL. Remote JavaScript is
 cached in `surge-scripts`; `script-update-interval` defaults to 86400 seconds,
-and either 0 or -1 disables periodic refresh. When several declarations share
+is capped at ten years and accepts 0 or -1 to disable periodic refresh. When several declarations share
 one URL, the shortest positive interval applies. A script file is limited to
 4 MiB and the combined source budget is 16 MiB. Syntax checks run before activation.
 Scripts can see matched decrypted traffic, issue direct or proxied requests and write
@@ -449,6 +453,7 @@ The [ADR-0002](../adr/0002-upstream-divergence-policy.md) classifications apply.
 
 | Case | Class | Behavior |
 | --- | --- | --- |
+| Module sources | A | Accept an ordered array of distinct HTTP(S) URLs. Reject invalid entries before downloading any modules. |
 | Unknown rule types, unsupported modifiers, missing policies or missing build feature | A | Reject the candidate even in lenient mode to avoid changing the selected route silently. |
 | HTTP Capture | A | Opt-in client diagnostics require controller authentication, redact credential headers and persist only explicit saves. |
 | Local MITM CA management | A | Only an explicit CLI install changes client trust. Generation reuses a valid signing identity and stops on partial or invalid credentials. |

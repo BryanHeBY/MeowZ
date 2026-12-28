@@ -22,6 +22,10 @@ Use `meowz` (`meowz.exe` on Windows) for the engine and `meowz-cli` for the cont
 
 Mihomo-style configurations continue to work. Starting in 1.0.1, fresh installations use the `meowz` data directory and service name. If the new default data directory is absent, the engine and controller can still use the old one. Remove an existing service with the version that installed it, then run `meowz install` with the same configuration and home directory. Use the `MEOWZ_*` environment variable prefix and update any Prometheus queries using the old metric prefix. See the [OpenWrt upgrade instructions](docs/openwrt.md#upgrade-from-100-or-earlier) for the renamed router packages.
 
+Rust integrations can use `vec![label].into()` when populating the
+`Metadata.src_geo_ip` and `dst_geo_ip` slices. Both retain the JSON array
+format. Build profiles with `..Default::default()` when omitting new fields.
+
 ## Features
 
 ### Proxy Protocols
@@ -46,6 +50,10 @@ Mihomo-style configurations continue to work. Starting in 1.0.1, fresh installat
 - **BoringSSL** is the single crypto library for the whole app. Every proxy handshake, health check, DoT/DoH upstream, internal HTTP(S) fetch (uTLS fingerprints and ECH included), and the Hysteria2 QUIC transport link one vendored BoringSSL. rustls is not used at runtime at all
 
 ### Modules and HTTP inspection
+
+`module` accepts ordered HTTP(S) URLs, for example
+`module: ["https://example.org/first.sgmodule", "https://example.org/second.sgmodule"]`.
+For inline, file or named sources [use `meowz-modules`](docs/specs/surge-modules.md#meowz-named-and-local-sources).
 
 Full builds support [Surge modules](docs/specs/surge-modules.md), HTTP rewrites and authenticated capture controls. Only use profiles and scripts you trust. Hook execution uses QuickJS-NG on Linux and JavaScriptCore on macOS. Use the [local profile CLI](website/guide/meowz-cli.md#mitm-certificates) to generate or export a certificate. Only the explicit install command can change the system trust store. These operations are separate from Android app integration.
 

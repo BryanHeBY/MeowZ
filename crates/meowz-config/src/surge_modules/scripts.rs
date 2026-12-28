@@ -60,9 +60,8 @@ impl RawConfig {
     /// Enabled modules in profile order followed by standalone declarations.
     /// A module contributes its scripts after preparation.
     pub fn scripts(&self) -> impl Iterator<Item = &Script> {
-        self.module
+        self.module_entries()
             .iter()
-            .flatten()
             .flat_map(Entry::scripts)
             .chain(self.script.iter().flat_map(ScriptList::as_slice))
     }
