@@ -69,6 +69,8 @@ pub(super) struct DnsGuard {
     #[cfg(target_os = "windows")]
     backup: String,
     #[cfg(target_os = "macos")]
+    dns_addr: IpAddr,
+    #[cfg(target_os = "macos")]
     backup: Vec<(String, Vec<IpAddr>)>,
     #[cfg(target_os = "linux")]
     backup: Option<LinuxRestore>,
@@ -89,12 +91,21 @@ impl DnsGuard {
             let _ = (addrs.dns, addrs.own);
             match windows::backup() {
                 Ok(backup) => {
-                    if let Err(e) = windows::set_all() {
-                        warn!("tun dns-guard: failed to set DNS: {e}");
-                    }
+                    meowz_dns::set_tun_dns_guard_exclusions(vec![
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                    ]);
+                    let claimed = match windows::set_all(&backup) {
+                        Ok(claimed) => claimed,
+                        Err(e) => {
+                            meowz_dns::set_tun_dns_guard_exclusions(Vec::new());
+                            warn!("tun dns-guard: failed to set DNS: {e}");
+                            return None;
+                        }
+                    };
                     windows::clear_dns_cache();
                     debug!("tun dns-guard: DNS set to 127.0.0.1 / ::1 (loopback)");
-                    Some(Self { backup })
+                    Some(Self { backup: claimed })
                 }
                 Err(e) => {
                     warn!("tun dns-guard: failed to back up DNS settings: {e}");
@@ -107,14 +118,17 @@ impl DnsGuard {
             let dns_addr = addrs.dns;
             match macos::backup(&addrs.own) {
                 Ok(backup) => {
-                    if let Err(e) = macos::set_all(dns_addr, &backup) {
-                        warn!("tun dns-guard: failed to set DNS to {dns_addr}: {e}");
-                    }
+                    meowz_dns::set_tun_dns_guard_exclusions(addrs.own.to_vec());
+                    let claimed = macos::set_all(dns_addr, &backup);
                     debug!(
-                        "tun dns-guard: DNS set to {dns_addr} on {} network services",
+                        "tun dns-guard: DNS set to {dns_addr} on {} of {} network services",
+                        claimed.len(),
                         backup.len()
                     );
-                    Some(Self { backup })
+                    Some(Self {
+                        dns_addr,
+                        backup: claimed,
+                    })
                 }
                 Err(e) => {
                     warn!("tun dns-guard: failed to back up DNS settings: {e}");
@@ -183,6 +197,7 @@ impl DnsGuard {
             }
             return match resolved_linux::LinkDns::install(if_index, dns_addr) {
                 Ok(link) => {
+                    meowz_dns::set_tun_dns_guard_exclusions(addrs.own.to_vec());
                     debug!("tun dns-guard: resolved DNS set to {dns_addr} on link {if_index}");
                     Owned(Self {
                         backup: Some(LinuxRestore::Resolved(link)),
@@ -200,6 +215,7 @@ impl DnsGuard {
         }
         match linux::backup_and_set(dns_addr) {
             Ok(backup) => {
+                meowz_dns::set_tun_dns_guard_exclusions(addrs.own.to_vec());
                 debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
                 Owned(Self {
                     backup: Some(LinuxRestore::ResolvConf(backup)),
@@ -220,7 +236,7 @@ impl DnsGuard {
         let Some(backup) = self.backup.take() else {
             return Ok(());
         };
-        match backup {
+        let result = match backup {
             LinuxRestore::ResolvConf(backup) => match linux::restore(&backup)? {
                 linux::RestoreOutcome::Restored => Ok(()),
                 linux::RestoreOutcome::OwnershipChanged => Err(std::io::Error::other(
@@ -228,7 +244,11 @@ impl DnsGuard {
                 )),
             },
             LinuxRestore::Resolved(link) => link.restore(),
+        };
+        if result.is_ok() {
+            meowz_dns::set_tun_dns_guard_exclusions(Vec::new());
         }
+        result
     }
 }
 
@@ -262,20 +282,11 @@ fn dns_skip_and_uncertain_setup_stay_distinct_at_cleanup() {
 // awaits the aborted task, so a config-reload disable→enable cannot start a
 // new backup until this restore has finished; offloading to another thread
 // would open that race, and the process-exit path must block anyway or the
-// restore is lost. The Windows work is batched into two PowerShell
-// invocations (reset-all + restore) plus a cache flush to keep the blocked
-// interval short.
+// restore is lost.
 impl Drop for DnsGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            // Safety net: reset all adapters to DHCP first, so no
-            // 127.0.0.1 or ::1 leftovers survive even if an adapter
-            // wasn't captured in the backup.
-            if let Err(e) = windows::reset_all_dns() {
-                warn!("tun dns-guard: failed to reset all DNS to DHCP: {e}");
-            }
-
             let backup_len = self.backup.len();
             if let Err(e) = windows::restore(&self.backup) {
                 warn!(
@@ -289,14 +300,16 @@ impl Drop for DnsGuard {
                 );
             }
             windows::clear_dns_cache();
+            meowz_dns::set_tun_dns_guard_exclusions(Vec::new());
         }
         #[cfg(target_os = "macos")]
         {
-            if let Err(e) = macos::restore(&self.backup) {
+            if let Err(e) = macos::restore(self.dns_addr, &self.backup) {
                 warn!("tun dns-guard: failed to restore DNS settings: {e}");
             } else {
                 debug!("tun dns-guard: DNS settings restored");
             }
+            meowz_dns::set_tun_dns_guard_exclusions(Vec::new());
         }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.release_linux() {
@@ -322,68 +335,62 @@ impl Drop for DnsGuard {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use std::process::Command;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
 
     const IPV6_SEPARATOR: &str = "---IPV6---";
     /// Firewall rule name from the previous (abandoned) approach.
     /// Cleaned up on startup to avoid leftover rules.
     const LEGACY_FW_RULE_NAME: &str = "meow-rs TUN IPv6 DNS Block";
 
-    /// Back up the *statically configured* DNS on all adapters (both IPv4
-    /// and IPv6), read from the registry `NameServer` values.
-    ///
-    /// `Get-DnsClientServerAddress` reports the *effective* servers with no
-    /// DHCP/static distinction — restoring its output would statically pin a
-    /// snapshot of DHCP-assigned values on adapters that should keep
-    /// following DHCP. Only static entries need restoring; every other
-    /// adapter is covered by the reset-to-DHCP pass in `DnsGuard::drop`.
+    fn crash_backup_path() -> std::path::PathBuf {
+        std::env::temp_dir().join("meow-rs-tun-dns-backup.txt")
+    }
+
+    /// Merge a previous unclean shutdown's saved backup entries (if any) into
+    /// `claimed`, keeping each `(guid, family)` once so a clean exit after a
+    /// crash restores adapters that were still pinned to `127.0.0.1` / `::1`.
+    fn merge_crash_backup(claimed: &str, previous: &str) -> String {
+        let mut seen = std::collections::HashSet::new();
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for entry in install_entries(claimed)
+            .into_iter()
+            .chain(install_entries(previous))
+        {
+            let key = (entry.guid.to_ascii_lowercase(), entry.family);
+            if seen.insert(key) {
+                if entry.family == "IPv4" {
+                    v4.push(entry.line);
+                } else {
+                    v6.push(entry.line);
+                }
+            }
+        }
+        format!("{}\n{IPV6_SEPARATOR}\n{}", v4.join("\n"), v6.join("\n"))
+    }
+
+    /// Back up every adapter/address family this run may overwrite. The
+    /// stable interface GUID — not the mutable display alias — is the
+    /// restore identity. `static` entries carry the registry `NameServer`
+    /// value verbatim; `auto` entries had no static override and are
+    /// restored by a family-scoped clear rather than a blanket DHCP reset.
     ///
     /// Returns a combined encoding:
-    ///   IPv4 lines (one per adapter: `InterfaceAlias|server1,server2,...`)
+    ///   IPv4 lines (`guid|alias|mode|server1,server2,...`)
     ///   `---IPV6---`
     ///   IPv6 lines (same format)
     pub(super) fn backup() -> std::io::Result<String> {
-        let v4 = strip_own_entries(&backup_family("Tcpip")?, "127.0.0.1");
-        let v6 = strip_own_entries(&backup_family("Tcpip6")?, "::1");
+        let v4 = backup_family("Tcpip")?;
+        let v6 = backup_family("Tcpip6")?;
         Ok(format!("{v4}\n{IPV6_SEPARATOR}\n{v6}"))
     }
 
-    /// Drop adapter lines whose server list is exactly the address meowz
-    /// itself installs (`127.0.0.1` / `::1`). After an unclean shutdown
-    /// (crash, SIGKILL, power loss) the previous run's loopback setting is
-    /// still in place; backing it up would make a later clean exit
-    /// "restore" the broken state permanently. Dropped adapters fall back
-    /// to the reset-to-DHCP safety net in `DnsGuard::drop`.
-    fn strip_own_entries(section: &str, own: &str) -> String {
-        let mut kept = Vec::new();
-        for line in section.lines() {
-            let is_own = line
-                .split_once('|')
-                .is_some_and(|(_, servers)| servers.trim() == own);
-            if is_own {
-                super::warn!(
-                    "tun dns-guard: adapter '{}' still points at {own} (leftover from an \
-                     unclean shutdown?) — excluding it from the backup, it will be reset \
-                     to DHCP on exit",
-                    line.split('|').next().unwrap_or(line).trim()
-                );
-            } else {
-                kept.push(line);
-            }
-        }
-        kept.join("\n")
-    }
-
-    /// One line per adapter with a non-empty static `NameServer` registry
-    /// value under `SYSTEM\CurrentControlSet\Services\<service>\Parameters\
-    /// Interfaces\<guid>` — `service` is `Tcpip` (IPv4) or `Tcpip6` (IPv6).
-    ///
-    /// A script that fails with a diagnostic (`check_ps_output`) is an
-    /// error, not an empty backup: an empty backup would let setup hijack
-    /// DNS anyway, and the drop-time reset to DHCP would then silently
-    /// discard every static configuration.
+    /// One line per adapter under `SYSTEM\CurrentControlSet\Services\
+    /// <service>\Parameters\Interfaces\<guid>` — `service` is `Tcpip`
+    /// (IPv4) or `Tcpip6` (IPv6).
     fn backup_family(service: &str) -> std::io::Result<String> {
-        const TEMPLATE: &str = r#"Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { $g = "$($_.InterfaceGuid)"; if ($g -and $g[0] -ne '{') { $g = '{' + $g + '}' }; $ns = (Get-ItemProperty -Path ("HKLM:\SYSTEM\CurrentControlSet\Services\SVCNAME\Parameters\Interfaces\" + $g) -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns) { $_.InterfaceAlias + '|' + ($ns -replace '[ ;]', ',') } }"#;
+        const TEMPLATE: &str = r#"Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { $g = "$($_.InterfaceGuid)".Trim('{','}'); $ns = (Get-ItemProperty -Path ("HKLM:\SYSTEM\CurrentControlSet\Services\SVCNAME\Parameters\Interfaces\{" + $g + "}") -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns) { $mode = 'static'; $servers = ($ns -replace '[ ;]', ',') } else { $mode = 'auto'; $servers = '' }; $g + '|' + $_.InterfaceAlias + '|' + $mode + '|' + $servers }"#;
         let script = TEMPLATE.replace("SVCNAME", service);
         let output = Command::new("powershell")
             .args(["-NoProfile", "-Command", &script])
@@ -392,13 +399,102 @@ mod windows {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// Set IPv4 DNS to `127.0.0.1` and IPv6 DNS to `::1` on all adapters.
-    ///
-    /// `Set-DnsClientServerAddress` auto-detects the address family from
-    /// the IP format, so `127.0.0.1` only touches IPv4 and `::1` only
-    /// touches IPv6.
-    pub(super) fn set_all() -> std::io::Result<()> {
-        // Clean up any leftover firewall rule from the previous approach.
+    struct InstallEntry<'a> {
+        line: &'a str,
+        guid: &'a str,
+        family: &'static str,
+        loopback: &'static str,
+        mode: &'a str,
+        servers: &'a str,
+    }
+
+    fn install_entries(backup: &str) -> Vec<InstallEntry<'_>> {
+        let (v4, v6) = match backup.split_once(IPV6_SEPARATOR) {
+            Some((v4, v6)) => (v4, v6),
+            None => (backup, ""),
+        };
+        let mut entries = Vec::new();
+        for (family, loopback, section) in [("IPv4", "127.0.0.1", v4), ("IPv6", "::1", v6)] {
+            for line in section
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                let mut parts = line.splitn(4, '|');
+                let (Some(guid), Some(_alias), Some(mode), Some(servers)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let guid = guid.trim().trim_matches(|c| c == '{' || c == '}');
+                if guid.is_empty() || !matches!(mode, "static" | "auto") {
+                    continue;
+                }
+                entries.push(InstallEntry {
+                    line,
+                    guid,
+                    family,
+                    loopback,
+                    mode,
+                    servers,
+                });
+            }
+        }
+        entries
+    }
+
+    /// Exact loopback static configuration predates this run and is treated
+    /// as user configuration: it needs no write and is not claimed for teardown.
+    fn needs_injection(entry: &InstallEntry<'_>) -> bool {
+        let servers: Vec<&str> = entry
+            .servers
+            .split(',')
+            .map(str::trim)
+            .filter(|server| !server.is_empty())
+            .collect();
+        !(entry.mode == "static" && servers.len() == 1 && servers[0] == entry.loopback)
+    }
+
+    fn build_install_script(entries: &[InstallEntry<'_>]) -> String {
+        use std::fmt::Write as _;
+        let mut script = String::new();
+        for entry in entries.iter().filter(|entry| needs_injection(entry)) {
+            let _ = writeln!(
+                script,
+                "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ \"$($_.InterfaceGuid)\".Trim('{{','}}') -ieq '{}' }} | Select-Object -First 1; if ($null -eq $a) {{ Write-Output 'MEOW-DNS-INSTALL|MISS|{}|{}' }} else {{ try {{ Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ('{}') -ErrorAction Stop; Write-Output 'MEOW-DNS-INSTALL|OK|{}|{}' }} catch {{ Write-Output 'MEOW-DNS-INSTALL|FAIL|{}|{}' }} }}",
+                escape_arg(entry.guid),
+                escape_arg(entry.guid),
+                entry.family,
+                entry.loopback,
+                escape_arg(entry.guid),
+                entry.family,
+                escape_arg(entry.guid),
+                entry.family,
+            );
+        }
+        script
+    }
+
+    fn encode_successful_backup(entries: &[InstallEntry<'_>], stdout: &str) -> String {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for entry in entries.iter().filter(|entry| needs_injection(entry)) {
+            let marker = format!("MEOW-DNS-INSTALL|OK|{}|{}", entry.guid, entry.family);
+            if stdout.lines().any(|line| line.trim() == marker) {
+                if entry.family == "IPv4" {
+                    v4.push(entry.line);
+                } else {
+                    v6.push(entry.line);
+                }
+            }
+        }
+        format!("{}\n{IPV6_SEPARATOR}\n{}", v4.join("\n"), v6.join("\n"))
+    }
+
+    /// Set IPv4 DNS to `127.0.0.1` and IPv6 DNS to `::1` on the GUID/family
+    /// entries present in `backup`, returning a filtered backup containing
+    /// only entries whose writes confirmed success.
+    pub(super) fn set_all(backup: &str) -> std::io::Result<String> {
         let _ = Command::new("powershell")
             .args([
                 "-NoProfile",
@@ -409,29 +505,35 @@ mod windows {
             ])
             .output();
 
-        // Step 1: set IPv4 DNS to 127.0.0.1 on all adapters that have DNS.
-        set_dns_on_all("127.0.0.1", "IPv4")?;
-
-        // Step 2: set IPv6 DNS to ::1 on all adapters that have DNS.
-        set_dns_on_all("::1", "IPv6")?;
-
-        Ok(())
-    }
-
-    fn set_dns_on_all(addr: &str, family: &str) -> std::io::Result<()> {
-        let cmd = format!(
-            r#"Get-DnsClientServerAddress -AddressFamily {family} -ErrorAction SilentlyContinue | Where-Object {{$_.ServerAddresses.Count -gt 0}} | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ServerAddresses ('{addr}') -ErrorAction SilentlyContinue }}"#
-        );
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &cmd])
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if !stderr.is_empty() {
-                return Err(std::io::Error::other(stderr));
+        let entries = install_entries(backup);
+        let script = build_install_script(&entries);
+        let newly_claimed = if script.is_empty() {
+            String::new()
+        } else {
+            let output = run_powershell_stdin(&script)?;
+            if !output.status.success() {
+                super::warn!(
+                    "tun dns-guard: adapter DNS install batch exited with {}; claiming only confirmed entries",
+                    output.status
+                );
             }
+            encode_successful_backup(&entries, &String::from_utf8_lossy(&output.stdout))
+        };
+
+        let backup_file = crash_backup_path();
+        let previous = std::fs::read_to_string(&backup_file).unwrap_or_default();
+        let combined = if previous.trim().is_empty() {
+            newly_claimed
+        } else {
+            super::warn!(
+                "tun dns-guard: recovered Windows DNS backup from a previous unclean shutdown"
+            );
+            merge_crash_backup(&newly_claimed, &previous)
+        };
+        if !combined.trim().is_empty() && combined.trim() != IPV6_SEPARATOR {
+            let _ = std::fs::write(&backup_file, &combined);
         }
-        Ok(())
+        Ok(combined)
     }
 
     /// Flush the Windows DNS client cache so stale entries don't
@@ -446,43 +548,75 @@ mod windows {
             .output();
     }
 
-    /// Reset all adapters to DHCP-obtained DNS for both IPv4 and IPv6, in a
-    /// single PowerShell invocation.
-    ///
-    /// Used as a safety net in `DnsGuard::drop()` to clear any leftover
-    /// loopback DNS entries before restoring from the backup.
-    pub(super) fn reset_all_dns() -> std::io::Result<()> {
-        const SCRIPT: &str = r#"foreach ($fam in 'IPv4','IPv6') { Get-DnsClientServerAddress -AddressFamily $fam -ErrorAction SilentlyContinue | ForEach-Object { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ResetServerAddresses -ErrorAction SilentlyContinue } }"#;
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-Command", SCRIPT])
-            .output()?;
-        check_ps_output(&output)
-    }
-
-    /// Restore DNS from the backup string produced by `backup()`.
-    ///
-    /// The string is split on `---IPV6---` into IPv4 and IPv6 sections; each
-    /// line is `InterfaceAlias|server1,server2,...`. All entries are applied
-    /// in one batched PowerShell invocation — process spawns dominate the
-    /// cost here, and this runs on the teardown path (`DnsGuard::drop`, on
-    /// whatever thread drops the TUN task). `Set-DnsClientServerAddress`
-    /// auto-detects the address family from the IP format, so both sections
-    /// batch into the same script.
+    /// Restore DNS from the claimed backup string produced by `set_all()`.
+    /// Every action re-resolves the adapter by GUID and verifies that family
+    /// still holds this run's loopback value before writing.
     pub(super) fn restore(backup: &str) -> std::io::Result<()> {
         let script = build_restore_script(backup);
         if script.is_empty() {
+            let _ = std::fs::remove_file(crash_backup_path());
             return Ok(());
         }
 
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .output()?;
-        check_ps_output(&output)
+        let output = run_powershell_stdin(&script)?;
+        check_ps_output(&output)?;
+        let _ = std::fs::remove_file(crash_backup_path());
+        Ok(())
     }
 
-    /// Translate the backup string into one PowerShell script (one
-    /// `Set-DnsClientServerAddress` line per adapter entry), logging each
-    /// entry being restored.
+    /// Execute one batch through PowerShell's stdin so multi-adapter scripts
+    /// cannot hit `CreateProcessW`'s 32,767 UTF-16 code-unit command-line cap.
+    fn run_powershell_stdin(script: &str) -> std::io::Result<std::process::Output> {
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("PowerShell stdin was not piped"))?;
+        let script = script.as_bytes().to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&script));
+        let output = child.wait_with_output()?;
+        writer
+            .join()
+            .map_err(|_| std::io::Error::other("PowerShell stdin writer panicked"))??;
+        Ok(output)
+    }
+
+    const CLEAR_DNS_HELPER: &str = r#"Add-Type -TypeDefinition '
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class MeowInterfaceDns {
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    private struct DnsInterfaceSettings {
+        public uint Version;
+        public ulong Flags;
+        public IntPtr Domain;
+        [MarshalAs(UnmanagedType.LPWStr)] public string NameServer;
+        public IntPtr SearchList;
+        public uint RegistrationEnabled;
+        public uint RegisterAdapterName;
+        public uint EnableLLMNR;
+        public uint QueryAdapterName;
+        public IntPtr ProfileNameServer;
+    }
+    [DllImport("iphlpapi.dll", ExactSpelling=true)]
+    private static extern uint SetInterfaceDnsSettings(Guid interfaceGuid, ref DnsInterfaceSettings settings);
+    public static void ClearNameServer(string interfaceGuid, bool ipv6) {
+        DnsInterfaceSettings settings = new DnsInterfaceSettings();
+        settings.Version = 1;
+        settings.Flags = 2UL | (ipv6 ? 1UL : 0UL);
+        settings.NameServer = "";
+        uint error = SetInterfaceDnsSettings(new Guid(interfaceGuid), ref settings);
+        if (error != 0) { throw new Win32Exception((int)error); }
+    }
+}' -ErrorAction Stop
+"#;
+
     fn build_restore_script(backup: &str) -> String {
         use std::fmt::Write as _;
 
@@ -491,36 +625,73 @@ mod windows {
             None => (backup.trim(), ""),
         };
 
-        let mut script = String::new();
-        for line in v4_section.lines().chain(v6_section.lines()) {
-            let line = line.trim();
-            let Some((iface, server_list)) = line.split_once('|') else {
-                continue;
-            };
-            let iface = iface.trim();
-            let servers: Vec<&str> = server_list
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if iface.is_empty() || servers.is_empty() {
-                continue;
+        let mut entries = 0usize;
+        let mut script = String::from(CLEAR_DNS_HELPER);
+        script.push_str("$script:meowDnsRestoreFailures = @()\n");
+        for (family, loopback, section) in [
+            ("IPv4", "127.0.0.1", v4_section),
+            ("IPv6", "::1", v6_section),
+        ] {
+            for line in section.lines() {
+                let line = line.trim();
+                let mut parts = line.splitn(4, '|');
+                let (Some(guid), Some(alias), Some(mode), Some(server_list)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let guid = guid.trim().trim_matches(|c| c == '{' || c == '}');
+                let alias = alias.trim();
+                if guid.is_empty() || !matches!(mode, "static" | "auto") {
+                    continue;
+                }
+                let action = if mode == "static" {
+                    let servers: Vec<&str> = server_list
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if servers.is_empty() {
+                        continue;
+                    }
+                    let quoted: Vec<String> = servers
+                        .iter()
+                        .map(|s| format!("'{}'", escape_arg(s)))
+                        .collect();
+                    format!(
+                        "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ({}) -ErrorAction Stop",
+                        quoted.join(",")
+                    )
+                } else {
+                    format!(
+                        "try {{ [MeowInterfaceDns]::ClearNameServer('{}', ${}) }} catch [System.EntryPointNotFoundException] {{ Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop }}",
+                        escape_arg(guid),
+                        if family == "IPv6" { "true" } else { "false" }
+                    )
+                };
+                entries += 1;
+                let _ = writeln!(
+                    script,
+                    "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ \"$($_.InterfaceGuid)\".Trim('{{','}}') -ieq '{}' }} | Select-Object -First 1; if ($null -ne $a) {{ $cur = @((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily {} -ErrorAction SilentlyContinue).ServerAddresses); if (($cur -join ',') -ceq '{}') {{ try {{ {} }} catch {{ $script:meowDnsRestoreFailures += '{}|{}' }} }} }}",
+                    escape_arg(guid),
+                    family,
+                    loopback,
+                    action,
+                    escape_arg(guid),
+                    family,
+                );
+                tracing::info!(
+                    "tun dns-guard: restoring {family} DNS on adapter '{alias}' ({guid}) if it still holds {loopback}"
+                );
             }
-            let quoted: Vec<String> = servers
-                .iter()
-                .map(|s| format!("'{}'", escape_arg(s)))
-                .collect();
-            let _ = writeln!(
-                script,
-                "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses ({}) -ErrorAction SilentlyContinue",
-                escape_arg(iface),
-                quoted.join(","),
-            );
-            tracing::info!(
-                "tun dns-guard: restoring DNS on '{iface}' -> [{}]",
-                servers.join(", ")
-            );
         }
+        if entries == 0 {
+            return String::new();
+        }
+        let _ = write!(
+            script,
+            "if ($script:meowDnsRestoreFailures.Count -gt 0) {{ [Console]::Error.WriteLine('failed restore entries: ' + ($script:meowDnsRestoreFailures -join ';')); exit 1 }}"
+        );
         script
     }
 
@@ -528,9 +699,12 @@ mod windows {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let trimmed = stderr.trim();
-            if !trimmed.is_empty() {
-                return Err(std::io::Error::other(trimmed.to_string()));
-            }
+            let detail = if trimmed.is_empty() {
+                format!("PowerShell exited with {} and no stderr", output.status)
+            } else {
+                trimmed.to_string()
+            };
+            return Err(std::io::Error::other(detail));
         }
         Ok(())
     }
@@ -539,59 +713,63 @@ mod windows {
         s.replace('\'', "''")
     }
 
-    // These run on the windows CI job (`cargo test -p meowz-listener
-    // --features listener-tun --lib`) — the whole module is
-    // `cfg(target_os = "windows")`.
     #[cfg(test)]
     mod tests {
         use super::*;
 
         #[test]
-        fn strip_drops_only_exact_own_entries() {
-            let section = "Ethernet|127.0.0.1\nWi-Fi|10.0.0.1,127.0.0.1\nvEthernet|8.8.8.8";
-            let kept = strip_own_entries(section, "127.0.0.1");
-            // Poisoned line (exactly the address meowz installs) dropped;
-            // a list that merely *contains* 127.0.0.1 is user config — kept.
-            assert_eq!(kept, "Wi-Fi|10.0.0.1,127.0.0.1\nvEthernet|8.8.8.8");
-        }
-
-        #[test]
-        fn strip_drops_own_v6_entry() {
-            let kept = strip_own_entries("Ethernet|::1\nEthernet 2|2400:3200::1", "::1");
-            assert_eq!(kept, "Ethernet 2|2400:3200::1");
-        }
-
-        #[test]
-        fn restore_script_batches_all_entries() {
-            let backup =
-                format!("Ethernet|8.8.8.8,1.1.1.1\n{IPV6_SEPARATOR}\nEthernet|2400:3200::1");
-            let script = build_restore_script(&backup);
-            let lines: Vec<&str> = script.lines().collect();
-            assert_eq!(lines.len(), 2, "one Set- command per entry, one script");
-            assert_eq!(
-                lines[0],
-                "Set-DnsClientServerAddress -InterfaceAlias 'Ethernet' -ServerAddresses ('8.8.8.8','1.1.1.1') -ErrorAction SilentlyContinue"
+        fn install_script_skips_preexisting_exact_loopback_and_claims_only_ok() {
+            let backup = format!(
+                "G1|Ethernet|static|127.0.0.1\nG2|Wi-Fi|auto|\nG3|VPN|static|8.8.8.8\n{IPV6_SEPARATOR}\nG2|Wi-Fi|auto|"
             );
-            assert!(lines[1].contains("('2400:3200::1')"));
+            let entries = install_entries(&backup);
+            let script = build_install_script(&entries);
+            assert!(!script.contains("'G1'"), "preexisting 127.0.0.1 untouched");
+            assert!(script.contains("'G2'"));
+            assert!(script.contains("'G3'"));
+
+            let stdout = "MEOW-DNS-INSTALL|OK|G2|IPv4\nMEOW-DNS-INSTALL|FAIL|G3|IPv4\nMEOW-DNS-INSTALL|OK|G2|IPv6\n";
+            let claimed = encode_successful_backup(&entries, stdout);
+            assert_eq!(
+                claimed,
+                format!("G2|Wi-Fi|auto|\n{IPV6_SEPARATOR}\nG2|Wi-Fi|auto|")
+            );
+        }
+
+        #[test]
+        fn restore_script_checks_guid_and_current_loopback_before_writing() {
+            let backup = format!(
+                "G1|Ethernet|static|8.8.8.8,1.1.1.1\nG2|Wi-Fi|auto|\n{IPV6_SEPARATOR}\nG2|Wi-Fi|auto|"
+            );
+            let script = build_restore_script(&backup);
+            assert!(script.contains("('8.8.8.8','1.1.1.1')"));
+            assert!(script.contains("[MeowInterfaceDns]::ClearNameServer('G2', $false)"));
+            assert!(script.contains("[MeowInterfaceDns]::ClearNameServer('G2', $true)"));
+            assert!(script.contains("-ceq '127.0.0.1'"));
+            assert!(script.contains("-ceq '::1'"));
         }
 
         #[test]
         fn restore_script_escapes_quotes_and_skips_malformed_lines() {
             let script = build_restore_script(
-                "It's Ethernet|9.9.9.9\nno-separator-line\n|1.2.3.4\nEthernet|",
+                "G'1|It's Ethernet|static|9.9.9.9\nno-separator-line\n|Alias|static|1.2.3.4\nG2|Eth|bogus|1.1.1.1\nG3|Eth|static|",
             );
-            let lines: Vec<&str> = script.lines().collect();
-            assert_eq!(lines.len(), 1);
-            assert!(
-                lines[0].contains("'It''s Ethernet'"),
-                "single quotes doubled"
-            );
+            assert!(script.contains("'G''1'"));
+            assert!(!script.contains("1.2.3.4"));
+            assert!(!script.contains("1.1.1.1"));
         }
 
-        /// Read-only smoke test of the real PowerShell + registry backup
-        /// path on the CI runner: must succeed and produce the documented
-        /// line format. Catches PowerShell syntax or registry-path breakage
-        /// that host-side compilation cannot.
+        #[test]
+        fn crash_backup_merges_previous_entries_without_duplicates() {
+            let claimed = format!("G2|Wi-Fi|auto|\n{IPV6_SEPARATOR}\n");
+            let previous = format!("G1|Ethernet|static|8.8.8.8\nG2|Wi-Fi|static|1.1.1.1\n{IPV6_SEPARATOR}\nG1|Ethernet|auto|");
+            let merged = merge_crash_backup(&claimed, &previous);
+            assert!(merged.contains("G2|Wi-Fi|auto|"));
+            assert!(merged.contains("G1|Ethernet|static|8.8.8.8"));
+            assert!(!merged.contains("1.1.1.1"), "current claim wins for G2");
+            assert!(merged.contains("G1|Ethernet|auto|"));
+        }
+
         #[test]
         fn backup_runs_and_is_wellformed() {
             let backup = backup().expect("backup must succeed on a real Windows host");
@@ -601,9 +779,15 @@ mod windows {
                 if line.is_empty() || line == IPV6_SEPARATOR {
                     continue;
                 }
+                let parts: Vec<&str> = line.splitn(4, '|').collect();
+                assert_eq!(
+                    parts.len(),
+                    4,
+                    "adapter line must be 'guid|alias|mode|servers': {line:?}"
+                );
                 assert!(
-                    line.contains('|'),
-                    "adapter line must be 'InterfaceAlias|servers': {line:?}"
+                    matches!(parts[2], "static" | "auto"),
+                    "unexpected mode in {line:?}"
                 );
             }
         }
@@ -644,20 +828,42 @@ mod macos {
         Ok(result)
     }
 
-    pub(super) fn set_all(dns_addr: IpAddr, saved: &[(String, Vec<IpAddr>)]) -> io::Result<()> {
-        let mut failed = 0usize;
-        for (svc, _) in saved {
-            if let Err(e) = set_dns(svc, std::slice::from_ref(&dns_addr)) {
-                super::warn!("tun dns-guard: failed to set DNS on '{svc}': {e}");
-                failed += 1;
+    pub(super) fn set_all(
+        dns_addr: IpAddr,
+        saved: &[(String, Vec<IpAddr>)],
+    ) -> Vec<(String, Vec<IpAddr>)> {
+        let mut claimed = Vec::with_capacity(saved.len());
+        for (svc, servers) in saved {
+            match set_dns(svc, std::slice::from_ref(&dns_addr)) {
+                Ok(()) => claimed.push((svc.clone(), servers.clone())),
+                Err(e) => super::warn!("tun dns-guard: failed to set DNS on '{svc}': {e}"),
             }
         }
-        summarize(failed, saved.len())
+        claimed
     }
 
-    pub(super) fn restore(saved: &[(String, Vec<IpAddr>)]) -> io::Result<()> {
+    pub(super) fn restore(dns_addr: IpAddr, saved: &[(String, Vec<IpAddr>)]) -> io::Result<()> {
         let mut failed = 0usize;
         for (svc, servers) in saved {
+            // Compare-and-restore: only overwrite if the service still holds
+            // meow's injected address so user edits made while running are
+            // never clobbered.
+            match get_dns(svc, &[]) {
+                Ok(current) if !networksetup::still_holds_injected(&current, dns_addr) => {
+                    super::debug!(
+                        "tun dns-guard: '{svc}' DNS changed externally ({current:?}); skipping restore"
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    super::warn!(
+                        "tun dns-guard: failed to verify current DNS on '{svc}' before restore: {e}"
+                    );
+                    failed += 1;
+                    continue;
+                }
+            }
             if let Err(e) = set_dns(svc, servers) {
                 super::warn!("tun dns-guard: failed to restore DNS on '{svc}': {e}");
                 failed += 1;
@@ -787,7 +993,7 @@ mod networksetup {
     /// The list is exactly the lines that parse as an IP address, so the
     /// "There aren't any DNS Servers set on <svc>." sentence — in any
     /// wording — yields an empty list, restored as `Empty`. `own` (the
-    /// addresses meowz installs, [`super::GuardAddrs::own`]) is dropped
+    /// addresses meow installs, [`super::GuardAddrs::own`]) is dropped
     /// too: after an unclean shutdown one is still the active DNS, and
     /// keeping it would make a later clean exit "restore" the broken state.
     pub(super) fn saved_dns_servers(stdout: &str, own: &[IpAddr]) -> Vec<IpAddr> {
@@ -806,6 +1012,12 @@ mod networksetup {
         } else {
             servers.iter().map(ToString::to_string).collect()
         }
+    }
+
+    /// True iff `current` still equals the single address meow injected,
+    /// meaning no external edit has replaced our override.
+    pub(super) fn still_holds_injected(current: &[IpAddr], injected: IpAddr) -> bool {
+        current == [injected]
     }
 
     #[cfg(test)]
@@ -988,6 +1200,18 @@ mod networksetup {
                 ["Ethernet", "Wi-Fi", "USB 10/100/1000 LAN"]
             );
             assert!(parse_services("").is_empty());
+        }
+
+        #[test]
+        fn compare_and_restore_only_matches_exact_injected_address() {
+            let injected: IpAddr = "198.18.0.2".parse().unwrap();
+            assert!(still_holds_injected(&ips(&["198.18.0.2"]), injected));
+            assert!(!still_holds_injected(&ips(&["1.1.1.1"]), injected));
+            assert!(!still_holds_injected(
+                &ips(&["198.18.0.2", "1.1.1.1"]),
+                injected
+            ));
+            assert!(!still_holds_injected(&[], injected));
         }
     }
 }
