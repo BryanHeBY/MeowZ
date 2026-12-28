@@ -122,7 +122,7 @@ pub(super) fn extract_destinations(
     out
 }
 
-/// Reuse a same-length file, otherwise write `bytes` to the first dest that
+/// Reuse a byte-identical file, otherwise write `bytes` to the first dest that
 /// accepts the write. Empty blobs are rejected so a failed `include_bytes`
 /// cannot install a dummy DLL.
 pub(super) fn extract_to_first_writable(dests: &[PathBuf], bytes: &[u8]) -> io::Result<PathBuf> {
@@ -137,6 +137,9 @@ pub(super) fn extract_to_first_writable(dests: &[PathBuf], bytes: &[u8]) -> io::
             .metadata()
             .ok()
             .is_some_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+            && fs::read(dest)
+                .ok()
+                .is_some_and(|existing| existing == bytes)
         {
             return Ok(dest.clone());
         }
@@ -287,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_reuses_same_length_file() {
+    fn extract_reuses_identical_file() {
         let dir = testdir();
         let dest = dir.join(WINTUN_DLL);
         fs::write(&dest, b"hello").unwrap();
@@ -305,6 +308,16 @@ mod tests {
         let dests = [dest.clone()];
         extract_to_first_writable(&dests, b"newdata").unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"newdata");
+    }
+
+    #[test]
+    fn extract_overwrites_same_length_tampered_file() {
+        let dir = testdir();
+        let dest = dir.join(WINTUN_DLL);
+        fs::write(&dest, b"AAAAA").unwrap();
+        let dests = [dest.clone()];
+        extract_to_first_writable(&dests, b"hello").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"hello");
     }
 
     #[test]
