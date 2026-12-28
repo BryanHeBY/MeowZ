@@ -660,8 +660,9 @@ mod tests {
             None,
         ));
         parked.set_seq(2);
-        let retained = test_session(1);
-        let tail = test_session(3);
+        // The newest session satisfies min_idle_sessions. Both older ones must close.
+        let retained = test_session(3);
+        let tail = test_session(1);
         pool.add_idle_session(Arc::clone(&retained)).await;
         pool.add_idle_session(Arc::clone(&parked)).await;
         pool.add_idle_session(Arc::clone(&tail)).await;
@@ -687,7 +688,7 @@ mod tests {
                 .idle_sessions
                 .try_read()
                 .expect("close held the pool lock");
-            assert_eq!(rows.keys().copied().collect::<Vec<_>>(), vec![1]);
+            assert_eq!(rows.keys().copied().collect::<Vec<_>>(), vec![3]);
         }
         let fresh = test_session(4);
         pool.add_idle_session(Arc::clone(&fresh)).await;

@@ -144,11 +144,13 @@ use std::io;
 #[cfg(feature = "listener-tun")]
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
+#[cfg(any(feature = "listener-tun", test))]
 use std::pin::Pin;
 #[cfg(feature = "listener-tun")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "listener-tun")]
 use std::sync::Arc;
+#[cfg(any(feature = "listener-tun", test))]
 use std::task::{Context, Poll};
 use std::time::Duration;
 #[cfg(feature = "listener-tun")]
@@ -159,6 +161,7 @@ use futures::StreamExt;
 use ipnet::{Ipv4Net, Ipv6Net};
 use meowz_common::{ConnType, Metadata, Network};
 use meowz_tunnel::Tunnel;
+#[cfg(any(feature = "listener-tun", test))]
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(feature = "listener-tun")]
 use tokio::sync::Semaphore;
@@ -2077,12 +2080,14 @@ async fn handle_tcp_flow(
 /// Netstack TCP stream plus the bytes already consumed during the sniff
 /// window (possibly none), used for TCP :53 DNS hijack where `serve_tcp_stream`
 /// reads directly from the stream.
+#[cfg(any(feature = "listener-tun", test))]
 struct TunTcpConn<S> {
     prefix: Vec<u8>,
     pos: usize,
     inner: S,
 }
 
+#[cfg(any(feature = "listener-tun", test))]
 impl<S: AsyncRead + Unpin> AsyncRead for TunTcpConn<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -2105,6 +2110,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for TunTcpConn<S> {
     }
 }
 
+#[cfg(any(feature = "listener-tun", test))]
 impl<S: AsyncWrite + Unpin> AsyncWrite for TunTcpConn<S> {
     fn poll_write(
         self: Pin<&mut Self>,

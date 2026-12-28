@@ -66,10 +66,15 @@ pub(super) mod flow {
         Option<meowz_common::packet_epoch::PacketEpoch>,
     );
 
-    use std::{future::Future, io};
+    use std::future::Future;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use std::io;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use tokio::net::UdpSocket;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use tracing::warn;
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const SOCKET_RETRY_BACKOFF: Duration = Duration::from_secs(1);
     enum InboundFrame {
         Queued(Vec<u8>),
@@ -115,12 +120,14 @@ pub(super) mod flow {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) struct SocketPeer<F> {
         make_socket: F,
         socket: Option<UdpSocket>,
         failed_at: Option<Instant>,
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     impl<F> SocketPeer<F>
     where
         F: FnMut(SocketAddr, SocketAddr) -> io::Result<UdpSocket> + Send + 'static,
@@ -163,6 +170,7 @@ pub(super) mod flow {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     impl<F> ClientPeer for SocketPeer<F>
     where
         F: FnMut(SocketAddr, SocketAddr) -> io::Result<UdpSocket> + Send + 'static,
@@ -801,7 +809,7 @@ mod linux {
                 }
                 #[cfg(test)]
                 PeerFactory::Channel(sender) => {
-                    spawn_flow(tunnel.clone(), rx, queued_bytes, sender.clone(), ctx)
+                    spawn_flow(tunnel.clone(), rx, queued_bytes, sender.clone(), ctx);
                 }
             }
             true
