@@ -125,7 +125,7 @@ fn acceptor_from_spec(
 ) -> AnytlsBuildResult<Option<boring::ssl::SslAcceptor>> {
     match (&spec.certificate, &spec.private_key) {
         (Some(cert), Some(key)) => {
-            let (cert_pem, key_pem) = crate::pem::load_identity_pair(cert, key, "anytls")
+            let (cert_pem, key_pem) = meowz_config::load_tls_identity_pair(cert, key, "anytls")
                 .map_err(|e| meowz_common::MeowZError::Config(e.to_string()))?;
             Ok(Some(build_tls_acceptor(&cert_pem, &key_pem).map_err(
                 |e| meowz_common::MeowZError::Config(e.to_string()),

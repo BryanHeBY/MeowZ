@@ -215,7 +215,7 @@ fn build_security_runtime(
             alpn,
         } => {
             let (certificate_chain_pem, private_key_pem) =
-                crate::pem::load_identity_pair(&certificate, &private_key, "vless")
+                meowz_config::load_tls_identity_pair(&certificate, &private_key, "vless")
                     .map_err(|e| meowz_common::MeowZError::Config(e.to_string()))?;
             let server = TlsServer::new(&TlsServerConfig {
                 certificate_chain_pem,
