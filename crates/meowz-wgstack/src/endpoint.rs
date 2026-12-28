@@ -2503,8 +2503,8 @@ fn write_sockaddr(storage: &mut libc::sockaddr_storage, addr: &SocketAddr) -> li
 }
 
 /// Decode a `sockaddr_storage` the kernel wrote through `msg_name` —
-/// the inverse of `write_sockaddr`. Only family/port/addr are read, so
-/// the Darwin `sin_len` byte needs no platform split; an unrecognised
+/// the inverse of `write_sockaddr`. Keep IPv6 scope and flow information.
+/// The Darwin `sin_len` byte needs no platform split; an unrecognised
 /// family reports the unspecified wildcard, which the demux's table
 /// simply finds no peer for — the same verdict a non-peer source gets.
 #[cfg(any(
@@ -2528,10 +2528,12 @@ fn read_sockaddr(storage: &libc::sockaddr_storage) -> SocketAddr {
             let sa = unsafe {
                 &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
             };
-            SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)),
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::from(sa.sin6_addr.s6_addr),
                 u16::from_be(sa.sin6_port),
-            )
+                sa.sin6_flowinfo,
+                sa.sin6_scope_id,
+            ))
         }
         _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
     }
@@ -3951,5 +3953,47 @@ mod tests {
 
         let got = drain_peer(&receiver, 1).await;
         assert_eq!(got, vec![b"still-alive".to_vec()]);
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", not(feature = "no-macos-sendmsg-x"))
+    ))]
+    #[test]
+    fn read_sockaddr_preserves_ipv6_scope_id_and_flowinfo() {
+        // SAFETY: zero is valid for sockaddr_storage. write_sockaddr sets the family and payload.
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let v6 = std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            51820,
+            0x1234,
+            7,
+        );
+        let addr = SocketAddr::V6(v6);
+        write_sockaddr(&mut storage, &addr);
+        assert_eq!(read_sockaddr(&storage), addr);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bridged_connected_with_slot_receives_jumbo_datagram() {
+        let peer = std_sock();
+        let peer_addr = peer.local_addr().expect("peer addr");
+        let ep_sock = std_sock();
+        ep_sock.connect(peer_addr).expect("connect");
+        let ep_addr = ep_sock.local_addr().expect("ep addr");
+        let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
+        let mut ep =
+            BridgedEndpoint::connected_with_slot(sock, peer_addr, 9064).expect("connected bridge");
+
+        let payload = vec![0x5Au8; 6000];
+        peer.send_to(&payload, ep_addr).expect("send jumbo");
+
+        let mut buf = vec![0u8; 9064];
+        let n = tokio::time::timeout(Duration::from_secs(2), ep.recv(&mut buf))
+            .await
+            .expect("jumbo recv timeout")
+            .expect("jumbo recv ok");
+        assert_eq!(n, payload.len());
+        assert_eq!(&buf[..n], &payload[..]);
     }
 }
