@@ -1346,6 +1346,27 @@ jobs:
       # Same pin as build.yml (see the comment there).
       - run: cargo +${{ steps.tc.outputs.channel }} install --locked cargo-zigbuild --version 0.23.2
 
+      - name: Verify regular expression features in the release workspace
+        run: |
+          # Match the release workspace selection. Filtering to -p meowz hides
+          # features unified through sibling crates, even with --bin meowz.
+          for profile in minimal full embedded-full; do
+            tree="$RUNNER_TEMP/$profile-regex.tree"
+            cargo tree --locked --target "$TARGET" --no-default-features \
+              --features "$profile,alloc-mimalloc" -e normal --prefix none -f '{p} {f}' > "$tree"
+            grep -Em1 '^regex v[^ ]+ .*unicode' "$tree"
+            grep -Em1 '^fancy-regex v[^ ]+ .*unicode' "$tree"
+            if [[ "$profile" == minimal ]]; then
+              if grep -Em1 '^regex v[^ ]+ .*perf-literal' "$tree"; then
+                echo "::error::minimal unexpectedly enabled the regex literal prefilter"
+                exit 1
+              fi
+            else
+              grep -Em1 '^regex v[^ ]+ .*perf-literal' "$tree"
+              grep -Em1 '^fancy-regex v[^ ]+ .*perf' "$tree"
+            fi
+          done
+
       - name: Cross-link QuickJS tests for ARM and RISC-V Linux
         run: |
           for arch in "$TARGET" armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do

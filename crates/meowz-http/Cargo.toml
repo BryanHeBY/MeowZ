@@ -11,7 +11,9 @@ readme = "README.md"
 
 [features]
 http-capture = ["meowz-common/http-capture", "dep:http-body-util"]
-default = ["scripts"]
+# Do not force the literal prefilter on minimal workspace builds via
+# Cargo feature unification. Full profiles enable it in meowz-config.
+default = ["scripts", "regex/perf"]
 # Keep the original feature name for Apple embedders.
 jsc = ["scripts"]
 scripts = [
@@ -36,7 +38,7 @@ http-body-util = { workspace = true, optional = true }
 hyper-util = { version = "0.1", features = ["tokio"] }
 lru = { workspace = true }
 parking_lot = { workspace = true }
-regex = { workspace = true, features = ["perf"] }
+regex = { workspace = true }
 tokio = { workspace = true }
 tokio-boring = { workspace = true }
 
