@@ -14,8 +14,8 @@ use meowz_common::{
     with_dial_timeout, ConnType, InboundRouteOverride, Metadata, Network, TcpKeepaliveConfig,
 };
 use meowz_tunnel::{
-    copy_bidirectional_buf_tracked_splice_idle, proxy_conn_tcp_view, tcp_view, MatchedRule,
-    ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
+    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, tcp_view, MatchedRule,
+    RelayOptions, ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -884,7 +884,7 @@ pub fn bind_tcp_with_options(
 fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
     #[cfg(unix)]
     {
-        if let Some(addrs) = local_interface_addrs() {
+        if let Some(addrs) = crate::local_interface_addrs() {
             return Some(addrs);
         }
         warn!(
@@ -906,52 +906,6 @@ fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
         addrs.insert(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
         Some(addrs)
     }
-}
-
-/// The unix `getifaddrs(3)` walk behind [`local_addr_snapshot`]. Every
-/// `AF_INET`/`AF_INET6` interface address — including loopbacks — goes
-/// into the set.
-#[cfg(unix)]
-fn local_interface_addrs() -> Option<HashSet<IpAddr>> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    let mut addrs = HashSet::new();
-    // SAFETY: `getifaddrs` fills `ifaddrs` on success; the list is walked
-    // only within this scope and released by `freeifaddrs` before return.
-    unsafe {
-        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifaddrs) != 0 {
-            return None;
-        }
-        let mut cur = ifaddrs;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() {
-                match (*ifa.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => {
-                        // `s_addr`'s memory bytes are network order — same
-                        // convention `orig_dest.rs` uses for
-                        // `SO_ORIGINAL_DST`.
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        addrs.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))));
-                    }
-                    libc::AF_INET6 => {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        addrs.insert(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)));
-                    }
-                    _ => {}
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(ifaddrs);
-    }
-    // An empty table would silently weaken the wildcard self check to
-    // "nothing is self" — treat it as an enumeration failure instead
-    // (loopback always exists, so this is unreachable in practice).
-    if addrs.is_empty() {
-        return None;
-    }
-    Some(addrs)
 }
 
 /// Whether a kernel-recovered `orig_dst` is a plausible client
@@ -1235,25 +1189,29 @@ async fn handle_tproxy_flow(
                 Ok(mut remote) => {
                     let up = Arc::clone(_guard.counters());
                     let dn = Arc::clone(_guard.counters());
-                    match copy_bidirectional_buf_tracked_splice_idle(
-                        &mut stream,
-                        &mut *remote,
-                        &mut relay_buf_up,
-                        &mut relay_buf_dn,
-                        (tcp_view, proxy_conn_tcp_view),
-                        |n| {
-                            inner
-                                .stats
-                                .record_upload(&up, n as meowz_common::atomic::Int);
-                        },
-                        |n| {
-                            inner
-                                .stats
-                                .record_download(&dn, n as meowz_common::atomic::Int);
-                        },
-                        inner.tcp_idle_timeout(),
-                    )
-                    .await
+                    match RelayOptions::new()
+                        .with_tcp_views(tcp_view, proxy_conn_tcp_view)
+                        .with_write_bytes_views(no_write_bytes_view, proxy_conn_write_bytes_view)
+                        .with_callbacks(
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_upload(&up, n as meowz_common::atomic::Int);
+                            },
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_download(&dn, n as meowz_common::atomic::Int);
+                            },
+                        )
+                        .with_idle_timeout(inner.tcp_idle_timeout())
+                        .run(
+                            &mut stream,
+                            &mut *remote,
+                            &mut relay_buf_up,
+                            &mut relay_buf_dn,
+                        )
+                        .await
                     {
                         Ok((up, down)) => {
                             debug!("TProxy relay closed: up={up} down={down}");

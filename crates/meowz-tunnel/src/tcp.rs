@@ -1,8 +1,7 @@
 #[cfg(feature = "adaptive")]
 use crate::adaptive_transfer::AdaptiveTransfer;
 use crate::relay::{
-    copy_bidirectional_buf_tracked_wg, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
-    RELAY_BUF_SIZE,
+    proxy_conn_tcp_view, proxy_conn_write_bytes_view, RelayOptions, RELAY_BUF_SIZE,
 };
 use crate::statistics::Statistics;
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
@@ -455,9 +454,9 @@ pub async fn handle_tcp_socket(
 /// into it too.
 ///
 /// A bare `TcpStream` inbound relayed to a DIRECT remote is spliced in the
-/// kernel on Linux and Android (see [`copy_bidirectional_buf_tracked_splice`]).
+/// kernel on Linux and Android (see [`RelayOptions::with_tcp_views`]).
 ///
-/// [`copy_bidirectional_buf_tracked_splice`]: crate::copy_bidirectional_buf_tracked_splice
+/// [`RelayOptions::with_tcp_views`]: crate::RelayOptions::with_tcp_views
 #[doc(hidden)]
 pub async fn route_inbound_tcp<C>(
     inner: &TunnelInner,
@@ -644,38 +643,39 @@ async fn route_inbound_tcp_scoped<C>(
                             prefix.len() as meowz_common::atomic::Int,
                         );
                     }
-                    match copy_bidirectional_buf_tracked_wg(
-                        conn,
-                        &mut *remote,
-                        &mut buf_up,
-                        &mut buf_dn,
-                        (inbound_tcp_view, proxy_conn_tcp_view),
-                        (inbound_write_bytes_view, proxy_conn_write_bytes_view),
-                        |n| {
-                            #[cfg(feature = "adaptive")]
-                            if let Some(transfer) = adaptive_transfer.as_ref() {
-                                transfer.on_upload();
-                            }
-                            inner.stats.record_upload_via(
-                                &up,
-                                proxy_counters,
-                                n as meowz_common::atomic::Int,
-                            );
-                        },
-                        |n| {
-                            #[cfg(feature = "adaptive")]
-                            if let Some(transfer) = adaptive_transfer.as_ref() {
-                                transfer.on_download();
-                            }
-                            inner.stats.record_download_via(
-                                &dn,
-                                proxy_counters,
-                                n as meowz_common::atomic::Int,
-                            );
-                        },
-                        inner.tcp_idle_timeout(),
-                    )
-                    .await
+                    match RelayOptions::new()
+                        .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
+                        .with_write_bytes_views(
+                            inbound_write_bytes_view,
+                            proxy_conn_write_bytes_view,
+                        )
+                        .with_callbacks(
+                            |n| {
+                                #[cfg(feature = "adaptive")]
+                                if let Some(transfer) = adaptive_transfer.as_ref() {
+                                    transfer.on_upload();
+                                }
+                                inner.stats.record_upload_via(
+                                    &up,
+                                    proxy_counters,
+                                    n as meowz_common::atomic::Int,
+                                );
+                            },
+                            |n| {
+                                #[cfg(feature = "adaptive")]
+                                if let Some(transfer) = adaptive_transfer.as_ref() {
+                                    transfer.on_download();
+                                }
+                                inner.stats.record_download_via(
+                                    &dn,
+                                    proxy_counters,
+                                    n as meowz_common::atomic::Int,
+                                );
+                            },
+                        )
+                        .with_idle_timeout(inner.tcp_idle_timeout())
+                        .run(conn, &mut *remote, &mut buf_up, &mut buf_dn)
+                        .await
                     {
                         Ok((up, down)) => {
                             debug!(

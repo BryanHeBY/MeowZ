@@ -10,7 +10,7 @@ homepage.workspace = true
 readme = "README.md"
 
 [features]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "adaptive"]
+default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "adaptive", "dns-encrypted"]
 # Connection-level adaptive load balancing (`type: load-balance`, `strategy: adaptive`).
 # Default-on and in the app `full` bundle; excluded from `minimal`.
 adaptive = ["meowz-proxy/adaptive"]
@@ -75,15 +75,18 @@ mux = ["meowz-proxy/mux"]
 # against the ADR-0007 size caps. Even when enabled, the code path is
 # force-disabled on iOS/Android targets (see `src/lib.rs`).
 external-ui-download = ["dep:zip"]
+# Encrypted DNS (DoT/DoH) support for DNS config and ECH HTTPS RR DoH fallback.
+# Included in `default` and `meowz/full`; excluded from `meowz/minimal`.
+dns-encrypted = ["meowz-dns/encrypted"]
 # DNS over QUIC (`quic://`) and DoH over HTTP/3 (`dns.prefer-h3`, `?h3=`),
 # forwarded to meowz-dns. Off by default: quiche adds build time and binary
 # size against the ADR-0007 caps, and only the `full` bundle ships it.
-dns-quic = ["meowz-dns/quic-dns"]
+dns-quic = ["dns-encrypted", "meowz-dns/quic-dns"]
 
 [dependencies]
 meowz-common = { workspace = true }
 meowz-trie = { workspace = true }
-meowz-dns = { workspace = true, features = ["encrypted"] }
+meowz-dns = { workspace = true, default-features = false }
 meowz-rules = { workspace = true }
 meowz-proxy = { workspace = true, default-features = false }
 meowz-transport = { workspace = true, features = ["tls", "ws", "grpc", "h2", "httpupgrade", "xhttp"] }

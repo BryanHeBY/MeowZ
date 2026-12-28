@@ -466,7 +466,6 @@ pub fn install(tunnel: &Tunnel, cfg: Option<NftsetConfig>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::match_engine::DomainIndex;
     use crate::rule_ir::CompiledRuleSet;
     use meowz_rules::parser::parse_rule;
     use smol_str::SmolStr;
@@ -495,7 +494,6 @@ mod tests {
         let rule_stats = crate::rule_stats::RuleStats::new(rules.len());
         RouteTable {
             rules: Arc::new(rules),
-            domain_index: Arc::new(DomainIndex::empty()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
             proxies: Arc::new(proxies),
             dialer_registry: meowz_proxy::dialer::ProxyRegistry::default(),

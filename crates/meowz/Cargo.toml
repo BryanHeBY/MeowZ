@@ -101,7 +101,7 @@ masque = ["meowz-config/masque", "meowz-proxy/masque"]
 
 # DNS
 dns-server = ["meowz-dns/dns-server"]
-dns-encrypted = ["meowz-dns/encrypted"]
+dns-encrypted = ["meowz-config/dns-encrypted", "meowz-dns/encrypted"]
 # HTTP/2 for DoH upstreams (meowz-dns `doh-h2`; without it DoH speaks
 # HTTP/1.1 only). In `full`; excluded from `minimal`, where it would be the
 # first code to actually link `h2` into the binary — the crate is already

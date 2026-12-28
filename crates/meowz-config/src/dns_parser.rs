@@ -2605,6 +2605,7 @@ mod tests {
 
     /// The rewritten URL must parse back into the `Prefer` policy — the flag
     /// has to survive the parse, not just the string.
+    #[cfg(feature = "dns-encrypted")]
     #[test]
     fn prefer_h3_rewrite_parses_as_prefer() {
         let rewritten = prefer_h3_url("https://1.1.1.1/dns-query#cloudflare-dns.com", true);
@@ -2620,6 +2621,7 @@ mod tests {
 
     /// A DoH URL whose path carries a query string survives the rewrite: the
     /// path stays intact and the policy lands on the entry.
+    #[cfg(feature = "dns-encrypted")]
     #[test]
     fn prefer_h3_rewrite_keeps_a_query_path() {
         let rewritten = prefer_h3_url("https://1.1.1.1/dns-query?x=1", true);
@@ -5432,6 +5434,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "dns-encrypted")]
     #[tokio::test]
     async fn policy_resolver_tls_fragment_stays_sni() {
         // For tls:// the fragment is SNI, not a proxy name — must keep
@@ -5447,6 +5450,7 @@ mod tests {
 
     // ─── `?proxy=` on encrypted policy entries (issue #67 phase 2) ─────
 
+    #[cfg(feature = "dns-encrypted")]
     #[tokio::test]
     async fn policy_resolver_attaches_registry_proxy_for_query_param() {
         let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meowz_common::Proxy>> = HashMap::new();
@@ -5472,6 +5476,7 @@ mod tests {
     /// to the proxy for remote resolution, so an empty bootstrap-client
     /// list must not drop it (it would have been skipped before — the
     /// hostname resolution path could never produce an IP for it).
+    #[cfg(feature = "dns-encrypted")]
     #[tokio::test]
     async fn policy_resolver_query_proxy_hostname_skips_bootstrap() {
         let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meowz_common::Proxy>> = HashMap::new();
@@ -5494,6 +5499,7 @@ mod tests {
     /// An unknown `?proxy=` name degrades to a direct dial under the
     /// lenient path and is a hard error under strict — identical to the
     /// `#PROXY` contract.
+    #[cfg(feature = "dns-encrypted")]
     #[tokio::test]
     async fn policy_resolver_unknown_query_proxy_lenient_and_strict() {
         let registry: HashMap<smol_str::SmolStr, Arc<dyn meowz_common::Proxy>> = HashMap::new();
@@ -5519,6 +5525,7 @@ mod tests {
     /// resolves the hostname via bootstrap — exactly like an untagged
     /// entry — and dials direct. `?proxy=` and `#PROXY` hit the same path:
     /// `entry.proxy` is spelling-agnostic.
+    #[cfg(feature = "dns-encrypted")]
     #[test]
     fn policy_resolver_unknown_proxy_hostname_bootstraps_and_dials_direct() {
         use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
@@ -5637,6 +5644,7 @@ mod tests {
     /// `duplicate_leaf_name_warns` in lib.rs). `with_default` is a
     /// thread-local scope, so the future must be *driven* inside it —
     /// `block_on` from a sync test, not `.await` on a tokio test.
+    #[cfg(feature = "dns-encrypted")]
     #[test]
     fn policy_resolver_sni_matching_proxy_name_warns() {
         crate::test_support::install_global_discard_subscriber();
@@ -5704,6 +5712,7 @@ mod tests {
     /// and assert the warn fires once per offending entry — three in
     /// total. Same scoped-capture pattern as
     /// `policy_resolver_sni_matching_proxy_name_warns`.
+    #[cfg(feature = "dns-encrypted")]
     #[test]
     fn main_path_sni_matching_proxy_name_warns() {
         crate::test_support::install_global_discard_subscriber();
@@ -5774,6 +5783,7 @@ mod tests {
     /// `?proxy=` on a `proxy-server-nameserver` entry flows through the
     /// same circularity audit as `#PROXY`: tagging a hostname-node proxy
     /// there is still circular and must warn.
+    #[cfg(feature = "dns-encrypted")]
     #[test]
     fn query_proxy_tag_on_hostname_node_is_circular() {
         let entries = parse_nameserver_entries(&["tls://223.5.5.5?proxy=JP".to_string()]).unwrap();
@@ -6019,6 +6029,7 @@ mod tests {
     /// because its dialer resolves locally, while the same hostname carried
     /// by an *explicit* tag — remote resolution, unknowable peer — stays
     /// refused.
+    #[cfg(feature = "dns-encrypted")]
     #[test]
     fn tagging_runs_before_the_quic_hostname_check() {
         let entry = NameServerEntry::parse("https://dns.example.test?h3=true").unwrap();
@@ -6042,6 +6053,7 @@ mod tests {
     /// A hostname upstream needs no build-time bootstrap any more: it stays a
     /// name (`proxy_target`) and is resolved per dial, so a config that used
     /// to fail on an unresolvable name now loads — the dial decides.
+    #[cfg(feature = "dns-encrypted")]
     #[tokio::test]
     async fn respect_rules_keeps_a_hostname_upstream_as_a_name() {
         let raw: RawConfig = serde_saphyr::from_str(
@@ -6650,7 +6662,7 @@ dns:
         assert!(proxy.lookup_ipv4("node.test").await.is_none());
     }
 
-    #[cfg(not(feature = "dns-quic"))]
+    #[cfg(all(feature = "dns-encrypted", not(feature = "dns-quic")))]
     #[tokio::test]
     async fn node_policy_h3_capability_is_checked_before_client_construction() {
         // Global prefer-h3 does not rewrite node-policy entries; an explicit
@@ -6671,7 +6683,7 @@ dns:
         assert!(error.to_string().contains("dns-quic"));
     }
 
-    #[cfg(not(feature = "dns-quic"))]
+    #[cfg(all(feature = "dns-encrypted", not(feature = "dns-quic")))]
     #[tokio::test]
     async fn node_policy_plain_https_entry_ignores_prefer_h3() {
         // Global prefer-h3 must not rewrite node-policy entries: a bare
