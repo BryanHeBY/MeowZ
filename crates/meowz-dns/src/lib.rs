@@ -14,6 +14,7 @@ pub mod response_policy;
 mod scoped_dns;
 pub mod server;
 mod system;
+pub mod system_hosts;
 mod system_macos;
 mod system_windows;
 pub mod upstream;
@@ -28,7 +29,8 @@ pub use client::{
 pub use fakeip::{FileStore, MemoryStore, Pool, PoolError, Skipper, SkipperMode, Store};
 pub use host_resolver_hook::ResolverHostHook;
 pub use resolver::{
-    BootstrapError, FallbackFilter, HostEntry, NameserverPolicy, PolicyEntry, Resolver,
+    BootstrapError, FallbackFilter, HostEntry, HostsIps, HostsOverride, NameserverPolicy,
+    PolicyEntry, Resolver,
 };
 pub use respect_rules::{
     new_respect_rules_cell, RespectRulesCell, RespectRulesProxy, RESPECT_RULES_PROXY,
@@ -45,4 +47,5 @@ pub use system::{
     parse_nameserver_token as parse_system_nameserver_token, resolv_conf_nameservers,
 };
 pub use system::{set_tun_dns_guard_exclusions, update_system_nameservers};
+pub use system_hosts::SystemHosts;
 pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};
