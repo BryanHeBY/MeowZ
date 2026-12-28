@@ -227,6 +227,7 @@ impl Socks5Adapter {
             .write_all(&req_buf[..pos])
             .await
             .map_err(MeowZError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
 
         // ── Step 4: CONNECT response ──────────────────────────────────────────
         // [0x05, rep, 0x00, atyp, bnd_addr..., bnd_port_hi, bnd_port_lo]
@@ -285,6 +286,7 @@ impl Socks5Adapter {
             .write_all(&greeting[..greeting_len])
             .await
             .map_err(MeowZError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
 
         let mut server_choice = [0u8; 2];
         stream
@@ -299,41 +301,49 @@ impl Socks5Adapter {
             )));
         }
 
-        let chosen = server_choice[1];
-        if chosen == METHOD_NO_ACCEPTABLE {
-            return Err(MeowZError::NoAcceptableMethod);
-        }
-
         // ── Step 2: Username/password sub-negotiation (if server chose 0x02) ──
         //
         // upstream: socks5.go::handshake — if the server picks no-auth even when
-        // credentials were offered, proceed WITHOUT sub-negotiation.
-        if chosen == METHOD_USER_PASS {
-            let (user, pass) = self
-                .auth
-                .as_ref()
-                .expect("auth set when METHOD_USER_PASS offered");
+        // credentials were offered, proceed WITHOUT sub-negotiation. Reject
+        // unoffered `METHOD_USER_PASS` (when `self.auth` is `None`) and any
+        // unknown method byte rather than panicking or continuing unauthenticated.
+        match server_choice[1] {
+            METHOD_NO_AUTH => {}
+            METHOD_NO_ACCEPTABLE => return Err(MeowZError::NoAcceptableMethod),
+            METHOD_USER_PASS => {
+                let Some((user, pass)) = self.auth.as_ref() else {
+                    return Err(MeowZError::Proxy(
+                        "socks5: server chose username/password auth when none was offered".into(),
+                    ));
+                };
 
-            let auth_len = 3 + user.len() + pass.len();
-            let mut auth_buf = [0u8; 515];
-            auth_buf[0] = AUTH_VERSION;
-            auth_buf[1] = user.len() as u8;
-            auth_buf[2..2 + user.len()].copy_from_slice(user.as_bytes());
-            auth_buf[2 + user.len()] = pass.len() as u8;
-            auth_buf[3 + user.len()..auth_len].copy_from_slice(pass.as_bytes());
-            stream
-                .write_all(&auth_buf[..auth_len])
-                .await
-                .map_err(MeowZError::Io)?;
+                let auth_len = 3 + user.len() + pass.len();
+                let mut auth_buf = [0u8; 515];
+                auth_buf[0] = AUTH_VERSION;
+                auth_buf[1] = user.len() as u8;
+                auth_buf[2..2 + user.len()].copy_from_slice(user.as_bytes());
+                auth_buf[2 + user.len()] = pass.len() as u8;
+                auth_buf[3 + user.len()..auth_len].copy_from_slice(pass.as_bytes());
+                stream
+                    .write_all(&auth_buf[..auth_len])
+                    .await
+                    .map_err(MeowZError::Io)?;
+                stream.flush().await.map_err(MeowZError::Io)?;
 
-            let mut auth_resp = [0u8; 2];
-            stream
-                .read_exact(&mut auth_resp)
-                .await
-                .map_err(MeowZError::Io)?;
+                let mut auth_resp = [0u8; 2];
+                stream
+                    .read_exact(&mut auth_resp)
+                    .await
+                    .map_err(MeowZError::Io)?;
 
-            if auth_resp[1] != AUTH_SUCCESS {
-                return Err(MeowZError::ProxyAuthFailed);
+                if auth_resp[1] != AUTH_SUCCESS {
+                    return Err(MeowZError::ProxyAuthFailed);
+                }
+            }
+            other => {
+                return Err(MeowZError::Proxy(format!(
+                    "socks5: server selected unsupported auth method {other:#04x}"
+                )));
             }
         }
 
@@ -374,6 +384,7 @@ impl Socks5Adapter {
             0, // DST.PORT 0
         ];
         stream.write_all(&req).await.map_err(MeowZError::Io)?;
+        stream.flush().await.map_err(MeowZError::Io)?;
 
         // Response header: VER REP RSV ATYP
         let mut resp_hdr = [0u8; 4];
@@ -3318,5 +3329,41 @@ mod tests {
             panic!("empty domain BND must error");
         };
         assert!(e.to_string().contains("empty domain"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn negotiate_rejects_unoffered_auth_and_unknown_methods_without_panicking() {
+        let adapter = make_adapter("127.0.0.1", 1080, None);
+
+        // Server selects username/password auth (0x02) even though client has no credentials.
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let srv = tokio::spawn(async move {
+            let mut hdr = [0u8; 3];
+            server.read_exact(&mut hdr).await.unwrap();
+            server
+                .write_all(&[VERSION, METHOD_USER_PASS])
+                .await
+                .unwrap();
+        });
+        let err = adapter
+            .negotiate_and_auth(&mut client)
+            .await
+            .expect_err("unoffered 0x02 must error, not panic");
+        assert!(matches!(err, MeowZError::Proxy(_)), "{err:?}");
+        srv.await.unwrap();
+
+        // Server selects an unknown method (0x99).
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let srv = tokio::spawn(async move {
+            let mut hdr = [0u8; 3];
+            server.read_exact(&mut hdr).await.unwrap();
+            server.write_all(&[VERSION, 0x99]).await.unwrap();
+        });
+        let err = adapter
+            .negotiate_and_auth(&mut client)
+            .await
+            .expect_err("unknown method must error");
+        assert!(matches!(err, MeowZError::Proxy(_)), "{err:?}");
+        srv.await.unwrap();
     }
 }
