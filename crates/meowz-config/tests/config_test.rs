@@ -4749,7 +4749,86 @@ strict-bogus-key: 1
     /// (Still not airtight: a field that never serializes leaves no mark.)
     #[test]
     fn raw_config_field_inventory_is_pinned() {
-        let v = serde_json::to_value(meowz_config::raw::RawConfig::default()).unwrap();
+        let empty = serde_json::to_value(meowz_config::raw::RawConfig::default()).unwrap();
+        assert!(
+            empty.as_object().unwrap().is_empty(),
+            "RawConfig::default() must omit every unset Option field on save: {empty}"
+        );
+
+        let populated = meowz_config::raw::RawConfig {
+            port: Some(0),
+            socks_port: Some(0),
+            mixed_port: Some(0),
+            allow_lan: Some(false),
+            bind_address: Some(String::new()),
+            mode: Some(String::new()),
+            log_level: Some(String::new()),
+            ipv6: Some(false),
+            external_controller: Some(String::new()),
+            external_controller_tls: Some(String::new()),
+            external_controller_unix: Some(String::new()),
+            external_controller_pipe: Some(String::new()),
+            external_controller_cors: Some(Default::default()),
+            tls: Some(Default::default()),
+            external_ui: Some(String::new()),
+            external_ui_name: Some(String::new()),
+            external_ui_url: Some(String::new()),
+            secret: Some(String::new()),
+            dns: Some(serde_saphyr::from_str("{}").unwrap()),
+            proxies: Some(Vec::new()),
+            proxy_groups: Some(Vec::new()),
+            proxy_providers: Some(Default::default()),
+            rules: Some(Vec::new()),
+            rule_providers: Some(Default::default()),
+            sub_rules: Some(Default::default()),
+            subscriptions: Some(Vec::new()),
+            strict: Some(false),
+            tproxy_port: Some(0),
+            redir_port: Some(0),
+            tproxy_sni: Some(false),
+            routing_mark: Some(0),
+            interface_name: Some(String::new()),
+            unified_delay: Some(false),
+            global_client_fingerprint: Some(String::new()),
+            global_ua: Some(String::new()),
+            tcp_connect_timeout: Some(0),
+            tcp_concurrent: Some(true),
+            find_process_mode: Some(Default::default()),
+            connection_notes: Some(false),
+            logbook: Some(Default::default()),
+            traffic_ledger: Some(Default::default()),
+            hosts: Some(Default::default()),
+            sniffer: Some(Default::default()),
+            listeners: Some(Vec::new()),
+            authentication: Some(Vec::new()),
+            skip_auth_prefixes: Some(Vec::new()),
+            lan_allowed_ips: Some(Vec::new()),
+            lan_disallowed_ips: Some(Vec::new()),
+            geodata: Some(Default::default()),
+            geox_url: Some(Default::default()),
+            geo_auto_update: Some(false),
+            geo_update_interval: Some(1),
+            geodata_mode: Some(false),
+            geodata_loader: Some(String::new()),
+            geosite_matcher: Some(String::new()),
+            tun: Some(Default::default()),
+            max_connections: Some(0),
+            tcp_keepalive: Some(true),
+            tcp_keepalive_idle: Some(1),
+            tcp_keepalive_interval: Some(1),
+            tcp_keepalive_probes: Some(1),
+            tcp_idle_timeout: Some(0),
+            firewall: Some(serde_json::Value::Bool(false)),
+            udp: Some(serde_json::Value::Bool(false)),
+            udp_timeout: Some(serde_json::Value::from(0)),
+            keep_alive_idle: Some(0),
+            keep_alive_interval: Some(0),
+            disable_keep_alive: Some(false),
+            profile: Some(Default::default()),
+            ntp: Some(Default::default()),
+            extra: Default::default(),
+        };
+        let v = serde_json::to_value(populated).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         let expected = [
             "allow-lan",
@@ -4782,13 +4861,14 @@ strict-bogus-key: 1
             "ipv6",
             "keep-alive-idle",
             "keep-alive-interval",
+            "lan-allowed-ips",
+            "lan-disallowed-ips",
             "listeners",
             "log-level",
             "logbook",
             "max-connections",
             "mixed-port",
             "mode",
-            // Typed `ntp:`/`profile:` sections (issue #974) — deliberate.
             "ntp",
             "port",
             "profile",
@@ -4801,6 +4881,7 @@ strict-bogus-key: 1
             "rules",
             "secret",
             "skip-auth-prefixes",
+            "sniffer",
             "socks-port",
             "strict",
             "sub-rules",
@@ -4826,12 +4907,6 @@ strict-bogus-key: 1
             "RawConfig serialized fields changed — confirm a new typed field \
              is deliberate; unknown keys must keep flowing into `extra`"
         );
-        let with_sniffer = serde_json::to_value(meowz_config::raw::RawConfig {
-            sniffer: Some(Default::default()),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(with_sniffer.as_object().unwrap().contains_key("sniffer"));
     }
 
     /// Unknown keys never block a load — a config carrying several of them
@@ -6878,8 +6953,39 @@ async fn external_ui_name_rejects_absolute_and_traversal() {
             "load_config_from_str must reject external-ui-name {bad:?}"
         );
     }
-    for good in [None, Some(""), Some("xd"), Some("sub/xd")] {
+    for good in [None, Some(""), Some("xd"), Some("sub/xd"), Some("xd/")] {
         meowz_config::validate_external_ui_name(good)
             .unwrap_or_else(|e| panic!("expected external-ui-name {good:?} to pass: {e}"));
     }
+}
+
+#[tokio::test]
+async fn external_ui_resolves_against_cache_dir_without_fusing_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw: meowz_config::raw::RawConfig = serde_saphyr::from_str(
+        "external-ui: ui\nexternal-ui-name: metacubexd/\nexternal-ui-url: https://example.com/ui.zip\n",
+    )
+    .unwrap();
+    let cfg = meowz_config::build_config(raw, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(cfg.api.external_ui, Some(dir.path().join("ui")));
+    assert_eq!(cfg.api.external_ui_name.as_deref(), Some("metacubexd"));
+    assert_eq!(
+        cfg.api.external_ui_url.as_deref(),
+        Some("https://example.com/ui.zip")
+    );
+
+    // Absolute `external-ui` is preserved verbatim.
+    let abs = dir.path().join("custom-ui");
+    let raw_abs: meowz_config::raw::RawConfig = serde_saphyr::from_str(&format!(
+        "external-ui: {}\nexternal-ui-name: yacd\n",
+        abs.display()
+    ))
+    .unwrap();
+    let cfg_abs = meowz_config::build_config(raw_abs, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(cfg_abs.api.external_ui, Some(abs));
+    assert_eq!(cfg_abs.api.external_ui_name.as_deref(), Some("yacd"));
 }

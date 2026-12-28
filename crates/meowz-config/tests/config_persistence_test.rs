@@ -860,6 +860,6 @@ fn explicit_merge_preserves_new_listener_unknown_fields_and_ordered_maps() {
     expected.mode = live.mode.clone();
     let merged = merge_raw_config(&base, disk, &live);
     assert!(raw_config_exact_eq(&merged, &expected));
-    expected.hosts = base.hosts.clone();
+    expected.hosts = base.hosts;
     assert!(!raw_config_exact_eq(&merged, &expected));
 }
