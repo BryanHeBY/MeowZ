@@ -305,8 +305,8 @@ fn test_metadata_pure_clears_extra_fields() {
         process_path: "/usr/bin/curl".into(),
         uid: Some(1000),
         dscp: Some(46),
-        src_geo_ip: vec!["US".into()],
-        dst_geo_ip: vec!["DE".into()],
+        src_geo_ip: vec!["US".into()].into(),
+        dst_geo_ip: vec!["DE".into()].into(),
         sniff_host: "sniffed.com".into(),
         in_name: "mixed-in".into(),
         in_port: 7890,
@@ -567,7 +567,26 @@ fn test_error_from_io() {
 /// stamps its own copy), so it cannot fold into the clones-shared
 /// `flow_lookup` payload; an inline `Option<SmolStr>` would instead
 /// cost every flow 24 B for a field rematch flows alone carry.
+///
+/// Origin and destination restrictions plus DNS provenance would take this
+/// to 280 B. Store both GeoIP lists as slices to remove 16 B of spare capacity.
 #[test]
-fn metadata_stays_272_bytes() {
-    assert_eq!(std::mem::size_of::<meowz_common::Metadata>(), 272);
+#[cfg(target_pointer_width = "64")]
+fn metadata_stays_264_bytes() {
+    assert_eq!(std::mem::size_of::<meowz_common::Metadata>(), 264);
+}
+
+#[test]
+fn metadata_preserves_geoip_labels_on_the_wire() {
+    let md = meowz_common::Metadata {
+        src_geo_ip: vec!["US".into(), "CA".into()].into(),
+        dst_geo_ip: vec!["DE".into()].into(),
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&md).unwrap();
+    assert_eq!(json["sourceGeoIP"], serde_json::json!(["US", "CA"]));
+    assert_eq!(json["destinationGeoIP"], serde_json::json!(["DE"]));
+    let decoded: meowz_common::Metadata = serde_json::from_value(json).unwrap();
+    assert_eq!(md.src_geo_ip, decoded.src_geo_ip);
+    assert_eq!(md.dst_geo_ip, decoded.dst_geo_ip);
 }

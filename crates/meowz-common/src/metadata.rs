@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 // M2 layout change (ADR-0011 T1/T4/T5):
 //   String fields → SmolStr (inline ≤23 B, heap-backed above that)
-//   Vec<String> geo-IP fields → Vec<SmolStr> (same 24-B struct, cheaper elements)
+//   Vec<String> geo-IP fields → Box<[SmolStr]> (16 B per slice on 64-bit)
 //   Option<String> in_user → Option<SmolStr>
 //   special_proxy/special_rules (2 × SmolStr, 48 B on every flow for a
 //   per-listener feature) → special_route: Option<Arc<InboundRouteOverride>>
@@ -72,10 +72,12 @@ pub struct Metadata {
         deserialize_with = "dscp_json::deserialize"
     )]
     pub dscp: Option<u8>,
+    /// Retain host-supplied GeoIP labels without paying for spare Vec capacity
+    /// on every connection. Empty boxed slices need no allocation.
     #[serde(rename = "sourceGeoIP")]
-    pub src_geo_ip: Vec<SmolStr>,
+    pub src_geo_ip: Box<[SmolStr]>,
     #[serde(rename = "destinationGeoIP")]
-    pub dst_geo_ip: Vec<SmolStr>,
+    pub dst_geo_ip: Box<[SmolStr]>,
     #[serde(rename = "sniffHost")]
     pub sniff_host: SmolStr,
     #[serde(rename = "inboundName")]
@@ -331,8 +333,8 @@ impl Default for Metadata {
             process_path: SmolStr::default(),
             uid: None,
             dscp: None,
-            src_geo_ip: Vec::new(),
-            dst_geo_ip: Vec::new(),
+            src_geo_ip: Default::default(),
+            dst_geo_ip: Default::default(),
             sniff_host: SmolStr::default(),
             in_name: SmolStr::default(),
             in_port: 0,
@@ -517,8 +519,8 @@ impl Metadata {
             process_path: self.process_path.clone(),
             uid: self.uid,
             dscp: self.dscp,
-            src_geo_ip: Vec::new(),
-            dst_geo_ip: Vec::new(),
+            src_geo_ip: Default::default(),
+            dst_geo_ip: Default::default(),
             // Sniffing may be enabled without overriding the dial. This
             // label is still useful to the API and the traffic ledger.
             sniff_host: self.sniff_host.clone(),
@@ -729,8 +731,8 @@ mod tests {
             dst_ip: Some("203.0.113.7".parse().unwrap()),
             src_port: 12345,
             dst_port: 443,
-            src_geo_ip: vec!["CN".into()],
-            dst_geo_ip: vec!["US".into()],
+            src_geo_ip: vec!["CN".into()].into(),
+            dst_geo_ip: vec!["US".into()].into(),
             host: "example.com".into(),
             process: "curl".into(),
             in_name: "mixed".into(),
@@ -971,14 +973,14 @@ mod tests {
     #[test]
     fn metadata_size_stays_at_adr0011_budget() {
         let size = std::mem::size_of::<Metadata>();
-        // The ADR-0011 budget is the 64-bit layout (224 bytes); 32-bit
+        // MeowZ retains GeoIP labels and DNS provenance (264 bytes); 32-bit
         // targets are smaller because pointers and usize fields halve.
         if cfg!(target_pointer_width = "64") {
-            assert_eq!(size, 224);
+            assert_eq!(size, 264);
         } else {
             assert!(
-                size <= 224,
-                "Metadata grew past the 224-byte budget: {size}"
+                size <= 264,
+                "Metadata grew past the 264-byte budget: {size}"
             );
         }
     }

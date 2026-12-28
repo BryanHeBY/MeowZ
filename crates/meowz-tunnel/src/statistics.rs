@@ -1,6 +1,6 @@
 // M2 layout change (ADR-0011 T2):
 //   id: String (24 B heap) → Uuid (16 B inline, −8 B)
-//   metadata: Metadata (272 B inline) → Arc<Metadata> (8 B thin-ptr, −264 B)
+//   metadata: Metadata (264 B inline) → Arc<Metadata> (8 B thin-ptr, −256 B)
 //     Closing a connection drops a refcount, not a 272 B drop chain.
 //   rule: String → SmolStr (inline ≤23 B, heap-backed above that, −8 B)
 //   rule_payload: String → SmolStr (same)
