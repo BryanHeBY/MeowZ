@@ -29,7 +29,10 @@
 # needs -Zbuild-std (nightly) or upstream zig changes; post-link section
 # removal cannot reclaim bytes inside PT_LOAD segments.
 [env]
-CFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
+# Use zstd-sys's compact decoder and limit inlining on the router target.
+# Keep every compression strategy, dictionary support and error strings.
+# The host build of the dashboard and other targets retain their defaults.
+CFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -DZSTD_NO_INLINE=1 -DHUF_FORCE_DECOMPRESS_X1=1 -DZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT=1"
 CXXFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
 CFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 CXXFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
