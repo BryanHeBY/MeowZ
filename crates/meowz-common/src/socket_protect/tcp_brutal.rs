@@ -11,7 +11,7 @@ use std::sync::Arc;
 // `dialer-proxy` that is the *front hop's* socket. meowz's socket helpers
 // already sit at that bottom: a mux session dial wrapped in
 // [`brutal_carrier_scope`] collects the `TcpStream` clone every
-// [`connect_tcp`] hands upward, and `apply_rate` sets the negotiated rate
+// [`super::connect_tcp`] hands upward, and `apply_rate` sets the negotiated rate
 // on each stash. This deliberately is a *separate* task-local from
 // `DIALER_OPTS`: a `dialer-proxy` front hop REPLACES the dialer-opts scope
 // for its own physical dial, while the carrier cell must survive that
@@ -22,7 +22,7 @@ use std::sync::Arc;
 // DNS-via-proxy dial opens never land in a carrier's set.
 
 /// The kernel TCP sockets one brutal-enabled mux session dial opened,
-/// stashed by [`connect_tcp`] (Linux only — elsewhere the cell stays empty
+/// stashed by [`super::connect_tcp`] (Linux only — elsewhere the cell stays empty
 /// and [`apply_rate`](BrutalCarrier::apply_rate) is the upstream stub's
 /// behavior). The stash holds `dup`'d fd handles of the same kernel
 /// sockets — so the set stays referencable after the dial wraps each
@@ -110,7 +110,7 @@ tokio::task_local! {
 }
 
 /// Run `fut` with the carrier cell set to `carrier`: `Some` collects every
-/// [`connect_tcp`] socket the dial opens (the scope a brutal-enabled mux
+/// [`super::connect_tcp`] socket the dial opens (the scope a brutal-enabled mux
 /// client installs around its session dial); `None` shadows an outer cell
 /// so a *non-brutal* mux session's dial cannot feed a rear node's carrier
 /// under `dialer-proxy` mux-over-mux — Go's "nested multiplexing is not

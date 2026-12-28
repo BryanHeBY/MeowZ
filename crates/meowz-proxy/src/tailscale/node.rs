@@ -1837,7 +1837,7 @@ async fn bind_underlay_sockets(
         enlarge_send_buffer(&sock);
         BridgedEndpoint::unconnected(sock)
             .inspect_err(|err| {
-                tracing::warn!("tailscale {}: UDP bridge {addr} failed: {err}", cfg.name)
+                tracing::warn!("tailscale {}: UDP bridge {addr} failed: {err}", cfg.name);
             })
             .ok()
     };

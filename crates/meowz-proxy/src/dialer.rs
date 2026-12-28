@@ -782,6 +782,7 @@ mod packet_conn_socket {
     /// that can carry settlement obligations beyond enqueueing. Kept in this
     /// crate because `meowz-transport` is a leaf and cannot name proxy/common
     /// write types.
+    #[cfg(any(feature = "hysteria2", feature = "masque"))]
     pub(crate) trait TrackedSocketIo: SocketIo {
         fn tracked_write_capability(&self) -> bool {
             false
@@ -1626,6 +1627,7 @@ mod packet_conn_socket {
         }
     }
 
+    #[cfg(any(feature = "hysteria2", feature = "masque"))]
     impl TrackedSocketIo for PacketConnSocket {
         fn tracked_write_capability(&self) -> bool {
             // A synchronous-poll conn is itself the final local-socket
@@ -1663,7 +1665,9 @@ mod packet_conn_socket {
     feature = "trusttunnel-h3",
     feature = "masque"
 ))]
-pub(crate) use packet_conn_socket::{PacketConnSocket, TrackedSocketIo};
+pub(crate) use packet_conn_socket::PacketConnSocket;
+#[cfg(any(feature = "hysteria2", feature = "masque"))]
+pub(crate) use packet_conn_socket::TrackedSocketIo;
 
 /// Add the front hop of a `dialer-proxy` dial to the current connection's
 /// notes, e.g. `Dialing ss.example.com:8443 via dialer-proxy fast → HK-01

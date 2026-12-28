@@ -2178,7 +2178,7 @@ mod tests {
             None,
         ));
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("flow timed out")
             .unwrap();

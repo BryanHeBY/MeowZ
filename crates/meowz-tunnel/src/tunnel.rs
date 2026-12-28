@@ -5318,7 +5318,15 @@ mod tests {
     #[test]
     fn ambiguous_dns_keeps_rules_and_dial_but_reports_ip_or_flow_sniff() {
         use meowz_common::metadata::HostSource;
-        let tunnel = test_tunnel();
+        // Only transparent inbounds in mapping mode consume reverse-cache hints.
+        let tunnel = Tunnel::new(Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Mapping,
+            DomainTrie::new(),
+            true,
+            true,
+        )));
         let inner = tunnel.inner();
         for literal in ["192.0.2.33", "2001:db8::33"] {
             let ip = literal.parse().unwrap();
@@ -5330,6 +5338,7 @@ mod tests {
             for network in [Network::Tcp, Network::Udp] {
                 let mut md = Metadata {
                     network,
+                    conn_type: meowz_common::ConnType::Tun,
                     dst_ip: Some(ip),
                     dst_port: 443,
                     ..Metadata::default()

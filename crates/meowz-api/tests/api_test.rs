@@ -17891,7 +17891,7 @@ mod upgrade_ui_tests {
             .await
             .unwrap();
         assert_eq!(before.status(), StatusCode::OK);
-        assert!(resp_text(before).await.contains("<title>meow-rs</title>"));
+        assert!(resp_text(before).await.contains("<title>MeowZ</title>"));
 
         // Upgrade populates the directory on disk.
         let upgrade = app

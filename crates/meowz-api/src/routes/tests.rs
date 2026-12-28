@@ -2194,9 +2194,10 @@ mod managed_fallback_geoip_tests {
         let fallback_task = tokio::spawn(serve(fallback, DOMESTIC));
         let prepared =
             meowz_config::PreparedFallbackGeoIp::from_bytes(COUNTRY_DB.to_vec()).unwrap();
-        let initial = meowz_config::build_config_with_fallback_geoip(raw, None, &prepared)
-            .await
-            .unwrap();
+        let initial =
+            meowz_config::build_config_with_fallback_geoip(raw, Some(local.path()), &prepared)
+                .await
+                .unwrap();
         let tunnel = Tunnel::new(Arc::clone(&initial.dns.resolver));
         let raw = Arc::new(RwLock::new(initial.raw));
         let factory = || {
@@ -2205,7 +2206,13 @@ mod managed_fallback_geoip_tests {
                 None,
                 Some("test-managed".into()),
                 Default::default(),
-                None,
+                Some(
+                    local
+                        .path()
+                        .join("config.yaml")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
                 Arc::clone(&raw),
                 broadcast::channel(8).0,
                 Default::default(),
