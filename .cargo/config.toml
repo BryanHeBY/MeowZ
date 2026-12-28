@@ -33,12 +33,6 @@ CFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind
 CXXFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
 CFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 CXXFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
-
-# Factor identical instruction tails in the AArch64 router binary. Keep the
-# normal speed profiles for per-packet dependencies and other platforms.
-[target.aarch64-unknown-linux-musl]
-rustflags = [
-    "-Cllvm-args=--enable-machine-outliner=always",
-    "-Cllvm-args=--enable-linkonceodr-outlining",
-    "-Cllvm-args=--machine-outliner-reruns=2",
-]
+# libmimalloc-sys defaults DEP_ATOMIC to "atomic" on 32-bit linux/arm (for armv6),
+# but armv7 lowers atomics in hardware and Zig's glibc sysroot ships no libatomic.so.
+DEP_ATOMIC = "c"
