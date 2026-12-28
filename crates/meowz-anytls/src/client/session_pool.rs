@@ -305,8 +305,8 @@ async fn cleanup_expired_sessions(
     );
     let mut to_remove = Vec::new();
     let mut kept = 0;
-    // Oldest first, preserving the existing minimum and keeping live streams.
-    for (seq, pooled) in sessions.iter() {
+    // Count recent idle sessions toward the minimum before retaining expired ones.
+    for (seq, pooled) in sessions.iter().rev() {
         if !pooled.session.is_closed()
             && (now.saturating_duration_since(pooled.idle_since) < config.idle_timeout
                 || kept < config.min_idle_sessions
@@ -441,6 +441,23 @@ mod tests {
         let pool = SessionPool::new();
         let session = pool.get_idle_session().await;
         assert!(session.is_none());
+    }
+
+    #[tokio::test]
+    async fn fresh_idle_session_counts_toward_minimum_before_expired_one() {
+        let pool = SessionPool::new();
+        pool.stop_cleanup_task().await;
+        pool.add_idle_session(test_session(1)).await;
+        pool.add_idle_session(test_session(2)).await;
+        pool.idle_sessions
+            .write()
+            .await
+            .get_mut(&1)
+            .unwrap()
+            .idle_since -= Duration::from_secs(90);
+        pool.cleanup_expired().await;
+        assert_eq!(pool.idle_count().await, 1);
+        assert_eq!(pool.get_idle_session().await.unwrap().seq(), 2);
     }
 
     fn test_session(seq: u64) -> Arc<Session> {

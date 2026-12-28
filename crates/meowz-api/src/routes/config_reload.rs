@@ -34,10 +34,10 @@ pub(super) async fn spawn_tun_from_raw(
     binding: Option<OutboundBinding>,
     setup_resolver: &meowz_dns::Resolver,
 ) -> Result<Option<meowz_tunnel::TunHandle>, String> {
-    let tun_cfg = match meowz_config::parse_tun_config(
+    let tun_cfg = match meowz_config::parse_tun_config_with_dns(
         raw.tun.as_ref(),
         raw.max_connections,
-        raw.fake_ip_range(),
+        raw.dns.as_ref(),
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -174,9 +174,11 @@ pub(super) fn tun_wants_local_dns_bind(
     raw: &RawConfig,
     setup_resolver: &meowz_dns::Resolver,
 ) -> bool {
-    let Ok(tun_cfg) =
-        meowz_config::parse_tun_config(raw.tun.as_ref(), raw.max_connections, raw.fake_ip_range())
-    else {
+    let Ok(tun_cfg) = meowz_config::parse_tun_config_with_dns(
+        raw.tun.as_ref(),
+        raw.max_connections,
+        raw.dns.as_ref(),
+    ) else {
         return false;
     };
     tun_cfg.dns_hijack && tun_cfg.auto_route && setup_resolver.fake_ip_v4_gateway().is_some()
@@ -268,15 +270,19 @@ pub(super) struct PublishReceipt {
     /// `tun.enable` was rolled back inside the committed document.
     pub(super) tun: Result<(), String>,
     /// A prerequisite failed, rejecting the entire candidate before publication.
-    pub(super) blocked: Option<String>,
+    pub(super) blocked: Option<(StatusCode, String)>,
 }
 
 impl PublishReceipt {
     fn rejected(message: String) -> Self {
+        Self::blocked(StatusCode::SERVICE_UNAVAILABLE, message)
+    }
+
+    fn blocked(status: StatusCode, message: String) -> Self {
         Self {
             dropped: 0,
             tun: Ok(()),
-            blocked: Some(message),
+            blocked: Some((status, message)),
         }
     }
 }
@@ -481,6 +487,27 @@ pub(super) async fn swap_config_and_reconcile_tun(
         .map_or_else(|| state.tunnel.resolver(), |dns| Arc::clone(&dns.resolver));
 
     let tun_will_spawn = new_enable && (!old_enable || fake_ip_changed || tun_changed);
+    if tun_will_spawn
+        && candidate
+            .tun
+            .as_ref()
+            .is_some_and(|t| t.route_exclude_address.is_some())
+    {
+        // Even a forced reload must check exclusions against the actual proposed
+        // pools before retiring the live TUN or releasing its DNS socket.
+        if let Ok(tun) = meowz_config::parse_tun_config(
+            candidate.tun.as_ref(),
+            candidate.max_connections,
+            candidate.fake_ip_range(),
+        ) {
+            if let Err(error) = tun.check_resolver_exclusions(&setup_resolver) {
+                return PublishReceipt::blocked(
+                    StatusCode::BAD_REQUEST,
+                    format!("tun config error: {error}"),
+                );
+            }
+        }
+    }
     let mut dns_plan = match &publish.dns {
         Some(_) if !manages_listeners => Some(DnsListenPlan::Remove),
         Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
@@ -513,7 +540,7 @@ pub(super) async fn swap_config_and_reconcile_tun(
         return PublishReceipt {
             dropped: 0,
             tun: Ok(()),
-            blocked: Some(TUN_ACQUISITION_HELD.into()),
+            blocked: Some((StatusCode::SERVICE_UNAVAILABLE, TUN_ACQUISITION_HELD.into())),
         };
     }
     // The installed Linux generation owns its cleanup until all required
@@ -526,8 +553,9 @@ pub(super) async fn swap_config_and_reconcile_tun(
             return PublishReceipt {
                 dropped: 0,
                 tun: Ok(()),
-                blocked: Some(format!(
-                    "installed TUN cleanup {cleanup:?}; retaining current config"
+                blocked: Some((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("installed TUN cleanup {cleanup:?}; retaining current config"),
                 )),
             };
         }
@@ -668,7 +696,10 @@ pub(super) async fn swap_config_and_reconcile_tun(
                 return PublishReceipt {
                     dropped: 0,
                     tun: Ok(()),
-                    blocked: Some("Linux TUN startup fenced; retaining current config".into()),
+                    blocked: Some((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Linux TUN startup fenced; retaining current config".into(),
+                    )),
                 };
             };
             Some(permit)
@@ -1542,12 +1573,12 @@ pub(super) async fn put_configs(
     // parse — leaving TUN down on a 204. `force` degrades to an error log
     // like the dns arm below; the restart's rollback still prevents a
     // false `enable`. This is a raw-level gate (section + `max-connections`
-    // + `fake-ip-range` — no built artifacts), so it runs with the other
+    // + DNS pool settings — no built artifacts), so it runs with the other
     // local gates BEFORE the ECH pre-resolution opens sockets.
-    if let Err(e) = meowz_config::parse_tun_config(
+    if let Err(e) = meowz_config::parse_tun_config_with_dns(
         raw_config.tun.as_ref(),
         raw_config.max_connections,
-        raw_config.fake_ip_range(),
+        raw_config.dns.as_ref(),
     ) {
         if force {
             tracing::error!("config reload forced despite tun config error: {e}");
@@ -2145,8 +2176,8 @@ pub(super) async fn put_configs(
             receipt
         })
         .await;
-        if let Some(message) = receipt.blocked {
-            return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, &message);
+        if let Some((status, message)) = receipt.blocked {
+            return reload_rejected(status, &message);
         }
         logbook::event(
             logbook::kind::CONFIG_RELOAD,
@@ -2391,8 +2422,8 @@ pub(super) async fn put_configs(
         receipt
     })
     .await;
-    if let Some(message) = receipt.blocked {
-        return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, &message);
+    if let Some((status, message)) = receipt.blocked {
+        return reload_rejected(status, &message);
     }
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();

@@ -49,6 +49,7 @@ pub(crate) unsafe fn settings(config: *const AttachmentConfig) -> Result<Setting
         inet6_address: v6,
         auto_route: false,
         route_scope: TunRouteScope::FakeIp,
+        route_exclude_address: Vec::new(),
         outbound_interface: None,
         dns_hijack: config.flags & DNS_HIJACK != 0,
         udp_timeout: Duration::from_secs(60),

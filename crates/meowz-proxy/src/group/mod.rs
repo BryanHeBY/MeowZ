@@ -800,7 +800,10 @@ tokio::task_local! {
     static DIAL_PICK: DialPick;
 }
 
+type DialPicks = smallvec::SmallVec<[Arc<dyn Proxy>; 1]>;
+
 struct DialPick {
+    chain: Option<RefCell<DialPicks>>,
     /// The `dialer-proxy` nesting depth the dial started at. Groups dialled
     /// deeper are on a front hop's path, not the connection's.
     depth: usize,
@@ -836,6 +839,7 @@ pub async fn watch_dial_pick<T>(dial: impl Future<Output = T>) -> (T, Option<Arc
 /// Like `watch_dial_pick`, with telemetry for the adaptive path that won.
 pub async fn observe_connection_dial<T>(dial: impl Future<Output = T>) -> (T, DialObservation) {
     let watch = DialPick {
+        chain: None,
         depth: crate::dialer::chain_depth(),
         result: RefCell::default(),
     };
@@ -847,10 +851,38 @@ pub async fn observe_connection_dial<T>(dial: impl Future<Output = T>) -> (T, Di
         .await
 }
 
-fn note_dial_pick(member: &Arc<dyn Proxy>) {
+/// Observe the committed route without altering the choice or per-flow accounting.
+pub async fn watch_dial_chain<T>(dial: impl Future<Output = T>) -> (T, DialPicks) {
+    let watch = DialPick {
+        depth: crate::dialer::chain_depth(),
+        result: RefCell::default(),
+        chain: Some(RefCell::default()),
+    };
+    DIAL_PICK
+        .scope(watch, async {
+            let output = dial.await;
+            (
+                output,
+                DIAL_PICK.with(|watch| watch.chain.as_ref().expect("chain observer").take()),
+            )
+        })
+        .await
+}
+
+fn note_dial_pick(group: &str, member: &Arc<dyn Proxy>) {
     let _ = DIAL_PICK.try_with(|watch| {
         if watch.depth == crate::dialer::chain_depth() {
-            watch.result.borrow_mut().member = Some(Arc::clone(member));
+            if let Some(chain) = &watch.chain {
+                let mut picks = chain.borrow_mut();
+                let keep = picks
+                    .iter()
+                    .rposition(|p| p.name() == group)
+                    .map_or(0, |i| i + 1);
+                picks.truncate(keep);
+                picks.push(Arc::clone(member));
+            } else {
+                watch.result.borrow_mut().member = Some(Arc::clone(member));
+            }
         }
     });
 }
@@ -864,6 +896,11 @@ fn commit_adaptive_pick(
     let _ = MEMBER_DIAL.try_with(|outer| outer.pick.replace(Some(Arc::clone(&member))));
     let _ = DIAL_PICK.try_with(|watch| {
         if watch.depth == crate::dialer::chain_depth() {
+            if let Some(chain) = &watch.chain {
+                chain
+                    .borrow_mut()
+                    .push(Arc::clone(observed.member.as_ref().unwrap_or(&member)));
+            }
             *watch.result.borrow_mut() = DialObservation {
                 member: observed.member.or(Some(member)),
                 adaptive_flow: flow.or(observed.adaptive_flow),
@@ -922,7 +959,7 @@ impl<'a> DialAttempt<'a> {
     ) -> meowz_common::Result<T> {
         // The member dial enclosing this one learns which member was taken.
         let _ = MEMBER_DIAL.try_with(|outer| outer.pick.replace(Some(Arc::clone(self.member))));
-        note_dial_pick(self.member);
+        note_dial_pick(self.group_name, self.member);
         let deadline = self.deadline;
         let member = self.member.name();
         let (result, (front_failed, chain)) = MEMBER_DIAL

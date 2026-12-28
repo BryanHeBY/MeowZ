@@ -1554,6 +1554,8 @@ struct TunFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_route: Option<RawAutoRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    route_exclude_address: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     outbound_interface: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dns_hijack: Option<Vec<String>>,
@@ -1579,6 +1581,7 @@ impl TunFields {
             inet4_address: reported_inet4(tun.inet4_address),
             inet6_address: tun.inet6_address,
             auto_route: tun.auto_route,
+            route_exclude_address: tun.route_exclude_address,
             outbound_interface: tun.outbound_interface,
             dns_hijack: tun.dns_hijack,
             udp_timeout: tun.udp_timeout,
@@ -1601,6 +1604,7 @@ impl TunFields {
         merge(&mut tun.inet4_address, self.inet4_address);
         merge(&mut tun.inet6_address, self.inet6_address);
         merge(&mut tun.auto_route, self.auto_route);
+        merge(&mut tun.route_exclude_address, self.route_exclude_address);
         merge(&mut tun.outbound_interface, self.outbound_interface);
         merge(&mut tun.dns_hijack, self.dns_hijack);
         merge(&mut tun.udp_timeout, self.udp_timeout);
@@ -1776,9 +1780,11 @@ async fn update_configs(
             let raw = state.raw_config.read();
             let mut tun = raw.tun.clone().unwrap_or_default();
             patch.merge_into(&mut tun);
-            if let Err(e) =
-                meowz_config::parse_tun_config(Some(&tun), raw.max_connections, raw.fake_ip_range())
-            {
+            if let Err(e) = meowz_config::parse_tun_config_with_dns(
+                Some(&tun),
+                raw.max_connections,
+                raw.dns.as_ref(),
+            ) {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({ "message": format!("tun config error: {e}") })),
@@ -1882,8 +1888,8 @@ async fn update_configs(
                 Some(prior),
             )
             .await;
-            if let Some(message) = receipt.blocked {
-                return msg_err(StatusCode::SERVICE_UNAVAILABLE, &message);
+            if let Some((status, message)) = receipt.blocked {
+                return msg_err(status, &message);
             }
             if let Err(e) = receipt.tun {
                 return (
@@ -2805,10 +2811,10 @@ async fn commit_raw_candidate(
                 || !dns_inputs_equal(&committed, &candidate))
     };
     if restarts_tun {
-        meowz_config::parse_tun_config(
+        meowz_config::parse_tun_config_with_dns(
             candidate.tun.as_ref(),
             candidate.max_connections,
-            candidate.fake_ip_range(),
+            candidate.dns.as_ref(),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("tun config error: {e}")))?;
         meowz_config::sniffer_config_from_raw(&candidate).map_err(|e| {
@@ -2850,8 +2856,8 @@ async fn commit_raw_candidate(
         receipt
     })
     .await;
-    if let Some(message) = receipt.blocked {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, message));
+    if let Some((status, message)) = receipt.blocked {
+        return Err((status, message));
     }
     Ok(lane)
 }
@@ -2942,11 +2948,15 @@ fn tun_reconcile_differs(old: &RawConfig, candidate: &RawConfig) -> bool {
         return false;
     }
     match (
-        meowz_config::parse_tun_config(old.tun.as_ref(), old.max_connections, old.fake_ip_range()),
-        meowz_config::parse_tun_config(
+        meowz_config::parse_tun_config_with_dns(
+            old.tun.as_ref(),
+            old.max_connections,
+            old.dns.as_ref(),
+        ),
+        meowz_config::parse_tun_config_with_dns(
             candidate.tun.as_ref(),
             candidate.max_connections,
-            candidate.fake_ip_range(),
+            candidate.dns.as_ref(),
         ),
     ) {
         (Ok(o), Ok(n)) => {

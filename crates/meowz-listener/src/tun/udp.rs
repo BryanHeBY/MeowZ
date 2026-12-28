@@ -30,7 +30,7 @@ use meowz_dns::server::{
     LocalAnswer, LocalResponse, WireResolver,
 };
 use meowz_lwip::UdpSocket;
-use meowz_tunnel::{udp::UdpFlushWatch, MatchedRule, ResolvedTarget, Tunnel, UsingProxy};
+use meowz_tunnel::{udp::UdpFlushWatch, MatchedRule, Tunnel, UsingProxy};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
@@ -891,24 +891,19 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
         target = inner.resolve_proxy_lazy(&mut metadata) => target,
     };
-    let Some(ResolvedTarget {
-        adapter: proxy,
-        rule_name,
-        rule_payload,
-        route: _route,
-    }) = target
-    else {
+    let Some(target) = target else {
         drop_held(&held);
         return Err(format!(
             "no matching rule for {}",
             metadata.remote_address()
         ));
     };
+    let proxy = &target.adapter;
     info!(
         "UDP {} --> {} match {} using {}",
         src,
         metadata.remote_address(),
-        MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
+        MatchedRule::new(&target.rule_name, &target.rule_payload, proxy.name()),
         UsingProxy::new(proxy.as_ref(), &metadata)
     );
 
@@ -921,7 +916,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = crate::udp_route::dial(inner, &proxy, &mut metadata, Some(dst), hosts_override) => result,
+        result = crate::udp_route::dial(inner, &target, &mut metadata, Some(dst), hosts_override) => result,
     };
     let (conn, dst_addr) = match dialed {
         Ok((conn, dst_addr)) => (
@@ -934,10 +929,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
     };
     let _conn_guard = crate::udp_guard::ConnGuard(Arc::clone(&conn));
-    // `_route` exists to pin the route-table generation across the dial
+    // `target` pins the route-table generation across the dial
     // only — a long-lived flow must not keep its dial-time generation
     // alive across config reloads.
-    drop(_route);
+    drop(target);
     if flush.is_flushed() {
         drop_held(&held);
         return Ok(());
@@ -987,6 +982,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     // reply is delivered as coming from `dst`.
     let idle = sleep_until(next_deadline(udp_timeout));
     tokio::pin!(idle);
+    let mut closed = conn.controller_closed();
     let result = 'flow: {
         // The held Initials go upstream first — through the same nested
         // select! the steady-state loop below uses: a stream-framed conn
@@ -1017,6 +1013,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
         loop {
             tokio::select! {
+                () = &mut closed => break Ok(()),
                 () = &mut idle => break Ok(()), // idle-timeout eviction
                 // Outbound sessions flushed (issue #695): end the flow; the
                 // client's next datagram opens a fresh one with a fresh dial.
@@ -1456,6 +1453,7 @@ mod tests {
                 ..Default::default()
             },
         ));
+        let stats = Arc::clone(tunnel.statistics());
         let task = tokio::spawn(run_udp(
             tunnel,
             UdpIo::Direct { incoming, replies },
@@ -1478,6 +1476,10 @@ mod tests {
             tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap(),
             Some((b"hosts".to_vec(), claimed, client))
         );
+        let rows = stats.active_connections();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metadata.host.as_str(), HOST);
+        assert_eq!(rows[0].metadata.dst_ip, Some(dst.ip()));
         assert_no_dns_query(&dns);
         drop(tx);
         tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();

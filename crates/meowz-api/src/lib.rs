@@ -116,6 +116,7 @@ pub fn tun_config_to_listener_config(
         inet4_address: tun.inet4_address,
         inet6_address: tun.inet6_address,
         auto_route: tun.auto_route,
+        route_exclude_address: tun.route_exclude_address.clone(),
         route_scope: match tun.route_mode {
             meowz_config::TunRouteMode::FakeIp => meowz_listener::TunRouteScope::FakeIp,
             meowz_config::TunRouteMode::Global => meowz_listener::TunRouteScope::Global,

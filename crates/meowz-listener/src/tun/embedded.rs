@@ -433,6 +433,7 @@ mod tests {
             inet6_address: None,
             auto_route: false,
             route_scope: TunRouteScope::Global,
+            route_exclude_address: Vec::new(),
             outbound_interface: None,
             dns_hijack: false,
             udp_timeout: Duration::from_secs(60),

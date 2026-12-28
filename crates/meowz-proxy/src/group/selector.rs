@@ -238,7 +238,7 @@ impl ProxyAdapter for SelectorGroup {
         // Report the member the dial goes through *now* — a later
         // re-selection must not rename the flow that already committed
         // (issue #974 review).
-        super::note_dial_pick(&proxy);
+        super::note_dial_pick(&self.name, &proxy);
         proxy.dial_tcp(metadata).await
     }
 
@@ -246,7 +246,7 @@ impl ProxyAdapter for SelectorGroup {
         let lease_key = self as *const Self as usize;
         let proxy = super::udp_pick_with_lease(lease_key, || self.selected_proxy())
             .ok_or_else(|| MeowZError::Proxy("no proxy selected".into()))?;
-        super::note_dial_pick(&proxy);
+        super::note_dial_pick(&self.name, &proxy);
         proxy.dial_udp(metadata).await
     }
 

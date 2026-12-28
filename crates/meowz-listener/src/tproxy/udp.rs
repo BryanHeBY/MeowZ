@@ -66,6 +66,151 @@ pub(super) mod flow {
         Option<meowz_common::packet_epoch::PacketEpoch>,
     );
 
+    use std::{future::Future, io};
+    use tokio::net::UdpSocket;
+    use tracing::warn;
+
+    const SOCKET_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+    enum InboundFrame {
+        Queued(Vec<u8>),
+        Direct(usize),
+    }
+    pub(super) enum ReplyOutcome {
+        Sent,
+        Dropped,
+        #[cfg_attr(not(test), allow(dead_code, reason = "exercised by channel test peer"))]
+        Closed,
+    }
+
+    pub(super) trait ClientPeer: Send + 'static {
+        fn prepare(&mut self, _orig_dst: SocketAddr, _client: SocketAddr) {}
+
+        fn send_reply(
+            &mut self,
+            data: &[u8],
+            orig_dst: SocketAddr,
+            client: SocketAddr,
+        ) -> impl Future<Output = ReplyOutcome> + Send;
+
+        fn recv_direct(&mut self, buf: &mut [u8]) -> impl Future<Output = usize> + Send;
+    }
+
+    #[cfg(test)]
+    impl ClientPeer for mpsc::Sender<ReplyMsg> {
+        async fn send_reply(
+            &mut self,
+            data: &[u8],
+            orig_dst: SocketAddr,
+            client: SocketAddr,
+        ) -> ReplyOutcome {
+            match self.try_send((data.to_vec(), orig_dst, client, None)) {
+                Ok(()) => ReplyOutcome::Sent,
+                Err(mpsc::error::TrySendError::Full(_)) => ReplyOutcome::Dropped,
+                Err(mpsc::error::TrySendError::Closed(_)) => ReplyOutcome::Closed,
+            }
+        }
+
+        async fn recv_direct(&mut self, _buf: &mut [u8]) -> usize {
+            std::future::pending().await
+        }
+    }
+
+    pub(super) struct SocketPeer<F> {
+        make_socket: F,
+        socket: Option<UdpSocket>,
+        failed_at: Option<Instant>,
+    }
+
+    impl<F> SocketPeer<F>
+    where
+        F: FnMut(SocketAddr, SocketAddr) -> io::Result<UdpSocket> + Send + 'static,
+    {
+        pub(super) fn new(make_socket: F) -> Self {
+            Self {
+                make_socket,
+                socket: None,
+                failed_at: None,
+            }
+        }
+
+        fn ensure_socket(
+            &mut self,
+            orig_dst: SocketAddr,
+            client: SocketAddr,
+        ) -> Option<&UdpSocket> {
+            if self.socket.is_none() {
+                if self
+                    .failed_at
+                    .is_some_and(|t| t.elapsed() < SOCKET_RETRY_BACKOFF)
+                {
+                    return None;
+                }
+                match (self.make_socket)(orig_dst, client) {
+                    Ok(sock) => {
+                        self.failed_at = None;
+                        self.socket = Some(sock);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "tproxy UDP: cannot open transparent client socket {orig_dst} <-> {client}: {e}"
+                        );
+                        self.failed_at = Some(Instant::now());
+                        return None;
+                    }
+                }
+            }
+            self.socket.as_ref()
+        }
+    }
+
+    impl<F> ClientPeer for SocketPeer<F>
+    where
+        F: FnMut(SocketAddr, SocketAddr) -> io::Result<UdpSocket> + Send + 'static,
+    {
+        fn prepare(&mut self, orig_dst: SocketAddr, client: SocketAddr) {
+            let _ = self.ensure_socket(orig_dst, client);
+        }
+
+        async fn send_reply(
+            &mut self,
+            data: &[u8],
+            orig_dst: SocketAddr,
+            client: SocketAddr,
+        ) -> ReplyOutcome {
+            let Some(sock) = self.ensure_socket(orig_dst, client) else {
+                return ReplyOutcome::Dropped;
+            };
+            match sock.send(data).await {
+                Ok(_) => ReplyOutcome::Sent,
+                Err(e) => {
+                    debug!("tproxy UDP reply {orig_dst} -> {client}: {e}");
+                    ReplyOutcome::Dropped
+                }
+            }
+        }
+
+        async fn recv_direct(&mut self, buf: &mut [u8]) -> usize {
+            loop {
+                let Some(sock) = &self.socket else {
+                    return std::future::pending().await;
+                };
+                match sock.recv(buf).await {
+                    Ok(n) => return n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::ConnectionRefused
+                        ) => {}
+                    Err(e) => {
+                        debug!("tproxy UDP direct recv: {e}");
+                        self.socket = None;
+                        self.failed_at = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
     /// Everything a flow needs that is not the channels — the tuple key,
     /// its idle timeout, and the listener identity for metadata.
     pub(super) struct FlowCtx {
@@ -88,11 +233,11 @@ pub(super) mod flow {
     ///
     /// `queued_bytes` tracks this flow's share of the inbound queue; it is
     /// decremented as datagrams are dequeued and dies with the flow.
-    pub(super) async fn relay_udp_flow(
+    pub(super) async fn relay_udp_flow<P: ClientPeer>(
         tunnel: Tunnel,
         mut rx: mpsc::Receiver<Vec<u8>>,
         queued_bytes: Arc<AtomicUsize>,
-        reply_tx: mpsc::Sender<ReplyMsg>,
+        mut peer: P,
         ctx: FlowCtx,
     ) -> Result<(), String> {
         let FlowCtx {
@@ -197,34 +342,31 @@ pub(super) mod flow {
             let hosts_override = crate::udp_route::resolve_hosts_override(inner, &mut metadata)
                 .await
                 .map_err(|e| e.to_string())?;
-            let Some(meowz_tunnel::ResolvedTarget {
-                adapter: proxy,
-                rule_name,
-                rule_payload,
-                route: _route,
-            }) = inner.resolve_proxy_lazy(&mut metadata).await
-            else {
+            let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
                 return Err(format!(
                     "no matching rule for {}",
                     metadata.remote_address()
                 ));
             };
+            let proxy = &target.adapter;
+            let rule_name = &target.rule_name;
+            let rule_payload = &target.rule_payload;
             info!(
                 "UDP {client} --> {orig_dst} match {} using {}",
-                MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
+                MatchedRule::new(rule_name, rule_payload, proxy.name()),
                 UsingProxy::new(proxy.as_ref(), &metadata)
             );
             let flush = inner.udp_flush_watch();
             let (conn, dst_addr) = crate::udp_route::dial(
                 inner,
-                &proxy,
+                &target,
                 &mut metadata,
                 Some(orig_dst),
                 hosts_override,
             )
             .await
             .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?;
-            drop(_route);
+            drop(target);
             (Arc::from(conn), dst_addr, flush)
         } else {
             // UDP keeps the eager pre_resolve (no lazy enrichment): transports
@@ -286,7 +428,7 @@ pub(super) mod flow {
             let flush = inner.udp_flush_watch();
             let conn: Arc<dyn meowz_common::ProxyPacketConn> = Arc::from(
                 inner
-                    .dial_udp(proxy.as_ref(), &metadata)
+                    .dial_udp_routed(proxy.as_ref(), &metadata, &rule_name, &rule_payload)
                     .await
                     .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
             );
@@ -322,71 +464,79 @@ pub(super) mod flow {
         });
         let _reply_guard = crate::udp_guard::AbortOnDrop(reply_task.abort_handle());
 
+        peer.prepare(orig_dst, client);
+        let mut direct_buf = vec![0u8; DATAGRAM_BUF];
         let idle = sleep_until(next_deadline(udp_timeout));
         tokio::pin!(idle);
+        let mut closed = conn.controller_closed();
         let result = loop {
-            tokio::select! {
-                () = &mut idle => break Ok(()), // idle-timeout eviction
-                // Outbound sessions flushed (issue #695): end the flow; the
-                // client's next datagram opens a fresh one with a fresh dial.
+            let frame = tokio::select! {
+                () = &mut closed => break Ok(()),
+                () = &mut idle => break Ok(()),
                 () = flush.flushed() => break Ok(()),
                 queued = async { match held.pop_front() { Some(data) => Some(data), None => rx.recv().await } } => match queued {
                     Some(data) => {
                         queued_bytes.fetch_sub(data.len(), Ordering::Relaxed);
-                        // Drive write_packet in a nested select! so idle
-                        // expiry, flush and a dead reply reader can cancel
-                        // a blocked write (PR #893 pattern: write_packet
-                        // must not park the flow's termination signals).
-                        let write_result = tokio::select! {
-                            () = &mut idle => break Ok(()), // idle-timeout during write
-                            () = flush.flushed() => break Ok(()), // flush during write
-                            done = &mut reply_task => break Err(match done {
-                                Ok(Err(e)) => e,
-                                Ok(Ok(())) => "downstream reader exited".into(),
-                                Err(e) => format!("downstream reader task: {e}"),
-                            }),
-                            r = conn.write_packet(&data, &dst_addr) => r,
-                        };
-                        match write_result {
-                            Ok(n) if n == data.len() => {
-                                idle.as_mut().reset(next_deadline(udp_timeout));
-                            }
-                            Ok(n) => {
-                                break Err(format!(
-                                    "upstream write {dst_addr}: short write {n}/{}",
-                                    data.len()
-                                ));
-                            }
-                            Err(e) => {
-                                break Err(format!("upstream write {dst_addr}: {e}"));
-                            }
-                        }
+                        InboundFrame::Queued(data)
                     }
-                    // recv loop gone — listener shutdown.
                     None => break Ok(()),
                 },
-                received = up_rx.recv() => match received {
-                    Some(data) => {
-                        // UDP drop semantics on backpressure: a full reply
-                        // queue drops the datagram rather than stalling the
-                        // flow (and its idle timer) on a slow dispatcher.
-                        match reply_tx.try_send((data, orig_dst, client, None)) {
-                            Ok(()) => idle.as_mut().reset(next_deadline(udp_timeout)),
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                debug!("tproxy UDP reply queue full: dropping reply to {client}");
+                n = peer.recv_direct(&mut direct_buf) => InboundFrame::Direct(n),
+                received = up_rx.recv() => {
+                    match received {
+                        Some(data) => {
+                            let outcome = tokio::select! {
+                                () = &mut closed => break Ok(()),
+                                () = &mut idle => break Ok(()),
+                                () = flush.flushed() => break Ok(()),
+                                result = peer.send_reply(&data, orig_dst, client) => result,
+                            };
+                            match outcome {
+                                ReplyOutcome::Sent => idle.as_mut().reset(next_deadline(udp_timeout)),
+                                ReplyOutcome::Dropped => {
+                                    debug!("tproxy UDP dropped reply {orig_dst} -> {client}");
+                                }
+                                ReplyOutcome::Closed => break Ok(()),
                             }
-                            // Dispatcher gone — listener shutdown.
-                            Err(mpsc::error::TrySendError::Closed(_)) => break Ok(()),
                         }
+                        None => break Err(match (&mut reply_task).await {
+                            Ok(Err(e)) => e,
+                            Ok(Ok(())) => "downstream reader exited".into(),
+                            Err(e) => format!("downstream reader task: {e}"),
+                        }),
                     }
-                    // The reader task exited — it owns the only `up_tx`. The
-                    // borrow-await keeps the handle usable for the abort below.
-                    None => break Err(match (&mut reply_task).await {
-                        Ok(Err(e)) => e,
-                        Ok(Ok(())) => "downstream reader exited".into(),
-                        Err(e) => format!("downstream reader task: {e}"),
-                    }),
-                },
+                    continue;
+                }
+            };
+
+            let payload: &[u8] = match &frame {
+                InboundFrame::Queued(data) => data,
+                InboundFrame::Direct(n) => &direct_buf[..*n],
+            };
+            let write_result = tokio::select! {
+                () = &mut closed => break Ok(()),
+                () = &mut idle => break Ok(()),
+                () = flush.flushed() => break Ok(()),
+                done = &mut reply_task => break Err(match done {
+                    Ok(Err(e)) => e,
+                    Ok(Ok(())) => "downstream reader exited".into(),
+                    Err(e) => format!("downstream reader task: {e}"),
+                }),
+                r = conn.write_packet(payload, &dst_addr) => r,
+            };
+            match write_result {
+                Ok(n) if n == payload.len() => {
+                    idle.as_mut().reset(next_deadline(udp_timeout));
+                }
+                Ok(n) => {
+                    break Err(format!(
+                        "upstream write {dst_addr}: short write {n}/{}",
+                        payload.len()
+                    ));
+                }
+                Err(e) => {
+                    break Err(format!("upstream write {dst_addr}: {e}"));
+                }
             }
         };
 
@@ -476,9 +626,15 @@ mod linux {
 
     /// The flow table and inbound dispatch, owned by `run_udp`'s loop so no
     /// locking is needed.
+    enum PeerFactory {
+        Connected(Option<SocketProtectFn>),
+        #[cfg(test)]
+        Channel(mpsc::Sender<ReplyMsg>),
+    }
+
     struct FlowDispatch {
         flows: HashMap<(SocketAddr, SocketAddr), FlowEntry>,
-        reply_tx: mpsc::Sender<ReplyMsg>,
+        peer: PeerFactory,
         max_flows: usize,
         udp_timeout: Duration,
         in_name: String,
@@ -496,7 +652,7 @@ mod linux {
 
     impl FlowDispatch {
         fn new(
-            reply_tx: mpsc::Sender<ReplyMsg>,
+            peer: PeerFactory,
             max_flows: usize,
             udp_timeout: Duration,
             in_name: String,
@@ -505,7 +661,7 @@ mod linux {
         ) -> Self {
             Self {
                 flows: HashMap::new(),
-                reply_tx,
+                peer,
                 max_flows,
                 udp_timeout,
                 in_name,
@@ -635,7 +791,19 @@ mod linux {
                 route_override: self.route_override.clone(),
                 sniffer: self.sniffer.clone(),
             };
-            spawn_flow(tunnel.clone(), rx, queued_bytes, self.reply_tx.clone(), ctx);
+            match &self.peer {
+                PeerFactory::Connected(protect) => {
+                    let protect = protect.clone();
+                    let peer = flow::SocketPeer::new(move |orig_dst, client| {
+                        connect_reply_socket(orig_dst, client, protect.as_ref())
+                    });
+                    spawn_flow(tunnel.clone(), rx, queued_bytes, peer, ctx);
+                }
+                #[cfg(test)]
+                PeerFactory::Channel(sender) => {
+                    spawn_flow(tunnel.clone(), rx, queued_bytes, sender.clone(), ctx)
+                }
+            }
             true
         }
     }
@@ -644,17 +812,17 @@ mod linux {
     /// Dropping the returned `JoinHandle` detaches the task — eviction is
     /// via the closed channel, not the handle, so no orphan can outlive a
     /// dead channel entry.
-    fn spawn_flow(
+    fn spawn_flow<P: flow::ClientPeer>(
         tunnel: Tunnel,
         rx: mpsc::Receiver<Vec<u8>>,
         queued_bytes: Arc<AtomicUsize>,
-        reply_tx: mpsc::Sender<ReplyMsg>,
+        peer: P,
         ctx: flow::FlowCtx,
     ) {
         let client = ctx.client;
         let orig_dst = ctx.orig_dst;
         tokio::spawn(async move {
-            if let Err(e) = flow::relay_udp_flow(tunnel, rx, queued_bytes, reply_tx, ctx).await {
+            if let Err(e) = flow::relay_udp_flow(tunnel, rx, queued_bytes, peer, ctx).await {
                 debug!("tproxy UDP {client} -> {orig_dst}: {e}");
             }
         });
@@ -878,6 +1046,23 @@ mod linux {
     ) -> io::Result<UdpSocket> {
         let std_sock = transparent_udp_socket(orig_dst, false, protect)?;
         UdpSocket::from_std(std_sock)
+    }
+
+    // Pinned to one original destination and client. DNS hijack stays on its
+    // epoch-checked dispatch lane. Protection is applied before bind and connect.
+    fn connect_reply_socket(
+        orig_dst: SocketAddr,
+        client: SocketAddr,
+        protect: Option<&SocketProtectFn>,
+    ) -> io::Result<UdpSocket> {
+        validate_udp_socket_addr(client)?;
+        validate_udp_socket_addr(orig_dst)?;
+        if orig_dst.is_ipv4() != client.is_ipv4() {
+            return Err(invalid_udp_addr("mismatched UDP address families"));
+        }
+        let socket = transparent_udp_socket(orig_dst, false, protect)?;
+        socket.connect(client)?;
+        UdpSocket::from_std(socket)
     }
 
     fn invalid_udp_addr(message: impl Into<String>) -> io::Error {
@@ -1831,12 +2016,13 @@ mod linux {
         sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
     ) {
         let (reply_tx, reply_rx) = mpsc::channel::<ReplyMsg>(REPLY_QUEUE);
-        let _dispatcher =
-            AbortOnDrop(tokio::spawn(reply_dispatch(reply_rx, socket_protect)).abort_handle());
+        let _dispatcher = AbortOnDrop(
+            tokio::spawn(reply_dispatch(reply_rx, socket_protect.clone())).abort_handle(),
+        );
 
-        let mut hijack = DnsHijackCtx::new(reply_tx.clone());
+        let mut hijack = DnsHijackCtx::new(reply_tx);
         let mut dispatch = FlowDispatch::new(
-            reply_tx,
+            PeerFactory::Connected(socket_protect),
             max_flows,
             udp_timeout,
             in_name.clone(),
@@ -1907,7 +2093,7 @@ mod linux {
             let (reply_tx, reply_rx) = mpsc::channel(8);
             (
                 FlowDispatch::new(
-                    reply_tx,
+                    PeerFactory::Channel(reply_tx),
                     max_flows,
                     Duration::from_secs(60),
                     "t".into(),
@@ -1988,6 +2174,16 @@ mod linux {
         /// A programmatic scoped v6 bind must be rejected before any branch
         /// rebuilds the address and loses `scope_id` — no capabilities are
         /// needed because validation precedes socket creation.
+        #[test]
+        fn connected_reply_peer_checks_family_before_open() {
+            let v4 = "192.0.2.1:53".parse().unwrap();
+            let v6 = "[2001:db8::1]:1000".parse().unwrap();
+            assert_eq!(
+                connect_reply_socket(v4, v6, None).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
         #[test]
         fn bind_transparent_rejects_scoped_v6_before_reconstruction() {
             let ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
