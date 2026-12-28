@@ -77,5 +77,8 @@ tokio-util = { version = "0.7", default-features = false }
 bindgen = "0.72"
 cc = "1.0"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
+
 # Keep the vendored bindings on the standard Rust and Clippy lint set.
 [lints]

@@ -509,6 +509,13 @@ pub async fn run_loop_with_revision(
                                     continue;
                                 }
                             }
+                            if meowz_api::routes::shutdown_requested() {
+                                info!(
+                                    "Skipping subscription '{}' commit: server is shutting down",
+                                    name
+                                );
+                                continue;
+                            }
                             // Publish the rebuilt resolver to every
                             // consumer before the route swap drops the old
                             // registry cell — a `#name` upstream resolving
@@ -575,8 +582,11 @@ pub async fn run_loop_with_revision(
                             // Health-check tasks follow the new group set
                             // (issue #514).
                             tunnel.reconcile_health_checks(
-                                &meowz_config::extract_health_check_specs(
+                                &meowz_config::extract_health_check_specs_with_default(
                                     candidate.proxy_groups.as_deref().unwrap_or(&[]),
+                                    meowz_config::effective_health_check_lazy(
+                                        candidate.health_check_lazy,
+                                    ),
                                 ),
                             );
                             // Save while still in the lane: every other

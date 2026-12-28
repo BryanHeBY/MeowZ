@@ -2187,7 +2187,7 @@ dns:
             )
             .unwrap(),
         );
-        let fake_ip = pool.lookup("example.com");
+        let fake_ip = pool.lookup("example.com").unwrap();
         resolver.set_fakeip_v4(pool);
         let resolver = std::sync::Arc::new(resolver);
         let tunnel = meowz_tunnel::Tunnel::new(resolver);
@@ -2308,7 +2308,7 @@ dns:
             )
             .unwrap(),
         );
-        let fake_ip = pool.lookup("echo.test");
+        let fake_ip = pool.lookup("echo.test").unwrap();
         resolver.set_fakeip_v4(pool);
         let tunnel = meowz_tunnel::Tunnel::new(std::sync::Arc::new(resolver));
         install_direct_echo_route(&tunnel);
@@ -2598,7 +2598,7 @@ dns:
             )
             .unwrap(),
         );
-        let fake_ip = pool.lookup("echo.test");
+        let fake_ip = pool.lookup("echo.test").unwrap();
         resolver.set_fakeip_v4(pool);
         let tunnel = meowz_tunnel::Tunnel::new(std::sync::Arc::new(resolver));
         let res = meowz_config::rebuild_from_raw(&Default::default()).unwrap();
@@ -2715,7 +2715,7 @@ dns:
             )
             .unwrap(),
         );
-        let fake_ip = pool.lookup("echo.test");
+        let fake_ip = pool.lookup("echo.test").unwrap();
         resolver.set_fakeip_v4(pool);
         let tunnel = meowz_tunnel::Tunnel::new(std::sync::Arc::new(resolver));
         let res = meowz_config::rebuild_from_raw(&Default::default()).unwrap();
@@ -2802,7 +2802,7 @@ dns:
             )
             .unwrap(),
         );
-        let fake_ip = pool.lookup("echo.test");
+        let fake_ip = pool.lookup("echo.test").unwrap();
         resolver.set_fakeip_v4(pool);
         let slot = meowz_dns::new_resolver_slot(std::sync::Arc::new(resolver));
         let tunnel = meowz_tunnel::Tunnel::new_with_slot(std::sync::Arc::clone(&slot));

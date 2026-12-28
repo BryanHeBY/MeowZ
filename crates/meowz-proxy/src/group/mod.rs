@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -91,9 +91,12 @@ fn touch_providers(providers: &[Arc<ProviderUsage>], metadata: &Metadata) {
 
 /// Lock-free traffic-use generation shared by automatic proxy groups. A lazy
 /// health-check loop remembers the last generation it probed and sleeps until
-/// another dial increments this counter.
+/// another dial increments this counter; when `wake_on_use` is armed, the next
+/// real user dial also signals the group's `probe_wake` so the loop does not
+/// wait for a full `interval` before running its initial or post-idle sweep.
 pub(super) struct UsageTracker {
     generation: AtomicU,
+    wake_on_use: AtomicBool,
     providers: Vec<Arc<ProviderUsage>>,
 }
 
@@ -101,12 +104,17 @@ impl UsageTracker {
     pub(super) fn new() -> Self {
         Self {
             generation: AtomicU::new(0),
+            wake_on_use: AtomicBool::new(false),
             providers: Vec::new(),
         }
     }
 
     pub(super) fn touch(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_wake(&self, armed: bool) {
+        self.wake_on_use.store(armed, Ordering::SeqCst);
     }
 
     /// Record a use, but only for real user traffic.
@@ -118,12 +126,16 @@ impl UsageTracker {
     /// either as uses would defeat lazy mode: a parent group's periodic
     /// probes or a background refresh would mark a lazy child as used and
     /// keep its own probe loop awake forever without any real traffic.
-    pub(super) fn touch_user_traffic(&self, metadata: &Metadata) {
+    pub(super) fn touch_user_traffic(&self, metadata: &Metadata, wake: &tokio::sync::Notify) {
         if metadata.is_internal() {
             return;
         }
         self.touch();
         touch_providers(&self.providers, metadata);
+        if self.wake_on_use.load(Ordering::SeqCst) && self.wake_on_use.swap(false, Ordering::AcqRel)
+        {
+            wake.notify_one();
+        }
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -131,7 +143,7 @@ impl UsageTracker {
             clippy::useless_conversion,
             reason = "identity on 64-bit; u32→u64 widening on targets without 64-bit atomics"
         )]
-        u64::from(self.generation.load(Ordering::Relaxed))
+        u64::from(self.generation.load(Ordering::SeqCst))
     }
 }
 
@@ -151,14 +163,13 @@ const DIAL_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 /// Dial-failure escalation state shared by the automatic groups, modeled on
 /// mihomo's `GroupBase.onDialFailed`.
 ///
-/// mihomo's terminal action on escalation is to force a provider health
-/// check. The group layer here cannot trigger probes (the health-check loop
-/// lives in meowz), so the local equivalent is to mark the failed member
-/// dead: routing stops selecting it immediately. A member is revived by the
-/// next scheduled group probe — guaranteed to run for a lazy group, because
-/// a dial bumps the usage generation. The sweep resolves members through
-/// `member_proxies()`, so provider-slot members are probed and revived too
-/// (issue #543).
+/// Escalation marks the failed member dead immediately (so routing stops
+/// selecting it) and signals `probe_wake` so the health-check supervisor can
+/// run a rate-limited recovery probe without waiting for the next scheduled
+/// tick (issue #1266). When a non-exempt dial fails on an already-dead member
+/// (all-dead fallback), `record_dial_failure` also signals `probe_wake` so
+/// serial live traffic wakes recovery even when timeouts land farther apart
+/// than `DIAL_FAILURE_WINDOW`.
 ///
 /// Unlike [`UsageTracker::touch_user_traffic`], failure recording does NOT
 /// skip internal traffic (mihomo's `onDialFailed` ignores the touch flag
@@ -167,6 +178,7 @@ const DIAL_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 /// traffic neither keeps a lazy group awake nor hides a dead member.
 pub(super) struct DialFailureTracker {
     state: Mutex<DialFailureState>,
+    probe_wake: Arc<tokio::sync::Notify>,
 }
 
 struct DialFailureState {
@@ -181,7 +193,16 @@ impl DialFailureTracker {
                 count: 0,
                 first_at: None,
             }),
+            probe_wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub(super) fn probe_wake(&self) -> &Arc<tokio::sync::Notify> {
+        &self.probe_wake
+    }
+
+    pub(super) fn wake_probe(&self) {
+        self.probe_wake.notify_one();
     }
 
     /// mihomo resets the failure streak on dial success
@@ -273,6 +294,9 @@ pub(super) fn record_dial_failure(
     ) {
         return;
     }
+    if err.is_capability_error() || err.is_local_resource_error() {
+        return;
+    }
     if tracker.on_failure(err) {
         debug!(
             "proxy-group '{group_name}': marking member '{}' dead after repeated dial failures \
@@ -283,6 +307,12 @@ pub(super) fn record_dial_failure(
         if let Some(chain) = chain {
             record_chained_down(group_name, member.name(), err, chain);
         }
+        tracker.wake_probe();
+    } else if !member.alive() {
+        // Live dial hit an already-dead member (all-dead group state): signal
+        // the rate-limited recovery wake even when serial timeouts exceed
+        // `DIAL_FAILURE_WINDOW`.
+        tracker.wake_probe();
     }
 }
 
@@ -1112,7 +1142,16 @@ fn settle_dial_attempt(
     chain: Option<&ChainedDial>,
 ) {
     match err {
-        None => tracker.on_success(),
+        None => {
+            tracker.on_success();
+            if !member.alive() {
+                // A live dial succeeded through a member still marked dead
+                // (all-dead recovery): trigger a rate-limited probe so the
+                // group refreshes member liveness/delays instead of staying
+                // in 0/N state for a full interval under `lazy: true`.
+                tracker.wake_probe();
+            }
+        }
         Some(err) if front_failed => debug!(
             "proxy-group '{group_name}': not counting a failed dial of '{}' against it: its \
              dialer-proxy front hop failed ({err})",

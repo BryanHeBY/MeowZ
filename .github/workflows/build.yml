@@ -204,8 +204,22 @@ jobs:
             echo "::error::could not parse channel from rust-toolchain.toml"
             exit 1
           fi
-          rustup toolchain install "$tc" --profile minimal --no-self-update
-          rustup target add --toolchain "$tc" "${{ matrix.target }}"
+          retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -lt 5 ]; then
+                echo "::warning::$* failed (attempt $attempt/5) — retrying in 10s"
+                sleep 10
+              fi
+            done
+            echo "::error::$* failed after 5 attempts"
+            return 1
+          }
+          retry rustup toolchain install "$tc" --profile minimal --no-self-update
+          retry rustup target add --toolchain "$tc" "${{ matrix.target }}"
 
       # The key carries the cargo-zigbuild pin below: boring-sys's CMake
       # cache records the zigbuild wrapper paths, which are versioned, so a
@@ -266,10 +280,25 @@ jobs:
             echo "::error::matrix leg ${{ matrix.target }} sets toolchain: but no toolchain_script:"
             exit 1
           fi
+          pulled=0
+          for attempt in 1 2 3 4 5; do
+            if docker pull "$TOOLCHAIN_IMAGE"; then
+              pulled=1
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "::warning::docker pull $TOOLCHAIN_IMAGE failed (attempt $attempt/5) — retrying in 10s"
+              sleep 10
+            fi
+          done
+          if [ "$pulled" -eq 0 ]; then
+            echo "::error::could not pull toolchain image $TOOLCHAIN_IMAGE"
+            exit 1
+          fi
           # -e forwards the job env: without it MEOWZ_VERSION_SUFFIX is empty
           # inside the container and alpha builds would report a bare
           # version (CI stays green, nobody notices).
-          docker run --rm -e MEOWZ_VERSION_SUFFIX -v "$PWD:/src" -w /src \
+          docker run --rm --pull=never -e MEOWZ_VERSION_SUFFIX -v "$PWD:/src" -w /src \
             "$TOOLCHAIN_IMAGE" bash "$BUILD_SCRIPT"
 
       - name: Build release binary
@@ -312,6 +341,20 @@ jobs:
             fi
           done
 
+      - name: Build OpenWrt release binary (system allocator)
+        # OpenWrt routers run on 64-512 MB RAM; the system musl allocator keeps
+        # idle/steady RSS lower than mimalloc there. The desktop/archive binary
+        # above keeps the default `alloc-mimalloc` feature.
+        if: matrix.openwrt_archs != '' && matrix.toolchain == ''
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/openwrt
+        run: |
+          cargo zigbuild --release --locked \
+            --no-default-features --features full \
+            --target ${{ matrix.target }} \
+            --bin meowz
+
       # Runs the produced binary — the `file` assert proves linkage, not
       # that it executes. Legs opt in via `qemu:` (the qemu-user binary
       # name from the qemu-user package; Ubuntu 26.04 dropped
@@ -348,7 +391,7 @@ jobs:
           CARGO_TARGET_DIR: target/minimal
         run: |
           cargo zigbuild --release --locked \
-            --no-default-features --features minimal \
+            --no-default-features --features minimal,alloc-mimalloc \
             --target ${{ matrix.target }} \
             --bin meowz
 
@@ -442,7 +485,7 @@ jobs:
           fi
           for arch in ${{ matrix.openwrt_archs }}; do
             bash openwrt/build-ipk.sh meowz \
-              --binary "target/${{ matrix.target }}/release/meowz" \
+              --binary "target/openwrt/${{ matrix.target }}/release/meowz" \
               --version "${version}-1" --arch "${arch}" --outdir dist-ipk
           done
           cd dist-ipk
@@ -483,7 +526,7 @@ jobs:
           for arch in ${{ matrix.openwrt_archs }}; do
             # root so the payload is owned by root:root inside the apk
             sudo APK="$HOME/.cache/apk-tools/apk" bash openwrt/build-apk.sh meowz \
-              --binary "target/${{ matrix.target }}/release/meowz" \
+              --binary "target/openwrt/${{ matrix.target }}/release/meowz" \
               --version "${version}-r1" --arch "${arch}" --outdir dist-apk
           done
           sudo chown -R "$(id -u):$(id -g)" dist-apk

@@ -1661,8 +1661,8 @@ proxies:
 async fn unsupported_proxy_type_rejects_default_config() {
     let yaml = r#"
 proxies:
-  - name: "tuic-server"
-    type: tuic
+  - name: "ssh-server"
+    type: ssh
     server: "1.2.3.4"
     port: 443
 "#;
@@ -1670,13 +1670,13 @@ proxies:
         .await
         .err()
         .expect("unsupported protocol must reject config");
-    assert!(error.to_string().contains("unsupported proxy type: tuic"));
+    assert!(error.to_string().contains("unsupported proxy type: ssh"));
     let config = load_config_from_str(&format!("strict: false\n{yaml}"))
         .await
         .unwrap();
     assert_dead_placeholder(
         &config,
-        "tuic-server",
+        "ssh-server",
         meowz_common::AdapterType::Unavailable,
     );
 }
@@ -2505,14 +2505,15 @@ tproxy-sni: true
         .iter()
         .find(|nl| matches!(nl.spec, ListenerSpec::TProxy { .. }))
         .expect("tproxy shorthand listener must exist");
+    let linux_tproxy = cfg!(target_os = "linux");
     assert_eq!(
         tproxy.spec,
         ListenerSpec::TProxy {
             sni: true,
-            firewall: true,
+            firewall: !linux_tproxy,
             udp: false,
             udp_timeout: 60,
-            transparent: false,
+            transparent: linux_tproxy,
         },
         "shorthand tproxy-port should inherit the global tproxy-sni default"
     );
@@ -2533,14 +2534,15 @@ tproxy-sni: false
         .iter()
         .find(|nl| matches!(nl.spec, ListenerSpec::TProxy { .. }))
         .expect("tproxy shorthand listener must exist");
+    let linux_tproxy = cfg!(target_os = "linux");
     assert_eq!(
         tproxy.spec,
         ListenerSpec::TProxy {
             sni: false,
-            firewall: true,
+            firewall: !linux_tproxy,
             udp: false,
             udp_timeout: 60,
-            transparent: false,
+            transparent: linux_tproxy,
         },
         "shorthand tproxy-port with global tproxy-sni: false"
     );
@@ -2647,8 +2649,8 @@ listeners:
 /// `tproxy-port` shorthand cannot opt out — external management is an
 /// explicit `listeners:`-only feature.
 #[tokio::test]
-async fn test_tproxy_shorthand_keeps_managed_firewall() {
-    let yaml = "tproxy-port: 7893\n";
+async fn test_tproxy_shorthand_platform_semantics() {
+    let yaml = "allow-lan: true\nbind-address: 0.0.0.0\ntproxy-port: 7893\n";
     let config = load_config_from_str(yaml).await.unwrap();
     let tproxy = config
         .listeners
@@ -2656,17 +2658,36 @@ async fn test_tproxy_shorthand_keeps_managed_firewall() {
         .iter()
         .find(|nl| matches!(nl.spec, ListenerSpec::TProxy { .. }))
         .expect("tproxy shorthand listener must exist");
-    assert_eq!(
-        tproxy.spec,
-        ListenerSpec::TProxy {
-            sni: true,
-            firewall: true,
-            udp: false,
-            udp_timeout: 60,
-            transparent: false,
-        },
-        "shorthand tproxy-port must keep the managed-firewall default"
-    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            tproxy.spec,
+            ListenerSpec::TProxy {
+                sni: true,
+                firewall: false,
+                udp: false,
+                udp_timeout: 60,
+                transparent: true,
+            },
+            "Linux tproxy-port is mihomo's real TPROXY TCP inbound"
+        );
+        assert_eq!(
+            tproxy.listen, "0.0.0.0",
+            "Linux tproxy-port binds like the other shorthands"
+        );
+    } else {
+        assert_eq!(
+            tproxy.spec,
+            ListenerSpec::TProxy {
+                sni: true,
+                firewall: true,
+                udp: false,
+                udp_timeout: 60,
+                transparent: false,
+            },
+            "non-Linux tproxy-port keeps the managed-REDIRECT semantic"
+        );
+        assert_eq!(tproxy.listen, "127.0.0.1");
+    }
 }
 
 /// A persisted spec written before the `firewall` field existed must
@@ -2776,10 +2797,6 @@ listeners:
 /// `tproxy-port` shorthand's managed mode.
 #[test]
 fn test_top_level_firewall_warns_and_is_ignored() {
-    let yaml = r#"
-firewall: false
-tproxy-port: 7893
-"#;
     #[derive(Clone)]
     struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
@@ -2797,42 +2814,56 @@ tproxy-port: 7893
             self.clone()
         }
     }
-    let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(sink.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
     install_capture_fallback();
-    let config = tracing::subscriber::with_default(subscriber, || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(load_config_from_str(yaml))
-            .unwrap()
-    });
-    let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
-    assert!(
-        logs.contains("top-level key is ignored"),
-        "expected a top-level `firewall:` warning, got: {logs}"
-    );
+    for firewall in ["false", "true"] {
+        let yaml = format!("firewall: {firewall}\ntproxy-port: 7893\n");
+        let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(load_config_from_str(&yaml))
+                .unwrap()
+        });
+        let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        assert!(
+            logs.contains("top-level key is ignored"),
+            "expected a top-level `firewall:` warning, got: {logs}"
+        );
 
-    // The shorthand listener stays managed (firewall: true).
-    let tproxy = config
-        .listeners
-        .named
-        .iter()
-        .find(|nl| nl.name == "tproxy")
-        .expect("tproxy shorthand listener must exist");
-    match &tproxy.spec {
-        ListenerSpec::TProxy { firewall, .. } => {
-            assert!(
-                *firewall,
-                "top-level `firewall:` must not reach the shorthand"
-            );
+        let tproxy = config
+            .listeners
+            .named
+            .iter()
+            .find(|nl| nl.name == "tproxy")
+            .expect("tproxy shorthand listener must exist");
+        match &tproxy.spec {
+            ListenerSpec::TProxy {
+                firewall,
+                transparent,
+                ..
+            } => {
+                // Both explicit values must be ignored by the shorthand.
+                if cfg!(target_os = "linux") {
+                    assert!(
+                        !*firewall && *transparent,
+                        "Linux tproxy-port is real TPROXY, not the managed REDIRECT"
+                    );
+                } else {
+                    assert!(
+                        *firewall && !*transparent,
+                        "non-Linux tproxy-port keeps the managed REDIRECT default"
+                    );
+                }
+            }
+            other => panic!("expected a tproxy listener, got {other:?}"),
         }
-        other => panic!("expected a tproxy listener, got {other:?}"),
     }
 }
 
@@ -4189,6 +4220,33 @@ global-ua: my-client/1.0
     /// exactly one pass (startup's two-pass DNS build legitimately warns
     /// twice).
     #[test]
+    fn health_check_lazy_validates_top_level_and_warns_when_misplaced() {
+        let (_config, logs) = load_and_capture_warns(
+            r#"
+health-check-lazy: false
+"#,
+        );
+        assert!(
+            !logs.contains("health-check-lazy"),
+            "top-level health-check-lazy must not warn: {logs}"
+        );
+
+        let (_config, logs) = load_and_capture_warns(
+            r#"
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies: [DIRECT]
+    health-check-lazy: false
+"#,
+        );
+        assert!(
+            logs.contains("health-check-lazy") && logs.contains("the top-level config"),
+            "misplaced health-check-lazy must emit misplaced-key hint: {logs}"
+        );
+    }
+
+    #[test]
     fn unsupported_global_client_fingerprint_warns_once() {
         let raw = meowz_config::parse_raw_yaml("global-client-fingerprint: bogus-fp\n").unwrap();
         let (_result, logs) = capture_warns(|| rebuild_from_raw(&raw).unwrap());
@@ -4797,6 +4855,7 @@ strict-bogus-key: 1
             routing_mark: Some(0),
             interface_name: Some(String::new()),
             unified_delay: Some(false),
+            health_check_lazy: Some(true),
             global_client_fingerprint: Some(String::new()),
             global_ua: Some(String::new()),
             tcp_connect_timeout: Some(0),
@@ -4866,6 +4925,7 @@ strict-bogus-key: 1
             "geox-url",
             "global-client-fingerprint",
             "global-ua",
+            "health-check-lazy",
             "hosts",
             "interface-name",
             "ipv6",
@@ -7193,4 +7253,111 @@ rules:
         let resp = Message::from_vec(&buf[..n]).unwrap();
         assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
     }
+}
+
+#[tokio::test]
+async fn health_check_lazy_defaults_true_and_propagates_to_providers_and_groups() {
+    let default_yaml = r#"
+mode: rule
+proxy-providers:
+  inherit-hc:
+    type: inline
+    payload:
+      - {name: n1, type: direct}
+    health-check:
+      enable: true
+      url: http://127.0.0.1:1/generate_204
+      interval: 300
+  explicit-false:
+    type: inline
+    payload:
+      - {name: n2, type: direct}
+    health-check:
+      enable: true
+      url: http://127.0.0.1:1/generate_204
+      interval: 300
+      lazy: false
+proxy-groups:
+  - {name: Inherit, type: url-test, use: [inherit-hc]}
+  - {name: ExplicitFalse, type: fallback, use: [explicit-false], lazy: false}
+rules:
+  - MATCH,Inherit
+"#;
+    let cfg = meowz_config::load_config_from_str(default_yaml)
+        .await
+        .unwrap();
+    assert!(cfg.general.health_check_lazy);
+    assert!(
+        cfg.proxy_providers["inherit-hc"]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .lazy
+    );
+    assert!(
+        !cfg.proxy_providers["explicit-false"]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .lazy
+    );
+    let specs = meowz_config::extract_health_check_specs_with_default(
+        cfg.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        cfg.general.health_check_lazy,
+    );
+    assert!(
+        specs
+            .iter()
+            .find(|s| s.group_name == "Inherit")
+            .unwrap()
+            .lazy
+    );
+    assert!(
+        !specs
+            .iter()
+            .find(|s| s.group_name == "ExplicitFalse")
+            .unwrap()
+            .lazy
+    );
+
+    let global_false_yaml = format!(
+        "health-check-lazy: false\n{}",
+        default_yaml.replace("lazy: false", "lazy: true")
+    );
+    let cfg_false = meowz_config::load_config_from_str(&global_false_yaml)
+        .await
+        .unwrap();
+    assert!(!cfg_false.general.health_check_lazy);
+    assert!(
+        !cfg_false.proxy_providers["inherit-hc"]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .lazy
+    );
+    assert!(
+        cfg_false.proxy_providers["explicit-false"]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .lazy
+    );
+    let specs_false = meowz_config::extract_health_check_specs_with_default(
+        cfg_false.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        cfg_false.general.health_check_lazy,
+    );
+    assert!(
+        !specs_false
+            .iter()
+            .find(|s| s.group_name == "Inherit")
+            .unwrap()
+            .lazy
+    );
+    assert!(
+        specs_false
+            .iter()
+            .find(|s| s.group_name == "ExplicitFalse")
+            .unwrap()
+            .lazy
+    );
 }

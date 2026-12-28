@@ -38,8 +38,6 @@ CXXFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwin
 # normal speed profiles for per-packet dependencies and other platforms.
 [target.aarch64-unknown-linux-musl]
 rustflags = [
-    "-Cllvm-args=--ir-outliner",
-    "-Cllvm-args=--enable-linkonceodr-ir-outlining",
     "-Cllvm-args=--enable-machine-outliner=always",
     "-Cllvm-args=--enable-linkonceodr-outlining",
     "-Cllvm-args=--machine-outliner-reruns=2",

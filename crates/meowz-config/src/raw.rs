@@ -1040,10 +1040,11 @@ pub struct RawConfig {
     /// in node types meow-rs does not support.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
-    /// mihomo's `tproxy-port` shorthand. Maps to meowz's managed-REDIRECT
-    /// listener (TCP, host `output` chain, meowz-owned rules) for backward
-    /// compatibility — mihomo's real-TPROXY semantic is a `listeners:`
-    /// `type: tproxy` entry with `transparent: true`.
+    /// Linux: real TPROXY TCP listener (`firewall: false`, `transparent: true`,
+    /// bound per `bind-address`/`allow-lan`; deployer owns the rules). Other
+    /// platforms (macOS): legacy managed-REDIRECT shorthand bound to 127.0.0.1.
+    /// Real TPROXY can also be declared explicitly with a `listeners:` `type:
+    /// tproxy` entry and `transparent: true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tproxy_port: Option<u16>,
     /// mihomo's REDIRECT inbound (TCP), rules owned by the deployer.
@@ -1068,6 +1069,8 @@ pub struct RawConfig {
     /// `ios`, `android`, `edge`, `random`) for `proxies:` and
     /// `proxy-providers:` nodes that omit their own `client-fingerprint`.
     /// Node-level values win; `"none"`/`""` means unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_check_lazy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_client_fingerprint: Option<String>,
     /// mihomo's top-level `global-ua` (issue #974): overrides the default

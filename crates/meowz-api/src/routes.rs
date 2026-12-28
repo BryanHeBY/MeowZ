@@ -227,6 +227,9 @@ pub struct DnsServerHandle {
     /// strong ref briefly past the task's join. `None` for handles whose
     /// socket never passed through [`meowz_dns::BoundDnsServer`].
     pub socket: Option<std::sync::Weak<tokio::net::UdpSocket>>,
+    /// Graceful-stop handle for the serve loop. `None` for test/hand-made
+    /// handles; process shutdown then falls back to aborting the task.
+    pub shutdown: Option<meowz_dns::DnsServerShutdown>,
 }
 
 /// A listener [`install_dns_publish`] retired: its task was aborted but
@@ -352,6 +355,22 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
 /// /configs` rebuild and its raw-config write, silently reverting the
 /// subscription-owned sections (issue #514).
 pub static CONFIG_MUTATION: Mutex<()> = Mutex::const_new(());
+
+/// Latched when process shutdown begins. Late reloads that were already
+/// holding `CONFIG_MUTATION` must not install a new resolver or DNS listener
+/// after shutdown has drained/stabilized state.
+static SHUTDOWN_FENCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Latch the shutdown fence so queued/ongoing config mutations cannot publish
+/// a resolver or DNS listener after shutdown has started.
+pub fn begin_shutdown() {
+    SHUTDOWN_FENCE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether process shutdown has begun.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_FENCE.load(std::sync::atomic::Ordering::Acquire)
+}
 
 impl AppState {
     pub fn has_secret(&self) -> bool {
@@ -1405,6 +1424,11 @@ struct ConfigResponse {
     ipv6: bool,
     #[serde(rename = "unified-delay")]
     unified_delay: bool,
+    /// Top-level `health-check-lazy` default (`true` when unset) — inherited by
+    /// checkable proxy groups and proxy-provider health checks that omit `lazy`.
+    /// PUT-only: providers bake `health_check.lazy` and `ProviderUsage` at build.
+    #[serde(rename = "health-check-lazy")]
+    health_check_lazy: bool,
     /// `sniffer.enable`, under mihomo's name for it.
     sniffing: bool,
     #[serde(rename = "skip-auth-prefixes")]
@@ -1493,6 +1517,7 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         ipv6: meowz_config::effective_ipv6(raw.ipv6),
         // The live setting, as mihomo reports `UnifiedDelay.Load()`.
         unified_delay: meowz_proxy::health::unified_delay(),
+        health_check_lazy: meowz_config::effective_health_check_lazy(raw.health_check_lazy),
         // The field echoes the committed config's intent: `sniffer.enable`
         // when the block is present — an explicit block wins over the
         // deprecated `tproxy-sni` alias even without an `enable:` key
@@ -3578,6 +3603,14 @@ pub fn install_resolver_everywhere(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    if shutdown_requested() {
+        return;
+    }
+    let previous = tunnel.resolver();
+    // Claim persistence for the incoming generation before retiring the old
+    // one: on a shared path the old store then sees it is no longer owner and
+    // cannot overwrite the new snapshot from its debounce task or Drop.
+    dns.resolver.activate_fake_ip_persistence();
     let _publication = meowz_common::route_check::publishing();
     tunnel.set_resolver(Arc::clone(&dns.resolver), dns.enabled);
 
@@ -3607,6 +3640,13 @@ pub fn install_resolver_everywhere(
             resolver: Arc::clone(&dns.resolver),
             enabled: dns.enabled,
         };
+    }
+
+    // Swap every consumer (including the live DNS listener slot) before
+    // freezing/retiring the old generation so concurrent queries never see a
+    // frozen old pool while still pointing at it.
+    if !Arc::ptr_eq(&previous, &dns.resolver) {
+        previous.retire_replaced_fake_ip(Some(dns.resolver.as_ref()));
     }
 }
 
@@ -3704,6 +3744,9 @@ pub fn install_dns_publish(
     dns: &meowz_config::DnsConfig,
     plan: DnsListenPlan,
 ) {
+    if shutdown_requested() {
+        return;
+    }
     install_resolver_everywhere(tunnel, dns_server, dns);
     match plan {
         DnsListenPlan::Keep => {
@@ -3733,6 +3776,7 @@ pub fn install_dns_publish(
             }
         }
         DnsListenPlan::Bound(bound, slot) => {
+            let shutdown = bound.shutdown_handle();
             let socket = bound.socket_weak();
             let task = tokio::spawn(async move {
                 if let Err(e) = bound.run().await {
@@ -3744,6 +3788,7 @@ pub fn install_dns_publish(
                 task,
                 resolver_slot: slot,
                 socket: Some(socket),
+                shutdown: Some(shutdown),
             });
             if let Some(old) = old {
                 retire_dns_listener(old);
@@ -3767,6 +3812,9 @@ pub async fn publish_dns(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    if shutdown_requested() {
+        return;
+    }
     let plan = plan_dns_listen(dns_server, dns).await;
     install_dns_publish(tunnel, dns_server, dns, plan);
 }

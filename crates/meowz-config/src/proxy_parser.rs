@@ -691,6 +691,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "socks5" => AdapterType::Socks5,
         "anytls" => AdapterType::Anytls,
         "hysteria2" => AdapterType::Hysteria2,
+        "tuic" => AdapterType::Tuic,
         "vmess" => AdapterType::Vmess,
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
@@ -1194,6 +1195,11 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             let adapter = parse_hysteria2(name, config, dialer)?;
             Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
         }
+        #[cfg(feature = "tuic")]
+        "tuic" => {
+            let adapter = parse_tuic(name, config, dialer)?;
+            Ok(wrap_leaf(Box::new(adapter), node_opts, dialer))
+        }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
@@ -1246,6 +1252,10 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         #[cfg(not(feature = "hysteria2"))]
         "hysteria2" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "hysteria2",
+        ))),
+        #[cfg(not(feature = "tuic"))]
+        "tuic" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "tuic",
         ))),
         #[cfg(not(feature = "vmess"))]
         "vmess" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -1572,6 +1582,7 @@ pub(crate) fn unsupported_outbound_protocol(kind: &str) -> Option<String> {
         "vless" => cfg!(feature = "vless"),
         "anytls" => cfg!(feature = "anytls"),
         "hysteria2" => cfg!(feature = "hysteria2"),
+        "tuic" => cfg!(feature = "tuic"),
         "vmess" => cfg!(feature = "vmess"),
         "snell" => cfg!(feature = "snell"),
         "trusttunnel" => cfg!(feature = "trusttunnel"),
@@ -4998,6 +5009,8 @@ mod hysteria2;
 mod masque;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "tuic")]
+mod tuic;
 #[cfg(feature = "wireguard")]
 mod wireguard;
 
@@ -5009,5 +5022,7 @@ pub use groups::{
 use hysteria2::parse_hysteria2;
 #[cfg(feature = "masque")]
 use masque::parse_masque_with_destination;
+#[cfg(feature = "tuic")]
+use tuic::parse_tuic;
 #[cfg(feature = "wireguard")]
 use wireguard::parse_wireguard_with_destination;

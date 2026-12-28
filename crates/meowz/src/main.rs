@@ -10,10 +10,8 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 // alloc-mimalloc. Mirrors the target-gated deps in Cargo.toml (RFC 2957).
 #[cfg(all(
     not(feature = "dhat-heap"),
-    any(
-        target_os = "linux",
-        all(target_os = "android", feature = "alloc-mimalloc")
-    )
+    feature = "alloc-mimalloc",
+    any(target_os = "linux", target_os = "android")
 ))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -31,10 +29,8 @@ use mimalloc as _;
 
 #[cfg(all(
     not(feature = "dhat-heap"),
-    any(
-        target_os = "linux",
-        all(target_os = "android", feature = "alloc-mimalloc")
-    )
+    feature = "alloc-mimalloc",
+    any(target_os = "linux", target_os = "android")
 ))]
 fn reclaim_mimalloc_worker() {
     extern "C" {
@@ -57,17 +53,23 @@ fn reclaim_glibc_c_heap() {
     }
 }
 
+#[cfg(all(
+    not(feature = "dhat-heap"),
+    not(feature = "alloc-mimalloc"),
+    target_os = "linux",
+    target_env = "gnu"
+))]
+fn reclaim_noop_worker() {}
+
 #[allow(
     clippy::unnecessary_wraps,
-    reason = "returns None on non-Linux or dhat-heap builds"
+    reason = "returns None on platforms/configs without an allocator reclaim pass"
 )]
 fn build_memory_reclaimer() -> Option<meowz::memory_reclaim::MemoryReclaimer> {
     #[cfg(all(
         not(feature = "dhat-heap"),
-        any(
-            target_os = "linux",
-            all(target_os = "android", feature = "alloc-mimalloc")
-        )
+        feature = "alloc-mimalloc",
+        any(target_os = "linux", target_os = "android")
     ))]
     {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -79,11 +81,29 @@ fn build_memory_reclaimer() -> Option<meowz::memory_reclaim::MemoryReclaimer> {
             after_workers,
         ))
     }
-    #[cfg(not(all(
+    #[cfg(all(
         not(feature = "dhat-heap"),
-        any(
+        not(feature = "alloc-mimalloc"),
+        target_os = "linux",
+        target_env = "gnu"
+    ))]
+    {
+        Some(meowz::memory_reclaim::MemoryReclaimer::new(
+            reclaim_noop_worker,
+            Some(reclaim_glibc_c_heap),
+        ))
+    }
+    #[cfg(not(any(
+        all(
+            not(feature = "dhat-heap"),
+            feature = "alloc-mimalloc",
+            any(target_os = "linux", target_os = "android")
+        ),
+        all(
+            not(feature = "dhat-heap"),
+            not(feature = "alloc-mimalloc"),
             target_os = "linux",
-            all(target_os = "android", feature = "alloc-mimalloc")
+            target_env = "gnu"
         )
     )))]
     {
@@ -833,7 +853,7 @@ fn run_application_inner(
     }
     let runtime = runtime_builder.build()?;
 
-    runtime.block_on(async move {
+    let mutation_guard = runtime.block_on(async move {
         // --config-string replaces the config file as the source (mihomo
         // behavior); the flag overrides below apply on top of either source.
         //
@@ -1005,7 +1025,7 @@ fn run_application_inner(
                     Some(result) => result,
                     None => {
                         info!("Shutting down (SIGTERM before TUN startup)...");
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
             }
@@ -1015,7 +1035,7 @@ fn run_application_inner(
         let loaded = load.await;
         let Some((early_binding, mut config)) = loaded? else {
             info!("Supervisor cancelled the pending top-level TUN before startup");
-            return Ok(());
+            return Ok(None);
         };
 
         // Global like mihomo's: every delay probe (API, groups, providers).
@@ -1078,7 +1098,13 @@ fn run_application_inner(
             reclaimer,
         )
         .await
-    })
+    })?;
+    // Keep the config-mutation lane held while the Tokio runtime tears down:
+    // a reload/save request queued during the DNS drain must be cancelled with
+    // the runtime, not resume after the final fake-IP persist.
+    drop(runtime);
+    drop(mutation_guard);
+    Ok(())
 }
 
 fn read_config_save_input(path: &std::path::Path) -> Result<String> {
@@ -1507,8 +1533,11 @@ async fn run(
         tokio::signal::unix::Signal,
     >,
     reclaimer: Option<meowz::memory_reclaim::MemoryReclaimer>,
-) -> Result<()> {
+) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>> {
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
+    // Startup is the first live generation: claim persistent fake-IP paths
+    // (candidate builds stay unclaimed until install/publish).
+    config.dns.resolver.activate_fake_ip_persistence();
 
     let proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>> = {
         let map = DashMap::new();
@@ -1642,10 +1671,9 @@ async fn run(
         );
     }
 
-    // The health-check supervisor lives on the tunnel so config reloads can
-    // reconcile the task set (issue #514).
-    tunnel.reconcile_health_checks(&meowz_config::extract_health_check_specs(
+    tunnel.reconcile_health_checks(&meowz_config::extract_health_check_specs_with_default(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        config.general.health_check_lazy,
     ));
 
     // The DNS server handle is shared with the API layer so `PUT /configs` can
@@ -1662,6 +1690,7 @@ async fn run(
             .bind()
             .await
             .map_err(|e| anyhow::anyhow!("dns.listen {listen_addr}: {e}"))?;
+        let shutdown = bound.shutdown_handle();
         let socket = bound.socket_weak();
         let task = tokio::spawn(async move {
             if let Err(e) = bound.run().await {
@@ -1673,6 +1702,7 @@ async fn run(
             task,
             resolver_slot: slot,
             socket: Some(socket),
+            shutdown: Some(shutdown),
         });
     }
 
@@ -2400,7 +2430,7 @@ async fn run(
         info!("Shutting down (SIGTERM during named TUN startup)...");
         ntp_supervisor.shutdown().await;
         meowz_common::traffic_ledger::uninstall();
-        return Ok(());
+        return Ok(None);
     }
 
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
@@ -2627,7 +2657,9 @@ async fn run(
                     deferred_tcp_controller,
                     _unix_socket_guard,
                 ));
-                return finish_tun_startup_stop(&tunnel, &ntp_supervisor).await;
+                return finish_tun_startup_stop(&tunnel, &ntp_supervisor)
+                    .await
+                    .map(|()| None);
             }
             Some(Err(error)) => {
                 drop((
@@ -2786,7 +2818,9 @@ async fn run(
             None => {
                 drop(controller_file);
                 drop(_unix_socket_guard);
-                return finish_tun_startup_stop(&tunnel, &ntp_supervisor).await;
+                return finish_tun_startup_stop(&tunnel, &ntp_supervisor)
+                    .await
+                    .map(|()| None);
             }
             Some(Err(error)) => {
                 drop(controller_file);
@@ -2841,7 +2875,9 @@ async fn run(
                 deferred_tcp_controller,
                 _unix_socket_guard,
             ));
-            return finish_tun_startup_stop(&tunnel, &ntp_supervisor).await;
+            return finish_tun_startup_stop(&tunnel, &ntp_supervisor)
+                .await
+                .map(|()| None);
         }
     } else {
         settle_ntp.await;
@@ -2865,7 +2901,9 @@ async fn run(
         {
             None => {
                 drop((named_activation, deferred_tcp_controller));
-                return finish_tun_startup_stop(&tunnel, &ntp_supervisor).await;
+                return finish_tun_startup_stop(&tunnel, &ntp_supervisor)
+                    .await
+                    .map(|()| None);
             }
             Some(Ok((endpoint, guard))) => {
                 _unix_socket_guard = Some(launch_unix_controller(endpoint, guard, server));
@@ -2910,7 +2948,7 @@ async fn run(
             meowz_common::logbook::engine_stopped(meowz_common::logbook::Stop::Requested(
                 "SIGTERM",
             ));
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -2931,6 +2969,7 @@ async fn run(
     #[cfg(not(all(feature = "listener-tun", target_os = "linux")))]
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
+    meowz_api::routes::begin_shutdown();
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     let tun_cleanup_failure = linux_final_tun_cleanup(
         &tunnel,
@@ -2938,6 +2977,55 @@ async fn run(
     )
     .await;
     ntp_supervisor.shutdown().await;
+    // Serialize with config reloads, stop accepting DNS queries, and drain
+    // active query tasks before freezing fake-IP persistence. If a reload is
+    // wedged (e.g. cold TUN startup), bound the wait and rely on the shutdown
+    // fence to prevent a late resolver/DNS publish.
+    let mutation = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        meowz_api::routes::CONFIG_MUTATION.lock(),
+    )
+    .await
+    {
+        Ok(guard) => Some(guard),
+        Err(_) => {
+            warn!(
+                "shutdown: timed out waiting for config mutation lane; proceeding with DNS stop and final fake-IP persist"
+            );
+            None
+        }
+    };
+    {
+        let old_dns = dns_server_handle.write().take();
+        if let Some(mut handle) = old_dns {
+            if let Some(stop) = &handle.shutdown {
+                stop.stop();
+            } else {
+                handle.task.abort();
+            }
+            const DNS_SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+            if tokio::time::timeout(DNS_SHUTDOWN_WAIT, &mut handle.task)
+                .await
+                .is_err()
+            {
+                warn!(
+                    "DNS server did not finish graceful stop within {}s; aborting",
+                    DNS_SHUTDOWN_WAIT.as_secs()
+                );
+                handle.task.abort();
+            }
+        }
+    }
+    // Global host-resolver hook holds an Arc to this resolver, so FileStore
+    // Drop would not run before process exit. Freeze + persist explicitly on
+    // the blocking pool and surface write failures.
+    let resolver = tunnel.resolver();
+    match tokio::task::spawn_blocking(move || resolver.shutdown_fake_ip()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => error!("fakeip: final shutdown persist failed: {e}"),
+        Err(e) => error!("fakeip: final shutdown persist task failed: {e}"),
+    }
+    meowz_common::clear_host_resolver();
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     if let Some(proof) = tun_cleanup_failure {
         meowz_common::traffic_ledger::uninstall();
@@ -2948,7 +3036,9 @@ async fn run(
     meowz_common::traffic_ledger::uninstall();
     drop(controller_file);
 
-    Ok(())
+    // Caller keeps this guard until the runtime itself is dropped (None when
+    // the bounded lane wait timed out under the shutdown fence).
+    Ok(mutation)
 }
 
 /// Post-Ready process shutdown is distinct from an API config change.

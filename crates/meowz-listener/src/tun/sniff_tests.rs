@@ -215,6 +215,7 @@ async fn http_host_arrives_after_request_line() {
     check_flow(BOTH, HTTP, b"GET / HTTP/1.1\r\n".len(), "www.video.test").await;
 }
 
+#[cfg(feature = "listener-tun")]
 #[tokio::test]
 async fn stop_tun_allows_tuple_reuse_after_core_done() {
     use tokio::io::AsyncWriteExt;

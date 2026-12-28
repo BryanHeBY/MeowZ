@@ -313,6 +313,10 @@ pub struct TunnelInner {
     /// [`Tunnel::close_all_udp_sessions`]; every listener-owned UDP flow
     /// holds a receiver ([`udp::UdpFlushWatch`]).
     udp_flush: tokio::sync::watch::Sender<u64>,
+    /// Bumped whenever `route.proxies` is swapped (`update_proxies` /
+    /// `install_routing`) so sleeping health-check loops re-bind their
+    /// `probe_wake` handle to the new group `Arc` (issue #1266).
+    pub(crate) proxies_epoch: tokio::sync::watch::Sender<u64>,
     /// Record per-connection notes — see [`Tunnel::set_connection_notes`].
     connection_notes: AtomicBool,
     /// Whole-connection relay idle timeout in seconds — see
@@ -2175,6 +2179,7 @@ impl Tunnel {
                 direct_policy,
                 selection_backing: std::sync::OnceLock::new(),
                 udp_flush: tokio::sync::watch::Sender::new(0),
+                proxies_epoch: tokio::sync::watch::Sender::new(0),
                 connection_notes: AtomicBool::new(false),
                 tcp_idle_timeout: AtomicU64::new(0),
             }),
@@ -2648,6 +2653,9 @@ impl Tunnel {
         // Same drop-outside-lock rule as `update_rules` — the old table's
         // destructors must not stall `route()` readers.
         drop(old);
+        self.inner
+            .proxies_epoch
+            .send_modify(|e| *e = e.wrapping_add(1));
         info!("Proxies updated");
     }
 
@@ -2840,12 +2848,18 @@ impl Tunnel {
         // linearly — a concurrent installer can otherwise leave the registry
         // naming proxies the live route map already dropped (issue #489
         // review), matching the partial updaters above.
-        let mut current = self.inner.route.write();
-        self.publish_dialer_registry(&route);
+        let old = {
+            let mut current = self.inner.route.write();
+            self.publish_dialer_registry(&route);
+            self.inner
+                .needs_ip_resolution
+                .store(needs_ip, Ordering::Relaxed);
+            std::mem::replace(&mut *current, route)
+        };
         self.inner
-            .needs_ip_resolution
-            .store(needs_ip, Ordering::Relaxed);
-        std::mem::replace(&mut *current, route)
+            .proxies_epoch
+            .send_modify(|e| *e = e.wrapping_add(1));
+        old
     }
 
     pub fn statistics(&self) -> &Arc<Statistics> {
@@ -5290,8 +5304,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let bad_fake = pool.lookup("a@evil.com");
-        let good_fake = pool.lookup("good.example");
+        let bad_fake = pool.lookup("a@evil.com").unwrap();
+        let good_fake = pool.lookup("good.example").unwrap();
         resolver.set_fakeip_v4(pool);
         let tunnel = Tunnel::new(Arc::new(resolver));
         let inner = tunnel.inner();
@@ -5710,7 +5724,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let fake_ip = pool.lookup("bypass.example");
+        let fake_ip = pool.lookup("bypass.example").unwrap();
         resolver.set_fakeip_v4(pool);
         let tunnel = Tunnel::new(Arc::new(resolver));
 
@@ -7442,7 +7456,7 @@ rules:
             )
             .unwrap(),
         );
-        let pool_ip = pool.lookup("pool.test");
+        let pool_ip = pool.lookup("pool.test").unwrap();
         resolver.set_fakeip_v4(pool);
         let cache_ip: std::net::IpAddr = "198.18.9.9".parse().unwrap();
         resolver.restore_reverse_cache([meowz_dns::ReverseSnapshotEntry {
@@ -7535,7 +7549,7 @@ rules:
                     )
                     .unwrap(),
                 );
-                allocated_fake_ip = Some(pool.lookup("pool-target.example"));
+                allocated_fake_ip = Some(pool.lookup("pool-target.example").unwrap());
                 resolver.set_fakeip_v4(pool);
             }
             // Client A resolves attacker.example -> 203.0.113.10 (populates DnsCache::reverse).

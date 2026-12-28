@@ -40,7 +40,8 @@ pub use respect_rules::{
 pub use scoped_dns::{scoped_ingress_matches, with_scoped_ingress, ScopedDns, ScopedDnsAnswer};
 pub use server::{
     new_dns_outbound_cell, new_resolver_slot, new_resolver_slot_state, BoundDnsServer,
-    DnsOutboundCell, DnsServer, LocalAnswer, QueryResolver, ResolverGen, ResolverSlot,
+    DnsOutboundCell, DnsServer, DnsServerShutdown, LocalAnswer, QueryResolver, ResolverGen,
+    ResolverSlot,
 };
 #[doc(hidden)]
 // Workspace-internal sharing with meow-config's ECH bootstrap parser; not

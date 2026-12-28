@@ -200,6 +200,8 @@ pub struct GeneralConfig {
     /// `find-process-mode` — the resolved live lookup policy installed on
     /// the tunnel's `meowz_common::ProcessLookupPolicy` at startup/PATCH/
     /// PUT-commit (issue #974). Defaults to `strict`.
+    /// Default `lazy` setting for checkable proxy groups and proxy-provider health checks (`true`, matching mihomo).
+    pub health_check_lazy: bool,
     pub find_process_mode: meowz_common::ProcessLookupMode,
 }
 
@@ -225,6 +227,11 @@ pub fn effective_ipv6(raw_ipv6: Option<bool>) -> bool {
 /// sequential dialing.
 pub fn effective_tcp_concurrent(raw_tcp_concurrent: Option<bool>) -> bool {
     raw_tcp_concurrent.unwrap_or(true)
+}
+
+/// Single source of truth for `health-check-lazy` default (`true`, matching mihomo) across groups, providers, and API.
+pub fn effective_health_check_lazy(raw_health_check_lazy: Option<bool>) -> bool {
+    raw_health_check_lazy.unwrap_or(true)
 }
 
 pub fn effective_allow_inbound_loopback(raw: Option<bool>) -> bool {
@@ -4751,6 +4758,7 @@ fn materialize_proxy_providers(
     };
     let ipv6 = effective_ipv6(raw.ipv6);
     let global_fp = raw.global_client_fingerprint.as_deref();
+    let default_hc_lazy = effective_health_check_lazy(raw.health_check_lazy);
     let mut out = HashMap::with_capacity(raw_map.len());
     for (name, def) in raw_map {
         let mut inherited: Option<String> = None;
@@ -4762,7 +4770,14 @@ fn materialize_proxy_providers(
             // the next boot and `-t` reject them.
             let strict_reuse_ok =
                 !strict || !provider.is_local_vehicle() || provider.is_strictly_validated();
-            if strict_reuse_ok && provider.matches_def(def, ipv6, global_fp) {
+            if strict_reuse_ok
+                && provider.matches_def_with_health_check_lazy(
+                    def,
+                    ipv6,
+                    global_fp,
+                    default_hc_lazy,
+                )
+            {
                 out.insert(name.clone(), Arc::clone(provider));
                 continue;
             }
@@ -4778,7 +4793,7 @@ fn materialize_proxy_providers(
                 inherited = provider.retained_payload();
             }
         }
-        match ProxyProvider::new_with_client_fingerprint(
+        match ProxyProvider::new_with_defaults(
             name,
             def,
             cache_dir,
@@ -4786,6 +4801,7 @@ fn materialize_proxy_providers(
             strict,
             provider_dialer_registry.clone(),
             global_fp,
+            default_hc_lazy,
             Some(Arc::clone(provider_dns_cell)),
         ) {
             Ok(provider) => {
@@ -4813,7 +4829,7 @@ fn materialize_proxy_providers(
                     if let Err(e) = provider.adopt_transferred_payload(content) {
                         warn!(provider = %name, error = %e,
                             "inherited proxy-provider payload failed to re-parse under \
-                             the new client fingerprint; starting empty until a fetch succeeds");
+                             the rebuilt provider config; starting empty until a fetch succeeds");
                     }
                 }
                 out.insert(name.clone(), Arc::new(provider));
@@ -10004,7 +10020,7 @@ fn declared_provider_buildable(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> bool {
-    proxy_provider::ProxyProvider::new_with_client_fingerprint(
+    proxy_provider::ProxyProvider::new_with_defaults(
         name,
         def,
         cache_dir,
@@ -10012,6 +10028,7 @@ fn declared_provider_buildable(
         raw.strict.unwrap_or(false),
         meowz_proxy::dialer::ProxyRegistry::default(),
         raw.global_client_fingerprint.as_deref(),
+        effective_health_check_lazy(raw.health_check_lazy),
         // Dry-run verdict only: the candidate never serves, so dns leaves
         // stay unbound here (issue #974).
         None,
@@ -10325,6 +10342,19 @@ pub fn resolve_tcp_idle_timeout(
     }
 }
 
+/// Builds the `tproxy-port` shorthand spec. Linux follows mihomo (real TCP
+/// TPROXY, `firewall: false`, `transparent: true`); non-Linux platforms keep
+/// the historical managed-REDIRECT shorthand bound to `127.0.0.1`.
+fn shorthand_tproxy_spec(sni: bool, linux_real_tproxy: bool) -> ListenerSpec {
+    ListenerSpec::TProxy {
+        sni,
+        firewall: !linux_real_tproxy,
+        udp: false,
+        udp_timeout: default_udp_timeout_secs(),
+        transparent: linux_real_tproxy,
+    }
+}
+
 /// Build the authoritative list of named listeners from the raw config.
 /// Merges shorthand fields with the `listeners:` array and validates:
 ///   - No duplicate ports (Class A per ADR-0002)
@@ -10433,8 +10463,9 @@ fn build_named_listeners(
     if raw.firewall.is_some() {
         warn!(
             "firewall: only meaningful under a `listeners:` tproxy entry; \
-             the top-level key is ignored — the `tproxy-port` shorthand \
-             always stays managed (issue #563); `redir-port` never installs rules"
+             the top-level key is ignored — `tproxy-port` uses real TPROXY on \
+             Linux and managed REDIRECT elsewhere; `redir-port` never installs \
+             rules (issue #563)"
         );
     }
     if raw.udp.is_some() {
@@ -10472,22 +10503,21 @@ fn build_named_listeners(
         )?;
     }
     if let Some(port) = raw.tproxy_port.filter(|p| *p != 0) {
+        // Linux follows mihomo: the shorthand is a real TCP TPROXY inbound
+        // (accepted local address = original destination) whose rules are
+        // owned by the deployer, bound like the other shorthands. Non-Linux
+        // platforms keep the historical managed pf REDIRECT shorthand so
+        // macOS behavior is unchanged.
+        let linux_real_tproxy = cfg!(target_os = "linux");
         add(
             "tproxy",
-            ListenerSpec::TProxy {
-                sni: global_tproxy_sni,
-                // The shorthand keeps the managed-firewall default (issue
-                // #563): external management is an explicit `listeners:`
-                // opt-in only. UDP likewise stays opt-in (issue #564).
-                // mihomo's real-TPROXY `tproxy-port` is `listeners:` with
-                // `transparent: true` here.
-                firewall: true,
-                udp: false,
-                udp_timeout: default_udp_timeout_secs(),
-                transparent: false,
-            },
+            shorthand_tproxy_spec(global_tproxy_sni, linux_real_tproxy),
             port,
-            "127.0.0.1",
+            if linux_real_tproxy {
+                default_bind
+            } else {
+                "127.0.0.1"
+            },
             global_max_conns,
             None,
             None,
@@ -11045,6 +11075,18 @@ async fn build_config_inner(
     // The `listeners:` shape: duplicate names/ports, `rule:`/`proxy:`
     // declaration checks, the one-TUN gates — all document-local.
     let (bind_addr, global_tproxy_sni) = listener_bind_inputs(&raw);
+    if cfg!(target_os = "linux") && raw.tproxy_port.is_some_and(|p| p != 0) {
+        static LINUX_TPROXY_PORT_WARNED: std::sync::Once = std::sync::Once::new();
+        LINUX_TPROXY_PORT_WARNED.call_once(|| {
+            warn!(
+                "tproxy-port: Linux uses a real TPROXY TCP listener \
+                 (firewall: false, transparent: true) on {bind_addr}; the \
+                 deployer must install TPROXY rules. For the former managed \
+                 output-chain REDIRECT, declare a `listeners:` entry with \
+                 `type: tproxy` and `firewall: true`"
+            );
+        });
+    }
     let named_listeners = build_named_listeners(&raw, &bind_addr, global_tproxy_sni)?;
     // TUN inbound (issue #326) — parses `tun:`/`sniffer:` off raw only.
     let tun = parse_tun_config_with_dns(raw.tun.as_ref(), raw.max_connections, raw.dns.as_ref())?;
@@ -11116,6 +11158,7 @@ async fn build_config_inner(
         logbook: raw::RawLogbook::enabled(raw.logbook.as_ref()),
         tcp_idle_timeout,
         tcp_concurrent: effective_tcp_concurrent(raw.tcp_concurrent),
+        health_check_lazy: effective_health_check_lazy(raw.health_check_lazy),
         find_process_mode: raw.find_process_mode.unwrap_or_default(),
     };
 
@@ -11148,6 +11191,7 @@ async fn build_config_inner(
                 raw.strict.unwrap_or(false),
                 &provider_dialer_registry,
                 raw.global_client_fingerprint.as_deref(),
+                general.health_check_lazy,
                 provider_fetch_deadline(),
                 Some(&provider_dns_cell),
                 Some(&direct_policy),
@@ -11460,6 +11504,14 @@ async fn build_config_inner(
 pub fn extract_health_check_specs(
     raw_groups: &[raw::RawProxyGroup],
 ) -> Vec<meowz_common::HealthCheckSpec> {
+    extract_health_check_specs_with_default(raw_groups, effective_health_check_lazy(None))
+}
+
+/// Extracts health-check specs using last-wins on duplicate group names, falling back to `default_lazy` when a group omits `lazy`.
+pub fn extract_health_check_specs_with_default(
+    raw_groups: &[raw::RawProxyGroup],
+    default_lazy: bool,
+) -> Vec<meowz_common::HealthCheckSpec> {
     const DEFAULT_INTERVAL_SECS: u64 = 300;
     // First pass: resolve duplicate names against every declaration
     // (last declaration wins on the name regardless of type).
@@ -11501,13 +11553,7 @@ pub fn extract_health_check_specs(
                 url: url.to_string(),
                 chain_url: g.chain_url.clone(),
                 interval_secs,
-                // Upstream defaults `lazy: true`
-                // (`GroupCommonOption{Lazy: true}`, parser.go) — groups
-                // probe only after first use.  We default `false`: eager
-                // probing matches this port's historical behaviour and
-                // flipping it silently would change idle traffic for
-                // every existing config (Class B, ADR-0002; #555).
-                lazy: g.lazy.unwrap_or(adaptive),
+                lazy: g.lazy.unwrap_or(default_lazy),
             })
         })
         .collect()

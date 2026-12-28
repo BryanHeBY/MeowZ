@@ -39,6 +39,9 @@ vless-encryption = ["vless", "meowz-proxy/vless-encryption"]
 vmess = ["meowz-proxy/vmess"]
 anytls = ["meowz-proxy/anytls"]
 hysteria2 = ["meowz-proxy/hysteria2"]
+# TUIC v5 outbound (`type: tuic`) — opt-in, bundled into the app `full`
+# profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).
+tuic = ["meowz-proxy/tuic"]
 # WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free
 # boringtun noise over a smoltcp stack; opt-in, bundled into the app `full`
 # profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).

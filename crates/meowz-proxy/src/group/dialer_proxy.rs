@@ -542,6 +542,10 @@ impl Proxy for DialerProxyAdapter {
     fn chain_health(&self) -> Option<&Arc<meowz_common::ChainHealth>> {
         self.inner.chain_health()
     }
+
+    fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        self.inner.probe_wake()
+    }
 }
 
 #[cfg(test)]

@@ -2683,7 +2683,7 @@ mod tests {
 #[cfg(test)]
 mod sniff_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "listener-tun"))]
 mod route_exclusion_tests {
     use super::FakeIpGeometry;
 

@@ -372,11 +372,9 @@ pub(super) async fn swap_config_and_reconcile_tun(
         // do not. Shared with the forced-commit fallbacks above as
         // [`tun_reconcile_differs`].
         let tun_changed = tun_reconcile_differs(&guard, &candidate);
-        // Extract health-check specs straight from the candidate — no
-        // second read of `raw_config` and no deep clone of the group
-        // section (issue #514 review).
-        let specs = meowz_config::extract_health_check_specs(
+        let specs = meowz_config::extract_health_check_specs_with_default(
             candidate.proxy_groups.as_deref().unwrap_or(&[]),
+            meowz_config::effective_health_check_lazy(candidate.health_check_lazy),
         );
         // Same for `log-level`: a full-config PUT commits raw.log_level
         // (GET /configs echoes it) — apply it so reported and effective
@@ -668,6 +666,12 @@ pub(super) async fn swap_config_and_reconcile_tun(
     // through a half-published commit, and the keepalive install above
     // lands before it).
     let ntp_resolved = meowz_config::resolve_ntp(&final_doc);
+    if shutdown_requested() {
+        if let Some(handle) = tun_handle {
+            state.tunnel.teardown_tun_handle(handle).await;
+        }
+        return PublishReceipt::rejected("server is shutting down".into());
+    }
 
     // Commit point: a rejected candidate never reaches here. ONE
     // synchronous section inside the write guard — no awaits — installs
@@ -1364,6 +1368,10 @@ pub(super) async fn put_configs(
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
     let mutation = CONFIG_MUTATION.lock().await;
+    if shutdown_requested() {
+        return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down");
+    }
+    // Compare YAML fields so startup --secret overrides don't block reloads.
     // A CLI may send its local file as a payload. Only exact agreement with
     // the daemon's backing file admits a new disk revision.
     let admit_revision =

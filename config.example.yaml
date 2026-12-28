@@ -6,15 +6,16 @@ mixed-port: 7890
 # socks-port: 7892  # SOCKS5 port (optional, mixed-port covers both)
 
 # Transparent proxy
-# Linux / macOS: tproxy-port + firewall (nftables / pf). Requires root.
+# Linux: tproxy-port accepts TCP TPROXY with operator-managed policy routing.
+# macOS: tproxy-port keeps the managed pf REDIRECT mode.
 # tproxy-port: 7893      # Enable transparent proxy on this port
 # tproxy-sni: true       # Extract SNI from TLS ClientHello (default: true)
 # routing-mark: 9527     # SO_MARK for DIRECT loop avoidance on Linux
 #
 # A named `listeners:` tproxy entry also accepts `firewall: false` to leave
 # all rule management to an external system (no nft/pfctl calls from meowz).
-# The tproxy-port shorthand always stays managed — a top-level `firewall:`
-# key does not exist and is ignored (with a warning). Linux only: `udp: true`
+# To keep managed REDIRECT on Linux use a named listener with
+# `firewall: true` and `transparent: false`. Linux only: `udp: true`
 # enables UDP TPROXY on the same port (requires `firewall: false` and
 # deployer-owned per-family fwmark/policy routing). IPv4 or unscoped,
 # non-link-local IPv6 listens are supported; `listen: "::"` covers both

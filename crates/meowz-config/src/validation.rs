@@ -76,6 +76,10 @@ const MISPLACED_KEYS: &[(&str, &str)] = &[
         "global-client-fingerprint",
         "the top-level config (use 'client-fingerprint' on a proxies: entry)",
     ),
+    (
+        "health-check-lazy",
+        "the top-level config (use 'lazy' on a proxy-groups: or proxy-providers: health-check entry)",
+    ),
     ("global-ua", "the top-level config"),
     ("allow-inbound-loopback", "the top-level config"),
     ("disallow-inbound-private", "the top-level config"),
@@ -459,6 +463,41 @@ mod masque_validation_tests {
             assert!(
                 keys.contains(&expected),
                 "MASQUE_NODE_KEYS missing '{expected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn known_node_keys_covers_tuic() {
+        let keys = known_node_keys("tuic").expect("tuic must be in known_node_keys");
+        for expected in [
+            "server",
+            "port",
+            "uuid",
+            "password",
+            "token",
+            "sni",
+            "disable-sni",
+            "skip-cert-verify",
+            "alpn",
+            "udp-relay-mode",
+            "congestion-controller",
+            "heartbeat-interval",
+            "reduce-rtt",
+            "udp-over-stream",
+            "udp-over-stream-version",
+            "fast-open",
+            "max-open-streams",
+            "cwnd",
+            "max-udp-relay-packet-size",
+            "bbr-profile",
+            "request-timeout",
+            "fingerprint",
+            "ech-opts",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "TUIC_NODE_KEYS missing '{expected}'"
             );
         }
     }

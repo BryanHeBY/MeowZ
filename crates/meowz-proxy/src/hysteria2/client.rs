@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
 use tracing::warn;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -71,6 +71,7 @@ pub struct ReconnectableClient {
     /// scan at `next_slot % slots.len()` and advances it, so consecutive
     /// dials land on different QUIC connections.
     next_slot: AtomicUsize,
+    idle_timeout: Duration,
 }
 
 impl ReconnectableClient {
@@ -98,6 +99,7 @@ impl ReconnectableClient {
             slots: (0..connections).map(|_| Mutex::new(None)).collect(),
             generation: AtomicU::new(0),
             next_slot: AtomicUsize::new(0),
+            idle_timeout: driver::DEFAULT_IDLE_CLOSE_TIMEOUT,
         }
     }
 
@@ -147,52 +149,86 @@ impl ReconnectableClient {
     }
 
     pub async fn tcp_connect(&self, target: &str) -> Result<DuplexStream> {
-        let handle = self.handle().await?;
-        let first_frame = proto::encode_tcp_request(target, &[])?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        timeout(CONNECT_TIMEOUT, async {
-            handle
-                .cmd_tx
-                .send(Cmd::OpenTcp {
-                    first_frame,
-                    fast_open: self.cfg.fast_open,
-                    reply: reply_tx,
-                })
+        let max_attempts = self.slots.len() + 1;
+        for attempt in 0..max_attempts {
+            let handle = self.handle().await?;
+            let first_frame = proto::encode_tcp_request(target, &[])?;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
+            let admitted = timeout_at(deadline, async {
+                handle
+                    .cmd_tx
+                    .send(Cmd::OpenTcp {
+                        first_frame,
+                        fast_open: self.cfg.fast_open,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| Error::Closed)?;
+                reply_rx.await.map_err(|_| Error::Closed)?
+            })
+            .await
+            .map_err(|_| Error::Quic(format!("TCP connect timeout after {CONNECT_TIMEOUT:?}")))?;
+            let mut stream = match admitted {
+                Ok(stream) => stream,
+                // If a reused cached connection retired on idle right before
+                // accepting our command, reconnect transparently instead of
+                // surfacing a spurious dial failure.
+                Err(Error::Closed) if attempt + 1 < max_attempts && handle.is_idle_closed() => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            timeout_at(deadline, stream.wait_connected())
                 .await
-                .map_err(|_| Error::Closed)?;
-            let mut stream = reply_rx.await.map_err(|_| Error::Closed)??;
-            stream.wait_connected().await?;
-            Ok(stream)
-        })
-        .await
-        .map_err(|_| Error::Quic(format!("TCP connect timeout after {CONNECT_TIMEOUT:?}")))?
+                .map_err(|_| {
+                    Error::Quic(format!("TCP connect timeout after {CONNECT_TIMEOUT:?}"))
+                })??;
+            return Ok(stream);
+        }
+        Err(Error::Closed)
     }
 
     pub async fn udp(&self) -> Result<UdpSession> {
-        let handle = self.handle().await?;
-        if !handle.udp_enabled {
-            return Err(Error::protocol("UDP disabled by hysteria2 server"));
+        let max_attempts = self.slots.len() + 1;
+        for attempt in 0..max_attempts {
+            let handle = self.handle().await?;
+            if !handle.udp_enabled {
+                return Err(Error::protocol("UDP disabled by hysteria2 server"));
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let close = UdpCloseState::new();
+            let registered = async {
+                handle
+                    .cmd_tx
+                    .send(Cmd::RegisterUdp {
+                        reply: reply_tx,
+                        close: close.clone(),
+                    })
+                    .await
+                    .map_err(|_| Error::Closed)?;
+                reply_rx.await.map_err(|_| Error::Closed)?
+            }
+            .await;
+            match registered {
+                Ok(registration) => {
+                    let (session_id, rx, registration_close) = registration.into_parts();
+                    debug_assert!(UdpCloseState::same(&registration_close, &close));
+                    return Ok(UdpSession::new(
+                        session_id,
+                        handle.cmd_tx.clone(),
+                        rx,
+                        close,
+                        handle.tracked_writes,
+                    ));
+                }
+                Err(Error::Closed) if attempt + 1 < max_attempts && handle.is_idle_closed() => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let close = UdpCloseState::new();
-        handle
-            .cmd_tx
-            .send(Cmd::RegisterUdp {
-                reply: reply_tx,
-                close: close.clone(),
-            })
-            .await
-            .map_err(|_| Error::Closed)?;
-        let registration = reply_rx.await.map_err(|_| Error::Closed)??;
-        let (session_id, rx, registration_close) = registration.into_parts();
-        debug_assert!(UdpCloseState::same(&registration_close, &close));
-        Ok(UdpSession::new(
-            session_id,
-            handle.cmd_tx.clone(),
-            rx,
-            close,
-            handle.tracked_writes,
-        ))
+        Err(Error::Closed)
     }
 
     /// Round-robin over the pool and hand out the claimed slot's live
@@ -258,11 +294,23 @@ impl ReconnectableClient {
             let handle = match prepared {
                 Prepared::Direct(resolved) => {
                     let (server, addrs) = resolved?;
-                    Arc::new(connect_new(Arc::clone(&self.cfg), server, addrs).await?)
+                    Arc::new(
+                        connect_new(Arc::clone(&self.cfg), server, addrs, self.idle_timeout)
+                            .await?,
+                    )
                 }
                 Prepared::Dialer(bound) => {
                     let (server, conn, peer) = bound?;
-                    Arc::new(connect_bound(Arc::clone(&self.cfg), &server, conn, peer).await?)
+                    Arc::new(
+                        connect_bound(
+                            Arc::clone(&self.cfg),
+                            &server,
+                            conn,
+                            peer,
+                            self.idle_timeout,
+                        )
+                        .await?,
+                    )
                 }
             };
             if self.generation() != generation {
@@ -298,10 +346,24 @@ impl ReconnectableClient {
 
 #[cfg(test)]
 impl ReconnectableClient {
+    pub(crate) fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
     /// Whether slot `idx` currently caches a connection (live or dead —
     /// a dead one is replaced on its next selection).
     pub(crate) async fn slot_live(&self, idx: usize) -> bool {
         self.slots[idx].lock().await.is_some()
+    }
+
+    /// Whether slot `idx` currently holds an active (non-closed) driver.
+    pub(crate) async fn slot_active(&self, idx: usize) -> bool {
+        self.slots[idx]
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|(handle, _)| handle.is_active())
     }
 
     /// Drop slot `idx`'s cached connection: the pool-side equivalent of
@@ -329,6 +391,7 @@ async fn connect_new(
     cfg: Arc<Config>,
     server: ServerTarget,
     addrs: Vec<SocketAddr>,
+    idle_timeout: Duration,
 ) -> Result<ConnHandle> {
     let server_name = if cfg.server_name.trim().is_empty() {
         server.host.clone()
@@ -340,7 +403,14 @@ async fn connect_new(
     for addr in addrs {
         match timeout(
             CONNECT_TIMEOUT,
-            connect_addr(&cfg, addr, &server_name, driver::AckCoalesce::default()),
+            connect_addr_with_io(
+                &cfg,
+                addr,
+                &server_name,
+                driver::AckCoalesce::default(),
+                idle_timeout,
+                None,
+            ),
         )
         .await
         {
@@ -484,6 +554,7 @@ async fn connect_bound(
     server: &ServerTarget,
     conn: Arc<dyn ProxyPacketConn>,
     peer: SocketAddr,
+    idle_timeout: Duration,
 ) -> Result<ConnHandle> {
     let server_name = if cfg.server_name.trim().is_empty() {
         server.host.clone()
@@ -498,6 +569,7 @@ async fn connect_bound(
             peer,
             &server_name,
             driver::AckCoalesce::default(),
+            idle_timeout,
             Some(Box::new(socket)),
         ),
     )
@@ -508,13 +580,22 @@ async fn connect_bound(
 /// `pub(super)` so `driver_tests` can dial a driver with non-default
 /// `coalesce` thresholds — the [`ReconnectableClient`] path above always
 /// takes [`driver::AckCoalesce`]'s default.
+#[cfg(test)]
 pub(super) async fn connect_addr(
     cfg: &Config,
     server_addr: SocketAddr,
     server_name: &str,
     coalesce: driver::AckCoalesce,
 ) -> Result<ConnHandle> {
-    connect_addr_with_io(cfg, server_addr, server_name, coalesce, None).await
+    connect_addr_with_io(
+        cfg,
+        server_addr,
+        server_name,
+        coalesce,
+        driver::DEFAULT_IDLE_CLOSE_TIMEOUT,
+        None,
+    )
+    .await
 }
 
 /// `connect_addr` generalized: `Some(io)` runs the connection over an
@@ -529,6 +610,7 @@ pub(super) async fn connect_addr_with_io(
     server_addr: SocketAddr,
     server_name: &str,
     coalesce: driver::AckCoalesce,
+    idle_timeout: Duration,
     socket_io: Option<Box<dyn TrackedSocketIo>>,
 ) -> Result<ConnHandle> {
     // The socket's family follows the canonical server address.
@@ -596,7 +678,16 @@ pub(super) async fn connect_addr_with_io(
     let conn = quiche::connect(quiche_sni, &scid, local, server_addr, &mut config)
         .map_err(|e| Error::Quic(format!("connect start: {e}")))?;
 
-    driver::spawn(cfg, socket, local, server_addr, conn, coalesce).await
+    driver::spawn(
+        cfg,
+        socket,
+        local,
+        server_addr,
+        conn,
+        coalesce,
+        idle_timeout,
+    )
+    .await
 }
 
 struct ServerTarget {
@@ -783,5 +874,60 @@ mod tests {
             Error::Quic("second".into()),
         );
         assert!(matches!(acc, Some(Error::Quic(ref s)) if s == "second"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_connect_shares_single_timeout_budget_across_admit_and_wait_connected() {
+        let cfg = Config {
+            server_addr: "127.0.0.1:443".into(),
+            auth: "pw".into(),
+            insecure: true,
+            ..Default::default()
+        };
+        let client = ReconnectableClient::new(cfg, 1);
+        let (handle, mut cmd_rx) = driver::ConnHandle::test_handle();
+        let cmd_tx = handle.cmd_tx.clone();
+        *client.slots[0].lock().await = Some((Arc::new(handle), client.generation()));
+
+        let fake_driver = tokio::spawn(async move {
+            let Some(Cmd::OpenTcp { reply, .. }) = cmd_rx.recv().await else {
+                panic!("expected OpenTcp command");
+            };
+            // Consume 60% of CONNECT_TIMEOUT before admitting the stream, then
+            // another 60% before completing wait_connected (120% total).
+            let step = CONNECT_TIMEOUT * 3 / 5;
+            tokio::time::sleep(step).await;
+            let (_read_tx, read_rx) = tokio::sync::mpsc::channel(1);
+            let (connected_tx, connected_rx) = oneshot::channel();
+            let stream = DuplexStream::new(
+                0,
+                read_rx,
+                Arc::new(tokio::sync::Notify::new()),
+                cmd_tx,
+                Arc::new(tokio::sync::Semaphore::new(1024)),
+                connected_rx,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            let _ = reply.send(Ok(stream));
+            tokio::time::sleep(step).await;
+            let _ = connected_tx.send(Ok(()));
+        });
+
+        let started = Instant::now();
+        let err = client
+            .tcp_connect("example.com:443")
+            .await
+            .err()
+            .expect("combined admit + wait_connected exceeding CONNECT_TIMEOUT must time out");
+        assert!(
+            matches!(err, Error::Quic(ref msg) if msg.contains("timeout")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            CONNECT_TIMEOUT,
+            "tcp_connect must expire at a single CONNECT_TIMEOUT deadline"
+        );
+        fake_driver.abort();
     }
 }

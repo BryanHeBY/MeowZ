@@ -337,11 +337,17 @@ pub fn commit_dns_with_guard(
         .restore_reverse_cache(previous.reverse_cache_snapshot());
     crate::routes::publish_respect_rules(next, ctx.tunnel);
     (ctx.retire_queries)();
+    next.resolver.activate_fake_ip_persistence();
     ctx.tunnel
         .set_resolver(Arc::clone(&next.resolver), next.enabled);
     (ctx.publish_host_resolver)(next);
     ctx.tunnel.invalidate_owned_system_dns_cache();
     *ctx.tunnel.dns_outbound_cell().write() = Some(ctx.tunnel.resolver_slot());
+    // Retire only after the tunnel and host have moved to the live generation.
+    // A rejected persistence callback must leave the old pool writable.
+    if !Arc::ptr_eq(&previous, &next.resolver) {
+        previous.retire_replaced_fake_ip(Some(next.resolver.as_ref()));
+    }
     ctx.raw.write().dns = Some(candidate.raw.clone());
     ctx.tunnel.set_dns_proxy_checks(candidate.proxy_checks);
     let geoip = if ctx.require_geoip {
@@ -519,7 +525,18 @@ dns:
 "#,
         )
         .unwrap();
-        let initial_resolver = test_resolver(DnsMode::Normal);
+        let mut initial_resolver = test_resolver(DnsMode::Normal);
+        // Normal mode can still hold a mapping table for existing flows.
+        let pool = Arc::new(
+            meowz_dns::Pool::new(
+                "198.19.0.0/16".parse().unwrap(),
+                Arc::new(meowz_dns::MemoryStore::new(1024)),
+            )
+            .unwrap(),
+        );
+        Arc::get_mut(&mut initial_resolver)
+            .unwrap()
+            .set_fakeip_v4(Arc::clone(&pool));
         let tunnel = Tunnel::new(Arc::clone(&initial_resolver));
         let raw = RwLock::new(initial_raw);
         let rule_providers = RwLock::new(HashMap::new());
@@ -690,6 +707,7 @@ nameserver:
         // Failed persist leaves live resolver and raw config untouched.
         let err = commit_dns_candidate(ctx, &candidate, || false).unwrap_err();
         assert_eq!(err, DnsRuntimeError::PersistFailed);
+        assert!(pool.lookup("still-live.test").is_some());
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!published.load(Ordering::SeqCst));
         assert_eq!(tunnel.resolver().mode(), DnsMode::Normal);
@@ -704,6 +722,7 @@ nameserver:
         // Successful commit swaps resolver, invokes hooks, and advances revision.
         let next_revision = commit_dns_candidate(ctx, &candidate, || true).unwrap();
         assert_eq!(next_revision, 2);
+        assert!(pool.lookup("too-late.test").is_none());
         assert!(retired.load(Ordering::SeqCst));
         assert!(published.load(Ordering::SeqCst));
         assert_eq!(tunnel.resolver().mode(), DnsMode::FakeIp);

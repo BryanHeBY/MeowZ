@@ -511,8 +511,9 @@ async fn run(
         let _config_lane = meowz_api::routes::CONFIG_MUTATION.lock().await;
         meowz_api::routes::publish_respect_rules(&config.dns, &tunnel);
     }
-    tunnel.reconcile_health_checks(&meowz_config::extract_health_check_specs(
+    tunnel.reconcile_health_checks(&meowz_config::extract_health_check_specs_with_default(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        config.general.health_check_lazy,
     ));
 
     let raw = Arc::new(RwLock::new(config.raw));
@@ -547,6 +548,9 @@ async fn run(
         controller_listeners.push((listener, credential));
     }
 
+    // All requested endpoints are bound. Only a live generation may take
+    // ownership of persistent pools, never a validate-only profile.
+    config.dns.resolver.activate_fake_ip_persistence();
     let mut controllers = tokio::task::JoinSet::new();
     for (listener, credential) in controller_listeners {
         #[cfg(feature = "scoped-dns-ffi")]
@@ -642,6 +646,11 @@ async fn run(
     }
     tunnel.statistics().close_all_connections();
     tunnel.close_all_udp_sessions();
+    // Do not hold engine.state across storage I/O or delay stop requests.
+    let resolver = tunnel.resolver();
+    tokio::task::spawn_blocking(move || resolver.shutdown_fake_ip())
+        .await?
+        .context("persist embedded fake-IP mappings at shutdown")?;
     controller_error.map_or(Ok(()), |error| Err(error.into()))
 }
 
