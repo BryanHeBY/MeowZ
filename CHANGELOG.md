@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-28
+
 ### Added
 
 - Add TUIC v5 to Full and embedded Full builds, and add native Tailscale and Headscale support to desktop and server Full builds.

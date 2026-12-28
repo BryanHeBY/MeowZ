@@ -2496,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "meowz"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-anytls"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "bytes",
  "hickory-resolver",
@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-api"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2619,7 +2619,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-bench"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-cli"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-common"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-config"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-dns"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "boring",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-ffi"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-http"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2840,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-listener"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-lwip"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "bindgen",
  "bytes",
@@ -2908,18 +2908,18 @@ dependencies = [
 
 [[package]]
 name = "meowz-module"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "meowz-overlay-policy"
-version = "1.4.2"
+version = "1.5.0"
 
 [[package]]
 name = "meowz-proxy"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -2985,11 +2985,11 @@ dependencies = [
 
 [[package]]
 name = "meowz-quickjs"
-version = "1.4.2"
+version = "1.5.0"
 
 [[package]]
 name = "meowz-rules"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "criterion",
  "ipnet",
@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-transport"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "aes 0.9.3",
  "aes-gcm 0.10.3",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-trie"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-tunnel"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-wgstack"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "meowz-wireguard"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "aead 0.5.2",
  "blake2",
