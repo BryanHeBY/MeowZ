@@ -15,6 +15,7 @@ name = "meowz-cli"
 path = "src/main.rs"
 
 [dependencies]
+uuid = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true, features = ["env"] }
@@ -22,7 +23,7 @@ http-body-util = { workspace = true }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Only for `controller_file`, which meowz writes and meowz-cli reads.
-meowz-common = { workspace = true }
+meowz-common = { workspace = true, features = ["tailscale"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde-saphyr = { workspace = true }
@@ -31,9 +32,10 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 # meowz_cli_test serves the real meowz-api router to the built binary.
+async-trait = { workspace = true }
 axum = { workspace = true }
 dashmap = { workspace = true }
-meowz-api = { workspace = true }
+meowz-api = { workspace = true, features = ["tailscale"] }
 meowz-config = { workspace = true, default-features = false }
 meowz-dns = { workspace = true, default-features = false }
 meowz-trie = { workspace = true }

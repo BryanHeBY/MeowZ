@@ -9,6 +9,11 @@ repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
 
+[features]
+# `TAILSCALE,<node>,<policy>` dynamic tailnet matcher (in `full`; excluded
+# from `minimal` per ADR-0007).
+tailscale = ["meowz-common/tailscale"]
+
 [dependencies]
 meowz-common = { workspace = true }
 meowz-trie = { workspace = true }

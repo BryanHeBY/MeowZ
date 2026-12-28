@@ -165,17 +165,18 @@ async fn prepared_fallback_geoip_selects_real_answers_without_provisioning() {
     let mut raw = crate::parse_raw_yaml(&yaml).unwrap();
     let fallback_pool = raw.dns.as_mut().unwrap().fallback.take();
     assert!(
-        crate::build_config_with_fallback_geoip(raw.clone(), None, &prepared)
+        crate::build_config_with_fallback_geoip(raw.clone(), Some(local.path()), &prepared)
             .await
             .is_err()
     );
     raw.dns.as_mut().unwrap().fallback = fallback_pool;
-    let config = crate::build_config_with_fallback_geoip(raw.clone(), None, &prepared)
-        .await
-        .unwrap();
+    let config =
+        crate::build_config_with_fallback_geoip(raw.clone(), Some(local.path()), &prepared)
+            .await
+            .unwrap();
     let rebuilt = crate::parse_dns_from_raw_with_fallback_geoip(
         &raw,
-        None,
+        Some(local.path()),
         &HashMap::new(),
         None,
         None,

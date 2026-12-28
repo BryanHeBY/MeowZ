@@ -4845,6 +4845,12 @@ strict-bogus-key: 1
             proxy_groups: Some(Vec::new()),
             proxy_providers: Some(Default::default()),
             rules: Some(Vec::new()),
+            module: Some(Vec::new()),
+            script: Some(serde_saphyr::from_str("[]").unwrap()),
+            mitm: Some(
+                serde_saphyr::from_str("{ca-p12-file: ca.p12, ca-passphrase-file: ca.pass}")
+                    .unwrap(),
+            ),
             rule_providers: Some(Default::default()),
             sub_rules: Some(Default::default()),
             subscriptions: Some(Vec::new()),
@@ -4937,8 +4943,11 @@ strict-bogus-key: 1
             "log-level",
             "logbook",
             "max-connections",
+            "mitm",
             "mixed-port",
             "mode",
+            // Typed `ntp:`/`profile:` sections (issue #974) — deliberate.
+            "module",
             "ntp",
             "port",
             "profile",
@@ -4949,6 +4958,7 @@ strict-bogus-key: 1
             "routing-mark",
             "rule-providers",
             "rules",
+            "script",
             "secret",
             "skip-auth-prefixes",
             "sniffer",

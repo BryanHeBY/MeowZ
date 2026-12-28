@@ -83,11 +83,18 @@ meowz-cli dns query example.com --type AAAA
 meowz-cli dns cache --search example --limit 20
 meowz-cli provider list               # proxy and rule providers, usage and expiry
 meowz-cli subscription list
+meowz-cli script list                 # active HTTP hooks in policy order per phase
+meowz-cli script logs                 # recent MITM and script results
+meowz-cli script logs --follow        # poll the current policy every second
+meowz-cli script test reply.js --input fixture.json  # trusted files, local sibling meowz, can issue HTTP calls
 meowz-cli logbook                     # notable engine events, newest first
 meowz-cli logbook --level warning --limit 20
 meowz-cli logbook --kind config       # config.reload, config.change
 meowz-cli stats                       # bytes each proxy carried since MeowZ started
 meowz-cli listeners
+meowz-cli tailscale status            # Tailscale nodes: state, IPs, DERP, peer counts
+meowz-cli tailscale status ts-office  # one node's details, auth URL and peer table
+meowz-cli tailscale ping ts-office 100.64.0.2
 meowz-cli log --level warning --count 50   # follow the log; --count makes it stop
 meowz-cli traffic --count 5                # one sample per second
 ```
@@ -104,6 +111,25 @@ Text output puts names last, so names with CJK or emoji do not break the
 columns. In `conn list` the route reads from the rule's target to the node that
 dials: `Proxy > Auto > HK 01`. `delay` shows `-` before a first successful
 test and `down` for a node that failed its last one.
+
+### HTTP Capture
+
+Use a controller with a secret and a full build. Start only for the requested traffic. HTTPS needs an existing MITM match. URLs and bodies can contain private data. The session stays in memory until replaced or cleared. Saving to disk is explicit. Use the UUID from `capture saved` for the saved-session examples.
+
+```sh
+meowz-cli capture start --host api.example.org --keyword /probe --seconds 180 --limit 100 --max-bytes 8388608 --body-bytes 65536
+meowz-cli capture list
+meowz-cli capture stop
+meowz-cli capture show 0
+meowz-cli capture export
+meowz-cli capture save
+meowz-cli capture saved
+meowz-cli capture list --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meowz-cli capture show 0 --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meowz-cli capture export --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+meowz-cli capture clear
+meowz-cli capture clear --saved 4f79437e-9408-4b44-bbdd-816e985d629a
+```
 
 ### Answering "why does this go there?"
 
@@ -183,6 +209,10 @@ meowz-cli reload /etc/meowz/config.yaml
 meowz-cli reload --force              # only when the user asks for it, see below
 meowz-cli log-level debug
 meowz-cli tun on
+meowz-cli tailscale login ts-office
+meowz-cli tailscale exit-node ts-office exit-us
+meowz-cli tailscale exit-node ts-office --clear
+meowz-cli tailscale logout ts-office
 meowz-cli logbook clear
 ```
 

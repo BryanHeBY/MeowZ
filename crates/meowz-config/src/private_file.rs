@@ -39,14 +39,14 @@ impl ConfigFileRevision {
     pub fn from_bytes(path: &Path, bytes: &[u8]) -> Self {
         Self {
             path: absolute_path(path),
-            digest: Arc::new(Mutex::new(Sha256::digest(bytes).into())),
+            digest: Arc::new(Mutex::new(crate::sha256_bytes(bytes))),
         }
     }
 
     /// Adopt the exact bytes of the backing document after a successful reload.
     /// The caller must hold the runtime's configuration mutation lane.
     pub fn admit(&self, bytes: &[u8]) {
-        *self.digest.lock().expect("config revision lock") = Sha256::digest(bytes).into();
+        *self.digest.lock().expect("config revision lock") = crate::sha256_bytes(bytes);
     }
 
     fn applies_to(&self, path: &Path) -> bool {
@@ -147,7 +147,7 @@ fn prepare_save(
         staged: stage_config(path, yaml)?,
         _lock: lock,
         revision,
-        digest: Sha256::digest(yaml.as_bytes()).into(),
+        digest: crate::sha256_bytes(yaml.as_bytes()),
     })
 }
 
@@ -184,6 +184,18 @@ pub(crate) fn check_revision(path: &Path, revision: Option<&ConfigFileRevision>)
         }
     }
     Ok(())
+}
+
+#[cfg(all(
+    feature = "surge-module",
+    not(target_env = "ohos"),
+    any(target_os = "linux", target_os = "macos", target_os = "ios")
+))]
+pub(crate) fn write_script_value(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    stage_write(path, OWNER_READ_WRITE, |file| file.write_all(bytes))?.publish()
 }
 
 pub(crate) async fn write_cache(path: &Path, bytes: Vec<u8>) {

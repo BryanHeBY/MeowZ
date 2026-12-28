@@ -10,6 +10,8 @@ homepage.workspace = true
 readme = "README.md"
 
 [dependencies]
+base64 = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -36,6 +38,7 @@ rusqlite = { version = "0.41", default-features = false, features = [
 psl = { workspace = true, optional = true }
 
 [features]
+http-capture = ["dep:base64", "dep:uuid", "dep:rusqlite"]
 # Persistent logbook (`meowz_common::logbook`, ADR-0014). Off, the logbook
 # API stays and records nothing.
 logbook = ["dep:rusqlite"]
@@ -44,6 +47,9 @@ logbook = ["dep:rusqlite"]
 # reduces hosts to registrable domains. Off, the API stays and records
 # nothing.
 traffic-ledger = ["dep:rusqlite", "dep:psl"]
+# Tailscale runtime registry, route snapshots, and REST/CLI DTOs. Off in
+# `minimal` (ADR-0007 binary-size caps), where zero-sized stubs stand in.
+tailscale = []
 
 [target.'cfg(not(any(target_os = "ios", target_os = "tvos")))'.dependencies]
 rusqlite = { version = "0.41", default-features = false, features = [

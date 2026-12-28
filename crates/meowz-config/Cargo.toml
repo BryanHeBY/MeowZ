@@ -10,6 +10,9 @@ homepage.workspace = true
 readme = "README.md"
 
 [features]
+http-capture = ["surge-module-core", "meowz-http/http-capture"]
+surge-module-core = ["dep:meowz-module", "dep:meowz-http", "dep:zeroize"]
+surge-module = ["surge-module-core", "meowz-http/scripts"]
 default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "adaptive", "dns-encrypted"]
 # Connection-level adaptive load balancing (`type: load-balance`, `strategy: adaptive`).
 # Default-on and in the app `full` bundle; excluded from `minimal`.
@@ -56,6 +59,14 @@ wireguard = ["meowz-proxy/wireguard", "dep:x25519-dalek"]
 # shared smoltcp socket table; opt-in, bundled into the app `full`
 # profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).
 masque = ["meowz-proxy/masque"]
+# Native pure-Rust Tailscale & Headscale mesh integration (`type: tailscale`);
+# opt-in, bundled into `meowz/full` and excluded from `minimal`.
+tailscale = [
+    "meowz-common/tailscale",
+    "meowz-proxy/tailscale",
+    "meowz-dns/tailscale",
+    "meowz-rules/tailscale",
+]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["meowz-proxy/trusttunnel"]
 # `quic: true` for that outbound; see meowz-proxy's `trusttunnel-h3`.
@@ -86,6 +97,9 @@ dns-encrypted = ["meowz-dns/encrypted"]
 dns-quic = ["dns-encrypted", "meowz-dns/quic-dns"]
 
 [dependencies]
+meowz-module = { workspace = true, optional = true }
+meowz-http = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 meowz-common = { workspace = true }
 meowz-trie = { workspace = true }
 meowz-dns = { workspace = true, default-features = false }

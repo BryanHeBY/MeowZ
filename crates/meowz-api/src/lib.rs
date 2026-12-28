@@ -5,6 +5,8 @@
 
 #[cfg(feature = "adaptive")]
 mod adaptive;
+#[cfg(feature = "http-capture")]
+mod capture;
 pub mod cors;
 #[cfg(feature = "embedded-runtime")]
 pub mod embedded_runtime;

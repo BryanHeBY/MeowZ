@@ -248,7 +248,7 @@ else:
         self.make_tag()
         self.env['PUBLISH_LOG'] = str(self.root / 'published')
         order = ('meowz-common meowz-trie meowz-anytls meowz-lwip meowz-wireguard '
-                 'meowz-wgstack meowz-transport meowz-rules meowz-dns meowz-proxy '
+                 'meowz-wgstack meowz-transport meowz-rules meowz-module meowz-quickjs meowz-http meowz-dns meowz-proxy '
                  'meowz-config meowz-tunnel meowz-listener meowz-api meowz').split()
         self.write_tool('cargo', '''import os, sys
 assert sys.argv[2] == '--locked'

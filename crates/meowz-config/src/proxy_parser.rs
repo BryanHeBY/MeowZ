@@ -584,8 +584,8 @@ impl StaticProxyError {
         }
     }
 
-    #[cfg(feature = "ss")]
-    fn unchainable(message: impl Into<String>) -> Self {
+    #[cfg(any(feature = "ss", feature = "tailscale"))]
+    pub(crate) fn unchainable(message: impl Into<String>) -> Self {
         Self {
             class: StaticFailureClass::InvalidConfiguration,
             message: message.into(),
@@ -696,6 +696,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
         "masque" => AdapterType::Masque,
+        "tailscale" => AdapterType::Tailscale,
         "rematch" => AdapterType::Rematch,
         "dns" => AdapterType::Dns,
         // Everything else — unknown types and a failed `direct` node alike —
@@ -1286,6 +1287,13 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         "masque" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "masque",
         ))),
+        #[cfg(feature = "tailscale")]
+        "tailscale" => parse_tailscale_standalone(name, config, dialer, node_opts, dns_cell),
+        #[cfg(not(feature = "tailscale"))]
+        "tailscale" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "tailscale",
+        ))),
+        // Surface exact-spelling rule for TrustTunnel case/whitespace variants instead of generic unsupported type.
         // `node_is_trusttunnel` trims and ignores case; this dispatch is
         // exact, like mihomo's. Without this arm a ` trusttunnel ` or
         // `TrustTunnel` node reports a generic "unsupported proxy type"
@@ -1583,6 +1591,7 @@ pub(crate) fn unsupported_outbound_protocol(kind: &str) -> Option<String> {
         "anytls" => cfg!(feature = "anytls"),
         "hysteria2" => cfg!(feature = "hysteria2"),
         "tuic" => cfg!(feature = "tuic"),
+        "tailscale" => cfg!(feature = "tailscale"),
         "vmess" => cfg!(feature = "vmess"),
         "snell" => cfg!(feature = "snell"),
         "trusttunnel" => cfg!(feature = "trusttunnel"),
@@ -5007,6 +5016,8 @@ mod groups;
 mod hysteria2;
 #[cfg(feature = "masque")]
 mod masque;
+#[cfg(feature = "tailscale")]
+pub(crate) mod tailscale;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "tuic")]
@@ -5022,6 +5033,8 @@ pub use groups::{
 use hysteria2::parse_hysteria2;
 #[cfg(feature = "masque")]
 use masque::parse_masque_with_destination;
+#[cfg(feature = "tailscale")]
+use tailscale::parse_tailscale_standalone;
 #[cfg(feature = "tuic")]
 use tuic::parse_tuic;
 #[cfg(feature = "wireguard")]

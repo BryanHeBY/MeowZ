@@ -347,6 +347,9 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
     drain_retired_dns().await;
 }
 
+/// Wake resource schedulers after a successful full profile replacement.
+pub static CONFIG_RELOADED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// The API server owns one raw/runtime configuration, so all mutation
 /// endpoints share one commit lane. Reads remain independent.
 ///
@@ -663,6 +666,30 @@ fn is_json_media_type(t: &str) -> bool {
                 .is_some_and(|tail| tail.eq_ignore_ascii_case("+json")))
 }
 
+async fn get_scripts(State(state): State<Arc<AppState>>) -> Json<Vec<serde_json::Value>> {
+    Json(
+        state
+            .tunnel
+            .route_snapshot()
+            .https
+            .as_ref()
+            .map(|p| p.script_list())
+            .unwrap_or_default(),
+    )
+}
+
+async fn get_script_logs(State(state): State<Arc<AppState>>) -> Json<Vec<serde_json::Value>> {
+    Json(
+        state
+            .tunnel
+            .route_snapshot()
+            .https
+            .as_ref()
+            .map(|p| p.recent_events())
+            .unwrap_or_default(),
+    )
+}
+
 pub fn create_router(state: Arc<AppState>) -> Router {
     // WS routes — accept header or ?token= query param for browser dashboard compat.
     // REST API routes gated behind the Bearer middleware (header-only).
@@ -707,6 +734,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/configs",
             get(get_configs).put(put_configs).patch(update_configs),
         )
+        .route("/scripts", get(get_scripts))
+        .route("/scripts/logs", get(get_script_logs))
         .route("/metrics", get(get_metrics))
         .route(
             "/traffic",
@@ -804,6 +833,17 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/group/{name}/adaptive/speed-test",
             post(crate::adaptive::speed_test).delete(crate::adaptive::cancel_speed_test),
         );
+    #[cfg(feature = "tailscale")]
+    let api = api
+        // Tailscale / Headscale control & status
+        .route("/tailscale", get(tailscale::list_nodes))
+        .route("/tailscale/{name}", get(tailscale::get_node))
+        .route("/tailscale/{name}/login", post(tailscale::login_node))
+        .route("/tailscale/{name}/logout", post(tailscale::logout_node))
+        .route("/tailscale/{name}/exit-node", put(tailscale::put_exit_node))
+        .route("/tailscale/{name}/ping", post(tailscale::ping_peer));
+    #[cfg(feature = "http-capture")]
+    let api = api.merge(crate::capture::router(state.has_secret()));
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(
@@ -2682,12 +2722,14 @@ async fn apply_raw_to_tunnel(
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
         state.tunnel.direct_policy_cell(),
+        Arc::clone(state.tunnel.tailscale_registry()),
         prepared_geoip.clone(),
         None,
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let meowz_config::RebuildResult {
+        https,
         proxies,
         rules,
         sub_rules,
@@ -2696,6 +2738,7 @@ async fn apply_raw_to_tunnel(
         proxy_providers,
         prefetched_payloads,
         dropped_providers,
+        tailscale_nodes,
     } = result;
     meowz_config::check_dns_proxy_capabilities(&raw, &proxies, state.tunnel.dns_proxy_checks())
         .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -2756,6 +2799,7 @@ async fn apply_raw_to_tunnel(
         PendingPublish {
             replace_subscriptions: false,
             routing: Some(PendingRouting {
+                https,
                 proxies,
                 rules,
                 sub_rules,
@@ -2773,6 +2817,7 @@ async fn apply_raw_to_tunnel(
                 store_selected: meowz_config::resolve_profile(&raw).store_selected,
                 strict: raw.strict.unwrap_or(false),
                 raw_proxy_providers: raw.proxy_providers,
+                tailscale_nodes,
                 install: RouteInstall::KeepTrackedTcp,
             }),
             dns,
@@ -3838,6 +3883,7 @@ async fn rebuild_from_raw_runtime_async(
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meowz_dns::DnsOutboundCell,
     direct_policy: meowz_common::DirectPolicyCell,
+    tailscale_registry: Arc<meowz_common::TailscaleRegistry>,
     managed_fallback_geoip: Option<meowz_config::PreparedFallbackGeoIp>,
     rule_admission_override: Option<meowz_config::RuleAdmissionOverride>,
 ) -> Result<meowz_config::RebuildResult, anyhow::Error> {
@@ -3851,18 +3897,20 @@ async fn rebuild_from_raw_runtime_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            meowz_config::rebuild_from_raw_runtime_with_direct_policy(
-                &raw,
-                Some(&resolver_slot),
-                &providers,
-                cache_dir.as_deref(),
-                &provider_dialer_registry,
-                &selection,
-                &provider_dns_cell,
-                managed_fallback_geoip.as_ref(),
-                Some(&direct_policy),
-                rule_admission_override,
-            )
+            meowz_common::with_tailscale_registry_scope(&tailscale_registry, || {
+                meowz_config::rebuild_from_raw_runtime_with_direct_policy(
+                    &raw,
+                    Some(&resolver_slot),
+                    &providers,
+                    cache_dir.as_deref(),
+                    &provider_dialer_registry,
+                    &selection,
+                    &provider_dns_cell,
+                    managed_fallback_geoip.as_ref(),
+                    Some(&direct_policy),
+                    rule_admission_override,
+                )
+            })
         })
     })
     .await
@@ -3874,6 +3922,7 @@ mod delay;
 mod observability;
 mod providers;
 mod subscriptions;
+pub mod tailscale;
 #[cfg(test)]
 mod tests;
 

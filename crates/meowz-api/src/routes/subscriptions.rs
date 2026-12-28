@@ -608,8 +608,17 @@ pub(super) async fn update_rule_at_index(
             }
         }
         let prior_rules = raw.rules.clone().unwrap_or_default();
+        let index = body
+            .index
+            .checked_sub(raw.module_rule_count())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "edit module rules in their source".to_string(),
+                )
+            })?;
         let indices = editable_rule_indices(&state, &raw, &headers)?;
-        let Some(&position) = indices.get(body.index) else {
+        let Some(&position) = indices.get(index) else {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         };
         let rules = raw.rules.get_or_insert_with(Vec::new);
@@ -768,14 +777,22 @@ fn editable_rule_indices(
     }
     let route = state.tunnel.route_snapshot();
     let parse = rule_line_parser(state, raw).map_err(|_| conflict())?;
-    let mut indices = Vec::with_capacity(route.rules.len());
+    // Module rules are visible but never writable through the base YAML.
+    let prefix = raw.module_rule_count();
+    if prefix > route.rules.len() {
+        return Err(conflict());
+    }
+    let mut indices = Vec::with_capacity(route.rules.len() - prefix);
     for (i, line) in lines.iter().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Ok(rule) = parse(line) else { continue };
-        let current = route.rules.get(indices.len()).ok_or_else(conflict)?;
+        let current = route
+            .rules
+            .get(prefix + indices.len())
+            .ok_or_else(conflict)?;
         if rule.rule_type() != current.rule_type()
             || rule.payload() != current.payload()
             || rule.adapter() != current.adapter()
@@ -784,7 +801,7 @@ fn editable_rule_indices(
         }
         indices.push(i);
     }
-    if indices.len() != route.rules.len() {
+    if prefix + indices.len() != route.rules.len() {
         return Err(conflict());
     }
     Ok(indices)
@@ -799,6 +816,12 @@ pub(super) async fn delete_rule(
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
         let prior_rules = raw.rules.clone().unwrap_or_default();
+        let index = index.checked_sub(raw.module_rule_count()).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "edit module rules in their source".to_string(),
+            )
+        })?;
         let indices = editable_rule_indices(&state, &raw, &headers)?;
         let Some(&position) = indices.get(index) else {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
@@ -827,20 +850,34 @@ pub(super) async fn reorder_rules(
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
+        let from = body
+            .from
+            .checked_sub(raw.module_rule_count())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "edit module rules in their source".to_string(),
+                )
+            })?;
+        let to = body
+            .to
+            .checked_sub(raw.module_rule_count())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "edit module rules in their source".to_string(),
+                )
+            })?;
         let indices = editable_rule_indices(&state, &raw, &headers)?;
-        if body.from >= indices.len() || body.to >= indices.len() {
+        if from >= indices.len() || to >= indices.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
         let prior_rules = raw.rules.clone().unwrap_or_default();
         let rules = raw.rules.get_or_insert_with(Vec::new);
         // Rotate visible slots only. Comments and skipped lines stay put.
-        let mut cursor = body.from;
-        while cursor != body.to {
-            let next = if cursor < body.to {
-                cursor + 1
-            } else {
-                cursor - 1
-            };
+        let mut cursor = from;
+        while cursor != to {
+            let next = if cursor < to { cursor + 1 } else { cursor - 1 };
             rules.swap(indices[cursor], indices[next]);
             cursor = next;
         }

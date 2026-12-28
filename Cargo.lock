@@ -2173,6 +2173,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "javascriptcore-sys"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1cb51ed1fdf76de7e841e8e934700f9587ee827285696d50357262209dcc5850"
+dependencies = [
+ "pkg-config",
+]
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2633,6 +2642,7 @@ name = "meowz-cli"
 version = "1.4.2"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "clap",
@@ -2653,6 +2663,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2660,6 +2671,7 @@ name = "meowz-common"
 version = "1.4.2"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
  "httparse",
@@ -2680,6 +2692,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "windows-sys 0.60.2",
 ]
 
@@ -2701,6 +2714,8 @@ dependencies = [
  "maxminddb",
  "meowz-common",
  "meowz-dns",
+ "meowz-http",
+ "meowz-module",
  "meowz-proxy",
  "meowz-rules",
  "meowz-transport",
@@ -2718,6 +2733,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "x25519-dalek",
+ "zeroize",
  "zip",
 ]
 
@@ -2790,6 +2806,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "meowz-http"
+version = "1.4.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "boring",
+ "boring-sys",
+ "bytes",
+ "flate2",
+ "foreign-types",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "javascriptcore-sys",
+ "lru 0.18.5",
+ "meowz-common",
+ "meowz-module",
+ "meowz-quickjs",
+ "meowz-transport",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-boring",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "meowz-listener"
 version = "1.4.2"
 dependencies = [
@@ -2858,6 +2908,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "meowz-module"
+version = "1.4.2"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "meowz-overlay-policy"
 version = "1.4.2"
 
@@ -2882,8 +2939,10 @@ dependencies = [
  "futures",
  "h2",
  "hex",
+ "hickory-proto",
  "hmac",
  "http",
+ "httparse",
  "ipnet",
  "libc",
  "md-5",
@@ -2896,17 +2955,20 @@ dependencies = [
  "meowz-wireguard",
  "ml-kem",
  "parking_lot",
+ "poly1305",
  "psl",
  "quiche",
  "rand 0.9.5",
  "rcgen 0.13.2",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "shadowsocks",
  "smallvec",
  "smol_str",
  "smoltcp",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2915,10 +2977,16 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
  "x25519-dalek",
  "yamux",
  "zeroize",
+ "zstd",
 ]
+
+[[package]]
+name = "meowz-quickjs"
+version = "1.4.2"
 
 [[package]]
 name = "meowz-rules"

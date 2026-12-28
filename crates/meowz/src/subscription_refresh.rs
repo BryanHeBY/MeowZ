@@ -369,11 +369,13 @@ pub async fn run_loop_with_revision(
                                 proxies: new_proxies,
                                 rules: new_rules,
                                 sub_rules: new_sub_rules,
+                                https,
                                 dialer_registry: new_registry,
                                 rule_providers: new_rule_providers,
                                 proxy_providers: new_proxy_providers,
                                 prefetched_payloads: new_prefetched_payloads,
                                 dropped_providers,
+                                tailscale_nodes,
                             } = result;
                             // Same guard as `apply_raw_to_tunnel`: a group
                             // warn-dropped under lenient parsing must not
@@ -530,11 +532,12 @@ pub async fn run_loop_with_revision(
                                     dns,
                                 );
                             }
-                            tunnel.update_routing(
+                            tunnel.update_routing_with_https(
                                 new_proxies,
                                 new_rules,
                                 new_sub_rules,
                                 new_registry,
+                                https,
                             );
                             // `dns.respect-rules`: publish after the route
                             // swap so a rule-routed upstream dial can never
@@ -558,6 +561,14 @@ pub async fn run_loop_with_revision(
                                 &proxy_provider_refresh,
                             );
                             dropped_providers.record();
+                            meowz_api::routes::tailscale::commit_tailscale_generation(
+                                &tunnel,
+                                &candidate,
+                                tailscale_nodes,
+                            );
+                            // Commit raw + routing together inside the lane:
+                            // the on-disk/dashboard view and the running
+                            // router can no longer diverge on failure.
                             // Keep the dashboard's live raw view with the
                             // running router. Persistence follows below and
                             // can be refused independently.

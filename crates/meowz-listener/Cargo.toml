@@ -10,6 +10,7 @@ homepage.workspace = true
 readme = "README.md"
 
 [features]
+http-capture = ["meowz-common/http-capture", "meowz-tunnel/http-capture"]
 default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tproxy"]
 listener-http = []
 listener-socks5 = ["dep:bytes"]
@@ -102,6 +103,20 @@ listener-vless = [
     # binaries nothing; splitting the server codec out of the client
     # feature is a meowz-proxy-side follow-up.
     "meowz-proxy/mux",
+]
+# Tailscale userspace inbound (`listeners: - type: tailscale` or proxy
+# `inbound: true`): attaches to an active `TailscaleNode` via
+# `TailscaleControlHandle::attach_inbound()`, terminates inner TCP in an
+# AnyIP smoltcp listen pool and inner UDP via per-flow `dial_udp`, stamping
+# `ConnType::Tailscale` and `in_user = Some(peer_identity)`. Bundled into
+# `meowz/full`; excluded from `minimal` (ADR-0007).
+listener-tailscale = [
+    "meowz-common/tailscale",
+    "meowz-tunnel/tailscale",
+    "dep:meowz-wgstack",
+    "dep:smoltcp",
+    "dep:bytes",
+    "dep:rand",
 ]
 
 [dependencies]

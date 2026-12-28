@@ -287,6 +287,17 @@ impl Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Evaluate a trusted local HTTP hook against a JSON fixture
+    #[cfg(all(
+        feature = "surge-module",
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "ios")
+    ))]
+    ScriptTest {
+        script: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Send one unicast ARP reply to a selected LAN client (Linux only)
     #[cfg(target_os = "linux")]
     ArpReply {
@@ -1308,6 +1319,7 @@ fn listener_feature_gate(spec: &meowz_config::ListenerSpec) -> Option<&'static s
         S::Tun(_) => (!cfg!(feature = "listener-tun")).then_some("listener-tun"),
         S::Anytls(_) => (!cfg!(feature = "listener-anytls")).then_some("listener-anytls"),
         S::Vless(_) => (!cfg!(feature = "listener-vless")).then_some("listener-vless"),
+        S::Tailscale(_) => (!cfg!(feature = "listener-tailscale")).then_some("listener-tailscale"),
     }
 }
 
@@ -1320,6 +1332,17 @@ fn ensure_inbounds_supported(config: &meowz_config::Config) -> anyhow::Result<()
         anyhow::bail!(
             "tun.enable is set but this build lacks the '{feature}' feature — \
              rebuild with it or set tun.enable: false"
+        );
+    }
+    #[cfg(all(feature = "tailscale", not(feature = "listener-tailscale")))]
+    if config
+        .tailscale_nodes
+        .iter_nodes()
+        .any(|n| n.inline_inbound_config().is_some())
+    {
+        anyhow::bail!(
+            "tailscale proxy sets `inbound: true` but this build lacks the \
+             'listener-tailscale' feature — rebuild with it or set `inbound: false`"
         );
     }
     Ok(())
@@ -1612,6 +1635,8 @@ async fn run(
     // rebuild lane (API PUT, subscription/geodata republish) attaches
     // through it so groups share the startup store and enable epoch.
     tunnel.set_selection_backing(Arc::clone(&config.selection));
+    tunnel.set_tailscale_registry(Arc::clone(meowz_common::global_tailscale_registry()));
+    // Holds Weak<Tunnel> to avoid shutdown drop cycles; started after TUN settles.
     // The `ntp:` supervisor holds only a Weak at the tunnel so shutdown's
     // drop order can't strand it; the worker starts after TUN binding
     // settles below, and PUT reconciles it through the API lane
@@ -1647,11 +1672,12 @@ async fn run(
     // shared with the traffic ledger's app lookup (issue #974). `-t`
     // validation never reaches here; PUT/PATCH re-assert at commit.
     tunnel.set_process_lookup_mode(config.general.find_process_mode);
-    tunnel.update_routing(
+    tunnel.update_routing_with_https(
         config.proxies,
         config.rules,
         config.sub_rules,
         config.dialer_registry,
+        config.https,
     );
     tunnel.spawn_background_tasks();
     let _reclaim_guard = reclaimer.as_ref().map(|r| {
@@ -1776,6 +1802,15 @@ async fn run(
         .as_deref()
         .filter(|p| !p.is_empty())
         .map(meowz_config::resource_cache_dir_for_config_path);
+
+    #[cfg(feature = "surge-module-core")]
+    tokio::spawn(meowz::module_refresh::run_loop(
+        Arc::clone(&raw_config),
+        tunnel.clone(),
+        geodata_cache_dir.clone(),
+        Arc::clone(&proxy_providers),
+        Arc::clone(&rule_providers),
+    ));
 
     // A referenced geosite DB that `build_config` failed to download is
     // tolerated absent (its rules no-match); keep retrying it in the
@@ -2364,11 +2399,15 @@ async fn run(
                     return Err(fail_listener_feature(&nl.name, "vless", "listener-vless"));
                 }
             }
-            // Spawned above the bind (a TUN owns no socket) — this arm
-            // is unreachable, kept only for exhaustiveness.
-            ListenerSpec::Tun(_) => {}
+            ListenerSpec::Tun(_) | ListenerSpec::Tailscale(_) => {}
         }
     }
+
+    meowz_api::routes::tailscale::commit_tailscale_generation(
+        &tunnel,
+        &config.raw,
+        config.tailscale_nodes,
+    );
 
     // On Linux, finish the startup-fatal bind operations before a named
     // TUN can acquire host resources. Do not serve the controller until the
@@ -3016,6 +3055,8 @@ async fn run(
             }
         }
     }
+    meowz_api::routes::tailscale::shutdown_tailscale_runtime(&tunnel).await;
+
     // Global host-resolver hook holds an Arc to this resolver, so FileStore
     // Drop would not run before process exit. Freeze + persist explicitly on
     // the blocking pool and surface write failures.

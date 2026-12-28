@@ -25,6 +25,8 @@ Mihomo-style configurations continue to work. Starting in 1.0.1, fresh installat
 ## Features
 
 ### Proxy Protocols
+- [**TUIC v5**](docs/tuic.md) provides TCP and UDP over QUIC in the Full profile.
+- [**Tailscale and Headscale**](docs/specs/tailscale.md) support a native outbound node and an optional named listener. Configure access explicitly.
 - **Shadowsocks** -- TCP and UDP relay, AEAD and stream ciphers (aes-256-gcm, chacha20-ietf-poly1305, etc.)
 - **Trojan** -- TLS 1.2/1.3 (BoringSSL), raw TCP and WebSocket (WSS) transports, native UDP relay, SNI, optional skip-cert-verify
 - **Hysteria2** -- QUIC-based TCP and UDP relay, Salamander obfs, port hopping, down bandwidth auth hint, SNI, skip-cert-verify, and certificate pinning
@@ -42,6 +44,10 @@ Mihomo-style configurations continue to work. Starting in 1.0.1, fresh installat
 - **ECH (Encrypted Client Hello)** -- DNS-based ECH config fetching from HTTPS/SVCB records; BoringSSL backend (`boring-tls` feature)
 - **uTLS Fingerprinting** -- Chrome, Firefox, Safari, iOS, Android, Edge profiles to bypass TLS fingerprint detection
 - **BoringSSL** is the single crypto library for the whole app. Every proxy handshake, health check, DoT/DoH upstream, internal HTTP(S) fetch (uTLS fingerprints and ECH included), and the Hysteria2 QUIC transport link one vendored BoringSSL. rustls is not used at runtime at all
+
+### Modules and HTTP inspection
+
+Full builds support [Surge modules](docs/specs/surge-modules.md), HTTP rewrites and authenticated capture controls. Only use profiles and scripts you trust. Hook execution uses QuickJS-NG on Linux and JavaScriptCore on macOS. These are separate from Android app integration.
 
 ### Proxy Groups
 - **Selector** -- Manual proxy selection via REST API or web UI
@@ -150,7 +156,7 @@ Logic composition rules (AND, OR, NOT) are also supported for combining conditio
 Intercept local traffic without per-app proxy configuration.
 
 - **Windows**: Wintun TUN adapter (`tun:`). Requires an elevated process and `wintun.dll` next to `meowz.exe` (included in official zips). Fake-IP DNS capture; see [docs/tun.md](docs/tun.md).
-- **Linux / macOS**: nftables redirect (Linux) or pf anchor (macOS) via `tproxy-port`
+- On Linux, `tproxy-port` expects the operator to provide TPROXY rules and policy routing. For managed REDIRECT, use an explicit listener with `firewall: true` and `transparent: false`. See the [gateway guide](docs/tproxy-gateway.md). macOS uses a pf anchor.
 - **Loop avoidance (tproxy)**: SO_MARK on outbound DIRECT sockets (Linux), UID-based bypass (macOS), plus IP bypass for upstream proxy servers
 - **SNI extraction**: Peek at TLS ClientHello to recover hostname for HTTPS traffic
 - **DNS snooping**: Reverse IP→domain lookup from recent DNS queries for non-TLS traffic

@@ -9,6 +9,9 @@ members = [
     "crates/meowz-wgstack",
     "crates/meowz-dns",
     "crates/meowz-rules",
+    "crates/meowz-module",
+    "crates/meowz-quickjs",
+    "crates/meowz-http",
     "crates/meowz-transport",
     "crates/meowz-proxy",
     "crates/meowz-tunnel",
@@ -221,6 +224,7 @@ hmac = "0.12"
 aes = "0.8"
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
+poly1305 = "0.8"
 crc32fast = "1"
 hex = "0.4"
 subtle = "2"
@@ -375,6 +379,9 @@ meowz-wireguard = { path = "crates/meowz-wireguard", version = "1.4.2" }
 meowz-wgstack = { path = "crates/meowz-wgstack", version = "1.4.2" }
 meowz-dns = { path = "crates/meowz-dns", version = "1.4.2", default-features = false }
 meowz-rules = { path = "crates/meowz-rules", version = "1.4.2" }
+meowz-module = { path = "crates/meowz-module", version = "1.4.2" }
+meowz-quickjs = { path = "crates/meowz-quickjs", version = "1.4.2" }
+meowz-http = { path = "crates/meowz-http", version = "1.4.2", default-features = false }
 # default-features = false so each consumer names the layers it needs
 # (meowz-dns wants only `tls`; meowz-listener only `simple-obfs`).
 meowz-transport = { path = "crates/meowz-transport", version = "1.4.2", default-features = false }

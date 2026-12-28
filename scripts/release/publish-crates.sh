@@ -29,7 +29,7 @@ if [[ $tag != "v${workspace_id##*[#@]}" ]]; then
 fi
 crates=(
   meowz-common meowz-trie meowz-anytls meowz-lwip meowz-wireguard
-  meowz-wgstack meowz-transport meowz-rules meowz-dns meowz-proxy
+  meowz-wgstack meowz-transport meowz-rules meowz-module meowz-quickjs meowz-http meowz-dns meowz-proxy
   meowz-config meowz-tunnel meowz-listener meowz-api meowz
 )
 

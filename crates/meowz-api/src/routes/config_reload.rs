@@ -233,6 +233,7 @@ pub(super) struct PendingPublish {
 /// The route-table halves a rebuild produced plus everything that must
 /// publish with them.
 pub(super) struct PendingRouting {
+    pub(super) https: meowz_common::conn::HttpsPolicy,
     pub(super) proxies: HashMap<smol_str::SmolStr, Arc<dyn meowz_common::Proxy>>,
     pub(super) rules: Vec<Box<dyn meowz_common::Rule>>,
     pub(super) sub_rules: meowz_config::sub_rules_parser::SubRuleBlocks,
@@ -248,6 +249,7 @@ pub(super) struct PendingRouting {
     pub(super) store_selected: bool,
     pub(super) strict: bool,
     pub(super) raw_proxy_providers: Option<HashMap<String, meowz_config::raw::RawProxyProvider>>,
+    pub(super) tailscale_nodes: meowz_common::StagedTailscaleNodes,
     pub(super) install: RouteInstall,
 }
 
@@ -437,13 +439,17 @@ pub(super) async fn swap_config_and_reconcile_tun(
                     || raw.tproxy_port.unwrap_or(0) != 0
             };
             let projection = |raw: &meowz_config::raw::RawConfig| {
-                let list = meowz_config::resolve_named_listeners(raw).ok()?;
+                let mut list = meowz_config::resolve_named_listeners(raw).ok()?;
+                if cfg!(feature = "listener-tailscale") {
+                    list.retain(|l| !matches!(l.spec, meowz_config::ListenerSpec::Tailscale(_)));
+                }
                 let has_tcp_listener = has_top_level_tcp_inbound(raw)
                     || list.iter().any(|l| {
                         !matches!(
                             l.spec,
                             meowz_config::ListenerSpec::WireGuard(_)
                                 | meowz_config::ListenerSpec::Tun(_)
+                                | meowz_config::ListenerSpec::Tailscale(_)
                         )
                     });
                 let keepalive = has_tcp_listener.then(|| effective_keepalive(raw));
@@ -793,21 +799,23 @@ pub(super) async fn swap_config_and_reconcile_tun(
             // generation answering (issue #974 review).
             dropped = match routing.install {
                 RouteInstall::KeepTrackedTcp => {
-                    state.tunnel.update_routing(
+                    state.tunnel.update_routing_with_https(
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
                         routing.dialer_registry,
+                        routing.https,
                     );
                     0
                 }
                 RouteInstall::CancelTrackedTcp { mode } => {
-                    let n = state.tunnel.reload_routing(
+                    let n = state.tunnel.reload_routing_with_https(
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
                         mode,
                         routing.dialer_registry,
+                        routing.https,
                     );
                     if n > 0 {
                         tracing::warn!(
@@ -844,6 +852,11 @@ pub(super) async fn swap_config_and_reconcile_tun(
                 &state.proxy_provider_refresh,
             );
             routing.dropped_providers.record();
+            super::tailscale::commit_tailscale_generation(
+                &state.tunnel,
+                &final_doc,
+                routing.tailscale_nodes,
+            );
         } else if let Some(dns) = &dns {
             // No route swap: the live table already matches this generation.
             publish_respect_rules(dns, &state.tunnel);
@@ -1710,6 +1723,14 @@ pub(super) async fn put_configs(
     // feed's leniency to whichever copy survives).
     meowz_config::subscription::reconcile_contribution_claims(&mut raw_config, &prior_rules);
 
+    let module_cache =
+        match meowz_config::surge_modules::prepare(&mut raw_config, reload_cache_dir.as_deref())
+            .await
+        {
+            Ok(cache) => cache,
+            Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        };
+
     // Semantic rebuild (proxy/rule parsing). Share the tunnel's resolver
     // slot so the rebuilt map's DIRECT adapter tracks later
     // `set_resolver` swaps (issue #514).
@@ -1739,6 +1760,7 @@ pub(super) async fn put_configs(
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
         state.tunnel.direct_policy_cell(),
+        Arc::clone(state.tunnel.tailscale_registry()),
         None,
         None,
     )
@@ -1798,6 +1820,7 @@ pub(super) async fn put_configs(
                     state.tunnel.selection_backing(),
                     state.tunnel.dns_outbound_cell(),
                     state.tunnel.direct_policy_cell(),
+                    Arc::clone(state.tunnel.tailscale_registry()),
                     None,
                     Some(meowz_config::RuleAdmissionOverride {
                         strict: meowz_config::effective_rule_strict(raw_config.strict),
@@ -1881,6 +1904,19 @@ pub(super) async fn put_configs(
         // earned — reject rather than publish.
         let ntp_candidate = {
             let committed = state.raw_config.read();
+            if committed.mitm != raw_config.mitm
+                || committed.module != raw_config.module
+                || committed.script != raw_config.script
+            {
+                return reload_rejected(
+                    StatusCode::BAD_REQUEST,
+                    "forced fallback cannot publish module changes without routing",
+                );
+            }
+            // Equal declarations can point to different file contents. Keep
+            // the snapshots and refresh timers that belong to the live route.
+            raw_config.mitm.clone_from(&committed.mitm);
+            raw_config.module.clone_from(&committed.module);
             let profile_changed = meowz_config::resolve_profile(&committed)
                 != meowz_config::resolve_profile(&raw_config);
             let keepalive_changed = match (
@@ -2238,6 +2274,7 @@ pub(super) async fn put_configs(
         return committed_reload_response(&receipt.tun);
     };
     let meowz_config::RebuildResult {
+        https,
         proxies,
         rules,
         sub_rules,
@@ -2246,6 +2283,7 @@ pub(super) async fn put_configs(
         proxy_providers,
         prefetched_payloads,
         dropped_providers,
+        tailscale_nodes,
     } = result;
 
     // Same admission contract for `sniffer:` (review #887): the TUN
@@ -2426,6 +2464,7 @@ pub(super) async fn put_configs(
     let publish = PendingPublish {
         replace_subscriptions: true,
         routing: Some(PendingRouting {
+            https,
             proxies,
             rules,
             sub_rules,
@@ -2443,6 +2482,7 @@ pub(super) async fn put_configs(
             store_selected: meowz_config::resolve_profile(&raw_config).store_selected,
             strict: raw_config.strict.unwrap_or(false),
             raw_proxy_providers: raw_config.proxy_providers.clone(),
+            tailscale_nodes,
             install: RouteInstall::CancelTrackedTcp { mode },
         }),
         dns,
@@ -2465,6 +2505,10 @@ pub(super) async fn put_configs(
         .await;
         if let Some(revision) = admit_revision.filter(|_| receipt.blocked.is_none()) {
             revision.admit(yaml.as_bytes());
+        }
+        if receipt.blocked.is_none() {
+            module_cache.commit().await;
+            CONFIG_RELOADED.notify_waiters();
         }
         receipt
     })

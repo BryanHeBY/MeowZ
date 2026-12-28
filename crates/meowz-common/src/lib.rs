@@ -26,6 +26,8 @@ pub mod anytls_padding;
 pub mod atomic;
 pub mod auth;
 pub mod backoff;
+#[cfg(feature = "http-capture")]
+pub mod capture;
 pub mod chain_health;
 pub mod conn;
 pub mod conn_notes;
@@ -50,6 +52,7 @@ pub mod route_check;
 pub mod rule;
 pub mod sniffer;
 pub mod socket_protect;
+pub mod tailscale;
 pub mod tcp_opts;
 pub mod traffic;
 pub mod traffic_ledger;
@@ -121,6 +124,18 @@ pub use socket_protect::{
     resolve_host_all, resolve_host_all_system, resolve_host_all_via, routing_mark,
     routing_mark_pinned, set_global_interface_name, set_global_ua, set_routing_mark, BrutalCarrier,
     DialerOpts, GlobalDialerOpts, IpVersion, RoutingMarkPin, DEFAULT_USER_AGENT,
+};
+#[cfg(feature = "tailscale")]
+pub use tailscale::{
+    active_tailscale_registry, is_quad100, is_tailscale_reverse_ptr_domain,
+    is_tailscale_virtual_ip, normalize_dns_name, TailnetRouteHandle, TailnetRouteSnapshot,
+    TailscaleControlHandle, TailscaleExitNodeRequest, TailscaleInboundBridge,
+    TailscaleInboundPacket, TailscaleLoginResponse, TailscaleNodeDetail, TailscaleNodeSummary,
+    TailscalePeerStatus, TailscalePingRequest, TailscalePingResult, QUAD100_V4, QUAD100_V6,
+};
+pub use tailscale::{
+    global_tailscale_registry, with_tailscale_registry_scope, StagedTailscaleNodes,
+    TailscaleRegistry,
 };
 pub use tcp_opts::{
     outbound_tcp_keepalive, set_outbound_tcp_keepalive, OutboundTcpKeepalive, TcpKeepaliveConfig,

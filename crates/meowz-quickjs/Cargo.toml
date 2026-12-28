@@ -1,0 +1,13 @@
+[package]
+name = "meowz-quickjs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Isolated, deadline-bound QuickJS-NG scripts for MeowZ."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+links = "meowz_quickjs"
+
+[lints]
+workspace = true

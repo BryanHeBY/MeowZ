@@ -425,7 +425,12 @@ async fn parse_dns_with_fallback_geoip_inner(
             }
             let hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
             let use_hosts = raw.dns.as_ref().and_then(|d| d.use_hosts).unwrap_or(true);
-            let resolver = Resolver::new_system(hosts, use_hosts, crate::effective_ipv6(raw.ipv6));
+            let dns_ipv6 = raw
+                .dns
+                .as_ref()
+                .and_then(|d| d.ipv6)
+                .unwrap_or_else(|| crate::effective_ipv6(raw.ipv6));
+            let resolver = Resolver::new_system(hosts, use_hosts, dns_ipv6);
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
                 // Disabled is published on the generation itself: a
@@ -445,6 +450,7 @@ async fn parse_dns_with_fallback_geoip_inner(
     let exclusive = dns.nameserver_policy_exclusive.unwrap_or(true);
     let use_hosts = dns.use_hosts.unwrap_or(true);
     let use_system_hosts = dns.use_system_hosts.unwrap_or(true);
+    let dns_ipv6 = dns.ipv6.unwrap_or_else(|| crate::effective_ipv6(raw.ipv6));
 
     // mihomo `prefer-h3`: applied to every `https://` entry before parsing,
     // so an entry that spells its own `?h3=` keeps the last word.
@@ -520,6 +526,39 @@ async fn parse_dns_with_fallback_geoip_inner(
                 "dns.prefer-h3 / '?h3=' asks for DNS over HTTP/3, which requires a build \
                  with the 'dns-quic' feature; this binary was built without it"
             );
+        }
+    }
+
+    let ts_lists = [
+        &main_urls[..],
+        &fallback_urls[..],
+        &default_ns_urls[..],
+        &proxy_ns_urls[..],
+        &direct_ns_urls[..],
+        &parsed_main_policy_entries[..],
+        &parsed_proxy_policy_entries[..],
+    ];
+    for list in ts_lists {
+        for entry in list {
+            if let meowz_dns::NameServerUrl::Tailscale { node } = &entry.url {
+                #[cfg(not(feature = "tailscale"))]
+                anyhow::bail!(
+                    "ts nameserver '{node}' requires a build with the 'tailscale' feature; \
+                     this binary was built without it"
+                );
+                #[cfg(feature = "tailscale")]
+                if proxy_registry.contains_key("DIRECT") {
+                    match proxy_registry.get(node.as_str()) {
+                        Some(p) if p.adapter_type() == meowz_common::AdapterType::Tailscale => {}
+                        Some(_) => anyhow::bail!(
+                            "ts nameserver references '{node}', which is not a `type: tailscale` proxy"
+                        ),
+                        None => anyhow::bail!(
+                            "ts nameserver references unknown Tailscale node '{node}'"
+                        ),
+                    }
+                }
+            }
         }
     }
 
@@ -758,7 +797,7 @@ async fn parse_dns_with_fallback_geoip_inner(
             DnsMode::Normal,
             Arc::clone(&hosts),
             use_hosts,
-            crate::effective_ipv6(raw.ipv6),
+            dns_ipv6,
             proxy_policy,
             None,
             proxy_registry,
@@ -874,7 +913,7 @@ async fn parse_dns_with_fallback_geoip_inner(
             DnsMode::Normal,
             Arc::clone(&hosts),
             use_hosts,
-            crate::effective_ipv6(raw.ipv6),
+            dns_ipv6,
             direct_policy,
             None,
             proxy_registry,
@@ -913,7 +952,7 @@ async fn parse_dns_with_fallback_geoip_inner(
         mode,
         hosts,
         use_hosts,
-        crate::effective_ipv6(raw.ipv6),
+        dns_ipv6,
         policy,
         fallback_filter,
         proxy_registry,
@@ -1507,13 +1546,21 @@ fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, 
         .iter()
         .enumerate()
         .map(|(index, server)| {
-            NameServerEntry::parse(server).map_err(|error| {
+            let entry = NameServerEntry::parse(server).map_err(|error| {
                 anyhow::anyhow!(
                     "failed to parse nameserver entry {}: {}",
                     index + 1,
                     nameserver_error(&error)
                 )
-            })
+            })?;
+            if !cfg!(feature = "tailscale")
+                && matches!(entry.url, NameServerUrl::Tailscale { .. })
+            {
+                anyhow::bail!(
+                    "failed to parse nameserver entry {}: ts nameserver requires the 'tailscale' feature",index+1
+                );
+            }
+            Ok(entry)
         })
         .collect()
 }
@@ -2010,7 +2057,12 @@ fn build_policy_bootstrap_clients(
         .iter()
         .filter(|entry| entry.proxy.is_none())
         .filter(|entry| entry.url.needs_bootstrap().is_none())
-        .filter(|entry| !matches!(entry.url, NameServerUrl::RCode { .. }))
+        .filter(|entry| {
+            !matches!(
+                entry.url,
+                NameServerUrl::RCode { .. } | NameServerUrl::Tailscale { .. }
+            )
+        })
         .map(|entry| Resolver::build_single_resolver(&entry.url, &empty_resolved))
         .collect()
 }
@@ -2108,7 +2160,12 @@ async fn build_policy_resolvers(
                     // Fail closed: an unproxied client here would silently
                     // dial a `respect-rules` upstream direct, which is the
                     // one thing the flag must never do.
-                    None if respect_rules && entry.url != NameServerUrl::System => {
+                    None if respect_rules
+                        && !matches!(
+                            entry.url,
+                            NameServerUrl::System | NameServerUrl::Tailscale { .. }
+                        ) =>
+                    {
                         rule_routed = true;
                         Some(
                             proxy_registry
@@ -2193,7 +2250,9 @@ fn apply_respect_rules(entries: Vec<NameServerEntry>) -> Vec<NameServerEntry> {
             if entry.proxy.is_none()
                 && !matches!(
                     entry.url,
-                    NameServerUrl::System | NameServerUrl::RCode { .. }
+                    NameServerUrl::System
+                        | NameServerUrl::RCode { .. }
+                        | NameServerUrl::Tailscale { .. }
                 )
             {
                 entry.proxy = Some(meowz_dns::RESPECT_RULES_PROXY.to_string());

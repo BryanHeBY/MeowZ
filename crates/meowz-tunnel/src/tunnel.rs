@@ -1,6 +1,7 @@
 use crate::rule_ir::{CompiledMatchResult, CompiledRuleSet, DemandGate, LazyMatchOutcome};
 use crate::statistics::Statistics;
 use crate::udp::{self, NatTable};
+use meowz_common::conn::HttpsPolicy;
 use meowz_common::conn_note;
 use meowz_common::conn_notes::ConnNotes;
 use meowz_common::dns_mode::DnsProxyChecks;
@@ -66,6 +67,7 @@ pub trait ConnectionOwnerLookup: Send + Sync {
 pub type DirectBypassPredicate = Arc<dyn Fn(&Metadata) -> bool + Send + Sync>;
 
 pub struct RouteTable {
+    pub https: HttpsPolicy,
     pub rules: Arc<Vec<Box<dyn Rule>>>,
     pub compiled_rules: Arc<CompiledRuleSet>,
     /// `sub-rules:` blocks a named listener's `rule:` override selects by
@@ -96,6 +98,7 @@ impl RouteTable {
         rules: Vec<Box<dyn Rule>>,
         sub_rules: HashMap<String, meowz_rules::sub_rule::SubRuleBlock>,
         dialer_registry: meowz_proxy::dialer::ProxyRegistry,
+        https: HttpsPolicy,
         prior: Option<&RouteTable>,
     ) -> Self {
         let rule_stats = prior.map_or_else(
@@ -105,6 +108,7 @@ impl RouteTable {
         let compiled_rules = CompiledRuleSet::build_masked(&rules, |i| rule_stats.is_disabled(i));
         let sub_rules = compile_sub_rule_routes(sub_rules);
         Self {
+            https,
             rule_stats: Arc::new(rule_stats),
             rules: Arc::new(rules),
             compiled_rules: Arc::new(compiled_rules),
@@ -116,6 +120,7 @@ impl RouteTable {
 
     fn empty() -> Self {
         Self {
+            https: None,
             rules: Arc::new(Vec::new()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
             sub_rules: Arc::new(HashMap::new()),
@@ -131,6 +136,7 @@ impl RouteTable {
     /// field or init step must join (issue #882 review).
     fn inherit(&self) -> Self {
         Self {
+            https: self.https.clone(),
             rules: Arc::clone(&self.rules),
             compiled_rules: Arc::clone(&self.compiled_rules),
             sub_rules: Arc::clone(&self.sub_rules),
@@ -232,6 +238,8 @@ pub struct OutboundFlush {
 pub struct TunnelInner {
     host_resolver_publisher: std::sync::OnceLock<meowz_common::HostResolverPublisher>,
     subscription_instances: Mutex<HashMap<String, Arc<crate::SubscriptionInstance>>>,
+    #[cfg(feature = "http-capture")]
+    pub capture: meowz_common::capture::Capture,
     pub mode: RwLock<TunnelMode>,
     /// Current route table (rules + domain index + proxies), replaced
     /// wholesale on config reload. Readers clone the `Arc` and drop the
@@ -288,6 +296,15 @@ pub struct TunnelInner {
     pub tun_handle: RwLock<Option<TunHandle>>,
     #[cfg(target_os = "linux")]
     startup_tun: crate::tun_retirement::LinuxTunStartupRegistry,
+    /// Per-tunnel Tailscale node registry. Production installs
+    /// [`meowz_common::global_tailscale_registry`] at startup; tests/embedders
+    /// lazily allocate an isolated registry so concurrent routers never clobber
+    /// each other on `PUT /configs`.
+    #[cfg(feature = "tailscale")]
+    tailscale_registry: std::sync::OnceLock<Arc<meowz_common::TailscaleRegistry>>,
+    /// Per-tunnel active Tailscale inbound responder map owned by `meowz-api`.
+    #[cfg(feature = "tailscale")]
+    tailscale_inbounds: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// Health-check task set keyed by group name; reconciled on every
     /// config commit so checks appear/disappear/respawn with the config
     /// (issue #514).
@@ -2155,6 +2172,8 @@ impl Tunnel {
             inner: Arc::new(TunnelInner {
                 host_resolver_publisher: std::sync::OnceLock::new(),
                 subscription_instances: Mutex::default(),
+                #[cfg(feature = "http-capture")]
+                capture: Default::default(),
                 mode: RwLock::new(TunnelMode::Rule),
                 route: RwLock::new(Arc::new(RouteTable::empty())),
                 resolver,
@@ -2173,6 +2192,10 @@ impl Tunnel {
                 tun_handle: RwLock::new(None),
                 #[cfg(target_os = "linux")]
                 startup_tun: crate::tun_retirement::LinuxTunStartupRegistry::default(),
+                #[cfg(feature = "tailscale")]
+                tailscale_registry: std::sync::OnceLock::new(),
+                #[cfg(feature = "tailscale")]
+                tailscale_inbounds: Mutex::new(None),
                 dialer_registry: std::sync::OnceLock::new(),
                 dns_outbound_cell: std::sync::OnceLock::new(),
                 dns_proxy_checks: RwLock::default(),
@@ -2489,7 +2512,7 @@ impl Tunnel {
     }
 
     pub fn update_rules(&self, rules: Vec<Box<dyn Rule>>) {
-        self.update_rules_inner(rules, None);
+        self.update_rules_inner(rules, None, None);
     }
 
     /// [`Self::update_rules`] plus the `sub-rules:` blocks from the same
@@ -2502,13 +2525,24 @@ impl Tunnel {
         rules: Vec<Box<dyn Rule>>,
         sub_rules: HashMap<String, meowz_rules::sub_rule::SubRuleBlock>,
     ) {
-        self.update_rules_inner(rules, Some(sub_rules));
+        self.update_rules_inner(rules, Some(sub_rules), None);
+    }
+
+    /// Publish a matching set of rules and HTTPS policy in one route snapshot.
+    pub fn update_rules_with_https(
+        &self,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meowz_rules::sub_rule::SubRuleBlock>,
+        https: HttpsPolicy,
+    ) {
+        self.update_rules_inner(rules, Some(sub_rules), Some(https));
     }
 
     fn update_rules_inner(
         &self,
         rules: Vec<Box<dyn Rule>>,
         sub_rules: Option<HashMap<String, meowz_rules::sub_rule::SubRuleBlock>>,
+        https: Option<HttpsPolicy>,
     ) {
         let rule_stats = {
             let prior = self.route_snapshot();
@@ -2529,6 +2563,7 @@ impl Tunnel {
         let (old, needs_ip) = {
             let mut route = self.inner.route.write();
             let new_route = RouteTable {
+                https: https.unwrap_or_else(|| route.https.clone()),
                 rule_stats: Arc::new(rule_stats),
                 rules: Arc::new(rules),
                 compiled_rules: Arc::new(compiled_rules),
@@ -2675,10 +2710,28 @@ impl Tunnel {
         sub_rules: HashMap<String, meowz_rules::sub_rule::SubRuleBlock>,
         dialer_registry: meowz_proxy::dialer::ProxyRegistry,
     ) {
+        self.update_routing_with_https(proxies, rules, sub_rules, dialer_registry, None);
+    }
+
+    pub fn update_routing_with_https(
+        &self,
+        proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meowz_rules::sub_rule::SubRuleBlock>,
+        dialer_registry: meowz_proxy::dialer::ProxyRegistry,
+        https: HttpsPolicy,
+    ) {
         let prior = self.route_snapshot();
         #[cfg(feature = "adaptive")]
         inherit_adaptive_weight_overrides(&prior.proxies, &proxies);
-        let route = RouteTable::new(proxies, rules, sub_rules, dialer_registry, Some(&prior));
+        let route = RouteTable::new(
+            proxies,
+            rules,
+            sub_rules,
+            dialer_registry,
+            https,
+            Some(&prior),
+        );
         drop(self.install_routing(Arc::new(route)));
         info!("Routing configuration updated");
     }
@@ -2704,6 +2757,18 @@ impl Tunnel {
         mode: Option<TunnelMode>,
         dialer_registry: meowz_proxy::dialer::ProxyRegistry,
     ) -> usize {
+        self.reload_routing_with_https(proxies, rules, sub_rules, mode, dialer_registry, None)
+    }
+
+    pub fn reload_routing_with_https(
+        &self,
+        proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meowz_rules::sub_rule::SubRuleBlock>,
+        mode: Option<TunnelMode>,
+        dialer_registry: meowz_proxy::dialer::ProxyRegistry,
+        https: HttpsPolicy,
+    ) -> usize {
         // A `type: dns` leaf's conn is an in-process pipe to the shared
         // resolver cell — the swap itself cannot strand it; its next query
         // reads the new generation. Cancelling it would only force a
@@ -2720,6 +2785,7 @@ impl Tunnel {
             rules,
             sub_rules,
             dialer_registry,
+            https,
             Some(&self.route_snapshot()),
         ));
         let _publication = meowz_common::route_check::publishing();
@@ -2911,6 +2977,10 @@ impl Tunnel {
     /// leaf's SERVFAIL-on-disabled verdict flips atomically with the
     /// resolver it would have used (issue #974).
     pub fn set_resolver(&self, resolver: Arc<Resolver>, enabled: bool) {
+        #[cfg(feature = "tailscale")]
+        if let Some(reg) = self.inner.tailscale_registry.get() {
+            resolver.bind_tailscale_registry(Arc::clone(reg));
+        }
         // One write updates the routing snapshot, `inner.direct`, and every
         // rebuilt `DIRECT` — they all share this slot.
         let mut current = self.inner.resolver.write();
@@ -2929,6 +2999,42 @@ impl Tunnel {
     /// Read the DNS admission policy for a controller route rebuild.
     pub fn dns_proxy_checks(&self) -> DnsProxyChecks {
         *self.inner.dns_proxy_checks.read()
+    }
+
+    /// Install an explicit [`meowz_common::TailscaleRegistry`] for this tunnel
+    /// (daemon startup passes [`meowz_common::global_tailscale_registry`]).
+    pub fn set_tailscale_registry(&self, registry: Arc<meowz_common::TailscaleRegistry>) {
+        #[cfg(not(feature = "tailscale"))]
+        drop(registry);
+        #[cfg(feature = "tailscale")]
+        {
+            self.resolver()
+                .bind_tailscale_registry(Arc::clone(&registry));
+            let _ = self.inner.tailscale_registry.set(registry);
+        }
+    }
+
+    /// Return this tunnel's [`meowz_common::TailscaleRegistry`], lazily creating
+    /// an isolated instance when none was explicitly installed.
+    pub fn tailscale_registry(&self) -> &Arc<meowz_common::TailscaleRegistry> {
+        #[cfg(feature = "tailscale")]
+        {
+            self.inner.tailscale_registry.get_or_init(|| {
+                let reg = meowz_common::TailscaleRegistry::new();
+                self.resolver().bind_tailscale_registry(Arc::clone(&reg));
+                reg
+            })
+        }
+        #[cfg(not(feature = "tailscale"))]
+        {
+            meowz_common::global_tailscale_registry()
+        }
+    }
+
+    /// Per-tunnel storage slot for active Tailscale inbound responder guards.
+    #[cfg(feature = "tailscale")]
+    pub fn tailscale_inbounds(&self) -> &Mutex<Option<Box<dyn std::any::Any + Send>>> {
+        &self.inner.tailscale_inbounds
     }
 
     /// Snapshot of the current route table (rules + domain index + proxies).

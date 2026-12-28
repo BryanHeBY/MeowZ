@@ -119,6 +119,8 @@ jobs:
       - name: Verify the committed Cargo.lock
         run: cargo metadata --locked --all-features --format-version 1 > /dev/null
       - uses: taiki-e/install-action@cargo-audit
+      - name: Check Alpine bootstrap error handling without network
+        run: bash tests/test_apk_bootstrap.sh
       - name: Check Cargo.lock for advisories and yanked crates
         run: cargo audit --file Cargo.lock --deny yanked
   lint-clippy:
@@ -184,8 +186,9 @@ jobs:
     env:
       # Pinned external test-peer versions — one source for the download
       # URL, the cache key and the install step, so a version bump can
-      # never leave a stale key behind. Keep in sync with
-      # SINGBOX_VERSION in crates/meowz/tests/smux_singbox_integration.rs.
+      # never leave a stale key behind. Keep in sync with cache-warmup.yml,
+      # coverage.yml, and SINGBOX_VERSION in
+      # crates/meowz/tests/{smux,tuic}_singbox_integration.rs.
       SINGBOX_VERSION: "1.14.0"
       GOST_VERSION: "3.3.0"
     steps:
@@ -233,17 +236,19 @@ jobs:
         with:
           path: ${{ runner.temp }}/ci-peers/sing-box
           key: sing-box-${{ env.SINGBOX_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-      # Real-server smux E2E (smux_singbox_integration) runs against this
-      # pinned sing-box and REFUSES to silently skip when it is missing,
-      # so a green run always means real-server smux was exercised. The
-      # version pin lives in this job's env (see above).
-      - name: Install sing-box (real-server smux E2E)
+
+      # Real-server smux and TUIC E2E (smux_singbox_integration,
+      # tuic_singbox_integration) run against this pinned sing-box and
+      # REFUSE to silently skip when it is missing, so a green run always
+      # means the real-server paths were exercised. The version pin lives
+      # in this job's env (see above).
+      - name: Install sing-box (real-server smux/TUIC E2E)
         run: |
           set -euo pipefail
           # On a cache hit the staged binary is already in place — skip
           # the release-asset download entirely (GitHub CDN 504 shield).
           if [ ! -x "$RUNNER_TEMP/ci-peers/sing-box" ]; then
-            curl -fsSL -o /tmp/sing-box.tar.gz \
+            curl -fsSL --retry 3 --retry-delay 2 -o /tmp/sing-box.tar.gz \
               "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
             tar -xzf /tmp/sing-box.tar.gz -C /tmp
             mkdir -p "$RUNNER_TEMP/ci-peers"
@@ -264,7 +269,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -x "$RUNNER_TEMP/ci-peers/gost" ]; then
-            curl -fsSL -o /tmp/gost.tar.gz \
+            curl -fsSL --retry 3 --retry-delay 2 -o /tmp/gost.tar.gz \
               "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_amd64.tar.gz"
             tar -xzf /tmp/gost.tar.gz -C /tmp gost
             mkdir -p "$RUNNER_TEMP/ci-peers"
@@ -360,6 +365,7 @@ jobs:
             --test dns_cache_test --test dns_response_rules \
             --test proxy_routed_dns --test socket_factory_snapshot --test linux_dns_reply \
             --test config_test \
+            --test surge_module_test \
             --test tun_config_test --test sniffer_config_test \
             --test dialer_proxy_group \
             --test statistics_test \
@@ -389,7 +395,35 @@ jobs:
             --test crate_invariants_test \
             --test crate_publish_metadata_test \
             --test yaml_backend_test \
-            --test smux_singbox_integration --retries 2 --no-fail-fast
+            --test smux_singbox_integration \
+            --test tuic_singbox_integration --retries 2 --no-fail-fast
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Linux HTTP Capture, Surge scripts through CONNECT and config reload
+        run: |
+          cargo build --locked -p meowz -p meowz-cli --bin meowz --bin meowz-cli
+          node tests/test_surge_scripts.mjs
+
+      - name: Surge feature boundaries and QuickJS dependency check
+        run: |
+          cargo nextest run -p meowz-config --no-default-features --features surge-module-core --test surge_module_test
+          cargo nextest run -p meowz-config --no-default-features --test surge_module_test
+          cargo tree --locked -p meowz-config --no-default-features --features surge-module-core -e normal,build > "$RUNNER_TEMP/core.tree"
+          if grep -E 'meowz-quickjs|javascriptcore-sys' "$RUNNER_TEMP/core.tree"; then
+            echo "::error::surge-module-core pulled in a script engine"
+            exit 1
+          fi
+          cargo check --locked -p meowz --no-default-features --features minimal,http-capture
+          cargo tree --locked -p meowz --no-default-features --features minimal -e normal,build > "$RUNNER_TEMP/minimal.tree"
+          if grep -E 'meowz-(module|http|quickjs)|javascriptcore-sys' "$RUNNER_TEMP/minimal.tree"; then
+            echo "::error::minimal pulled in Surge modules"
+            exit 1
+          fi
+          cargo tree --locked -p meowz-quickjs --edges all --target all > "$RUNNER_TEMP/quickjs.tree"
+          test "$(wc -l < "$RUNNER_TEMP/quickjs.tree")" -eq 1
+
       # `-p meowz-api` builds api_test WITHOUT `listener-tun` (meowz's
       # `full` never enters the graph), so the `cfg(not(feature =
       # "listener-tun"))` TUN-reconcile tests actually execute — in the
@@ -529,6 +563,24 @@ jobs:
             echo "::error::minimal feature tree pulled the WG stack"
             exit 1
           fi
+
+      # TUIC v5 outbound (#1236) is opt-in behind `tuic` (meowz `full`
+      # only, never `minimal`): the quiche driver, adapter, parser legs and
+      # both config contracts compile only under explicit feature runs.
+      - name: TUIC v5 outbound opt-in protocol and configuration tests
+        run: |
+          cargo clippy -p meowz-proxy --no-default-features --features tuic --all-targets -- -D warnings
+          cargo clippy -p meowz-config --features tuic --all-targets -- -D warnings
+          cargo nextest run -p meowz-proxy --no-default-features --features tuic \
+            --lib --test tuic_zero_rtt_rejection --retries 2 --no-fail-fast
+          cargo nextest run -p meowz-config --features tuic --test tuic_config_test --retries 2 --no-fail-fast
+          cargo nextest run -p meowz-config --no-default-features --test tuic_config_test --retries 2 --no-fail-fast
+          tqmdeps="$(cargo tree -p meowz --no-default-features --features minimal --edges normal)"
+          if grep -wE 'quiche' <<<"$tqmdeps"; then
+            echo "::error::minimal feature tree pulled quiche (TUIC/Hysteria2/TrustTunnel/MASQUE)"
+            exit 1
+          fi
+
       # The WireGuard *inbound* (`listeners: - type: wireguard`) is opt-in
       # behind meowz-listener's `listener-wireguard` (meowz `full`,
       # never `minimal`): the responder demux, the AnyIP smoltcp stack and
@@ -555,6 +607,28 @@ jobs:
           # compiles only under it — same shape as the outbound leg above.
           cargo nextest run -p meowz-config --features wireguard --test wireguard_listener_config_test --retries 2 --no-fail-fast
           cargo nextest run -p meowz-config --no-default-features --test wireguard_listener_config_test --retries 2 --no-fail-fast
+
+      # Native pure-Rust Tailscale & Headscale mesh integration (`type: tailscale`
+      # and `listeners: - type: tailscale`) is opt-in behind `tailscale` and
+      # `listener-tailscale` (`full` only, never `minimal`).
+      - name: Tailscale & Headscale opt-in protocol, inbound listener, and configuration tests
+        run: |
+          cargo clippy -p meowz-proxy --no-default-features --features tailscale --all-targets -- -D warnings
+          cargo clippy -p meowz-listener --no-default-features --features listener-tailscale --all-targets -- -D warnings
+          tsdeps="$(cargo tree -p meowz-proxy --no-default-features --features tailscale --edges normal)"
+          if grep -E '(^| )(ring|ring_compat|aws-lc|aws-lc-rs|rustls|tokio-rustls) v' <<<"$tsdeps"; then
+            echo "::error::non-BoringSSL TLS or ring-family dep crept into meowz-proxy tailscale"
+            exit 1
+          fi
+          cargo nextest run -p meowz-proxy --no-default-features --features tailscale \
+            --lib --test tailscale_e2e \
+            -E 'kind(test) | (kind(lib) & test(tailscale))' --retries 2 --no-fail-fast
+          cargo nextest run -p meowz-listener --no-default-features --features listener-tailscale \
+            --lib -E 'test(tailscale)' --retries 2 --no-fail-fast
+          cargo nextest run -p meowz-config --features tailscale --test tailscale_config_test --retries 2 --no-fail-fast
+          cargo nextest run -p meowz-config --no-default-features --test tailscale_config_test --retries 2 --no-fail-fast
+          cargo nextest run -p meowz-api --features listener-tailscale --test api_test tailscale --retries 2 --no-fail-fast
+
       # The QUIC DNS transports live behind meowz-dns's `quic-dns` feature
       # (meowz's `dns-quic` forwards it, and `full` carries that), so no
       # default-features invocation compiles them. The peer is an in-process
@@ -989,6 +1063,7 @@ jobs:
             --test direct_udp_binding \
             --test common_test \
             --test config_test \
+            --test surge_module_test \
             --test rules_test \
             --test api_test --test api_endpoint_test --test api_logs_ws_test \
             --test meowz_cli_test \
@@ -1089,6 +1164,7 @@ jobs:
             --test direct_udp_binding \
             --test common_test \
             --test config_test \
+            --test surge_module_test \
             --test rules_test \
             --test api_test --test api_endpoint_test --test api_logs_ws_test \
             --test meowz_cli_test \
@@ -1098,6 +1174,26 @@ jobs:
             --test ws_test \
             --test crate_publish_metadata_test --test yaml_backend_test \
             --test yaml_boundary_test --retries 2 --no-fail-fast
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: macOS HTTP Capture, Surge scripts through CONNECT and config reload
+        run: |
+          cargo build --locked -p meowz -p meowz-cli --bin meowz --bin meowz-cli
+          node tests/test_surge_scripts.mjs
+
+      # Separate invocations keep the workspace's full feature set from
+      # enabling JavaScriptCore or module support in these configurations.
+      - name: Surge config tests without JavaScriptCore and with modules disabled
+        run: |
+          cargo nextest run -p meowz-config --no-default-features --features surge-module-core --test surge_module_test
+          cargo nextest run -p meowz-config --no-default-features --test surge_module_test
+          cargo tree --locked -p meowz-config --no-default-features --features surge-module-core -e normal,build > "$RUNNER_TEMP/core.tree"
+          if grep -E 'meowz-quickjs|javascriptcore-sys' "$RUNNER_TEMP/core.tree"; then
+            echo "::error::surge-module-core pulled in a script engine"
+            exit 1
+          fi
 
       # `listener-tun` is not a default feature; this leg runs the tun
       # module's tests — notably the macOS regression guard that an unset
@@ -1235,7 +1331,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.tc.outputs.channel }}
-          targets: ${{ env.TARGET }}
+          targets: ${{ env.TARGET }},armv7-unknown-linux-gnueabihf,armv7-unknown-linux-musleabihf,riscv64gc-unknown-linux-musl
 
       # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
       # as in build.yml (see the comment there for why both are in the key).
@@ -1249,6 +1345,12 @@ jobs:
 
       # Same pin as build.yml (see the comment there).
       - run: cargo +${{ steps.tc.outputs.channel }} install --locked cargo-zigbuild --version 0.23.2
+
+      - name: Cross-link QuickJS tests for ARM and RISC-V Linux
+        run: |
+          for arch in "$TARGET" armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
+            cargo zigbuild --release --locked --target "$arch" -p meowz-quickjs --tests
+          done
 
       - name: Build minimal release binary
         run: |

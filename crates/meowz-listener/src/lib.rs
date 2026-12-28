@@ -67,6 +67,8 @@ pub(crate) async fn apply_loopback_owner(
     }
 }
 
+#[cfg(feature = "listener-tailscale")]
+pub mod tailscale;
 #[cfg(feature = "listener-tproxy")]
 pub mod tproxy;
 #[cfg(feature = "listener-tun-embedded")]
@@ -82,6 +84,7 @@ pub(crate) mod udp_assoc;
     feature = "listener-tun",
     feature = "listener-tun-embedded",
     feature = "listener-wireguard",
+    feature = "listener-tailscale",
 ))]
 pub(crate) mod udp_guard;
 #[cfg(any(
@@ -100,9 +103,13 @@ pub(crate) mod vless_xudp;
 pub mod wireguard;
 
 /// First-payload sniff window shared by the userspace-stack inbounds
-/// (TUN lwIP, WireGuard smoltcp): the client's opening bytes double as
-/// the relay prefix after a TLS/HTTP sniff pass.
-#[cfg(any(feature = "listener-tun-embedded", feature = "listener-wireguard"))]
+/// (TUN lwIP, WireGuard smoltcp, Tailscale smoltcp): the client's opening
+/// bytes double as the relay prefix after a TLS/HTTP sniff pass.
+#[cfg(any(
+    feature = "listener-tun-embedded",
+    feature = "listener-wireguard",
+    feature = "listener-tailscale",
+))]
 pub(crate) mod stream_sniff;
 
 #[cfg(feature = "listener-anytls")]
@@ -114,6 +121,8 @@ pub use shadowsocks::{validate_listener_material, ShadowsocksListener, SsObfsMod
 pub use sniffer::SnifferRuntime;
 #[cfg(any(feature = "listener-tun-embedded", feature = "listener-tproxy"))]
 pub(crate) mod sniffer_quic;
+#[cfg(feature = "listener-tailscale")]
+pub use tailscale::{TailscaleListener, TailscaleListenerGuard, TailscaleListenerSpec};
 #[cfg(feature = "listener-tproxy")]
 pub use tproxy::TProxyListener;
 #[cfg(feature = "listener-tun")]

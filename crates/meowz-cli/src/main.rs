@@ -5,6 +5,7 @@
 //! what the API answered, for scripts and agents; the text output puts
 //! names last so wide characters cannot break its columns.
 
+mod capture;
 mod client;
 mod connections;
 mod controller;
@@ -14,6 +15,8 @@ mod events;
 mod format;
 mod providers;
 mod proxies;
+mod script;
+mod tailscale;
 
 use std::io::Write as _;
 use std::num::NonZeroUsize;
@@ -79,6 +82,12 @@ enum Command {
         #[command(flatten)]
         probe: Probe,
     },
+    /// Record and inspect HTTP exchanges
+    #[command(subcommand)]
+    Capture(capture::Command),
+    /// Inspect HTTP hooks or run a trusted local fixture
+    #[command(subcommand)]
+    Script(script::Command),
     /// Routing rules
     #[command(subcommand)]
     Rule(RuleCommand),
@@ -116,6 +125,9 @@ enum Command {
     Stats,
     /// Configured named listeners
     Listeners,
+    /// Tailscale and Headscale mesh nodes, login, exit-node and peer ping
+    #[command(subcommand, visible_alias = "ts")]
+    Tailscale(tailscale::TailscaleCommand),
     /// Reload the config from a file
     Reload {
         /// Config to load [default: --config, else the one the running meowz
@@ -431,6 +443,9 @@ fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
+    if let Command::Script(script::Command::Test { script, input }) = &cli.command {
+        return script::test(script, input);
+    }
     let endpoint = cli.target.resolve()?;
     let config = endpoint.config.clone();
     let ctx = Ctx {
@@ -439,6 +454,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     };
     match cli.command {
         Command::Status => engine::status(&ctx).await,
+        Command::Capture(command) => capture::run(&ctx, command).await,
+        Command::Script(command) => script::run(&ctx, command).await,
         Command::Mode { mode } => engine::mode(&ctx, mode).await,
         Command::LogLevel { level } => engine::log_level(&ctx, level).await,
         Command::Tun { state } => engine::tun(&ctx, state).await,
@@ -492,6 +509,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Traffic { count } => events::traffic(&ctx, count).await,
         Command::Stats => events::stats(&ctx).await,
         Command::Listeners => engine::listeners(&ctx).await,
+        Command::Tailscale(command) => tailscale::dispatch(&ctx, command).await,
         Command::Reload { path, force } => {
             let path = path
                 .or(config)
