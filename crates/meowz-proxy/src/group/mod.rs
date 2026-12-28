@@ -1725,6 +1725,39 @@ mod tests {
         assert!(pick.is_none());
     }
 
+    #[tokio::test]
+    async fn dial_chain_follows_nested_udp_picks_and_ignores_front_hops() {
+        use crate::group::selector::SelectorGroup;
+        use crate::group::test_support::MockProxy;
+
+        let inner = Arc::new(SelectorGroup::new(
+            "Inner",
+            vec![MockProxy::new_udp("A"), MockProxy::new_udp("B")],
+        ));
+        let outer = SelectorGroup::new("Outer", vec![Arc::clone(&inner) as Arc<dyn Proxy>]);
+        let front = SelectorGroup::new("Front", vec![MockProxy::new_udp("C")]);
+        let meta = Metadata {
+            network: meowz_common::Network::Udp,
+            ..Metadata::default()
+        };
+        let (_, chain) = watch_dial_chain(async {
+            let _ = outer.dial_udp(&meta).await;
+            assert!(inner.select("B"));
+            let _ = inner.dial_udp(&meta).await;
+            let _ = crate::dialer::scoped_chain_dial(
+                "Front",
+                |_| MeowZError::NoProxyAvailable,
+                front.dial_udp(&meta),
+            )
+            .await;
+        })
+        .await;
+        assert_eq!(
+            chain.iter().map(|p| p.name()).collect::<Vec<_>>(),
+            ["Inner", "B"]
+        );
+    }
+
     #[test]
     fn five_failures_within_window_escalate() {
         let tracker = DialFailureTracker::new();
