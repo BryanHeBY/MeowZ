@@ -32,8 +32,10 @@
 # Use zstd-sys's compact decoder and limit inlining on the router target.
 # Keep every compression strategy, dictionary support and error strings.
 # The host build of the dashboard and other targets retain their defaults.
-CFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -DZSTD_NO_INLINE=1 -DHUF_FORCE_DECOMPRESS_X1=1 -DZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT=1"
-CXXFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
+# Use BoringSSL's supported small-footprint build on this same target.
+# Trade precomputed tables for code, keeping TLS and encrypted DNS enabled.
+CFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -DZSTD_NO_INLINE=1 -DHUF_FORCE_DECOMPRESS_X1=1 -DZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT=1 -DOPENSSL_SMALL"
+CXXFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions -DOPENSSL_SMALL"
 CFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 CXXFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
 # libmimalloc-sys defaults DEP_ATOMIC to "atomic" on 32-bit linux/arm (for armv6),

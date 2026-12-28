@@ -28,6 +28,15 @@ to match. Use `--no-default-features --features minimal,meowz-config/regex-perf`
 to restore this optimization on a custom build. Both `full` and
 `embedded-full` enable it.
 
+The router bundle explicitly enables `dns-encrypted` for DoT and HTTP/1.1
+DoH. This used to depend on feature unification through the config crate.
+HTTP/2 and QUIC DNS still require their own features.
+
+On `aarch64-unknown-linux-musl`, both full and minimal builds use BoringSSL's
+`OPENSSL_SMALL` option to reduce the size of precomputed tables. This can
+trade some handshake speed for space. Android and other targets retain the
+library defaults.
+
 ## Feature flag taxonomy
 
 ### Protocol features (proposed; all default-on in the `full` bundle)
@@ -106,7 +115,7 @@ plugin binary the operator pruned.
 | Bundle | Includes |
 |--------|---------|
 | `full` (default) | all features above |
-| `minimal` | `ss` + `ss-obfs`, `trojan`, `transport-tls`, `transport-ws`, `listener-mixed`, `dns-server` — REST API always included (not optional), but its HTTPS endpoint (`api-tls`) is not |
+| `minimal` | `ss` + `ss-obfs`, `trojan`, `transport-tls`, `transport-ws`, `listener-mixed`, `dns-server`, `dns-encrypted` (DoT and HTTP/1.1 DoH) — REST API always included (not optional), but its HTTPS endpoint (`api-tls`) is not |
 
 **ADR-0007 §1 defines `minimal` as `tls,ws,ss,trojan,api`** — the "minimum useful set
 for a router operator." Dropping TLS would exclude SS+v2ray-plugin+TLS+ws, the
