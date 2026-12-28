@@ -8,6 +8,25 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- Add TUIC v5 to Full and embedded Full builds, and add native Tailscale and Headscale support to desktop and server Full builds.
+- Add ordered Surge module imports, optional HTTP capture and script hooks, and profile MITM CA management in `meowz-cli`. Use the explicit install command if you want to trust a generated CA.
+- Add managed Android/Linux TPROXY with nftables and iptables support, and expose traffic history sorting and pagination to compatible native hosts.
+
+### Fixed
+
+- Keep scoped DNS replies, TUN packets and probe results associated with the active network or attachment. Improve shutdown and reload behavior across DNS, lwIP, WireGuard and proxy groups.
+- Track TPROXY route and firewall ownership so cleanup preserves resources managed by other programs.
+- Keep disk edits and subscription rule order intact during configuration updates. Improve configuration conflict reporting and recovery.
+- Preserve DoT, HTTP/1.1 DoH and Unicode matching in minimal router builds while reducing the ARM64 musl binary footprint.
+
+### Upgrade notes
+
+- Use `module` for an ordered list of HTTP(S) URLs. Move the entire list to `meowz-modules` if it includes named, local or inline entries. Migrate the old `surge-modules` key. See [Surge modules](docs/specs/surge-modules.md#meowz-named-and-local-sources).
+- Rust consumers that construct or exhaustively destructure `meowz_common::Metadata` must adapt to the updated public fields. Convert `src_geo_ip` and `dst_geo_ip` from vectors with `.into()`. The existing native C declarations are compatible.
+- Back up the configuration and referenced local files together before upgrading. Validate the configuration with `meowz -t`. To roll back, restore the matching binary and configuration backup together.
+
 ## [1.4.2] - 2026-12-11
 
 ### Android Full
