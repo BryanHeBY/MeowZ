@@ -111,6 +111,7 @@ pub struct WireGuardListener {
     name: String,
     max_connections: usize,
     sniffer: Option<Arc<SnifferRuntime>>,
+    pub(super) client_acl: Option<Arc<meowz_common::LanAcl>>,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every inner flow's `Metadata`.
     pub(super) route_override: Option<Arc<meowz_common::InboundRouteOverride>>,
@@ -312,6 +313,7 @@ impl WireGuardListener {
             name,
             max_connections: 0,
             sniffer: None,
+            client_acl: None,
             route_override: None,
         }
     }
@@ -333,6 +335,11 @@ impl WireGuardListener {
 
     /// Install the named listener's `proxy:`/`rule:` route override —
     /// stamped onto every inner TCP/UDP flow's `Metadata`.
+    pub fn with_client_acl(mut self, acl: Option<Arc<meowz_common::LanAcl>>) -> Self {
+        self.client_acl = acl;
+        self
+    }
+
     pub fn with_route_override(mut self, ov: Option<meowz_common::InboundRouteOverride>) -> Self {
         self.route_override = ov.map(Arc::new);
         self

@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{direct_tunnel, spawn_echo_server};
+use common::spawn_echo_server;
 use meowz_common::{ConnType, Metadata, Network, ProxyAdapter, ProxyPacketConn};
 use meowz_listener::wireguard::WireGuardListenerHealth;
 use meowz_listener::{
@@ -41,6 +41,12 @@ fn init_logs() {
         .with_max_level(tracing::Level::TRACE)
         .with_test_writer()
         .try_init();
+}
+
+fn direct_tunnel() -> meowz_tunnel::Tunnel {
+    let tunnel = common::direct_tunnel();
+    tunnel.set_allow_inbound_loopback(true);
+    tunnel
 }
 
 const CLIENT_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -754,7 +760,8 @@ async fn listener_tcp_sniff_host() {
     let echo = spawn_echo_server().await;
 
     // DOMAIN rule on the sniffed name → REJECT; MATCH → DIRECT.
-    let yaml = "rules:\n  - DOMAIN,blocked.example,REJECT\n  - MATCH,DIRECT\n";
+    let yaml =
+        "allow-inbound-loopback: true\nrules:\n  - DOMAIN,blocked.example,REJECT\n  - MATCH,DIRECT\n";
     let raw = meowz_config::parse_raw_yaml(yaml).unwrap();
     let res = meowz_config::rebuild_from_raw(&raw).unwrap();
     let tunnel = direct_tunnel();
@@ -899,6 +906,150 @@ fn build_client_hello(hostname: &str) -> Vec<u8> {
     record.extend_from_slice(&(record_len as u16).to_be_bytes());
     record.extend_from_slice(&handshake);
     record
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_blocks_loopback_target_by_default() {
+    let (srv_priv, srv_pub) = server_keypair();
+    let (client_priv, client_pub) = keypair(0xA1);
+    let echo = spawn_echo_server().await;
+    let udp_echo = spawn_udp_echo().await;
+    let tunnel = common::direct_tunnel();
+    let (_guard, listen) = spawn_listener(
+        tunnel,
+        srv_priv,
+        vec![peer_spec(client_pub, &["10.0.0.0/8"])],
+        0,
+        None,
+    );
+    let client = client_adapter(
+        "wg-default-guard",
+        client_priv,
+        srv_pub,
+        listen,
+        Some(CLIENT_V4),
+        None,
+    );
+
+    if let Ok(mut stream) = timeout(OP_TIMEOUT, client.dial_tcp(&tcp_meta(echo)))
+        .await
+        .unwrap()
+    {
+        let _ = stream.write_all(b"probe").await;
+        let mut buf = [0u8; 32];
+        match timeout(OP_TIMEOUT, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => panic!("default guard must not relay {n} bytes to loopback"),
+            Err(_) => panic!("blocked loopback dial must close promptly"),
+        }
+    }
+
+    let pkt_conn = timeout(OP_TIMEOUT, client.dial_udp(&udp_meta(udp_echo)))
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = pkt_conn.write_packet(b"probe", &udp_echo).await;
+    let mut ubuf = [0u8; 64];
+    assert!(
+        timeout(SILENT_WINDOW, pkt_conn.read_packet(&mut ubuf))
+            .await
+            .is_err(),
+        "default guard must block inner UDP to host loopback"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wireguard_listener_client_acl_blocks_outer_handshake_and_roam() {
+    let (srv_priv, srv_pub) = server_keypair();
+    let (client_priv, client_pub) = keypair(0xB2);
+    let echo = spawn_echo_server().await;
+
+    let dual = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    dual.set_only_v6(false).unwrap();
+    dual.set_nonblocking(true).unwrap();
+    dual.bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let std_sock: std::net::UdpSocket = dual.into();
+    let port = std_sock.local_addr().unwrap().port();
+
+    let acl = Arc::new(meowz_common::LanAcl::new(
+        vec!["127.0.0.1/32".parse().unwrap()],
+        vec!["::1/128".parse().unwrap()],
+    ));
+    let spec = WgListenerSpec {
+        private_key: srv_priv,
+        peers: vec![peer_spec(client_pub, &["10.0.0.0/8"])],
+        mtu: LISTENER_MTU,
+        udp: true,
+        udp_timeout: Duration::from_secs(30),
+    };
+    let listener =
+        WireGuardListener::new(direct_tunnel(), spec, "wg-cacl".into()).with_client_acl(Some(acl));
+    let _guard = listener.spawn(std_sock).expect("wg actor spawns");
+
+    let denied_listen: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+    let denied_sock = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+    let mut denied_tunn = Tunn::new(
+        x25519_dalek::StaticSecret::from(client_priv),
+        x25519_dalek::PublicKey::from(srv_pub),
+        None,
+        None,
+        1,
+        None,
+    );
+    let mut init_buf = [0u8; 256];
+    let TunnResult::WriteToNetwork(init_pkt) =
+        denied_tunn.format_handshake_initiation(&mut init_buf, false)
+    else {
+        panic!("expected handshake initiation packet");
+    };
+    denied_sock.send_to(init_pkt, denied_listen).await.unwrap();
+    let mut rbuf = [0u8; 256];
+    assert!(
+        timeout(SILENT_WINDOW, denied_sock.recv_from(&mut rbuf))
+            .await
+            .is_err(),
+        "disallowed [::1] outer endpoint must receive no WireGuard handshake response"
+    );
+
+    let allowed_listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let allowed_client = client_adapter(
+        "wg-allowed-v4",
+        client_priv,
+        srv_pub,
+        allowed_listen,
+        Some(CLIENT_V4),
+        None,
+    );
+    let mut stream = timeout(OP_TIMEOUT, allowed_client.dial_tcp(&tcp_meta(echo)))
+        .await
+        .unwrap()
+        .expect("allowed 127.0.0.1 outer endpoint must establish session");
+    stream.write_all(b"wg-acl-ok").await.unwrap();
+    let mut ebuf = [0u8; 32];
+    let n = timeout(OP_TIMEOUT, stream.read(&mut ebuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ebuf[..n], b"wg-acl-ok");
+
+    // Attempt handshake/roam from disallowed [::1] using the same peer key while live:
+    // the live 127.0.0.1 session must remain unbroken and un-roamed.
+    denied_sock.send_to(init_pkt, denied_listen).await.unwrap();
+    assert!(timeout(SILENT_WINDOW, denied_sock.recv_from(&mut rbuf))
+        .await
+        .is_err());
+    stream.write_all(b"still-v4").await.unwrap();
+    let n2 = timeout(OP_TIMEOUT, stream.read(&mut ebuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ebuf[..n2], b"still-v4");
 }
 
 /// Keep `IpAddr`/`TunnResult` referenced on rust-analyzer-only paths —

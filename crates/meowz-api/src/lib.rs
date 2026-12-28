@@ -17,6 +17,7 @@ mod logbook;
 pub mod probe;
 mod route_check;
 pub mod routes;
+pub use routes::ControllerPeerIp;
 mod storage;
 pub use storage::{UiStorage, UiStorageSlot};
 mod traffic_ledger;
@@ -470,7 +471,7 @@ impl ApiServer {
         provider_dialer_registry: meowz_proxy::dialer::ProxyRegistry,
         ntp_reconcile: Option<routes::NtpReconcile>,
     ) -> Self {
-        Self::new_with_ui_name(
+        Self::new_with_lan_acl(
             tunnel,
             listen_addr,
             secret,
@@ -488,6 +489,7 @@ impl ApiServer {
             dns_server,
             provider_dialer_registry,
             ntp_reconcile,
+            meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         )
     }
 
@@ -518,6 +520,56 @@ impl ApiServer {
         provider_dialer_registry: meowz_proxy::dialer::ProxyRegistry,
         ntp_reconcile: Option<routes::NtpReconcile>,
     ) -> Self {
+        Self::new_with_lan_acl(
+            tunnel,
+            listen_addr,
+            secret,
+            cors,
+            config_path,
+            raw_config,
+            log_tx,
+            proxy_providers,
+            rule_providers,
+            rule_provider_refresh,
+            proxy_provider_refresh,
+            listeners,
+            external_ui,
+            external_ui_name,
+            dns_server,
+            provider_dialer_registry,
+            ntp_reconcile,
+            meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "startup wiring funnel: every arg is an independently owned \
+                  runtime handle assembled in main; bundling them into a \
+                  params struct would only rename the same arity"
+    )]
+    pub fn new_with_lan_acl(
+        tunnel: Tunnel,
+        listen_addr: Option<SocketAddr>,
+        secret: Option<String>,
+        cors: meowz_config::ApiCorsConfig,
+        config_path: Option<String>,
+        raw_config: Arc<RwLock<RawConfig>>,
+        log_tx: broadcast::Sender<LogMessage>,
+        proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>>,
+        rule_providers: Arc<RwLock<HashMap<String, Arc<RuleProvider>>>>,
+        rule_provider_refresh: Arc<meowz_config::rule_provider_refresh::RefreshSupervisor>,
+        proxy_provider_refresh: Arc<
+            meowz_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor,
+        >,
+        listeners: Vec<NamedListener>,
+        external_ui: Option<&std::path::Path>,
+        external_ui_name: Option<&str>,
+        dns_server: Arc<RwLock<Option<routes::DnsServerHandle>>>,
+        provider_dialer_registry: meowz_proxy::dialer::ProxyRegistry,
+        ntp_reconcile: Option<routes::NtpReconcile>,
+        lan_acl_slot: meowz_common::LanAclSlot,
+    ) -> Self {
         Self {
             listen_addr,
             listener_status: None,
@@ -541,6 +593,7 @@ impl ApiServer {
                 ntp_reconcile,
                 managed_effective_config: false,
                 managed_fallback_geoip: None,
+                lan_acl_slot,
                 listener_gate: None,
                 cors,
             }),
@@ -667,7 +720,12 @@ impl ApiServer {
         L: axum::serve::Listener,
         L::Addr: std::fmt::Debug,
     {
-        axum::serve(listener, self.router()).await
+        serve_erased(
+            ErasedApiListener::without_peer_ip(listener),
+            self.router(),
+            None,
+        )
+        .await
     }
 
     /// `serve_on` for `external-controller-tls`: the router clone carries
@@ -677,13 +735,28 @@ impl ApiServer {
     #[cfg(feature = "api-tls")]
     pub async fn serve_tls_on<L>(&self, listener: L) -> std::io::Result<()>
     where
-        L: axum::serve::Listener,
-        L::Addr: std::fmt::Debug,
+        L: axum::serve::Listener<Addr = SocketAddr>,
     {
-        let app = self
+        if !self.state.has_secret() {
+            if let Ok(bound) = listener.local_addr() {
+                if !bound.ip().to_canonical().is_loopback() {
+                    warn!(
+                        "external-controller-tls on {bound} has no 'secret' configured; non-loopback clients will be rejected with 401 Unauthorized until a secret is set"
+                    );
+                }
+            }
+        }
+        let full = self
             .router()
             .layer(axum::middleware::from_fn(routes::mark_tls_transport));
-        axum::serve(listener, app).await
+        let unauthed_remote = (!self.state.has_secret())
+            .then(|| routes::create_unauthed_remote_router(Arc::clone(&self.state)));
+        serve_erased(
+            ErasedApiListener::with_socket_addr(listener),
+            full,
+            unauthed_remote,
+        )
+        .await
     }
 
     /// Serve on a pre-bound listener (issue #641 — the startup path binds
@@ -693,9 +766,15 @@ impl ApiServer {
         listener: tokio::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let local_addr = listener.local_addr().ok();
-        let bound = local_addr
-            .or(self.listen_addr)
-            .map_or_else(|| "<unknown>".to_string(), |a| a.to_string());
+        let bound_addr = local_addr.or(self.listen_addr);
+        if !self.state.has_secret() {
+            if let Some(b) = bound_addr.filter(|b| !b.ip().to_canonical().is_loopback()) {
+                warn!(
+                    "external-controller on {b} has no 'secret' configured; non-loopback clients will be rejected with 401 Unauthorized until a secret is set"
+                );
+            }
+        }
+        let bound = bound_addr.map_or_else(|| "<unknown>".to_string(), |a| a.to_string());
         info!("REST API listening on {bound}");
         info!("Web UI available at http://{bound}/ui");
         let app = self.router();
@@ -709,35 +788,149 @@ impl ApiServer {
             )
             .await?;
         } else {
-            axum::serve(listener, app).await?;
+            let unauthed_remote = (!self.state.has_secret())
+                .then(|| routes::create_unauthed_remote_router(Arc::clone(&self.state)));
+            serve_erased(
+                ErasedApiListener::with_socket_addr(listener),
+                app,
+                unauthed_remote,
+            )
+            .await?;
         }
         Ok(())
     }
 }
 
-/// Validate the configured external-UI root directory. Returns an
-/// [`ExternalUiConfig`] only when `dir` exists as a directory; otherwise logs
-/// a warning with the resolved path and falls back to the built-in panel.
+trait ApiIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> ApiIo for T {}
+
+type BoxApiIo = Box<dyn ApiIo>;
+type AcceptFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = (BoxApiIo, Option<std::net::IpAddr>)> + Send + 'a>,
+>;
+
+trait DynApiListener: Send + 'static {
+    fn accept(&mut self) -> AcceptFuture<'_>;
+    fn local_ip(&self) -> std::io::Result<Option<std::net::IpAddr>>;
+}
+
+struct MappedApiListener<L: axum::serve::Listener> {
+    inner: L,
+    peer_ip: fn(&L::Addr) -> Option<std::net::IpAddr>,
+}
+
+impl<L: axum::serve::Listener> DynApiListener for MappedApiListener<L> {
+    fn accept(&mut self) -> AcceptFuture<'_> {
+        let peer_ip = self.peer_ip;
+        Box::pin(async move {
+            let (io, addr) = self.inner.accept().await;
+            let ip = peer_ip(&addr);
+            (Box::new(io) as BoxApiIo, ip)
+        })
+    }
+
+    fn local_ip(&self) -> std::io::Result<Option<std::net::IpAddr>> {
+        self.inner.local_addr().map(|addr| (self.peer_ip)(&addr))
+    }
+}
+
+struct ErasedApiListener(Box<dyn DynApiListener>);
+
+impl ErasedApiListener {
+    fn without_peer_ip<L: axum::serve::Listener>(listener: L) -> Self {
+        Self(Box::new(MappedApiListener {
+            inner: listener,
+            peer_ip: |_| None,
+        }))
+    }
+
+    fn with_socket_addr<L: axum::serve::Listener<Addr = SocketAddr>>(listener: L) -> Self {
+        Self(Box::new(MappedApiListener {
+            inner: listener,
+            peer_ip: |addr| Some(addr.ip()),
+        }))
+    }
+}
+
+impl axum::serve::Listener for ErasedApiListener {
+    type Io = BoxApiIo;
+    type Addr = Option<std::net::IpAddr>;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        self.0.accept().await
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_ip()
+    }
+}
+
+async fn serve_erased(
+    listener: ErasedApiListener,
+    full: axum::Router,
+    unauthed_remote: Option<axum::Router>,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        PeerGatedRouter {
+            full,
+            unauthed_remote,
+        },
+    )
+    .await
+}
+
+#[derive(Clone)]
+struct PeerGatedRouter {
+    full: axum::Router,
+    unauthed_remote: Option<axum::Router>,
+}
+
+impl tower::Service<axum::serve::IncomingStream<'_, ErasedApiListener>> for PeerGatedRouter {
+    type Response = axum::Router;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<axum::Router, std::convert::Infallible>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, stream: axum::serve::IncomingStream<'_, ErasedApiListener>) -> Self::Future {
+        let router = match (&self.unauthed_remote, *stream.remote_addr()) {
+            (Some(remote), Some(ip)) if !ip.to_canonical().is_loopback() => remote.clone(),
+            _ => self.full.clone(),
+        };
+        std::future::ready(Ok(router))
+    }
+}
+
+/// Build an [`ExternalUiConfig`] for a configured `external-ui` path.
+///
+/// The config is retained even when `dir` does not exist yet so `/ui/` falls
+/// back to the built-in panel until `POST /upgrade/ui` populates `dir`, then
+/// serves the external dashboard immediately without a restart.
 fn resolve_external_ui(
     dir: Option<&std::path::Path>,
     default_subdir: Option<&str>,
 ) -> Option<ExternalUiConfig> {
     let dir = dir?;
+    let default_subdir = default_subdir
+        .filter(|s| !s.is_empty())
+        .filter(|s| meowz_config::validate_external_ui_name(Some(s)).is_ok())
+        .map(str::to_owned);
     if dir.is_dir() {
         info!("Serving external Web UI from {}", dir.display());
-        let default_subdir = default_subdir
-            .filter(|s| !s.is_empty())
-            .filter(|s| meowz_config::validate_external_ui_name(Some(s)).is_ok())
-            .map(str::to_owned);
-        Some(ExternalUiConfig {
-            root: dir.to_path_buf(),
-            default_subdir,
-        })
     } else {
         warn!(
             "external-ui directory {} not found; serving the built-in panel instead",
             dir.display()
         );
-        None
     }
+    Some(ExternalUiConfig {
+        root: dir.to_path_buf(),
+        default_subdir,
+    })
 }

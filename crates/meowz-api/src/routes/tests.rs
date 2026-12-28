@@ -791,6 +791,9 @@ mod outbound_flush_tests {
             traffic_feed: TrafficFeed::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(
+                meowz_common::LanAcl::allow_all(),
+            )),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -1152,6 +1155,9 @@ mod global_route_binding_tests {
             traffic_feed: TrafficFeed::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(
+                meowz_common::LanAcl::allow_all(),
+            )),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -1603,6 +1609,9 @@ mod listener_dead_target_tests {
             traffic_feed: TrafficFeed::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(
+                meowz_common::LanAcl::allow_all(),
+            )),
             listener_gate: None,
             cors: Default::default(),
             managed_effective_config: false,
@@ -1728,6 +1737,7 @@ mod listener_deps_tests {
             max_connections: 0,
             route_override: meowz_common::InboundRouteOverride::new(proxy, rule),
             routing_mark: None,
+            client_acl: None,
         }
     }
 
@@ -1830,6 +1840,9 @@ mod anytls_listeners_api_tests {
             traffic_feed: TrafficFeed::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(
+                meowz_common::LanAcl::allow_all(),
+            )),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -1861,6 +1874,7 @@ mod anytls_listeners_api_tests {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            client_acl: None,
         }
     }
 

@@ -129,6 +129,19 @@ fn set_placement(subscription: &mut RawSubscription, revision: &str, offset: usi
     );
 }
 
+fn is_top_level_match_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let head = trimmed.split_once(',').map_or(trimmed, |(h, _)| h).trim();
+    head.eq_ignore_ascii_case("MATCH")
+        || matches!(
+            meowz_common::RuleType::from_mihomo_name(head),
+            Some(meowz_common::RuleType::Match)
+        )
+}
+
 fn replace_rules(
     raw: &mut RawConfig,
     subject: &str,
@@ -148,7 +161,34 @@ fn replace_rules(
     }
     let current = raw.rules.as_deref().unwrap_or_default();
     let placements = rule_placements(current, subscriptions)?;
-    let range = placements[target].clone().unwrap_or(0..0);
+    // Refresh in place. For a new append-mode block keep local guards ahead
+    // of it, but never hide it behind a sibling subscription's MATCH.
+    // Use recorded block positions, not string equality with local rules.
+    let range = placements[target].clone().unwrap_or_else(|| {
+        let position = if subscriptions[target].prepend_rules.unwrap_or(true) {
+            0
+        } else {
+            let first_append = subscriptions
+                .iter()
+                .zip(&placements)
+                .filter(|(sub, _)| sub.prepend_rules == Some(false))
+                .filter_map(|(_, range)| range.as_ref().map(|r| r.start))
+                .min()
+                .unwrap_or(current.len());
+            current[..first_append]
+                .iter()
+                .enumerate()
+                .find(|(index, line)| {
+                    is_top_level_match_rule(line)
+                        && !placements
+                            .iter()
+                            .flatten()
+                            .any(|block| block.contains(index))
+                })
+                .map_or(first_append, |(index, _)| index)
+        };
+        position..position
+    });
     let mut rules = raw.rules.take().unwrap_or_default();
     let replacement_count = replacement.len();
     rules.splice(range.clone(), replacement.iter().cloned());
@@ -684,6 +724,7 @@ mod tests {
 
     fn sub(name: &str) -> RawSubscription {
         RawSubscription {
+            prepend_rules: None,
             name: name.to_string(),
             url: "http://x/sub".to_string(),
             interval: None,
@@ -1402,5 +1443,197 @@ mod tests {
         let url = spawn_payload_server("proxies:\n  - {name: n1, type: direct}\n").await;
         let data = fetch_subscription(&url, false, None).await.unwrap();
         assert_eq!(data.proxies[0].get("name").unwrap(), "n1");
+    }
+    #[test]
+    fn subscription_prepend_rules_false_preserves_local_guards_ahead_of_remote_and_local_match_behind(
+    ) {
+        let mut s = sub("primary");
+        s.prepend_rules = Some(false);
+        let mut raw = raw_with_sub(s);
+        raw.rules = Some(vec![
+            "DOMAIN-SUFFIX,home.arpa,DIRECT".into(),
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".into(),
+            "MATCH,DIRECT".into(),
+        ]);
+
+        let fetched = parse_subscription_yaml(
+            r#"
+proxies:
+  - { name: edge-1, type: direct }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: [edge-1] }
+rules:
+  - DOMAIN-SUFFIX,example.test,Proxy
+  - MATCH,Proxy
+"#,
+            false,
+        )
+        .unwrap();
+        apply_subscription(&mut raw, "primary", fetched).unwrap();
+        assert_eq!(
+            raw.rules.as_deref().unwrap(),
+            &[
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "DOMAIN-SUFFIX,example.test,Proxy",
+                "MATCH,Proxy",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let refreshed = parse_subscription_yaml(
+            r#"
+proxies:
+  - { name: edge-1, type: direct }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: [edge-1] }
+rules:
+  - DOMAIN,api.example.test,Proxy
+  - MATCH,Proxy
+"#,
+            false,
+        )
+        .unwrap();
+        apply_subscription(&mut raw, "primary", refreshed).unwrap();
+        assert_eq!(
+            raw.rules.as_deref().unwrap(),
+            &[
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "DOMAIN,api.example.test,Proxy",
+                "MATCH,Proxy",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let lenient = crate::subscription_lenient_rule_indices(&raw, false);
+        assert!(lenient.contains(&2));
+        assert!(lenient.contains(&3));
+        assert!(!lenient.contains(&0));
+        assert!(!lenient.contains(&4));
+
+        remove_subscription_contribution(&mut raw, "primary");
+        assert_eq!(
+            raw.rules.as_deref().unwrap(),
+            &[
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let mut s1 = sub("s1");
+        s1.prepend_rules = Some(false);
+        let mut s2 = sub("s2");
+        s2.prepend_rules = Some(false);
+        let mut multi = crate::raw::RawConfig {
+            subscriptions: Some(vec![s1, s2]),
+            rules: Some(vec!["IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".into()]),
+            ..Default::default()
+        };
+        apply_subscription(
+            &mut multi,
+            "s1",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec![
+                    "DOMAIN,one.example.test,DIRECT".into(),
+                    "MATCH,DIRECT".into(),
+                ],
+            },
+        )
+        .unwrap();
+        apply_subscription(
+            &mut multi,
+            "s2",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec!["DOMAIN,two.example.test,DIRECT".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            multi.rules.as_deref().unwrap(),
+            &[
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                "DOMAIN,two.example.test,DIRECT",
+                "DOMAIN,one.example.test,DIRECT",
+                "MATCH,DIRECT",
+            ]
+        );
+
+        let mut p_top = sub("p-top");
+        p_top.prepend_rules = Some(true);
+        let mut s_post1 = sub("s-post1");
+        s_post1.prepend_rules = Some(false);
+        let mut s_post2 = sub("s-post2");
+        s_post2.prepend_rules = Some(false);
+        let shared_lan = "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve";
+        let mut mixed = crate::raw::RawConfig {
+            subscriptions: Some(vec![p_top, s_post1, s_post2]),
+            rules: Some(vec![
+                shared_lan.into(),
+                "DOMAIN-SUFFIX,home.arpa,DIRECT".into(),
+                "MATCH,DIRECT".into(),
+            ]),
+            ..Default::default()
+        };
+        apply_subscription(
+            &mut mixed,
+            "p-top",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec![shared_lan.into(), "DOMAIN,top.example.test,DIRECT".into()],
+            },
+        )
+        .unwrap();
+        apply_subscription(
+            &mut mixed,
+            "s-post1",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec![shared_lan.into(), "DOMAIN,post1.example.test,DIRECT".into()],
+            },
+        )
+        .unwrap();
+        apply_subscription(
+            &mut mixed,
+            "s-post2",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec!["DOMAIN,post2.example.test,DIRECT".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.rules.as_deref().unwrap(),
+            &[
+                shared_lan,
+                "DOMAIN,top.example.test,DIRECT",
+                shared_lan,
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "DOMAIN,post2.example.test,DIRECT",
+                shared_lan,
+                "DOMAIN,post1.example.test,DIRECT",
+                "MATCH,DIRECT",
+            ]
+        );
+        remove_subscription_contribution(&mut mixed, "s-post1");
+        assert_eq!(
+            mixed.rules.as_deref().unwrap(),
+            &[
+                shared_lan,
+                "DOMAIN,top.example.test,DIRECT",
+                shared_lan,
+                "DOMAIN-SUFFIX,home.arpa,DIRECT",
+                "DOMAIN,post2.example.test,DIRECT",
+                "MATCH,DIRECT",
+            ]
+        );
     }
 }

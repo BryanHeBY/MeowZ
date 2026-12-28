@@ -9,16 +9,23 @@
 //! exceptions — loopback and RFC 1918 are denied whenever the resolved
 //! lists do not cover them.
 
-use ipnet::IpNet;
-use std::net::IpAddr;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
-/// Immutable allow/deny CIDR pair resolved at config load.
+pub type LanAclSlot = Arc<parking_lot::RwLock<Arc<LanAcl>>>;
+
+pub fn new_lan_acl_slot(acl: Arc<LanAcl>) -> LanAclSlot {
+    Arc::new(parking_lot::RwLock::new(acl))
+}
+
+/// Immutable allow/deny CIDR pair resolved at config load or reload.
 ///
 /// `None`-equivalent defaults are produced by the config resolver
 /// (`meowz_config::resolve_lan_acl`): an omitted allow list becomes
 /// `0.0.0.0/0` + `::/0`, so an *explicit* `lan-allowed-ips: []` stays
 /// distinguishable and admits nobody.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LanAcl {
     /// CIDRs a remote must match at least one of.
     allowed: Vec<IpNet>,
@@ -29,6 +36,16 @@ pub struct LanAcl {
 impl LanAcl {
     pub fn new(allowed: Vec<IpNet>, denied: Vec<IpNet>) -> Self {
         Self { allowed, denied }
+    }
+
+    pub fn allow_all() -> Self {
+        Self {
+            allowed: vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("prefix 0 valid")),
+                IpNet::V6(Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0).expect("prefix 0 valid")),
+            ],
+            denied: Vec::new(),
+        }
     }
 
     /// The accept-loop admission check: require an allow match AND no

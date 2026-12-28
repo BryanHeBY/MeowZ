@@ -89,6 +89,39 @@ fn test_state_ephemeral(raw: RawConfig) -> Arc<AppState> {
     test_state_with_backing(raw, None)
 }
 
+fn populate_test_tunnel(tunnel: &Tunnel, raw: &RawConfig) {
+    tunnel.set_allow_inbound_loopback(meowz_config::effective_allow_inbound_loopback(
+        raw.allow_inbound_loopback,
+    ));
+    tunnel.set_disallow_inbound_private(meowz_config::effective_disallow_inbound_private(
+        raw.disallow_inbound_private,
+    ));
+    let resolver_slot = tunnel.resolver_slot();
+    let selection = tunnel.selection_backing();
+    let dns_cell = tunnel.dns_outbound_cell();
+    let direct_policy = tunnel.direct_policy_cell();
+    let meowz_config::RebuildResult {
+        proxies,
+        rules,
+        sub_rules,
+        ..
+    } = meowz_config::rebuild_from_raw_runtime_with_direct_policy(
+        raw,
+        Some(&resolver_slot),
+        &HashMap::new(),
+        None,
+        &Default::default(),
+        &selection,
+        &dns_cell,
+        None,
+        Some(&direct_policy),
+        None,
+    )
+    .unwrap();
+    tunnel.update_proxies(proxies, Default::default());
+    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+}
+
 fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<AppState> {
     let resolver = Arc::new(Resolver::new(
         vec!["8.8.8.8:53".parse().unwrap()],
@@ -99,16 +132,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         true,
     ));
     let tunnel = Tunnel::new(resolver);
-
-    // Build proxies/rules from raw and apply
-    let meowz_config::RebuildResult {
-        proxies,
-        rules,
-        sub_rules,
-        ..
-    } = meowz_config::rebuild_from_raw(&raw).unwrap();
-    tunnel.update_proxies(proxies, Default::default());
-    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    populate_test_tunnel(&tunnel, &raw);
 
     Arc::new(AppState {
         tunnel,
@@ -129,6 +153,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -174,6 +199,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -194,14 +220,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
     ));
     let tunnel = Tunnel::new(resolver);
     let raw = test_raw_config();
-    let meowz_config::RebuildResult {
-        proxies,
-        rules,
-        sub_rules,
-        ..
-    } = meowz_config::rebuild_from_raw(&raw).unwrap();
-    tunnel.update_proxies(proxies, Default::default());
-    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    populate_test_tunnel(&tunnel, &raw);
 
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.yaml").to_str().unwrap().to_string();
@@ -226,6 +245,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -279,6 +299,7 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            client_acl: None,
         },
         NamedListener {
             name: "mixed".into(),
@@ -288,6 +309,7 @@ async fn listeners_endpoint_discloses_tproxy_firewall_mode() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            client_acl: None,
         },
     ];
 
@@ -539,6 +561,7 @@ fn vless_reality_named_listener(
         max_connections: 256,
         route_override: None,
         routing_mark: None,
+        client_acl: None,
     }
 }
 
@@ -863,14 +886,7 @@ fn test_state_with_external_ui(
     ));
     let tunnel = Tunnel::new(resolver);
     let raw = test_raw_config();
-    let meowz_config::RebuildResult {
-        proxies,
-        rules,
-        sub_rules,
-        ..
-    } = meowz_config::rebuild_from_raw(&raw).unwrap();
-    tunnel.update_proxies(proxies, Default::default());
-    tunnel.update_rules_with_sub_rules(rules, sub_rules);
+    populate_test_tunnel(&tunnel, &raw);
     Arc::new(AppState {
         tunnel,
         secret: secret.map(str::to_owned),
@@ -893,6 +909,7 @@ fn test_state_with_external_ui(
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -4702,6 +4719,7 @@ async fn get_subscriptions_with_data() {
         interval: Some(3600),
         last_updated: Some(1000000),
         proxy: None,
+        prepend_rules: None,
         applied_proxies: Vec::new(),
         applied_groups: Vec::new(),
         applied_rules: Vec::new(),
@@ -4736,6 +4754,7 @@ async fn get_subscriptions_reports_counts() {
         interval: None,
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         // Counts report the subscription's own contribution (issue
         // #640), not merged section totals — mark S1/G/MATCH,G as
         // applied while `selfhop` stays local and uncounted.
@@ -4808,6 +4827,7 @@ async fn delete_subscription_clears_data() {
         interval: None,
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         applied_proxies: vec!["S1".into()],
         applied_groups: vec!["G".into()],
         applied_rules: vec!["MATCH,G".into()],
@@ -4949,6 +4969,7 @@ async fn assert_retired_subscription_refresh(
         interval: None,
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         applied_proxies: Vec::new(),
         applied_groups: Vec::new(),
         applied_rules: Vec::new(),
@@ -5621,6 +5642,7 @@ async fn delete_subscription_without_backing_file_skips_persist() {
         interval: None,
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         applied_proxies: Vec::new(),
         applied_groups: Vec::new(),
         applied_rules: Vec::new(),
@@ -5737,6 +5759,7 @@ async fn refresh_subscription_without_backing_file_reports_not_persisted() {
         interval: Some(600),
         last_updated: None,
         proxy: None,
+        prepend_rules: None,
         applied_proxies: vec![],
         applied_groups: vec![],
         applied_rules: vec![],
@@ -6361,16 +6384,25 @@ mod delay_support {
         SubscriptionPayload,
         /// Dials to the port fail as refused; the rest succeed instantly.
         RefusesPort(u16),
+        /// Optional refused port, HTTP 200 on `status_200_port`, and HTTP 204 elsewhere.
+        RefusesAnd200OnPort {
+            refuses: Option<u16>,
+            status_200_port: u16,
+        },
     }
+
+    pub type RelayedTargets = Arc<Mutex<Vec<(String, u16)>>>;
 
     pub struct TestAdapter {
         name: String,
         addr: String,
         /// `connect_over` passes the stream through rather than refusing.
         relays: bool,
+        reject_self_target: bool,
         health: ProxyHealth,
         behavior: DialBehavior,
         pub dial_starts: Arc<Mutex<Vec<Instant>>>,
+        relayed_targets: RelayedTargets,
     }
 
     impl TestAdapter {
@@ -6379,9 +6411,11 @@ mod delay_support {
                 name: name.to_string(),
                 addr: String::new(),
                 relays: false,
+                reject_self_target: false,
                 health: ProxyHealth::new(),
                 behavior,
                 dial_starts: Arc::new(Mutex::new(Vec::new())),
+                relayed_targets: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -6399,10 +6433,21 @@ mod delay_support {
             self
         }
 
+        pub fn self_isolated(mut self) -> Self {
+            self.relays = true;
+            self.reject_self_target = true;
+            self
+        }
+
         pub fn into_proxy(self) -> Arc<dyn Proxy> {
             Arc::new(WrappedTest {
                 inner: Arc::new(self),
             })
+        }
+
+        pub fn into_proxy_with_targets(self) -> (Arc<dyn Proxy>, RelayedTargets) {
+            let targets = Arc::clone(&self.relayed_targets);
+            (self.into_proxy(), targets)
         }
     }
 
@@ -6510,6 +6555,18 @@ mod delay_support {
                 DialBehavior::RefusesPort(port) if metadata.dst_port == *port => {
                     Err(MeowZError::Proxy("connection refused".into()))
                 }
+                DialBehavior::RefusesAnd200OnPort {
+                    refuses,
+                    status_200_port,
+                } => {
+                    if refuses.is_some_and(|p| metadata.dst_port == p) {
+                        Err(MeowZError::Proxy("connection refused".into()))
+                    } else if metadata.dst_port == *status_200_port {
+                        Ok(Box::new(CannedConn::with_status(200, "OK")))
+                    } else {
+                        Ok(Box::new(CannedConn::ok()))
+                    }
+                }
                 DialBehavior::InstantOk | DialBehavior::RefusesPort(_) => {
                     Ok(Box::new(CannedConn::ok()))
                 }
@@ -6544,13 +6601,34 @@ mod delay_support {
         async fn connect_over(
             &self,
             stream: Box<dyn ProxyConn>,
-            _metadata: &Metadata,
+            metadata: &Metadata,
         ) -> Result<Box<dyn ProxyConn>> {
             if !self.relays {
                 return Err(MeowZError::NotSupported(format!(
                     "{}: connect_over not supported",
                     self.name
                 )));
+            }
+            let target_host = if metadata.host.is_empty() {
+                metadata.dst_ip.map(|ip| ip.to_string()).unwrap_or_default()
+            } else {
+                metadata.host.to_string()
+            };
+            self.relayed_targets
+                .lock()
+                .unwrap()
+                .push((target_host.clone(), metadata.dst_port));
+            if self.reject_self_target {
+                let own_host = self
+                    .addr
+                    .rsplit_once(':')
+                    .map_or(self.addr.as_str(), |(h, _)| h);
+                if target_host.eq_ignore_ascii_case(own_host) {
+                    return Err(MeowZError::Proxy(
+                        "connection blocked: local/private target not allowed".into(),
+                    ));
+                }
+                return Ok(Box::new(CannedConn::ok()));
             }
             Ok(stream)
         }
@@ -6659,6 +6737,9 @@ mod delay_support {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(
+                meowz_common::LanAcl::allow_all(),
+            )),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -6674,6 +6755,17 @@ mod delay_support {
     /// trigger reselection.
     pub fn url_test_group(name: &str, members: Vec<Arc<dyn Proxy>>) -> Arc<dyn Proxy> {
         Arc::new(meowz_proxy::UrlTestGroup::new(name, members, 150))
+    }
+
+    pub fn url_test_group_with_chain_url(
+        name: &str,
+        members: Vec<Arc<dyn Proxy>>,
+        chain_url: &str,
+    ) -> Arc<dyn Proxy> {
+        Arc::new(
+            meowz_proxy::UrlTestGroup::new(name, members, 150)
+                .with_chain_url(Some(chain_url.to_string())),
+        )
     }
 
     /// Same as `state_with_proxies` but configures the auth middleware with a
@@ -6723,6 +6815,9 @@ mod delay_support {
             traffic_feed: Default::default(),
             dns_server: Default::default(),
             ui_storage: Default::default(),
+            lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(
+                meowz_common::LanAcl::allow_all(),
+            )),
             listener_gate: None,
             cors: Default::default(),
         })
@@ -6731,7 +6826,7 @@ mod delay_support {
 
 use delay_support::{
     fallback_group, state_with_proxies, state_with_proxies_and_secret, url_test_group,
-    DialBehavior, TestAdapter,
+    url_test_group_with_chain_url, DialBehavior, TestAdapter,
 };
 
 fn url_q() -> &'static str {
@@ -8058,6 +8153,24 @@ async fn chain_health_refuses_what_it_cannot_probe() {
             "'direct' has no server to dial through 'HK'",
         ),
         case(
+            format!("{}&chain-url=", chain_health_path("daniel", "HK")),
+            StatusCode::BAD_REQUEST,
+            "Body invalid",
+        ),
+        case(
+            format!("{}&chain-url=not-a-url", chain_health_path("daniel", "HK")),
+            StatusCode::BAD_REQUEST,
+            "Body invalid",
+        ),
+        case(
+            format!(
+                "{}&chain_url=ftp://probe.example",
+                chain_health_path("daniel", "HK")
+            ),
+            StatusCode::BAD_REQUEST,
+            "Body invalid",
+        ),
+        case(
             chain_health_path("hy2", "HK"),
             StatusCode::UNPROCESSABLE_ENTITY,
             "'hy2' cannot run over another proxy's stream, so it cannot be chained",
@@ -8074,6 +8187,111 @@ async fn chain_health_refuses_what_it_cannot_probe() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn chain_health_decouples_self_targeted_url_via_group_chain_url_query_override_and_auto_fallback(
+) {
+    const LANDING_URL: &str = "http://203.0.113.10:18999/";
+    const CHAIN_URL: &str = "http://probe.example/generate_204";
+
+    let (landing, relayed_targets) = TestAdapter::new("landing", DialBehavior::InstantOk)
+        .at("203.0.113.10:23302")
+        .self_isolated()
+        .into_proxy_with_targets();
+    let hk = TestAdapter::new(
+        "HK",
+        DialBehavior::RefusesAnd200OnPort {
+            refuses: None,
+            status_200_port: 18999,
+        },
+    )
+    .at("198.51.100.1:443")
+    .into_proxy();
+    let sg = TestAdapter::new(
+        "SG",
+        DialBehavior::RefusesAnd200OnPort {
+            refuses: Some(23302),
+            status_200_port: 18999,
+        },
+    )
+    .at("198.51.100.2:443")
+    .into_proxy();
+    let transit_with_chain = url_test_group_with_chain_url(
+        "transit-with-chain",
+        vec![Arc::clone(&hk), Arc::clone(&sg)],
+        CHAIN_URL,
+    );
+    let transit_plain = url_test_group("transit-plain", vec![Arc::clone(&hk), Arc::clone(&sg)]);
+    let transit_single = url_test_group("transit-single", vec![Arc::clone(&hk)]);
+    let state = state_with_proxies(vec![
+        ("landing", landing),
+        ("HK", hk),
+        ("SG", sg),
+        ("transit-with-chain", transit_with_chain),
+        ("transit-plain", transit_plain),
+        ("transit-single", transit_single),
+    ]);
+
+    // 1. Inherits `dialer.chain_url()` when query omits `chain-url`.
+    let resp = delay_req(
+        create_router(Arc::clone(&state)),
+        format!(
+            "/proxies/landing/chain-health?dialer=transit-with-chain&url={LANDING_URL}&expected=200&timeout=1000"
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let members = body["members"].as_array().unwrap();
+    assert_eq!(members[0]["name"], "HK");
+    assert_eq!(members[0]["verdict"], "reached");
+    assert!(members[0]["delay"].as_u64().unwrap() > 0);
+    assert!(members[0]["member-delay"].as_u64().unwrap() > 0);
+    assert_eq!(members[1]["name"], "SG");
+    assert_eq!(members[1]["verdict"], "failed");
+    assert!(members[1]["member-delay"].as_u64().unwrap() > 0);
+    assert_eq!(members[1]["reason"], "connection refused");
+    assert_eq!(
+        *relayed_targets.lock().unwrap(),
+        vec![("probe.example".to_string(), 80)]
+    );
+
+    // 2. Explicit `chain-url` and `chain_url` query params decouple the two-hop probe.
+    for param in ["chain-url", "chain_url"] {
+        relayed_targets.lock().unwrap().clear();
+        let resp = delay_req(
+            create_router(Arc::clone(&state)),
+            format!(
+                "/proxies/landing/chain-health?dialer=transit-plain&url={LANDING_URL}&{param}={CHAIN_URL}&expected=200&timeout=1000"
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let members = body["members"].as_array().unwrap();
+        assert_eq!(members[0]["verdict"], "reached", "{param}: {body}");
+        assert_eq!(members[1]["verdict"], "failed", "{param}: {body}");
+        assert_eq!(
+            *relayed_targets.lock().unwrap(),
+            vec![("probe.example".to_string(), 80)]
+        );
+    }
+
+    // 3. Self-targeted `url` without any `chain-url` falls back to `www.gstatic.com:443` with zero self-dials.
+    relayed_targets.lock().unwrap().clear();
+    let resp = delay_req(
+        create_router(Arc::clone(&state)),
+        format!(
+            "/proxies/landing/chain-health?dialer=transit-single&url={LANDING_URL}&expected=200&timeout=300"
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        *relayed_targets.lock().unwrap(),
+        vec![("www.gstatic.com".to_string(), 443)]
+    );
 }
 
 #[tokio::test]
@@ -8368,6 +8586,7 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     })
@@ -8615,6 +8834,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     });
@@ -8725,6 +8945,7 @@ async fn get_dns_query_a_upstream_error_returns_500() {
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         listener_gate: None,
         cors: Default::default(),
     });
@@ -9749,6 +9970,7 @@ async fn put_configs_carries_subscription_tracking_forward() {
             interval: None,
             last_updated: None,
             proxy: None,
+            prepend_rules: None,
             applied_proxies: vec!["node-1".into()],
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),
@@ -9760,6 +9982,7 @@ async fn put_configs_carries_subscription_tracking_forward() {
             interval: None,
             last_updated: None,
             proxy: None,
+            prepend_rules: None,
             applied_proxies: vec!["t-node".into()],
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),
@@ -15014,6 +15237,7 @@ async fn get_listeners_named_tun_reports_no_socket() {
             max_connections: 256,
             route_override: None,
             routing_mark: None,
+            client_acl: None,
         });
     let resp = create_router(Arc::clone(&state))
         .oneshot(
@@ -15067,6 +15291,7 @@ async fn put_configs_refuses_dropping_running_listener_dependency() {
         max_connections: 256,
         route_override: meowz_common::InboundRouteOverride::new(Some("sel"), None),
         routing_mark: None,
+        client_acl: None,
     }];
 
     // The candidate removes the listener AND its forced group — the
@@ -16982,4 +17207,1311 @@ rules:
         .map(|p| p["name"].as_str().unwrap())
         .collect();
     assert_eq!(proxy_names_after, vec!["good-node"]);
+}
+
+/// `POST /rules/append` supports optional `position`: `"before-match"` lands
+/// immediately ahead of the first `MATCH` rule (including PascalCase `Match`),
+/// `"top"` lands at index 0, omitted/`"bottom"` preserves legacy append-to-end
+/// behavior, and an invalid position fails without mutating config.
+#[tokio::test]
+async fn append_rule_respects_requested_position() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.rules = Some(vec![
+        "# comment before match".into(),
+        "DOMAIN,first.example,DIRECT".into(),
+        "Match,DIRECT".into(),
+        "MATCH,REJECT".into(),
+    ]);
+    let state = test_state(raw);
+
+    let post = |payload: serde_json::Value| {
+        let app = create_router(Arc::clone(&state));
+        async move {
+            app.oneshot(
+                Request::post("/rules/append")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. `before-match` inserts directly before the first MATCH/Match line.
+    let resp = post(serde_json::json!({
+        "rule": "DOMAIN,before.example,DIRECT",
+        "position": "before-match",
+    }))
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state.raw_config.read().rules.as_deref().unwrap(),
+        &[
+            "# comment before match",
+            "DOMAIN,first.example,DIRECT",
+            "DOMAIN,before.example,DIRECT",
+            "Match,DIRECT",
+            "MATCH,REJECT",
+        ]
+    );
+
+    // 2. `top` inserts at index 0.
+    let resp = post(serde_json::json!({
+        "rule": "DOMAIN,top.example,DIRECT",
+        "position": "top",
+    }))
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state.raw_config.read().rules.as_deref().unwrap()[0],
+        "DOMAIN,top.example,DIRECT"
+    );
+
+    // 3. Omitted `position` (and explicit `bottom`) appends at the end.
+    let resp = post(serde_json::json!({
+        "rule": "DOMAIN,legacy.example,DIRECT",
+    }))
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state
+            .raw_config
+            .read()
+            .rules
+            .as_deref()
+            .unwrap()
+            .last()
+            .unwrap(),
+        "DOMAIN,legacy.example,DIRECT"
+    );
+
+    // 4. Invalid position is rejected without mutating rules.
+    let len_before = state.raw_config.read().rules.as_ref().unwrap().len();
+    let resp = post(serde_json::json!({
+        "rule": "DOMAIN,badpos.example,DIRECT",
+        "position": "middle",
+    }))
+    .await;
+    assert!(
+        resp.status().is_client_error(),
+        "invalid position must return 4xx, got {}",
+        resp.status()
+    );
+    assert_eq!(
+        state.raw_config.read().rules.as_ref().unwrap().len(),
+        len_before
+    );
+
+    // 5. `before-match` when no MATCH rule exists falls back to pushing at the end.
+    let mut no_match = test_raw_config();
+    no_match.rules = Some(vec!["DOMAIN,only.example,DIRECT".into()]);
+    let state2 = test_state(no_match);
+    let resp = create_router(Arc::clone(&state2))
+        .oneshot(
+            Request::post("/rules/append")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "rule": "DOMAIN,tail.example,DIRECT",
+                        "position": "before-match",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state2.raw_config.read().rules.as_deref().unwrap(),
+        &["DOMAIN,only.example,DIRECT", "DOMAIN,tail.example,DIRECT"]
+    );
+}
+
+#[tokio::test]
+async fn api_patch_and_put_allow_inbound_loopback_and_lan_acl_hot_reload() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+
+    let initial = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(initial["allow-inbound-loopback"], false);
+    assert!(!state.tunnel.allow_inbound_loopback());
+
+    let patch_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"allow-inbound-loopback": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
+    assert!(state.tunnel.allow_inbound_loopback());
+    let after_patch = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(after_patch["allow-inbound-loopback"], true);
+
+    let put_deny_yaml = r#"mode: rule
+allow-inbound-loopback: false
+lan-allowed-ips:
+  - 10.0.0.0/8
+lan-disallowed-ips:
+  - 127.0.0.1/32
+rules:
+  - MATCH,DIRECT
+"#;
+    let resp = put_configs_payload(&state, put_deny_yaml, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(!state.tunnel.allow_inbound_loopback());
+    let after_put = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(after_put["allow-inbound-loopback"], false);
+    assert!(!state
+        .lan_acl_slot
+        .read()
+        .allows("127.0.0.1".parse().unwrap()));
+    assert!(state
+        .lan_acl_slot
+        .read()
+        .allows("10.1.2.3".parse().unwrap()));
+
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let direct = state
+        .tunnel
+        .route_snapshot()
+        .proxies
+        .get("DIRECT")
+        .map(Arc::clone)
+        .expect("DIRECT in route table");
+    let non_local_meta = meowz_common::Metadata {
+        src_ip: Some("198.51.100.9".parse().unwrap()),
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        dst_port: echo_port,
+        ..Default::default()
+    };
+    assert!(
+        direct.dial_tcp(&non_local_meta).await.is_err(),
+        "rebuilt DIRECT must share allow_inbound_loopback_cell (false)"
+    );
+
+    let put_allow_yaml = r#"mode: rule
+allow-inbound-loopback: true
+lan-allowed-ips:
+  - 127.0.0.0/8
+rules:
+  - MATCH,DIRECT
+"#;
+    let resp_allow = put_configs_payload(&state, put_allow_yaml, "").await;
+    assert_eq!(resp_allow.status(), StatusCode::NO_CONTENT);
+    assert!(state.tunnel.allow_inbound_loopback());
+    assert!(state
+        .lan_acl_slot
+        .read()
+        .allows("127.0.0.1".parse().unwrap()));
+
+    let accept = tokio::spawn(async move { echo.accept().await.unwrap() });
+    let conn = direct
+        .dial_tcp(&non_local_meta)
+        .await
+        .expect("live cell toggle via PUT must allow DIRECT loopback dial");
+    let _ = accept.await.unwrap();
+    drop(conn);
+}
+
+#[cfg(not(feature = "external-ui-download"))]
+#[tokio::test]
+async fn upgrade_ui_returns_501_and_enforces_auth_when_feature_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = create_router(test_state_with_external_ui(
+        dir.path().to_path_buf(),
+        None,
+        Some("topsecret"),
+    ));
+
+    // Unauthenticated POST /upgrade/ui is rejected with 401.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::post("/upgrade/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong HTTP method returns 405 Method Not Allowed.
+    let wrong_method = app
+        .clone()
+        .oneshot(
+            Request::get("/upgrade/ui")
+                .header("authorization", "Bearer topsecret")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // Authenticated POST /upgrade/ui reports 501 instead of 404 when the
+    // download feature is compiled out.
+    let resp = app
+        .oneshot(
+            Request::post("/upgrade/ui")
+                .header("authorization", "Bearer topsecret")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let body = body_json(resp).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not enabled"),
+        "unexpected body: {body}"
+    );
+}
+
+#[cfg(feature = "external-ui-download")]
+mod upgrade_ui_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Minimal stored-method ZIP writer (zero extra dev-dependencies).
+    fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let offset = out.len() as u32;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    struct MockZipServer {
+        url: String,
+        port: u16,
+        payload: Arc<RwLock<Vec<u8>>>,
+        hits: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockZipServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_mock_zip_server(initial_payload: Vec<u8>) -> MockZipServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = Arc::new(RwLock::new(initial_payload));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let payload_bg = Arc::clone(&payload);
+        let hits_bg = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = payload_bg.read().clone();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        MockZipServer {
+            url: format!("http://127.0.0.1:{port}/dashboard.zip"),
+            port,
+            payload,
+            hits,
+            task,
+        }
+    }
+
+    async fn resp_text(resp: axum::response::Response) -> String {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_enforces_auth_method_and_config_validation() {
+        // Without external-ui configured -> 400.
+        let state_no_ui = test_state_with_secret("s3cr3t");
+        let app_no_ui = create_router(state_no_ui);
+        let unauth = app_no_ui
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_method = app_no_ui
+            .clone()
+            .oneshot(
+                Request::get("/upgrade/ui")
+                    .header("authorization", "Bearer s3cr3t")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let missing_ui = app_no_ui
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer s3cr3t")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_ui.status(), StatusCode::BAD_REQUEST);
+        assert!(body_json(missing_ui).await["message"]
+            .as_str()
+            .unwrap()
+            .contains("external-ui"));
+
+        // Invalid external-ui-url scheme -> 400.
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_external_ui(dir.path().to_path_buf(), None, Some("s3cr3t"));
+        state.raw_config.write().external_ui_url = Some("file:///etc/passwd".to_owned());
+        let app = create_router(state);
+        let bad_url = app
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer s3cr3t")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_url.status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn test_state_for_upgrade_ui(
+        root: std::path::PathBuf,
+        default_subdir: Option<&str>,
+        secret: Option<&str>,
+        url: &str,
+    ) -> Arc<AppState> {
+        let state = test_state_with_external_ui(root, default_subdir, secret);
+        state.raw_config.write().external_ui_url = Some(url.to_owned());
+        let ctx = meowz_rules::ParserContext::default();
+        state
+            .tunnel
+            .update_rules(vec![meowz_rules::parse_rule("MATCH,DIRECT", &ctx).unwrap()]);
+        state
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_replaces_existing_nested_panel_and_serves_new_files_live() {
+        let parent = tempfile::tempdir().unwrap();
+        let ui_dir = parent.path().join("ui");
+        std::fs::create_dir_all(ui_dir.join("_nuxt")).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html>v1</html>").unwrap();
+        std::fs::write(ui_dir.join("_nuxt/app-v1.js"), "v1").unwrap();
+        std::fs::write(ui_dir.join("stale.js"), "stale").unwrap();
+
+        let v2_zip = make_stored_zip(&[
+            ("metacubexd-gh-pages/index.html", b"<html>v2</html>"),
+            ("metacubexd-gh-pages/_nuxt/app-v2.js", b"v2"),
+        ]);
+        let server = spawn_mock_zip_server(v2_zip).await;
+
+        let state = test_state_for_upgrade_ui(ui_dir.clone(), None, Some("secret"), &server.url);
+        let app = create_router(state);
+
+        let before = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(before.status(), StatusCode::OK);
+        assert_eq!(resp_text(before).await, "<html>v1</html>");
+
+        let upgrade = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upgrade.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(upgrade).await,
+            serde_json::json!({ "status": "ok" })
+        );
+
+        // Same router serves v2 immediately without restart, and v1 stale files are gone.
+        let after = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::OK);
+        assert_eq!(resp_text(after).await, "<html>v2</html>");
+
+        let new_asset = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/_nuxt/app-v2.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_asset.status(), StatusCode::OK);
+        assert_eq!(resp_text(new_asset).await, "v2");
+
+        let old_asset = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/_nuxt/app-v1.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_asset.status(), StatusCode::NOT_FOUND);
+
+        let stale = app
+            .oneshot(
+                Request::get("/ui/stale.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_named_subdir_preserves_siblings_and_retains_old_on_bad_zip() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("metacubexd")).unwrap();
+        std::fs::write(
+            root.path().join("metacubexd/index.html"),
+            "<html>mc-v1</html>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("yacd")).unwrap();
+        std::fs::write(
+            root.path().join("yacd/index.html"),
+            "<html>yacd-keep</html>",
+        )
+        .unwrap();
+
+        let server = spawn_mock_zip_server(b"not a zip archive".to_vec()).await;
+        let state = test_state_for_upgrade_ui(
+            root.path().to_path_buf(),
+            Some("metacubexd"),
+            Some("secret"),
+            &server.url,
+        );
+        let app = create_router(state);
+
+        // Corrupt zip fails with 500 and leaves both panels intact.
+        let fail = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("metacubexd/index.html")).unwrap(),
+            "<html>mc-v1</html>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("yacd/index.html")).unwrap(),
+            "<html>yacd-keep</html>"
+        );
+
+        // Valid zip upgrades only `metacubexd` and preserves sibling `yacd`.
+        *server.payload.write() = make_stored_zip(&[("index.html", b"<html>mc-v2</html>")]);
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("metacubexd/index.html")).unwrap(),
+            "<html>mc-v2</html>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("yacd/index.html")).unwrap(),
+            "<html>yacd-keep</html>"
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_populates_missing_dir_and_switches_from_builtin_panel_live() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing_ui_dir = parent.path().join("not-yet-created-ui");
+        assert!(!missing_ui_dir.exists());
+
+        let zip = make_stored_zip(&[("index.html", b"<html>downloaded-dashboard</html>")]);
+        let server = spawn_mock_zip_server(zip).await;
+
+        let state =
+            test_state_for_upgrade_ui(missing_ui_dir.clone(), None, Some("secret"), &server.url);
+        let app = create_router(state);
+
+        // Before upgrade, missing external-ui falls back to the built-in panel.
+        let before = app
+            .clone()
+            .oneshot(Request::get("/ui").body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(before.status(), StatusCode::OK);
+        assert!(resp_text(before).await.contains("<title>meow-rs</title>"));
+
+        // Upgrade populates the directory on disk.
+        let upgrade = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upgrade.status(), StatusCode::OK);
+        assert!(missing_ui_dir.join("index.html").is_file());
+
+        // Without restarting, `/ui` now redirects to `/ui/` and serves the external dashboard.
+        let redir = app
+            .clone()
+            .oneshot(Request::get("/ui").body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(redir.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redir.headers().get("location").unwrap(), "/ui/");
+
+        let after = app
+            .oneshot(
+                Request::get("/ui/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::OK);
+        assert_eq!(resp_text(after).await, "<html>downloaded-dashboard</html>");
+    }
+
+    #[tokio::test]
+    async fn upgrade_ui_routes_through_tunnel_proxy_and_respects_reject_rule() {
+        use meowz_common::adapter::{Proxy, ProxyAdapter, ProxyHealth};
+        use meowz_common::conn::{ProxyConn, ProxyPacketConn};
+        use meowz_common::{AdapterType, MeowZError, Metadata};
+
+        struct CountingLoopbackProxy {
+            dials: Arc<AtomicUsize>,
+            health: ProxyHealth,
+        }
+
+        #[async_trait::async_trait]
+        impl ProxyAdapter for CountingLoopbackProxy {
+            fn name(&self) -> &str {
+                "UIProxy"
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Http
+            }
+            fn addr(&self) -> &str {
+                "127.0.0.1:0"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(&self, m: &Metadata) -> meowz_common::Result<Box<dyn ProxyConn>> {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                let ip = m.dst_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                let stream = tokio::net::TcpStream::connect((ip, m.dst_port))
+                    .await
+                    .map_err(MeowZError::Io)?;
+                Ok(Box::new(stream))
+            }
+            async fn dial_udp(
+                &self,
+                _m: &Metadata,
+            ) -> meowz_common::Result<Box<dyn ProxyPacketConn>> {
+                unimplemented!("no udp")
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+        }
+
+        impl Proxy for CountingLoopbackProxy {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                1
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                1
+            }
+            fn delay_history(&self) -> Vec<meowz_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let ui_dir = parent.path().join("ui");
+        let zip = make_stored_zip(&[("index.html", b"<html>via-proxy</html>")]);
+        let server = spawn_mock_zip_server(zip).await;
+
+        let state = test_state_with_external_ui(ui_dir.clone(), None, Some("secret"));
+        state.raw_config.write().external_ui_url = Some(server.url.clone());
+
+        // 1. When tunnel rules route the target to REJECT, download is blocked without dialing.
+        let ctx = meowz_rules::ParserContext::default();
+        let reject_rules = vec![meowz_rules::parse_rule("MATCH,REJECT", &ctx).unwrap()];
+        state.tunnel.update_rules(reject_rules);
+        let app = create_router(Arc::clone(&state));
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+
+        // 2. When tunnel rules route the target to `UIProxy`, the download rides that proxy.
+        let dials = Arc::new(AtomicUsize::new(0));
+        let mut proxies = state.tunnel.route_snapshot().proxies.as_ref().clone();
+        proxies.insert(
+            smol_str::SmolStr::new_static("UIProxy"),
+            Arc::new(CountingLoopbackProxy {
+                dials: Arc::clone(&dials),
+                health: ProxyHealth::new(),
+            }),
+        );
+        state.tunnel.update_proxies(proxies, Default::default());
+        let proxy_rules =
+            vec![
+                meowz_rules::parse_rule(&format!("DST-PORT,{},UIProxy", server.port), &ctx)
+                    .unwrap(),
+            ];
+        state.tunnel.update_rules(proxy_rules);
+
+        let ok = app
+            .oneshot(
+                Request::post("/upgrade/ui")
+                    .header("authorization", "Bearer secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_to_string(ui_dir.join("index.html")).unwrap(),
+            "<html>via-proxy</html>"
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_subscriptions_prepend_rules_roundtrip() {
+    let _globals_lane = process_globals_lane().await;
+    let addr = spawn_sub_origin(
+        "proxies:\n  - {name: sub-node, type: direct}\nrules:\n  - DOMAIN,sub.example.test,DIRECT\n  - MATCH,DIRECT\n",
+    )
+    .await;
+    let mut raw = test_raw_config();
+    raw.rules = Some(vec![
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".into(),
+        "MATCH,REJECT".into(),
+    ]);
+    let state = test_state(raw);
+    let sub_url = format!("{}://{addr}/sub.yaml", "http");
+
+    let post_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/subscriptions")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "name": "guarded",
+                        "url": sub_url,
+                        "prepend-rules": false,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+
+    let list = body_json(api_call(&state, "GET", "/api/subscriptions").await).await;
+    assert_eq!(list[0]["name"], "guarded");
+    assert_eq!(list[0]["prepend-rules"], false);
+
+    assert_eq!(
+        state.raw_config.read().rules.as_deref().unwrap(),
+        &[
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "DOMAIN,sub.example.test,DIRECT",
+            "MATCH,DIRECT",
+            "MATCH,REJECT",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn api_patch_and_put_disallow_inbound_private_roundtrip() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+
+    let initial = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(initial["disallow-inbound-private"], false);
+    assert!(!state.tunnel.disallow_inbound_private());
+
+    let patch_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"disallow-inbound-private": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
+    assert!(state.tunnel.disallow_inbound_private());
+    let after_patch = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(after_patch["disallow-inbound-private"], true);
+
+    let direct = state
+        .tunnel
+        .route_snapshot()
+        .proxies
+        .get("DIRECT")
+        .map(Arc::clone)
+        .expect("DIRECT in route table");
+    let private_meta = meowz_common::Metadata {
+        src_ip: Some("198.51.100.9".parse().unwrap()),
+        dst_ip: Some("192.168.1.10".parse().unwrap()),
+        dst_port: 80,
+        ..Default::default()
+    };
+    let err = direct
+        .dial_tcp(&private_meta)
+        .await
+        .err()
+        .expect("disallow-inbound-private=true must block RFC 1918 targets via live DIRECT");
+    assert!(err.to_string().contains("private/non-global"), "{err}");
+
+    let put_yaml = "mode: rule\ndisallow-inbound-private: false\nrules:\n  - MATCH,DIRECT\n";
+    let resp = put_configs_payload(&state, put_yaml, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(!state.tunnel.disallow_inbound_private());
+    let after_put = body_json(api_call(&state, "GET", "/configs").await).await;
+    assert_eq!(after_put["disallow-inbound-private"], false);
+}
+
+#[tokio::test]
+async fn unauthenticated_controller_rejects_non_loopback_peer_and_allows_ui_and_loopback() {
+    use axum::http::header;
+    use meowz_api::ControllerPeerIp;
+
+    for state in [test_state_default(), test_state_with_secret("")] {
+        let app = create_router(Arc::clone(&state));
+        for path in ["/", "/configs", "/traffic", "/nonexistent"] {
+            let mut req = Request::get(path)
+                .header(header::HOST, "198.51.100.1:9090")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated non-loopback peer must get 401 on {path}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(
+                body["message"],
+                "Controller requires a secret for non-loopback clients"
+            );
+        }
+
+        for ui_path in ["/ui", "/ui/"] {
+            let mut req = Request::get(ui_path)
+                .header(header::HOST, "198.51.100.1:9090")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "static dashboard shell at {ui_path} must load for remote browsers"
+            );
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.to_ascii_lowercase().contains("<html"));
+        }
+
+        for loopback_peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let mut req = Request::get("/version")
+                .header(header::HOST, "127.0.0.1:9090")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ControllerPeerIp(loopback_peer.parse().unwrap()));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "loopback peer {loopback_peer}"
+            );
+        }
+
+        let unix_req = Request::get("/version")
+            .header(header::HOST, "localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let unix_resp = app.oneshot(unix_req).await.unwrap();
+        assert_eq!(
+            unix_resp.status(),
+            StatusCode::OK,
+            "local IPC transport without ControllerPeerIp must remain allowed"
+        );
+    }
+
+    let authed_app = create_router(test_state_with_secret("s3cr3t"));
+    let mut remote_unauthed = Request::get("/version")
+        .header(header::HOST, "198.51.100.1:9090")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    remote_unauthed
+        .extensions_mut()
+        .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+    assert_eq!(
+        authed_app
+            .clone()
+            .oneshot(remote_unauthed)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut remote_authed = Request::get("/version")
+        .header(header::HOST, "198.51.100.1:9090")
+        .header(header::AUTHORIZATION, "Bearer s3cr3t")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    remote_authed
+        .extensions_mut()
+        .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+    assert_eq!(
+        authed_app
+            .clone()
+            .oneshot(remote_authed)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let mut remote_ui = Request::get("/ui")
+        .header(header::HOST, "198.51.100.1:9090")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    remote_ui
+        .extensions_mut()
+        .insert(ControllerPeerIp("198.51.100.9".parse().unwrap()));
+    assert_eq!(
+        authed_app.oneshot(remote_ui).await.unwrap().status(),
+        StatusCode::OK,
+        "when secret is configured, /ui remains reachable for remote browsers to show token prompt"
+    );
+}
+
+#[test]
+fn put_configs_warns_when_listener_client_acl_or_disallow_private_changes() {
+    #[derive(Clone)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    let base_doc = "\
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    proxy: DIRECT
+rules:
+  - MATCH,DIRECT
+";
+    let explicit_false_doc = "\
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    proxy: DIRECT
+    disallow-private: false
+rules:
+  - MATCH,DIRECT
+";
+    let disallow_private_doc = "\
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    proxy: DIRECT
+    disallow-private: true
+rules:
+  - MATCH,DIRECT
+";
+    let client_acl_doc = "\
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    proxy: DIRECT
+    disallow-private: true
+    client-allowed-ips:
+      - 192.168.1.0/24
+rules:
+  - MATCH,DIRECT
+";
+
+    let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    install_capture_fallback();
+    tracing::subscriber::with_default(subscriber, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _globals_lane = process_globals_lane().await;
+                let state = test_state_default();
+                assert_eq!(
+                    put_configs_payload(&state, base_doc, "").await.status(),
+                    StatusCode::NO_CONTENT
+                );
+                sink.0.lock().unwrap().clear();
+
+                assert_eq!(
+                    put_configs_payload(&state, explicit_false_doc, "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    !logs.contains("listeners: changed"),
+                    "explicit disallow-private: false matches default: {logs}"
+                );
+                sink.0.lock().unwrap().clear();
+
+                assert_eq!(
+                    put_configs_payload(&state, disallow_private_doc, "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    "toggling disallow-private must trigger listener restart warning: {logs}"
+                );
+                sink.0.lock().unwrap().clear();
+
+                assert_eq!(
+                    put_configs_payload(&state, client_acl_doc, "")
+                        .await
+                        .status(),
+                    StatusCode::NO_CONTENT
+                );
+                let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    logs.contains("listeners: changed") && logs.contains("restart meow"),
+                    "changing client-allowed-ips must trigger listener restart warning: {logs}"
+                );
+            });
+    });
+}
+
+#[tokio::test]
+async fn put_configs_toggling_dns_enable_switches_between_system_and_configured_dns() {
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, Record};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let query_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&query_hits);
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let q = req.queries[0].clone();
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.metadata.response_code = ResponseCode::NoError;
+            resp.add_query(q.clone());
+            resp.add_answer(Record::from_rdata(
+                q.name,
+                60,
+                RData::A(A(std::net::Ipv4Addr::new(198, 51, 100, 91))),
+            ));
+            let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+        }
+    });
+
+    let disabled_doc = "\
+ipv6: false
+hosts:
+  pinned.test: 192.0.2.90
+dns:
+  enable: false
+rules:
+  - MATCH,DIRECT
+";
+    let enabled_doc = format!(
+        "\
+ipv6: false
+dns:
+  enable: true
+  nameserver:
+    - {upstream_addr}
+rules:
+  - MATCH,DIRECT
+"
+    );
+
+    assert_eq!(
+        put_configs_payload(&state, disabled_doc, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!state.tunnel.resolver_slot().read().enabled);
+
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/dns/query?name=pinned.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let direct = state.tunnel.proxy("DIRECT").expect("DIRECT proxy");
+    let dial_meta = meowz_common::Metadata {
+        host: "localhost".into(),
+        dst_port: echo_port,
+        ..Default::default()
+    };
+    let (dial1, acc1) = tokio::join!(direct.dial_tcp(&dial_meta), echo.accept());
+    dial1.expect("DIRECT must dial localhost when dns.enable is false");
+    acc1.expect("echo accept");
+
+    assert_eq!(
+        put_configs_payload(&state, &enabled_doc, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(state.tunnel.resolver_slot().read().enabled);
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/dns/query?name=hot.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(json["Answer"][0]["data"], "198.51.100.91");
+    let hits_after_enabled = query_hits.load(Ordering::SeqCst);
+    assert!(hits_after_enabled >= 1);
+
+    assert_eq!(
+        put_configs_payload(&state, disabled_doc, "").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!state.tunnel.resolver_slot().read().enabled);
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/dns/query?name=hot.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let direct_reloaded = state
+        .tunnel
+        .proxy("DIRECT")
+        .expect("DIRECT proxy after reload");
+    let (dial2, acc2) = tokio::join!(direct_reloaded.dial_tcp(&dial_meta), echo.accept());
+    dial2.expect("DIRECT must dial localhost after reloading back to dns.enable: false");
+    acc2.expect("echo accept");
+    assert_eq!(
+        query_hits.load(Ordering::SeqCst),
+        hits_after_enabled,
+        "reloading back to dns.enable: false must not contact previous upstream"
+    );
+
+    server_task.abort();
 }

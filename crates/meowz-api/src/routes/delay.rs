@@ -175,6 +175,8 @@ pub(super) async fn get_group_delay(
 #[derive(Deserialize)]
 pub(super) struct ChainHealthParams {
     pub(super) dialer: Option<String>,
+    #[serde(alias = "chain-url")]
+    pub(super) chain_url: Option<String>,
 }
 
 /// `GET /proxies/{name}/chain-health`: what [`diagnose_chain`] finds for
@@ -241,9 +243,9 @@ pub(super) async fn get_chain_health(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     Query(params): Query<DelayParams>,
-    Query(ChainHealthParams { dialer }): Query<ChainHealthParams>,
+    Query(ChainHealthParams { dialer, chain_url }): Query<ChainHealthParams>,
 ) -> Response {
-    use meowz_proxy::health::{diagnose_chain, ChainDiagnosisError};
+    use meowz_proxy::health::{diagnose_chain, is_valid_probe_url, ChainDiagnosisError};
 
     let (url, timeout) = match parse_delay_params(&params) {
         Ok(t) => t,
@@ -251,6 +253,12 @@ pub(super) async fn get_chain_health(
     };
     let Some(dialer) = dialer.filter(|d| !d.is_empty()) else {
         return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+    };
+    let query_chain_url = match chain_url.as_deref().map(str::trim) {
+        Some(u) if u.is_empty() || !is_valid_probe_url(u) => {
+            return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+        }
+        other => other,
     };
 
     // Held across the probes, as in `get_proxy_delay` (issue #533).
@@ -267,8 +275,18 @@ pub(super) async fn get_chain_health(
     let members = front
         .member_proxies()
         .unwrap_or_else(|| vec![Arc::clone(&front)]);
+    let effective_chain_url = query_chain_url.or_else(|| front.chain_url());
 
-    match diagnose_chain(&owner, &members, url, params.expected.as_deref(), timeout).await {
+    match diagnose_chain(
+        &owner,
+        &members,
+        url,
+        effective_chain_url,
+        params.expected.as_deref(),
+        timeout,
+    )
+    .await
+    {
         Ok(found) => Json(ChainHealthResp {
             proxy: name,
             server: owner.addr().to_string(),

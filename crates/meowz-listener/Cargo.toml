@@ -61,11 +61,9 @@ listener-shadowsocks = [
 # responder on one UDP port serving a static peer table; inner TCP flows
 # are terminated by a smoltcp userspace stack, inner UDP by a per-flow
 # dial_udp path — semantically a TUN inbound carried over WireGuard.
-# Opt-in (the app's `full` bundle carries it, `minimal` does not). The
-# `meowz-dns` edge is for the snooping-table `prefill_host` the TCP tail
-# shares with the TUN inbound; `smoltcp` is a direct dep because the
-# actor holds Interface/SocketSet/TcpSocket itself rather than going
-# through meowz-wgstack.
+# Opt-in (the app's `full` bundle carries it, `minimal` does not).
+# `smoltcp` is a direct dep because the actor holds Interface/SocketSet/
+# TcpSocket itself rather than going through meowz-wgstack.
 listener-wireguard = [
     "dep:meowz-wireguard",
     "meowz-wireguard/wireguard-boring",
@@ -73,7 +71,6 @@ listener-wireguard = [
     "dep:smoltcp",
     "dep:ipnet",
     "dep:bytes",
-    "dep:meowz-dns",
     "dep:rand",
 ]
 # AnyTLS server inbound (`listeners: - type: anytls`) — BoringSSL TLS
@@ -104,10 +101,6 @@ listener-vless = [
     # binaries nothing; splitting the server codec out of the client
     # feature is a meowz-proxy-side follow-up.
     "meowz-proxy/mux",
-    # REALITY cover self-loop detection enumerates local interface
-    # addresses through GetAdaptersAddresses on Windows (the dep itself is
-    # target-gated, so this edge is inert elsewhere).
-    "dep:windows-sys",
 ]
 
 [dependencies]

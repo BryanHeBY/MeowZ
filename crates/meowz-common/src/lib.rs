@@ -38,6 +38,7 @@ pub mod home_dir;
 pub mod inbound;
 pub mod logbook;
 pub mod metadata;
+pub mod net_ifs;
 pub mod network;
 pub mod nftset;
 pub mod outbound_iface;
@@ -59,7 +60,7 @@ pub mod vless_reality;
 #[doc(hidden)]
 pub mod yaml;
 
-pub use acl::LanAcl;
+pub use acl::{new_lan_acl_slot, LanAcl, LanAclSlot};
 pub use adapter::{
     reset_sessions_reachable, terminal_is_local, DelayHistory, GroupDisplay, NodeDialerOpts,
     ProviderSlot, Proxy, ProxyAdapter, ProxyHealth, ProxySelection, ProxyState, RematchAction,
@@ -89,6 +90,7 @@ pub use home_dir::meowz_home_dir as meow_home_dir;
 pub use home_dir::{meowz_home_dir, resolved_home_dir, set_home_dir, xdg_home_dir};
 pub use inbound::InboundRouteOverride;
 pub use metadata::{is_valid_host, metadata_ip_literal, AddrDisplay, Metadata};
+pub use net_ifs::{global_host_addr_cache, local_interface_addrs, DirectPolicyCell, HostAddrCache};
 pub use network::Network;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use outbound_iface::apply_outbound_interface;
@@ -146,4 +148,4 @@ pub use vless_reality::{
 };
 
 pub mod health_check;
-pub use health_check::HealthCheckSpec;
+pub use health_check::{HealthCheckSpec, DEFAULT_HEALTH_CHECK_URL};

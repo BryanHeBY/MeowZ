@@ -77,6 +77,9 @@ impl MeowZ {
             proxy_providers: Arc::new(DashMap::new()),
             provider_dialer_registry: Default::default(),
             ntp_reconcile: None,
+            lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(
+                meowz_common::LanAcl::allow_all(),
+            )),
             managed_effective_config: false,
             managed_fallback_geoip: None,
             rule_providers: Arc::new(RwLock::new(HashMap::new())),
@@ -720,6 +723,7 @@ listeners:\n\
 
     let dir = tempfile::tempdir().unwrap();
     let state = Arc::new(AppState {
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),
         managed_effective_config: false,
         managed_fallback_geoip: None,
         tunnel,

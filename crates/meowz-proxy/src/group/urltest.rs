@@ -31,6 +31,7 @@ pub struct UrlTestGroup {
     fixed: RwLock<Option<SmolStr>>,
     store: Option<SelectorWriter>,
     test_url: String,
+    chain_url: Option<String>,
     expected_status: String,
     /// Name of the currently selected proxy; `None` means "not yet picked,
     /// use the first available".  Updated by `pick_for_dial` whenever it
@@ -53,6 +54,7 @@ impl UrlTestGroup {
             fixed: RwLock::new(None),
             store: None,
             test_url: "https://www.gstatic.com/generate_204".to_string(),
+            chain_url: None,
             expected_status: String::new(),
             fastest: RwLock::new(None),
             health: ProxyHealth::new(),
@@ -77,6 +79,7 @@ impl UrlTestGroup {
             fixed: RwLock::new(None),
             store: None,
             test_url: "https://www.gstatic.com/generate_204".to_string(),
+            chain_url: None,
             expected_status: String::new(),
             fastest: RwLock::new(None),
             health: ProxyHealth::new(),
@@ -105,11 +108,24 @@ impl UrlTestGroup {
         self
     }
 
+    #[must_use]
+    pub fn with_chain_url(mut self, chain_url: Option<String>) -> Self {
+        self.chain_url = chain_url;
+        self
+    }
+
     /// Attach the group's `hidden:` / `icon:` keys, which `GET /proxies`
     /// reports on the group.
     #[must_use]
     pub fn with_display(mut self, display: GroupDisplay) -> Self {
         self.display = display;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_provider_usage(mut self, providers: Vec<Arc<super::ProviderUsage>>) -> Self {
+        self.usage.providers = providers;
         self
     }
 
@@ -567,6 +583,10 @@ impl Proxy for UrlTestGroup {
 
     fn test_url(&self) -> Option<&str> {
         Some(&self.test_url)
+    }
+
+    fn chain_url(&self) -> Option<&str> {
+        self.chain_url.as_deref()
     }
 
     fn expected_status(&self) -> Option<&str> {

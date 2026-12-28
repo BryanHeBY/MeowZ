@@ -225,6 +225,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             members,
             &fronts,
             &spec.url,
+            spec.chain_url.as_deref(),
             expected_status,
             PROBE_TIMEOUT,
             meowz_proxy::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
@@ -303,12 +304,26 @@ async fn probe_chain_targets(
             );
             continue;
         };
+        let (probe_url, probe_expected, fell_back) = meowz_proxy::health::resolve_chain_probe_url(
+            &spec.url,
+            spec.chain_url.as_deref(),
+            expected_status,
+            &target,
+        );
+        if fell_back {
+            debug!(
+                "health-check: {} — url '{}' targets chain server {target}; probing chain via                  '{}' against {probe_url}",
+                spec.group_name,
+                spec.url,
+                owner.name(),
+            );
+        }
         let report = meowz_proxy::health::probe_chain_at_revision(
             group,
             &target,
             &owner,
-            &spec.url,
-            expected_status,
+            probe_url,
+            probe_expected,
             PROBE_TIMEOUT,
             hold,
             revision,
@@ -384,6 +399,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "x".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: u64::MAX,
             lazy: false,
         };
@@ -493,6 +509,7 @@ mod tests {
                 name: "g".into(),
                 group_type: group_type.into(),
                 url: Some("https://example.com/204".into()),
+                chain_url: Some("http://probe.example/204".into()),
                 interval: Some(60),
                 lazy: Some(true),
                 tolerance: Some(100),
@@ -606,6 +623,7 @@ mod tests {
             "a".into(),
             (
                 HealthCheckSpec {
+                    chain_url: None,
                     group_name: "a".into(),
                     url: "http://probe.test/204".into(),
                     interval_secs: 3600,
@@ -856,6 +874,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "lazy-fb".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: 1,
             lazy: true,
         };
@@ -935,6 +954,7 @@ mod tests {
             ));
             tunnel_with_lazy_fallback(&tunnel, &group, &[("member", Arc::clone(&member))]);
             tunnel.reconcile_health_checks(&[HealthCheckSpec {
+                chain_url: None,
                 group_name: "lazy-fb".into(),
                 url: "http://probe.test/204".into(),
                 interval_secs: 60,
@@ -987,6 +1007,7 @@ mod tests {
             let task = tokio::spawn(run_health_check_loop(
                 Arc::downgrade(tunnel.inner()),
                 HealthCheckSpec {
+                    chain_url: None,
                     group_name: "lazy-fb".into(),
                     url: "http://probe.test/204".into(),
                     interval_secs: 2,
@@ -1044,7 +1065,8 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "lazy-fb".into(),
             url: "http://probe.test/204".into(),
-            interval_secs: 600,
+            chain_url: None,
+            interval_secs: 1,
             lazy: false,
         };
         let publication = meowz_common::route_check::publishing();
@@ -1093,6 +1115,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "lb".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: 1,
             lazy: false,
         };
@@ -1148,6 +1171,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "use-fb".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: 1,
             lazy: false,
         };
@@ -1173,5 +1197,606 @@ mod tests {
         );
 
         task.abort();
+    }
+
+    struct TransitHopMock {
+        name: String,
+        health: meowz_common::ProxyHealth,
+        audit_port: Option<u16>,
+        single_hop_targets: parking_lot::Mutex<Vec<(String, u16)>>,
+    }
+
+    impl TransitHopMock {
+        fn clean(name: &str) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                health: meowz_common::ProxyHealth::new(),
+                audit_port: None,
+                single_hop_targets: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn auditing(name: &str, port: u16) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                health: meowz_common::ProxyHealth::new(),
+                audit_port: Some(port),
+                single_hop_targets: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn single_hop_targets(&self) -> Vec<(String, u16)> {
+            self.single_hop_targets.lock().clone()
+        }
+    }
+
+    struct ClosedStreamConn;
+
+    impl tokio::io::AsyncRead for ClosedStreamConn {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for ClosedStreamConn {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl meowz_common::ProxyConn for ClosedStreamConn {}
+
+    #[async_trait::async_trait]
+    impl meowz_common::ProxyAdapter for TransitHopMock {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn adapter_type(&self) -> meowz_common::AdapterType {
+            meowz_common::AdapterType::Shadowsocks
+        }
+
+        fn addr(&self) -> &str {
+            "198.51.100.1:443"
+        }
+
+        fn support_udp(&self) -> bool {
+            false
+        }
+
+        async fn dial_tcp(
+            &self,
+            metadata: &Metadata,
+        ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
+            if self.audit_port == Some(metadata.dst_port) {
+                return Ok(Box::new(ClosedStreamConn));
+            }
+            if metadata.dst_port == 18999 {
+                self.single_hop_targets
+                    .lock()
+                    .push((metadata.host.to_string(), metadata.dst_port));
+                return Ok(Box::new(Canned204Conn {
+                    reply: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    pos: 0,
+                }));
+            }
+            Ok(Box::new(Canned204Conn::new()))
+        }
+
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
+            Err(meowz_common::MeowZError::UdpNotSupported)
+        }
+
+        fn health(&self) -> &meowz_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meowz_common::Proxy for TransitHopMock {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            self.health.last_delay()
+        }
+
+        fn delay_history(&self) -> Vec<meowz_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    struct StreamAsProxyConn<S>(S);
+
+    impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StreamAsProxyConn<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StreamAsProxyConn<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync>
+        meowz_common::ProxyConn for StreamAsProxyConn<S>
+    {
+    }
+
+    struct SelfIsolatedLandingMock {
+        name: String,
+        server_ip: &'static str,
+        port: u16,
+        addr: String,
+        dialer: Option<meowz_proxy::dialer::NamedProxyDialer>,
+        health: meowz_common::ProxyHealth,
+        relayed_targets: parking_lot::Mutex<Vec<(String, u16)>>,
+        self_dial_hits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SelfIsolatedLandingMock {
+        fn new(name: &str, server_ip: &'static str, port: u16) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                server_ip,
+                port,
+                addr: format!("{server_ip}:{port}"),
+                dialer: None,
+                health: meowz_common::ProxyHealth::new(),
+                relayed_targets: parking_lot::Mutex::new(Vec::new()),
+                self_dial_hits: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn chained(
+            name: &str,
+            server_ip: &'static str,
+            port: u16,
+            dialer_name: &str,
+            registry: &meowz_proxy::dialer::ProxyRegistry,
+        ) -> std::sync::Arc<Self> {
+            let dialer = meowz_proxy::dialer::NamedProxyDialer::new(
+                meowz_proxy::dialer::DialerTarget::new(dialer_name, registry),
+            )
+            .owned_by(name);
+            std::sync::Arc::new(Self {
+                name: name.to_string(),
+                server_ip,
+                port,
+                addr: format!("{server_ip}:{port}"),
+                dialer: Some(dialer),
+                health: meowz_common::ProxyHealth::new(),
+                relayed_targets: parking_lot::Mutex::new(Vec::new()),
+                self_dial_hits: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn relayed_targets(&self) -> Vec<(String, u16)> {
+            self.relayed_targets.lock().clone()
+        }
+
+        fn self_dial_hits(&self) -> usize {
+            self.self_dial_hits
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meowz_common::ProxyAdapter for SelfIsolatedLandingMock {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn adapter_type(&self) -> meowz_common::AdapterType {
+            meowz_common::AdapterType::Shadowsocks
+        }
+
+        fn addr(&self) -> &str {
+            &self.addr
+        }
+
+        fn support_udp(&self) -> bool {
+            false
+        }
+
+        fn has_configured_dialer(&self) -> bool {
+            self.dialer.is_some()
+        }
+
+        fn dialer_front(&self) -> Option<std::sync::Arc<dyn Proxy>> {
+            self.dialer
+                .as_ref()
+                .and_then(meowz_proxy::dialer::TcpDialer::front_proxy)
+        }
+
+        async fn dial_tcp(
+            &self,
+            metadata: &Metadata,
+        ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
+            use meowz_proxy::dialer::TcpDialer as _;
+            let Some(dialer) = &self.dialer else {
+                return Err(meowz_common::MeowZError::Proxy("direct dial unused".into()));
+            };
+            let stream = dialer
+                .dial(self.server_ip, self.port, metadata.is_internal())
+                .await
+                .map_err(|e| meowz_common::MeowZError::Proxy(e.to_string()))?;
+            self.connect_over(Box::new(StreamAsProxyConn(stream)), metadata)
+                .await
+        }
+
+        async fn connect_over(
+            &self,
+            mut stream: Box<dyn meowz_common::ProxyConn>,
+            metadata: &Metadata,
+        ) -> meowz_common::Result<Box<dyn meowz_common::ProxyConn>> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            stream
+                .write_all(b"handshake")
+                .await
+                .map_err(meowz_common::MeowZError::Io)?;
+            let mut probe_byte = [0u8; 1];
+            let n = stream
+                .read(&mut probe_byte)
+                .await
+                .map_err(meowz_common::MeowZError::Io)?;
+            if n == 0 {
+                return Err(meowz_common::MeowZError::Proxy(
+                    "ss: EOF inside salt".into(),
+                ));
+            }
+            self.relayed_targets
+                .lock()
+                .push((metadata.host.to_string(), metadata.dst_port));
+            if metadata.host.as_str() == self.server_ip {
+                self.self_dial_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(meowz_common::MeowZError::Proxy(format!(
+                    "direct dial to private/non-global target {}:{} blocked (disallow-private policy)",
+                    metadata.host, metadata.dst_port
+                )));
+            }
+            Ok(Box::new(Canned204Conn::new()))
+        }
+
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meowz_common::Result<Box<dyn meowz_common::ProxyPacketConn>> {
+            Err(meowz_common::MeowZError::UdpNotSupported)
+        }
+
+        fn health(&self) -> &meowz_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meowz_common::Proxy for SelfIsolatedLandingMock {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            self.health.last_delay()
+        }
+
+        fn delay_history(&self) -> Vec<meowz_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chain_probe_decouples_from_landing_url_blocks_audited_hop_and_revives_owner() {
+        let tunnel = stub_tunnel();
+        let jp_audited = TransitHopMock::auditing("jp-01", 23302);
+        let us_clean = TransitHopMock::clean("us-01");
+        let landing = SelfIsolatedLandingMock::new("landing-ss", "203.0.113.10", 23302);
+        landing.health.set_alive(false);
+
+        let group = std::sync::Arc::new(
+            meowz_proxy::group::urltest::UrlTestGroup::new(
+                "transit-pool",
+                vec![
+                    std::sync::Arc::clone(&jp_audited) as std::sync::Arc<dyn Proxy>,
+                    std::sync::Arc::clone(&us_clean) as std::sync::Arc<dyn Proxy>,
+                ],
+                80,
+            )
+            .with_runtime_options(
+                "http://203.0.113.10:18999/".to_string(),
+                "200".to_string(),
+                None,
+            ),
+        );
+        let target = meowz_common::ChainTarget::from_server_addr(landing.addr()).unwrap();
+        group
+            .chain_health()
+            .unwrap()
+            .note_owner(&target, "landing-ss");
+
+        let mut proxies: HashMap<smol_str::SmolStr, std::sync::Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            "jp-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&jp_audited),
+        );
+        proxies.insert(
+            "us-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&us_clean),
+        );
+        proxies.insert(
+            "landing-ss".into(),
+            std::sync::Arc::<SelfIsolatedLandingMock>::clone(&landing),
+        );
+        proxies.insert(
+            "transit-pool".into(),
+            std::sync::Arc::<meowz_proxy::group::urltest::UrlTestGroup>::clone(&group),
+        );
+        tunnel.update_proxies(proxies, Default::default());
+
+        let auto_spec = HealthCheckSpec {
+            group_name: "transit-pool".into(),
+            url: "http://203.0.113.10:18999/".into(),
+            chain_url: None,
+            interval_secs: 60,
+            lazy: false,
+        };
+        let auto_task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            auto_spec,
+        ));
+        until(Duration::from_secs(5), || {
+            !landing.relayed_targets().is_empty()
+        })
+        .await;
+        auto_task.abort();
+
+        assert_eq!(
+            jp_audited.single_hop_targets(),
+            vec![("203.0.113.10".to_string(), 18999)]
+        );
+        assert_eq!(
+            us_clean.single_hop_targets(),
+            vec![("203.0.113.10".to_string(), 18999)]
+        );
+        assert_eq!(landing.self_dial_hits(), 0);
+        assert_eq!(
+            landing.relayed_targets(),
+            vec![("www.gstatic.com".to_string(), 443)]
+        );
+
+        let chain_url_spec = HealthCheckSpec {
+            group_name: "transit-pool".into(),
+            url: "http://203.0.113.10:18999/".into(),
+            chain_url: Some("http://probe.example/generate_204".into()),
+            interval_secs: 60,
+            lazy: false,
+        };
+        let chain_task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            chain_url_spec,
+        ));
+        until(Duration::from_secs(5), || landing.alive()).await;
+        chain_task.abort();
+
+        assert_eq!(landing.self_dial_hits(), 0);
+        let chain_health = group.chain_health().unwrap();
+        assert!(chain_health.is_blocked(&target, "jp-01"));
+        assert!(!chain_health.is_blocked(&target, "us-01"));
+        assert_eq!(chain_health.carrier(&target).as_deref(), Some("us-01"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outer_group_sweep_decouples_chained_landing_member_from_self_targeted_url() {
+        let tunnel = stub_tunnel();
+        let jp_audited = TransitHopMock::auditing("jp-01", 23302);
+        jp_audited.health.record_delay(10);
+        let us_clean = TransitHopMock::clean("us-01");
+        us_clean.health.record_delay(20);
+
+        let transit_group = std::sync::Arc::new(
+            meowz_proxy::group::urltest::UrlTestGroup::new(
+                "transit-pool",
+                vec![
+                    std::sync::Arc::clone(&jp_audited) as std::sync::Arc<dyn Proxy>,
+                    std::sync::Arc::clone(&us_clean) as std::sync::Arc<dyn Proxy>,
+                ],
+                0,
+            )
+            .with_runtime_options(
+                "http://203.0.113.10:18999/".to_string(),
+                "200".to_string(),
+                None,
+            )
+            .with_chain_url(Some("http://probe.example/generate_204".to_string())),
+        );
+
+        let registry = meowz_proxy::dialer::ProxyRegistry::default();
+        let chained_landing = SelfIsolatedLandingMock::chained(
+            "landing-ss",
+            "203.0.113.10",
+            23302,
+            "transit-pool",
+            &registry,
+        );
+        let chained_landing_dyn: std::sync::Arc<dyn Proxy> =
+            std::sync::Arc::<SelfIsolatedLandingMock>::clone(&chained_landing);
+        let wrapper_inner = SelfIsolatedLandingMock::new("landing-wrap", "203.0.113.10", 23302);
+        let clean_front = std::sync::Arc::new(
+            meowz_proxy::group::urltest::UrlTestGroup::new(
+                "clean-front",
+                vec![std::sync::Arc::clone(&us_clean) as std::sync::Arc<dyn Proxy>],
+                0,
+            )
+            .with_chain_url(Some("http://probe.example/generate_204".to_string())),
+        );
+        let wrapper_landing: std::sync::Arc<dyn Proxy> =
+            std::sync::Arc::new(meowz_proxy::DialerProxyAdapter::new(
+                std::sync::Arc::clone(&wrapper_inner) as std::sync::Arc<dyn Proxy>,
+                meowz_proxy::dialer::DialerTarget::new("clean-front", &registry),
+            ));
+        let outer_group = std::sync::Arc::new(
+            meowz_proxy::group::fallback::FallbackGroup::new(
+                "landing-pool",
+                vec![
+                    std::sync::Arc::clone(&chained_landing_dyn),
+                    std::sync::Arc::clone(&wrapper_landing),
+                ],
+            )
+            .with_runtime_options(
+                "http://203.0.113.10:18999/".to_string(),
+                "200".to_string(),
+                None,
+            ),
+        );
+
+        let mut proxies: HashMap<smol_str::SmolStr, std::sync::Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            "jp-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&jp_audited),
+        );
+        proxies.insert(
+            "us-01".into(),
+            std::sync::Arc::<TransitHopMock>::clone(&us_clean),
+        );
+        proxies.insert(
+            "landing-ss".into(),
+            std::sync::Arc::clone(&chained_landing_dyn),
+        );
+        proxies.insert(
+            "landing-wrap".into(),
+            std::sync::Arc::clone(&wrapper_landing),
+        );
+        proxies.insert(
+            "transit-pool".into(),
+            std::sync::Arc::<meowz_proxy::group::urltest::UrlTestGroup>::clone(&transit_group),
+        );
+        proxies.insert(
+            "clean-front".into(),
+            std::sync::Arc::<meowz_proxy::group::urltest::UrlTestGroup>::clone(&clean_front),
+        );
+        proxies.insert(
+            "landing-pool".into(),
+            std::sync::Arc::<meowz_proxy::group::fallback::FallbackGroup>::clone(&outer_group),
+        );
+        registry.publish(std::sync::Arc::new(proxies.clone()));
+        tunnel.update_proxies(proxies, registry);
+
+        let outer_spec = HealthCheckSpec {
+            group_name: "landing-pool".into(),
+            url: "http://203.0.113.10:18999/".into(),
+            chain_url: None,
+            interval_secs: 60,
+            lazy: false,
+        };
+        let task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            outer_spec,
+        ));
+        until(Duration::from_secs(5), || {
+            chained_landing_dyn.last_delay() >= 1 && wrapper_landing.last_delay() >= 1
+        })
+        .await;
+        task.abort();
+
+        assert!(chained_landing_dyn.alive());
+        assert!(wrapper_landing.alive());
+        assert_eq!(chained_landing.self_dial_hits(), 0);
+        assert_eq!(wrapper_inner.self_dial_hits(), 0);
+        assert_eq!(
+            chained_landing.relayed_targets(),
+            vec![("probe.example".to_string(), 80)],
+        );
+        assert_eq!(
+            wrapper_inner.relayed_targets(),
+            vec![("probe.example".to_string(), 80)],
+        );
+        let target = meowz_common::ChainTarget::from_server_addr(chained_landing.addr()).unwrap();
+        let chain_health = transit_group.chain_health().unwrap();
+        assert!(chain_health.is_blocked(&target, "jp-01"));
+        assert!(!chain_health.is_blocked(&target, "us-01"));
+        assert_eq!(chain_health.carrier(&target).as_deref(), Some("us-01"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_respawns_when_chain_url_changes() {
+        let tunnel = stub_tunnel();
+        let mut sup = HealthCheckSupervisor::default();
+
+        let mut group = raw_group("transit", "url-test", Some(3600));
+        sup.reconcile(tunnel.inner(), &extract_specs(std::slice::from_ref(&group)));
+        let first = sup.tasks["transit"].1.id();
+
+        group.chain_url = Some("http://probe.example/generate_204".into());
+        sup.reconcile(tunnel.inner(), &extract_specs(std::slice::from_ref(&group)));
+        let second = sup.tasks["transit"].1.id();
+        assert_ne!(second, first);
+
+        sup.reconcile(tunnel.inner(), &extract_specs(std::slice::from_ref(&group)));
+        assert_eq!(sup.tasks["transit"].1.id(), second);
     }
 }

@@ -229,6 +229,7 @@ pub(super) mod flow {
         pub in_port: u16,
         /// The named listener's `proxy:`/`rule:` route override, shared
         /// with every sibling flow (Arc bump per flow).
+        pub local_origin: bool,
         pub route_override: Option<Arc<meowz_common::InboundRouteOverride>>,
         pub sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
     }
@@ -254,6 +255,7 @@ pub(super) mod flow {
             udp_timeout,
             in_name,
             in_port,
+            local_origin,
             route_override,
             sniffer,
         } = ctx;
@@ -270,12 +272,13 @@ pub(super) mod flow {
             dst_port: orig_dst.port(),
             in_name: in_name.into(),
             in_port,
+            local_origin,
             ..Default::default()
         };
         // The named listener's `proxy:`/`rule:` override stamps before
         // the fake-IP guard and the route scan (upstream Additions order)
         // — shared, not cloned: the ctx Arc is dead after this point.
-        metadata.special_route = route_override;
+        meowz_common::InboundRouteOverride::apply_owned_arc(route_override, &mut metadata);
         tunnel
             .apply_connection_owner(&mut metadata, client, orig_dst)
             .await;
@@ -649,8 +652,10 @@ mod linux {
         in_port: u16,
         /// Shared `proxy:`/`rule:` override carried into every spawned
         /// flow's `FlowCtx`.
+        local_addrs: Option<Arc<HashSet<IpAddr>>>,
         route_override: Option<Arc<meowz_common::InboundRouteOverride>>,
         sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
+        client_acl: Option<Arc<meowz_common::LanAcl>>,
         sweep_countdown: u32,
         /// Last time a flow-cap drop was `warn!`-logged — rate-limited so a
         /// saturated `max-connections` is visible at default log levels
@@ -665,7 +670,9 @@ mod linux {
             udp_timeout: Duration,
             in_name: String,
             in_port: u16,
+            local_addrs: Option<Arc<HashSet<IpAddr>>>,
             route_override: Option<Arc<meowz_common::InboundRouteOverride>>,
+            client_acl: Option<Arc<meowz_common::LanAcl>>,
         ) -> Self {
             Self {
                 flows: HashMap::new(),
@@ -674,8 +681,10 @@ mod linux {
                 udp_timeout,
                 in_name,
                 in_port,
+                local_addrs,
                 route_override,
                 sniffer: None,
+                client_acl,
                 sweep_countdown: SWEEP_INTERVAL,
                 cap_warned_at: None,
             }
@@ -691,6 +700,15 @@ mod linux {
             client: SocketAddr,
             orig_dst: SocketAddr,
         ) -> bool {
+            if let Some(acl) = &self.client_acl {
+                if !acl.allows(client.ip()) {
+                    debug!(
+                        "tproxy UDP '{}': dropped {client} -> {orig_dst} (rejected by client ACL)",
+                        self.in_name
+                    );
+                    return true;
+                }
+            }
             let key = (client, orig_dst);
 
             self.sweep_countdown -= 1;
@@ -796,6 +814,10 @@ mod linux {
                 udp_timeout: self.udp_timeout,
                 in_name: self.in_name.clone(),
                 in_port: self.in_port,
+                local_origin: super::super::is_local_tproxy_source(
+                    key.0.ip(),
+                    self.local_addrs.as_deref(),
+                ),
                 route_override: self.route_override.clone(),
                 sniffer: self.sniffer.clone(),
             };
@@ -2022,6 +2044,7 @@ mod linux {
         forwarding_flags: Option<Arc<AtomicU32>>,
         socket_protect: Option<SocketProtectFn>,
         sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
+        client_acl: Option<Arc<meowz_common::LanAcl>>,
     ) {
         let (reply_tx, reply_rx) = mpsc::channel::<ReplyMsg>(REPLY_QUEUE);
         let _dispatcher = AbortOnDrop(
@@ -2035,7 +2058,9 @@ mod linux {
             udp_timeout,
             in_name.clone(),
             in_port,
+            local_addrs.clone(),
             route_override.map(Arc::new),
+            client_acl,
         );
         dispatch.sniffer = sniffer;
         let mut v4 = ingresses.v4.map(IngressState::new);
@@ -2106,6 +2131,8 @@ mod linux {
                     Duration::from_secs(60),
                     "t".into(),
                     7894,
+                    None,
+                    None,
                     None,
                 ),
                 reply_rx,
@@ -2407,6 +2434,7 @@ mod linux {
                 None,
                 None,
                 None,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(2), async {
                 while proxy.dial_count() == 0 {
@@ -2447,6 +2475,7 @@ mod linux {
                 0,
                 "t".into(),
                 7893,
+                None,
                 None,
                 None,
                 None,
@@ -2839,6 +2868,30 @@ mod linux {
 
         /// Concurrent first packets of one tuple fold into exactly one
         /// flow — the second datagram lands on the existing queue.
+        #[tokio::test]
+        async fn client_acl_drops_disallowed_udp_peer_without_allocating_flow() {
+            let tunnel = mk_tunnel(Some(RecordingProxy::new(false)));
+            let acl = Arc::new(meowz_common::LanAcl::new(
+                vec!["0.0.0.0/0".parse().unwrap()],
+                vec!["192.0.2.0/24".parse().unwrap()],
+            ));
+            let (reply_tx, _reply_rx) = mpsc::channel(8);
+            let mut d = FlowDispatch::new(
+                PeerFactory::Channel(reply_tx),
+                0,
+                Duration::from_secs(60),
+                "t".into(),
+                7894,
+                None,
+                None,
+                Some(acl),
+            );
+            assert!(d.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
+            assert_eq!(d.flows.len(), 0);
+            assert!(d.dispatch(&tunnel, b"b".to_vec(), v4(198, 51, 100, 7, 41234), ORIG_DST));
+            assert_eq!(d.flows.len(), 1);
+        }
+
         #[tokio::test]
         async fn same_tuple_folds_into_one_flow() {
             let tunnel = mk_tunnel(Some(RecordingProxy::new(false)));
@@ -3407,6 +3460,7 @@ mod tests {
         /// `remote_address()` of every `dial_udp` metadata — lets tests pin
         /// the host the outbound actually saw (fake-IP rewrite check).
         meta_log: Mutex<Vec<String>>,
+        local_origin_log: Mutex<Vec<bool>>,
         health: ProxyHealth,
         fail_dial: bool,
         gates: ConnGates,
@@ -3427,6 +3481,7 @@ mod tests {
                 dials: AtomicUsize::new(0),
                 conns: Mutex::new(Vec::new()),
                 meta_log: Mutex::new(Vec::new()),
+                local_origin_log: Mutex::new(Vec::new()),
                 health: ProxyHealth::new(),
                 fail_dial,
                 gates,
@@ -3462,6 +3517,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(metadata.remote_address().to_string());
+            self.local_origin_log
+                .lock()
+                .unwrap()
+                .push(metadata.local_origin);
             if self.fail_dial {
                 return Err(MeowZError::NotSupported("recording: udp".into()));
             }
@@ -3535,6 +3594,7 @@ mod tests {
             udp_timeout: Duration::from_secs(timeout_secs),
             in_name: "tproxy".into(),
             in_port: 7894,
+            local_origin: false,
             route_override: None,
             sniffer: None,
         }
@@ -3801,6 +3861,7 @@ mod tests {
                 udp_timeout: Duration::from_secs(60),
                 in_name: "tproxy-fake".into(),
                 in_port: 7895,
+                local_origin: false,
                 route_override: None,
                 sniffer: None,
             },
@@ -3907,6 +3968,7 @@ mod tests {
                 udp_timeout: Duration::from_secs(60),
                 in_name: "tproxy-fake6".into(),
                 in_port: 7895,
+                local_origin: false,
                 route_override: None,
                 sniffer: None,
             },
@@ -4255,6 +4317,7 @@ mod tests {
             Arc::clone(&queued),
             reply_tx,
             flow::FlowCtx {
+                local_origin: true,
                 client: CLIENT,
                 orig_dst: fake_dst,
                 udp_timeout: Duration::from_secs(60),
@@ -4309,5 +4372,48 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn flow_local_origin_stamps_metadata_from_ctx() {
+        for expected in [true, false] {
+            let proxy = RecordingProxy::new(false);
+            let tunnel = mk_tunnel(Some(Arc::clone(&proxy)));
+            let (flow_tx, flow_rx) = mpsc::channel::<Vec<u8>>(flow::FLOW_QUEUE);
+            let (reply_tx, _reply_rx) = mpsc::channel::<flow::ReplyMsg>(8);
+            let queued = Arc::new(AtomicUsize::new(0));
+            let mut flow_ctx = ctx(60);
+            flow_ctx.local_origin = expected;
+            let task = tokio::spawn(flow::relay_udp_flow(
+                tunnel,
+                flow_rx,
+                Arc::clone(&queued),
+                reply_tx,
+                flow_ctx,
+            ));
+
+            queued.fetch_add(4, Ordering::SeqCst);
+            flow_tx.send(b"ping".to_vec()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if !proxy.local_origin_log.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dial_udp never ran");
+            assert_eq!(
+                proxy.local_origin_log.lock().unwrap().as_slice(),
+                &[expected]
+            );
+            drop(flow_tx);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("flow did not exit")
+                .expect("flow task panicked")
+                .expect("flow returned error");
+        }
     }
 }

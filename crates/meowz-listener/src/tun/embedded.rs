@@ -351,7 +351,7 @@ pub async fn run_with_scope(
                         }
                     } else {
                         let Ok(prefix) = sniff_first_payload(&mut stream).await else { return };
-                        handle_tcp_flow(tunnel, stream, prefix, source, dest, "embedded-tun", None, None).await;
+                        handle_tcp_flow(tunnel, stream, prefix, source, dest, "embedded-tun", None, None, udp::is_local_tun_addr(source.ip(),nets)).await;
                     }
                 });
             }

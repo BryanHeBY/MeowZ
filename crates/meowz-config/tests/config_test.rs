@@ -4760,6 +4760,8 @@ strict-bogus-key: 1
             socks_port: Some(0),
             mixed_port: Some(0),
             allow_lan: Some(false),
+            allow_inbound_loopback: Some(false),
+            disallow_inbound_private: Some(false),
             bind_address: Some(String::new()),
             mode: Some(String::new()),
             log_level: Some(String::new()),
@@ -4831,11 +4833,13 @@ strict-bogus-key: 1
         let v = serde_json::to_value(populated).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         let expected = [
+            "allow-inbound-loopback",
             "allow-lan",
             "authentication",
             "bind-address",
             "connection-notes",
             "disable-keep-alive",
+            "disallow-inbound-private",
             "dns",
             "external-controller",
             "external-controller-cors",
@@ -6988,4 +6992,199 @@ async fn external_ui_resolves_against_cache_dir_without_fusing_name() {
         .unwrap();
     assert_eq!(cfg_abs.api.external_ui, Some(abs));
     assert_eq!(cfg_abs.api.external_ui_name.as_deref(), Some("yacd"));
+}
+
+#[tokio::test]
+async fn openwrt_default_config_validates_and_binds_loopback_controller() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../openwrt/meow/files/config.yaml");
+    let content = std::fs::read_to_string(&path).expect("read openwrt/meow/files/config.yaml");
+    let raw: meowz_config::raw::RawConfig =
+        serde_saphyr::from_str(&content).expect("parse openwrt config.yaml");
+    assert_eq!(raw.external_controller.as_deref(), Some("127.0.0.1:9090"));
+    let dns = raw.dns.as_ref().expect("openwrt config must declare dns");
+    let filter = dns
+        .fake_ip_filter
+        .as_ref()
+        .expect("openwrt config must ship default fake-ip-filter");
+    for expected in [
+        "localhost",
+        "+.localhost",
+        "+.local",
+        "+.lan",
+        "+.home.arpa",
+    ] {
+        assert!(
+            filter.iter().any(|entry| entry == expected),
+            "missing {expected} in openwrt fake-ip-filter: {filter:?}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = meowz_config::build_config(raw, Some(dir.path()))
+        .await
+        .expect("openwrt default config must pass offline config build");
+    assert_eq!(
+        cfg.api.external_controller,
+        Some("127.0.0.1:9090".parse().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn listener_client_acl_rejected_on_tun_and_accepted_on_tproxy_and_socket() {
+    for acl_key in ["client-allowed-ips", "client-disallowed-ips"] {
+        let yaml = format!(
+            "listeners:\n  - name: l1\n    type: tun\n    {acl_key}:\n      - 192.168.1.0/24\n"
+        );
+        let err = match meowz_config::load_config_from_str(&yaml).await {
+            Ok(_) => panic!("expected tun with {acl_key} to fail config validation"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("supported only on socket listeners"),
+            "unexpected error for tun {acl_key}: {err}"
+        );
+    }
+
+    let ok_yaml = r#"
+listeners:
+  - name: m1
+    type: mixed
+    port: 17890
+    disallow-private: true
+    client-allowed-ips:
+      - 127.0.0.0/8
+    client-disallowed-ips:
+      - 127.0.0.2/32
+  - name: tp1
+    type: tproxy
+    port: 17893
+    firewall: false
+    client-allowed-ips:
+      - 192.168.1.0/24
+  - name: rd1
+    type: redir
+    port: 17894
+    client-disallowed-ips:
+      - 192.168.1.99/32
+"#;
+    let cfg = meowz_config::load_config_from_str(ok_yaml)
+        .await
+        .expect("socket and tproxy/redir listeners with client ACL and disallow-private must load");
+    assert_eq!(cfg.listeners.named.len(), 3);
+    let nl = &cfg.listeners.named[0];
+    assert!(nl
+        .route_override
+        .as_ref()
+        .is_some_and(|ov| ov.disallow_private));
+    let acl = nl.client_acl.as_ref().expect("mixed client_acl resolved");
+    assert!(acl.allows("127.0.0.1".parse().unwrap()));
+    assert!(!acl.allows("127.0.0.2".parse().unwrap()));
+    assert!(!acl.allows("192.168.1.10".parse().unwrap()));
+
+    let tp_acl = cfg.listeners.named[1]
+        .client_acl
+        .as_ref()
+        .expect("tproxy client_acl resolved");
+    assert!(tp_acl.allows("192.168.1.10".parse().unwrap()));
+    assert!(!tp_acl.allows("10.0.0.1".parse().unwrap()));
+
+    let rd_acl = cfg.listeners.named[2]
+        .client_acl
+        .as_ref()
+        .expect("redir client_acl resolved");
+    assert!(rd_acl.allows("192.168.1.10".parse().unwrap()));
+    assert!(!rd_acl.allows("192.168.1.99".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn omitted_and_disabled_dns_use_system_resolver_and_keep_dns_outbound_servfail() {
+    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::rr::{Name, RecordType};
+    use meowz_common::Metadata;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+
+    let omitted_yaml = r#"
+ipv6: false
+hosts:
+  pinned.test: 192.0.2.88
+  alias.test: pinned.test
+proxies:
+  - name: dns-out
+    type: dns
+rules:
+  - MATCH,DIRECT
+"#;
+    let disabled_yaml = r#"
+ipv6: false
+hosts:
+  pinned.test: 192.0.2.88
+  alias.test: pinned.test
+dns:
+  enable: false
+  use-hosts: true
+proxies:
+  - name: dns-out
+    type: dns
+rules:
+  - MATCH,DIRECT
+"#;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    for yaml in [omitted_yaml, disabled_yaml] {
+        let cfg = meowz_config::load_config_from_str(yaml)
+            .await
+            .expect("config without enabled dns must load");
+        assert!(!cfg.dns.enabled);
+        assert!(!cfg.dns.resolver_slot.read().enabled);
+        assert_eq!(
+            cfg.dns.resolver.resolve_ips("pinned.test").await.unwrap(),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88))])
+        );
+        assert_eq!(
+            cfg.dns.resolver.resolve_ips("alias.test").await.unwrap(),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88))])
+        );
+        assert_eq!(
+            cfg.dns.resolver.resolve_ips("localhost").await.unwrap(),
+            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        );
+
+        let direct = cfg.proxies.get("DIRECT").expect("built-in DIRECT");
+        let dial_meta = Metadata {
+            host: "localhost".into(),
+            dst_port: port,
+            ..Default::default()
+        };
+        let (dial_res, accept_res) = tokio::join!(direct.dial_tcp(&dial_meta), listener.accept());
+        let _stream = dial_res.expect("built-in DIRECT must dial localhost via OS DNS");
+        let _accepted = accept_res.expect("loopback listener must accept");
+
+        // `type: dns` outbound must continue returning SERVFAIL when `dns.enable` is false.
+        let dns_out = cfg.proxies.get("dns-out").expect("dns-out proxy");
+        let pkt = dns_out
+            .dial_udp(&Metadata {
+                host: "198.51.100.53".into(),
+                dst_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53))),
+                dst_port: 53,
+                network: meowz_common::Network::Udp,
+                ..Default::default()
+            })
+            .await
+            .expect("dns-out UDP session");
+        let mut req = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        req.add_query(Query::query(
+            Name::from_str("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        let wire = req.to_vec().unwrap();
+        let dst: SocketAddr = "198.51.100.53:53".parse().unwrap();
+        pkt.write_packet(&wire, &dst).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = pkt.read_packet(&mut buf).await.unwrap();
+        let resp = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
+    }
 }

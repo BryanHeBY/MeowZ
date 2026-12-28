@@ -178,7 +178,7 @@ fn fixture_state(secret: Option<&str>) -> AppState {
         dns_server: Default::default(),
         ui_storage: Default::default(),
         ntp_reconcile: None,
-        managed_effective_config: false,
+        lan_acl_slot: meowz_common::new_lan_acl_slot(Arc::new(meowz_common::LanAcl::allow_all())),        managed_effective_config: false,
         managed_fallback_geoip: None,
         listener_gate: None,
         cors: Default::default(),

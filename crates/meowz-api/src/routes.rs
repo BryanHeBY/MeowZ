@@ -204,6 +204,7 @@ pub struct AppState {
     /// `external-controller-cors` resolved at startup — every transport
     /// (TCP/TLS/unix/pipe) serves this one policy (issue #974).
     pub cors: meowz_config::ApiCorsConfig,
+    pub lan_acl_slot: meowz_common::LanAclSlot,
     /// Per-state listener-feature gate override. Production state leaves
     /// this `None` and uses the process-wide gate installed by the
     /// embedder; tests can scope a missing-feature gate to one router
@@ -353,8 +354,12 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
 pub static CONFIG_MUTATION: Mutex<()> = Mutex::const_new(());
 
 impl AppState {
-    pub(crate) fn auth_required(&self) -> bool {
+    pub fn has_secret(&self) -> bool {
         self.secret.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
+    pub(crate) fn auth_required(&self) -> bool {
+        self.has_secret()
     }
 
     fn listener_gate(&self) -> crate::ListenerGate {
@@ -425,6 +430,19 @@ async fn require_auth_ws(State(state): State<Arc<AppState>>, req: Request, next:
 #[derive(Clone, Copy)]
 pub struct TlsTransport;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerPeerIp(pub std::net::IpAddr);
+
+fn unauthed_non_loopback_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "message": "Controller requires a secret for non-loopback clients"
+        })),
+    )
+        .into_response()
+}
+
 /// Outer layer for the TLS endpoint's router — runs before the origin
 /// guard inside `create_router`.
 pub async fn mark_tls_transport(mut req: Request, next: Next) -> Response {
@@ -468,6 +486,13 @@ async fn allow_header_compat(mut resp: Response) -> Response {
 /// Restrict browser access when the controller has no token. In particular,
 /// an arbitrary DNS name is never a trusted Host, even when Origin matches it.
 async fn require_controller_origin(req: Request, next: Next) -> Response {
+    if req
+        .extensions()
+        .get::<ControllerPeerIp>()
+        .is_some_and(|p| !p.0.to_canonical().is_loopback())
+    {
+        return unauthed_non_loopback_response();
+    }
     if controller_origin_allowed(&req) {
         next.run(req).await
     } else {
@@ -693,6 +718,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/dns/query", get(dns_query_get).post(dns_query))
         .route("/cache/dns/flush", post(flush_dns_cache))
         .route("/cache/fakeip/flush", post(flush_fakeip_cache))
+        .route("/upgrade/ui", post(crate::external_ui::upgrade_ui))
         // Config save
         .route("/api/config/save", post(save_config))
         // Subscriptions
@@ -792,6 +818,18 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // router attaches `allow`, so the routes are served behind a catch-all
     // fallback service — a `Route` endpoint carries no allow list of its
     // own, so nothing re-adds the header the shim removed (issue #974).
+    wrap_allow_header_compat(app)
+}
+
+pub(crate) fn create_unauthed_remote_router(state: Arc<AppState>) -> Router {
+    let external_ui = state.external_ui.clone();
+    let app = crate::external_ui::mount_routes(Router::new(), external_ui)
+        .fallback(|| async { unauthed_non_loopback_response() })
+        .with_state(state);
+    wrap_allow_header_compat(app)
+}
+
+fn wrap_allow_header_compat(app: Router) -> Router {
     Router::new()
         .fallback_service(middleware::map_response::<_, ()>(allow_header_compat).layer(app))
 }
@@ -1357,6 +1395,10 @@ struct ConfigResponse {
     external_controller: Option<String>,
     #[serde(rename = "allow-lan")]
     allow_lan: bool,
+    #[serde(rename = "allow-inbound-loopback")]
+    allow_inbound_loopback: bool,
+    #[serde(rename = "disallow-inbound-private")]
+    disallow_inbound_private: bool,
     #[serde(rename = "bind-address")]
     bind_address: String,
     #[serde(rename = "ipv6")]
@@ -1442,6 +1484,8 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
         tproxy_port: raw.tproxy_port.unwrap_or(0),
         external_controller: raw.external_controller.clone(),
         allow_lan: raw.allow_lan.unwrap_or(false),
+        allow_inbound_loopback: state.tunnel.allow_inbound_loopback(),
+        disallow_inbound_private: state.tunnel.disallow_inbound_private(),
         bind_address: raw
             .bind_address
             .clone()
@@ -1653,6 +1697,10 @@ struct UpdateConfigRequest {
     keep_alive_interval: Option<serde_json::Value>,
     #[serde(rename = "disable-keep-alive")]
     disable_keep_alive: Option<bool>,
+    #[serde(rename = "allow-inbound-loopback")]
+    allow_inbound_loopback: Option<bool>,
+    #[serde(rename = "disallow-inbound-private")]
+    disallow_inbound_private: Option<bool>,
     tun: Option<TunFields>,
 }
 
@@ -1831,6 +1879,8 @@ async fn update_configs(
         global_ua: body.global_ua.take(),
         tcp_concurrent: body.tcp_concurrent,
         find_process_mode: body.find_process_mode,
+        allow_inbound_loopback: body.allow_inbound_loopback,
+        disallow_inbound_private: body.disallow_inbound_private,
         keepalive,
     };
     // Apply the fallible sides first — committing mode before a failed
@@ -1905,6 +1955,8 @@ struct PatchTail {
     global_ua: Option<String>,
     tcp_concurrent: Option<bool>,
     find_process_mode: Option<meowz_common::ProcessLookupMode>,
+    allow_inbound_loopback: Option<bool>,
+    disallow_inbound_private: Option<bool>,
     keepalive: Option<(RawConfig, meowz_common::OutboundTcpKeepalive)>,
 }
 
@@ -1992,6 +2044,16 @@ fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
         state.tunnel.set_process_lookup_mode(mode);
         info!("find-process-mode changed to {mode}");
         raw.find_process_mode = Some(mode);
+    }
+    if let Some(allow) = tail.allow_inbound_loopback {
+        state.tunnel.set_allow_inbound_loopback(allow);
+        info!("allow-inbound-loopback changed to {allow}");
+        raw.allow_inbound_loopback = Some(allow);
+    }
+    if let Some(disallow) = tail.disallow_inbound_private {
+        state.tunnel.set_disallow_inbound_private(disallow);
+        info!("disallow-inbound-private changed to {disallow}");
+        raw.disallow_inbound_private = Some(disallow);
     }
     if let Some((merged, ka)) = tail.keepalive {
         // Commit point after every fallible step above: install the
@@ -2594,6 +2656,7 @@ async fn apply_raw_to_tunnel(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
+        state.tunnel.direct_policy_cell(),
         prepared_geoip.clone(),
         None,
     )
@@ -2688,6 +2751,7 @@ async fn apply_raw_to_tunnel(
                 install: RouteInstall::KeepTrackedTcp,
             }),
             dns,
+            lan_acl: None,
         },
         prior_resolver,
     ))
@@ -3725,6 +3789,7 @@ async fn rebuild_from_raw_runtime_async(
     // The tunnel's dns-outbound indirection — `type: dns` leaves the
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meowz_dns::DnsOutboundCell,
+    direct_policy: meowz_common::DirectPolicyCell,
     managed_fallback_geoip: Option<meowz_config::PreparedFallbackGeoIp>,
     rule_admission_override: Option<meowz_config::RuleAdmissionOverride>,
 ) -> Result<meowz_config::RebuildResult, anyhow::Error> {
@@ -3738,7 +3803,7 @@ async fn rebuild_from_raw_runtime_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            meowz_config::rebuild_from_raw_runtime_with_policy(
+            meowz_config::rebuild_from_raw_runtime_with_direct_policy(
                 &raw,
                 Some(&resolver_slot),
                 &providers,
@@ -3747,6 +3812,7 @@ async fn rebuild_from_raw_runtime_async(
                 &selection,
                 &provider_dns_cell,
                 managed_fallback_geoip.as_ref(),
+                Some(&direct_policy),
                 rule_admission_override,
             )
         })

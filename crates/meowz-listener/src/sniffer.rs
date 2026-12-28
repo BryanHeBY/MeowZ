@@ -31,24 +31,6 @@ pub struct SnifferRuntime {
     port_map: HashMap<u16, TcpProtocols>,
 }
 
-/// Name the flow from the DNS before any sniff, as upstream restores the
-/// fake-IP / mapped host before `TCPSniff`: a mapped destination keeps its
-/// DNS name (a sniffed SNI cannot override it, `parse-pure-ip` skips it),
-/// an unmapped one is still sniffed.
-#[cfg(any(feature = "listener-tun-embedded", feature = "listener-wireguard"))]
-pub(crate) fn prefill_host(resolver: &meowz_dns::Resolver, metadata: &mut Metadata) {
-    if !metadata.host.is_empty() {
-        return;
-    }
-    if let Some((host, source)) = metadata
-        .dst_ip
-        .and_then(|ip| resolver.reverse_for_flow(ip.to_canonical()))
-    {
-        metadata.host = host;
-        metadata.host_source = source;
-    }
-}
-
 impl SnifferRuntime {
     pub fn new(cfg: SnifferConfig) -> Self {
         let mut skip = DomainTrie::new();
@@ -252,6 +234,14 @@ impl SnifferRuntime {
         debug!("sniffer: {} → {}", metadata, host);
         metadata.sniff_host = host.into();
         if self.cfg.override_destination {
+            if metadata.dns_mode == meowz_common::DnsMode::Mapping
+                && !metadata
+                    .host
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(host.trim_end_matches('.'))
+            {
+                metadata.dns_mode = meowz_common::DnsMode::Normal;
+            }
             metadata.host = host.into();
             metadata.host_source = meowz_common::metadata::HostSource::Sniff;
         }
@@ -751,27 +741,28 @@ pub(crate) mod tests {
 
     #[cfg(any(feature = "listener-tun-embedded", feature = "listener-wireguard"))]
     #[test]
-    fn prefilled_dns_label_does_not_require_sniffing_or_change_dns_mode() {
+    fn prefilled_dns_label_uses_mapping_without_sniffing() {
         use meowz_common::{metadata::HostSource, DnsMode};
-        let resolver = meowz_dns::Resolver::new(
+        let resolver = std::sync::Arc::new(meowz_dns::Resolver::new(
             vec![],
             vec![],
             DnsMode::Mapping,
             DomainTrie::new(),
             true,
             true,
-        );
+        ));
+        let tunnel = meowz_tunnel::Tunnel::new(std::sync::Arc::clone(&resolver));
         let ip = "192.0.2.55".parse().unwrap();
         resolver.preload_cache("cached.example", &[ip], std::time::Duration::from_secs(20));
         let mut flow = make_metadata("", 443);
         flow.conn_type = ConnType::Tun;
         flow.dst_ip = Some(ip);
-        prefill_host(&resolver, &mut flow);
+        tunnel.inner().prefill_inbound_host(&mut flow);
         assert_eq!(
             flow.reported_host(),
             ("cached.example".into(), HostSource::Dns)
         );
-        assert_eq!(flow.dns_mode, DnsMode::Normal);
+        assert_eq!(flow.dns_mode, DnsMode::Mapping);
         assert_eq!(flow.dst_ip, Some(ip));
         assert!(flow.sniff_host.is_empty());
 
@@ -779,7 +770,7 @@ pub(crate) mod tests {
         let mut shared = make_metadata("", 443);
         shared.conn_type = ConnType::Tun;
         shared.dst_ip = Some(ip);
-        prefill_host(&resolver, &mut shared);
+        tunnel.inner().prefill_inbound_host(&mut shared);
         assert_eq!(shared.host, "other.test");
         assert_eq!(shared.rule_host(), "other.test");
         assert_eq!(
@@ -1019,5 +1010,57 @@ pub(crate) mod tests {
         let mut meta = make_metadata("", 80);
         rt.sniff(&server, &mut meta).await;
         assert_eq!(meta.sniff_host, "example.com");
+    }
+
+    #[test]
+    fn override_destination_resets_mapping_dns_mode_only_when_host_changes() {
+        let rt_override = make_runtime(SnifferConfig {
+            enable: true,
+            override_destination: true,
+            ..Default::default()
+        });
+
+        let mut overridden = Metadata {
+            network: Network::Tcp,
+            conn_type: ConnType::TProxy,
+            dst_port: 443,
+            host: "snooped.example".into(),
+            dns_mode: meowz_common::DnsMode::Mapping,
+            ..Default::default()
+        };
+        rt_override.maybe_apply_sniff("real-sni.example", &mut overridden);
+        assert_eq!(overridden.host, "real-sni.example");
+        assert_eq!(overridden.sniff_host, "real-sni.example");
+        assert_eq!(overridden.dns_mode, meowz_common::DnsMode::Normal);
+
+        let mut same_host = Metadata {
+            network: Network::Tcp,
+            conn_type: ConnType::TProxy,
+            dst_port: 443,
+            host: "Snooped.Example".into(),
+            dns_mode: meowz_common::DnsMode::Mapping,
+            ..Default::default()
+        };
+        rt_override.maybe_apply_sniff("snooped.example.", &mut same_host);
+        assert_eq!(same_host.dns_mode, meowz_common::DnsMode::Mapping);
+
+        let rt_no_override = make_runtime(SnifferConfig {
+            enable: true,
+            override_destination: false,
+            force_domain: vec!["+.snooped.example".into()],
+            ..Default::default()
+        });
+        let mut kept = Metadata {
+            network: Network::Tcp,
+            conn_type: ConnType::TProxy,
+            dst_port: 443,
+            host: "snooped.example".into(),
+            dns_mode: meowz_common::DnsMode::Mapping,
+            ..Default::default()
+        };
+        rt_no_override.maybe_apply_sniff("real-sni.example", &mut kept);
+        assert_eq!(kept.host, "snooped.example");
+        assert_eq!(kept.sniff_host, "real-sni.example");
+        assert_eq!(kept.dns_mode, meowz_common::DnsMode::Mapping);
     }
 }

@@ -444,6 +444,10 @@ impl ProxyAdapter for DialerProxyAdapter {
         true
     }
 
+    fn dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        self.dialer.resolve()
+    }
+
     /// Forward the session flush (issue #695): `member_proxies` exposes the
     /// inner adapter's members, never the inner adapter itself, so the
     /// reachability walk would otherwise miss its pools. A wrapper chain is
@@ -514,6 +518,18 @@ impl Proxy for DialerProxyAdapter {
 
     fn current(&self) -> Option<String> {
         self.inner.current()
+    }
+
+    fn test_url(&self) -> Option<&str> {
+        self.inner.test_url()
+    }
+
+    fn chain_url(&self) -> Option<&str> {
+        self.inner.chain_url()
+    }
+
+    fn expected_status(&self) -> Option<&str> {
+        self.inner.expected_status()
     }
 }
 

@@ -120,9 +120,15 @@ fn parse_proxy_group_inner(
     // members bypass it — upstream never filters compatible providers).
     let group_filter = crate::proxy_provider::GroupFilter::from_raw_group(config)
         .map_err(|e| format!("group '{}': {e}", config.name))?;
-    let provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| match &group_filter {
-        Some(f) => p.derived_slot(f),
-        None => Arc::clone(&p.slot),
+    // Collect usage before filtering: even a view with no matching members
+    // touches its source provider on a real dial (mihomo GroupBase).
+    let mut usage = Vec::new();
+    let mut provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| {
+        usage.extend(p.usage.iter().cloned());
+        match &group_filter {
+            Some(f) => p.derived_slot(f),
+            None => Arc::clone(&p.slot),
+        }
     };
 
     // Collect provider slots: include_all wires every provider; use: wires
@@ -183,6 +189,7 @@ fn parse_proxy_group_inner(
             // warn on the inert probe fields instead of ignoring silently.
             warn_inert_health_fields("select", &config.name, config);
             let mut group = SelectorGroup::new_with_providers(&config.name, proxies, slots)
+                .with_provider_usage(usage)
                 .with_display(group_display(config));
             if let Some(store) = selector_store {
                 group = group.with_store(store.clone());
@@ -190,6 +197,7 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "url-test" => {
+            validate_group_chain_url(config)?;
             let tolerance = config.tolerance.unwrap_or(150);
             let group = UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
                 .with_runtime_options(
@@ -197,20 +205,26 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
+                .with_chain_url(config.chain_url.clone())
+                .with_provider_usage(usage)
                 .with_display(group_display(config));
             Ok(Arc::new(group))
         }
         "fallback" => {
+            validate_group_chain_url(config)?;
             let group = FallbackGroup::new_with_providers(&config.name, proxies, slots)
                 .with_runtime_options(
                     crate::group_health_url(config).to_owned(),
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
+                .with_chain_url(config.chain_url.clone())
+                .with_provider_usage(usage)
                 .with_display(group_display(config));
             Ok(Arc::new(group))
         }
         "load-balance" => {
+            validate_group_chain_url(config)?;
             #[cfg(feature = "adaptive")]
             let (strategy, default_status) = {
                 let adaptive = adaptive_options(config)?;
@@ -245,6 +259,8 @@ fn parse_proxy_group_inner(
                             .clone()
                             .unwrap_or_else(|| default_status.to_owned()),
                     )
+                    .with_chain_url(config.chain_url.clone())
+                    .with_provider_usage(usage)
                     .with_display(group_display(config)),
             ))
         }
@@ -257,6 +273,18 @@ fn parse_proxy_group_inner(
         }
         _ => Err(format!("unsupported group type: {}", config.group_type)),
     }
+}
+
+fn validate_group_chain_url(config: &crate::raw::RawProxyGroup) -> std::result::Result<(), String> {
+    if let Some(chain_url) = config.chain_url.as_deref() {
+        if !meowz_proxy::health::is_valid_probe_url(chain_url) {
+            return Err(format!(
+                "group '{}': invalid chain-url '{chain_url}' (expected http:// or https:// URL)",
+                config.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Warn-once for each health-check field present on a group type that
@@ -272,19 +300,20 @@ fn parse_proxy_group_inner(
 fn warn_inert_health_fields(group_type: &str, name: &str, config: &crate::raw::RawProxyGroup) {
     for (field, present) in [
         ("url", config.url.is_some()),
+        ("chain-url", config.chain_url.is_some()),
         ("interval", config.interval.is_some()),
         ("lazy", config.lazy.is_some()),
         ("tolerance", config.tolerance.is_some()),
         ("expected-status", config.expected_status.is_some()),
     ] {
         if present {
-            // `tolerance` is `url-test`-only even upstream — the sweep
-            // note would wrongly imply upstream honors it here.
-            let note = if field == "tolerance" {
-                " (upstream: `tolerance` is a `url-test`-only field)"
-            } else {
-                " (upstream: sweeps static members of all group types since \
-                 mihomo 90bf158; meowz does not — Class B ADR-0002)"
+            let note = match field {
+                "tolerance" => " (upstream: `tolerance` is a `url-test`-only field)",
+                "chain-url" => " (only automatic groups acting as a dialer-proxy probe chains)",
+                _ => {
+                    " (upstream: sweeps static members of all group types since \
+                     mihomo 90bf158; meow does not — Class B ADR-0002)"
+                }
             };
             tracing::warn!(
                 group = name,

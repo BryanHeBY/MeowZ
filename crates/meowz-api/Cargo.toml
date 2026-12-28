@@ -22,6 +22,9 @@ api-tls = ["dep:boring", "dep:tokio-boring", "dep:socket2", "axum/http2"]
 probe = ["dep:rand"]
 embedded-runtime = []
 listener-tun = ["meowz-listener/listener-tun"]
+# Runtime `POST /upgrade/ui` dashboard download + unzip (forwarded from
+# meowz `full`; excluded from `minimal` per ADR-0007 size caps).
+external-ui-download = ["meowz-config/external-ui-download"]
 
 [dependencies]
 meowz-common = { workspace = true }

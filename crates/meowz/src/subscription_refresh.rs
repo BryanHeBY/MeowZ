@@ -336,6 +336,7 @@ pub async fn run_loop_with_revision(
                             .collect();
                         let selection = tunnel.selection_backing();
                         let dns_cell = tunnel.dns_outbound_cell();
+                        let direct_policy = tunnel.direct_policy_cell();
                         move || {
                             // The runtime variant attaches the tunnel's
                             // selection backing so a `select` group in the
@@ -346,7 +347,7 @@ pub async fn run_loop_with_revision(
                             // provider set still loads fresh and is swapped
                             // into the live registry only once validated
                             // (issue #533).
-                            meowz_config::rebuild_from_raw_runtime(
+                            meowz_config::rebuild_from_raw_runtime_with_direct_policy(
                                 &candidate,
                                 Some(&resolver),
                                 &proxy_providers,
@@ -354,6 +355,9 @@ pub async fn run_loop_with_revision(
                                 &provider_dialer_registry,
                                 &selection,
                                 &dns_cell,
+                                None,
+                                Some(&direct_policy),
+                                None,
                             )
                         }
                     })

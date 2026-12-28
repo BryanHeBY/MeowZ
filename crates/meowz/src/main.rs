@@ -1477,9 +1477,9 @@ async fn run(
     // Android installed it unconditionally before proxy-server resolution
     // moved cross-platform; gating it on `dns.enable` there would resurrect
     // that loop for `dns.enable: false` configs (the very case
-    // `socket_protect::resolve_addrs` warns about). The stub upstream is a
-    // worse resolver than the OS one, but a reachable one beats a lookup that
-    // deadlocks against the tunnel carrying it.
+    // `socket_protect::resolve_addrs` warns about). With `dns.enable: false`,
+    // `config.dns.resolver` is `Resolver::new_system`, which queries platform
+    // nameservers over protected sockets instead of a hardcoded public IP.
     const VPN_PLATFORM: bool = cfg!(any(target_os = "android", target_os = "ios"));
     if config.dns.enabled || VPN_PLATFORM {
         meowz_common::set_host_resolver(Arc::new(
@@ -1494,7 +1494,10 @@ async fn run(
 
     // Share the DNS config's resolver slot so runtime `set_resolver` swaps
     // reach the map's DIRECT adapters built from this slot (issue #514).
-    let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    let tunnel = Tunnel::new_with_policy(
+        Arc::clone(&config.dns.resolver_slot),
+        config.direct_policy.clone(),
+    );
     #[cfg(all(target_os = "linux", feature = "listener-tun"))]
     let hold_api_tun_until_ready = !config.tun.enable
         && !config
@@ -1847,7 +1850,8 @@ async fn run(
                     let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
                         .with_sniffer(Arc::clone(&sniffer_runtime))
                         .with_auth(Arc::clone(&auth))
-                        .with_lan_acl(Arc::clone(&config.listeners.lan_acl))
+                        .with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot))
+                        .with_client_acl(nl.client_acl.clone())
                         .with_max_connections(nl.max_connections)
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
                         .with_route_override(nl.route_override.clone())
@@ -1908,7 +1912,8 @@ async fn run(
                         .with_udp(*udp, std::time::Duration::from_secs(*udp_timeout))
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
                         .with_transparent(*transparent)
-                        .with_route_override(nl.route_override.clone());
+                        .with_route_override(nl.route_override.clone())
+                        .with_client_acl(nl.client_acl.clone());
                     // Firewall rules and the UDP TPROXY socket are fallible
                     // setup — run them eagerly so a failure can't drop the
                     // bound TCP socket inside a detached task (issue #641).
@@ -1975,6 +1980,7 @@ async fn run(
                             .with_max_connections(nl.max_connections)
                             .with_tcp_keepalive(config.listeners.tcp_keepalive)
                             .with_route_override(nl.route_override.clone())
+                            .with_client_acl(nl.client_acl.clone())
                             // The UDP relay socket binds inside the
                             // listener — the TCP listen socket's mark
                             // can't reach it.
@@ -2054,7 +2060,8 @@ async fn run(
                     let listener = WireGuardListener::new(tunnel.clone(), spec, nl.name.clone())
                         .with_max_connections(nl.max_connections)
                         .with_sniffer(Arc::clone(&sniffer_runtime))
-                        .with_route_override(nl.route_override.clone());
+                        .with_route_override(nl.route_override.clone())
+                        .with_client_acl(nl.client_acl.clone());
                     let name = nl.name.clone();
                     named_activation.launch_tracked(index, move || match listener.spawn(socket) {
                         Ok(guard) => Some(tokio::spawn(async move {
@@ -2093,7 +2100,8 @@ async fn run(
                         Ok(l) => std::sync::Arc::new(
                             l.with_max_connections(nl.max_connections)
                                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                                .with_route_override(nl.route_override.clone()),
+                                .with_route_override(nl.route_override.clone())
+                                .with_client_acl(nl.client_acl.clone()),
                         ),
                         Err(e) => {
                             listener_failed(&nl.name, &format!("invalid anytls config: {e}"));
@@ -2187,7 +2195,8 @@ async fn run(
                         Ok(l) => std::sync::Arc::new(
                             l.with_max_connections(nl.max_connections)
                                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                                .with_route_override(nl.route_override.clone()),
+                                .with_route_override(nl.route_override.clone())
+                                .with_client_acl(nl.client_acl.clone()),
                         ),
                         Err(e) => {
                             listener_failed(&nl.name, &format!("invalid vless config: {e}"));
@@ -2276,7 +2285,7 @@ async fn run(
                 if api_endpoint_servable(&config.api) {
                     // This can download and unzip. Do not arm the named TUN
                     // signal handler until this unrelated work has finished.
-                    prepare_external_ui(&config.api).await;
+                    prepare_external_ui(&config.api, &tunnel).await;
                 }
                 Ok(tcp)
             },
@@ -2326,7 +2335,7 @@ async fn run(
         // Dashboard extraction is unrelated and may be blocking; finish
         // it before installing the early handler or exposing a controller.
         if api_endpoint_servable(&config.api) {
-            prepare_external_ui(&config.api).await;
+            prepare_external_ui(&config.api, &tunnel).await;
         }
         startup_sigterm_receiver(&mut startup_sigterm)?;
     }
@@ -2371,12 +2380,12 @@ async fn run(
         if api_endpoint_servable(&config.api) {
             #[cfg(all(target_os = "linux", feature = "listener-tun"))]
             if !named_was_prepared && !default_tun_startup_armed {
-                prepare_external_ui(&config.api).await;
+                prepare_external_ui(&config.api, &tunnel).await;
             }
             #[cfg(not(all(target_os = "linux", feature = "listener-tun")))]
-            prepare_external_ui(&config.api).await;
+            prepare_external_ui(&config.api, &tunnel).await;
             let api_server = std::sync::Arc::new(
-                ApiServer::new_with_ui_name(
+                ApiServer::new_with_lan_acl(
                     tunnel.clone(),
                     config.api.external_controller,
                     config.api.secret.clone(),
@@ -2398,6 +2407,7 @@ async fn run(
                         Arc::new(move |cfg| supervisor.reconcile(cfg))
                             as meowz_api::routes::NtpReconcile
                     }),
+                    Arc::clone(&config.listeners.lan_acl_slot),
                 )
                 .with_config_revision(config_revision.clone())
                 .with_listener_status(named_activation.status()),
@@ -3005,7 +3015,7 @@ async fn named_listener_status_tracks_only_running_tasks() {
     .unwrap();
 }
 
-async fn prepare_external_ui(api: &meowz_config::ApiConfig) {
+async fn prepare_external_ui(api: &meowz_config::ApiConfig, _tunnel: &Tunnel) {
     if let (Some(url), Some(dir)) = (&api.external_ui_url, &api.external_ui) {
         let download_dir = match api.external_ui_name.as_deref() {
             Some(name) => dir.join(name),
@@ -3019,8 +3029,21 @@ async fn prepare_external_ui(api: &meowz_config::ApiConfig) {
                 not(any(target_os = "ios", target_os = "android"))
             ))]
             {
-                if let Err(e) =
-                    meowz_config::external_ui::download_external_ui(url, &download_dir).await
+                let routed =
+                    match meowz_api::external_ui::resolve_download_proxy(_tunnel, url).await {
+                        Ok(routed) => routed,
+                        Err(e) => {
+                            warn!("failed to route external-ui download from {url}: {e:#}");
+                            return;
+                        }
+                    };
+                let proxy = routed.as_ref().map(|(p, _)| p);
+                if let Err(e) = meowz_config::external_ui::download_external_ui_with_proxy(
+                    url,
+                    &download_dir,
+                    proxy,
+                )
+                .await
                 {
                     warn!("failed to download external-ui from {url}: {e:#}");
                 }
