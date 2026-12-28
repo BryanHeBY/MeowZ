@@ -499,6 +499,7 @@ fn vless_reality_named_listener(
                 limit_fallback_upload: RealityLimitFallback::default(),
                 limit_fallback_download: RealityLimitFallback::default(),
                 mimic: meowz_common::VlessRealityMimicSpec::default(),
+                require_x25519_mlkem768: false,
             }),
             udp: true,
             addresses,
