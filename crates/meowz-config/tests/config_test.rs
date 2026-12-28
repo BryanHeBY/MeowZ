@@ -4847,10 +4847,7 @@ strict-bogus-key: 1
             rules: Some(Vec::new()),
             module: Some(Vec::new()),
             script: Some(serde_saphyr::from_str("[]").unwrap()),
-            mitm: Some(
-                serde_saphyr::from_str("{ca-p12-file: ca.p12, ca-passphrase-file: ca.pass}")
-                    .unwrap(),
-            ),
+            mitm: Some(serde_saphyr::from_str("{ca-p12: dGVzdA==, ca-passphrase: test}").unwrap()),
             rule_providers: Some(Default::default()),
             sub_rules: Some(Default::default()),
             subscriptions: Some(Vec::new()),
@@ -6963,6 +6960,13 @@ rules: ["MATCH,smart"]
         .any(|spec| spec.group_name == "smart" && spec.interval_secs == 600 && spec.lazy));
     assert!(specs
         .iter()
+        .any(|spec| spec.group_name == "legacy" && spec.interval_secs == 300 && spec.lazy));
+    let eager = meowz_config::extract_health_check_specs_with_default(
+        cfg.raw.proxy_groups.as_deref().unwrap(),
+        false,
+    );
+    assert!(eager
+        .iter()
         .any(|spec| spec.group_name == "legacy" && spec.interval_secs == 300 && !spec.lazy));
     assert!(!specs.iter().any(|spec| spec.group_name == "passive"));
 }
@@ -7073,8 +7077,8 @@ async fn external_ui_resolves_against_cache_dir_without_fusing_name() {
 #[tokio::test]
 async fn openwrt_default_config_validates_and_binds_loopback_controller() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../openwrt/meow/files/config.yaml");
-    let content = std::fs::read_to_string(&path).expect("read openwrt/meow/files/config.yaml");
+        .join("../../openwrt/meowz/files/config.yaml");
+    let content = std::fs::read_to_string(&path).expect("read openwrt/meowz/files/config.yaml");
     let raw: meowz_config::raw::RawConfig =
         serde_saphyr::from_str(&content).expect("parse openwrt config.yaml");
     assert_eq!(raw.external_controller.as_deref(), Some("127.0.0.1:9090"));

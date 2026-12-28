@@ -285,8 +285,28 @@ impl Args {
     }
 }
 
+impl Args {
+    fn config_path(&self) -> String {
+        let Some(dir) = &self.directory else {
+            return self.config.clone();
+        };
+        meowz_common::set_home_dir(PathBuf::from(dir));
+        PathBuf::from(dir)
+            .join(&self.config)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Read the public signing CA from a local profile for meowz-cli
+    #[cfg(feature = "surge-module-core")]
+    MitmCa {
+        /// Generate a missing signing identity in the profile
+        #[arg(long)]
+        generate: bool,
+    },
     /// Evaluate a trusted local HTTP hook against a JSON fixture
     #[cfg(all(
         feature = "surge-module",
@@ -782,26 +802,7 @@ fn run_application_inner(
     #[cfg(unix)]
     raise_nofile_limit();
 
-    // Propagate -d to the process-wide home directory so all resource-path
-    // helpers (default_geoip_path, default_asn_path, default_geosite_path, …)
-    // resolve under that directory instead of $XDG_CONFIG_HOME/meowz.
-    if let Some(dir) = &args.directory {
-        meowz_common::set_home_dir(std::path::PathBuf::from(dir));
-    }
-
-    let config_path = if let Some(dir) = &args.directory {
-        let config = std::path::Path::new(&args.config);
-        if config.is_absolute() {
-            args.config.clone()
-        } else {
-            std::path::Path::new(dir)
-                .join(config)
-                .to_string_lossy()
-                .to_string()
-        }
-    } else {
-        args.config.clone()
-    };
+    let config_path = args.config_path();
 
     if args.test {
         // Validate config only — spin up a minimal runtime for the async load.

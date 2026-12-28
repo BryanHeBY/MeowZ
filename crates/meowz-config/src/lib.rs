@@ -2471,17 +2471,7 @@ pub async fn load_raw_config_with_revision(
         .await
         .map_err(|e| anyhow::anyhow!("failed to read config file {path}: {e}"))?;
     let revision = ConfigFileRevision::from_bytes(Path::new(path), &bytes);
-    // Strip an optional UTF-8 BOM, which YAML 1.2 permits but some
-    // editors (especially on Windows) leave behind.
-    let bytes = bytes
-        .strip_prefix(b"\xEF\xBB\xBF")
-        .unwrap_or(bytes.as_slice());
-    let content = std::str::from_utf8(bytes).map_err(|e| {
-        anyhow::anyhow!(
-            "config file {path} is not valid UTF-8 at byte {}: {e}. Re-save the file with UTF-8 encoding.",
-            e.valid_up_to()
-        )
-    })?;
+    let content = persist::decode_config_utf8(path, &bytes)?;
     Ok((parse_raw_yaml(content)?, revision))
 }
 
@@ -2713,8 +2703,10 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     let raw = meowz_common::yaml::run_on_parse_stack(
         content,
         |doc| -> Result<raw::RawConfig, anyhow::Error> {
-            let root: yaml_tree::SpannedNode =
-                serde_saphyr::from_str_with_options(doc, yaml_options())?;
+            // Nearby lines can contain the inline signing key and passphrase.
+            let mut options = yaml_options();
+            options.with_snippet = false;
+            let root: yaml_tree::SpannedNode = serde_saphyr::from_str_with_options(doc, options)?;
             yaml_tree::deserialize_config(&root, doc).map_err(Into::into)
         },
     )

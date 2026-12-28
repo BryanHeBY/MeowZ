@@ -2,15 +2,16 @@
 
 `meowz-cli` controls a running MeowZ instance from a shell or a script. It talks to the
 [REST API](../reference/rest-api) that `external-controller` serves, so it
-works with any MeowZ that has the API on: a service, a desktop GUI's core, a
-router. It starts and stops nothing.
+works with any meowz that has the API on: a service, a desktop GUI's core, a
+router. [MITM certificate commands](#mitm-certificates) and local script tests
+run offline through the sibling `meowz` executable.
 
 The desktop release archives (Windows, macOS, and Linux glibc and musl on x86_64
 and aarch64) ship it beside `meowz`, with its [agent skill](#agent-skill) in
 `skills/meowz-cli/`. From a checkout:
 
 ```bash
-cargo build --release -p meowz-cli
+cargo build --release -p meowz -p meowz-cli
 ./target/release/meowz-cli --help
 ```
 
@@ -88,6 +89,7 @@ older unit for MeowZ to publish there.
 | `group test G` | Delay-test every member of a group |
 | `proxy list` / `show P` / `test P` | Proxies, provider members included; one proxy's delay history; a delay test |
 | `chain-health P DIALER` | Which members of a group can carry a proxy as its `dialer-proxy`, see [below](#checking-a-dialer-proxy-chain) |
+| `mitm generate` / `export FILE` / `install` | Manage the signing CA of a [local profile](#mitm-certificates) with `-f FILE` |
 | `rule list` | Rules in match order, with their index |
 | `conn list` / `show ID` | Open connections with the rule and route; one connection with its notes |
 | `conn close ID…` / `--all` | Close connections by id or unique id prefix, or all of them |
@@ -137,6 +139,26 @@ What a change does:
   nothing to probe with (test its nodes one by one with `proxy test`).
 - `subscription list` shows only the scheme and host of each URL: the rest
   usually carries an access token.
+
+## MITM certificates
+
+Use the sibling `meowz` binary from the same release, built with `surge-module-core` or `full`. These commands read a trusted local profile offline. Supply `-f` or `MEOWZ_CONFIG` even when the daemon is running. Use the same path and `-d` directory as the daemon.
+
+```bash
+meowz-cli -f ./config.yaml mitm generate
+meowz-cli -f ./config.yaml mitm export meowz.crt
+meowz-cli -f ./config.yaml mitm install
+```
+
+- **Generate** creates a P-256 signing CA when both credentials are absent. It writes the Base64-encoded PKCS#12 to `mitm.ca-p12` and a random passphrase to `mitm.ca-passphrase`, adding the `mitm` section if needed. It reuses a valid CA and stops on incomplete or invalid credentials. Reload the profile after generation to activate configured HTTPS modules and scripts.
+- **Export** writes the public certificate in PEM format to a new file. Use `curl --cacert meowz.crt` to trust this CA for one request, or transfer the public certificate to another test client.
+- **Install** adds the public CA to the local trust store. macOS uses the current user's default keychain with SSL trust. Windows installs self-signed CAs in the current user's Trusted Root Certification Authorities store. Linux requires a self-signed CA, administrator access and a matching system trust directory and refresh tool (Debian, openSUSE, Red Hat or Arch layout). For an intermediate CA on Windows or Linux, use `export` and configure its chain separately. Applications with their own CA store may require a separate import.
+
+Keep the profile and its `.bak` backup private. The profile contains both the signing key and its passphrase. Windows keeps a reusable empty `.meowz.lock` file beside the profile to coordinate saves.
+
+Each command prints the certificate's SHA-256 fingerprint. Use `--json` for the `sha256` and `generated` fields.
+
+For `meowz -d /etc/meowz -f config.yaml`, run `meowz-cli -f config.yaml mitm -d /etc/meowz install`. Use an absolute profile path when installing as another user.
 
 ## Checking a dialer-proxy chain
 

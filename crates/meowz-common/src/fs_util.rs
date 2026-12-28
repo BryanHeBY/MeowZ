@@ -7,6 +7,11 @@
 //! orphan one — which is why cleanup is a best-effort sweep at the next
 //! open/write rather than a guarantee.
 
+#[cfg(windows)]
+mod owner_security;
+#[cfg(windows)]
+pub use owner_security::OwnerSecurity;
+
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::Path;
@@ -171,6 +176,19 @@ pub fn try_lock_exclusive(file: &File) -> Result<(), TryLockError> {
     }
 }
 
+/// Blocking exclusive lock for serialized saves. Use the same Android
+/// advisory lock primitive as non-blocking profile writers.
+pub fn lock_exclusive(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        flock_wait(file, libc::LOCK_EX)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        file.lock()
+    }
+}
+
 /// Blocking shared advisory file lock.
 ///
 /// Uses `flock(2)` directly on Android to stay consistent with
@@ -178,7 +196,7 @@ pub fn try_lock_exclusive(file: &File) -> Result<(), TryLockError> {
 pub fn lock_shared(file: &File) -> io::Result<()> {
     #[cfg(target_os = "android")]
     {
-        flock_shared(file)
+        flock_wait(file, libc::LOCK_SH)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -206,11 +224,11 @@ fn flock_try_exclusive(file: &File) -> Result<(), TryLockError> {
 }
 
 #[cfg(any(target_os = "android", all(unix, test)))]
-fn flock_shared(file: &File) -> io::Result<()> {
+fn flock_wait(file: &File, operation: libc::c_int) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let fd = file.as_raw_fd();
     loop {
-        let rc = unsafe { libc::flock(fd, libc::LOCK_SH) };
+        let rc = unsafe { libc::flock(fd, operation) };
         if rc == 0 {
             return Ok(());
         }
@@ -403,8 +421,8 @@ mod tests {
 
         let shared_a = open();
         let shared_b = open();
-        flock_shared(&shared_a).expect("first shared lock succeeds");
-        flock_shared(&shared_b).expect("second shared lock coexists");
+        flock_wait(&shared_a, libc::LOCK_SH).expect("first shared lock succeeds");
+        flock_wait(&shared_b, libc::LOCK_SH).expect("second shared lock coexists");
         let contender = open();
         assert!(matches!(
             flock_try_exclusive(&contender),

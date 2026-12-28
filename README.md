@@ -47,7 +47,7 @@ Mihomo-style configurations continue to work. Starting in 1.0.1, fresh installat
 
 ### Modules and HTTP inspection
 
-Full builds support [Surge modules](docs/specs/surge-modules.md), HTTP rewrites and authenticated capture controls. Only use profiles and scripts you trust. Hook execution uses QuickJS-NG on Linux and JavaScriptCore on macOS. These are separate from Android app integration.
+Full builds support [Surge modules](docs/specs/surge-modules.md), HTTP rewrites and authenticated capture controls. Only use profiles and scripts you trust. Hook execution uses QuickJS-NG on Linux and JavaScriptCore on macOS. Use the [local profile CLI](website/guide/meowz-cli.md#mitm-certificates) to generate or export a certificate. Only the explicit install command can change the system trust store. These operations are separate from Android app integration.
 
 ### Proxy Groups
 - **Selector** -- Manual proxy selection via REST API or web UI

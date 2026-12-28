@@ -242,3 +242,18 @@ pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig)
 
     disk
 }
+
+pub(crate) fn decode_config_utf8<'a>(
+    path: &str,
+    bytes: &'a [u8],
+) -> Result<&'a str, anyhow::Error> {
+    // Strip an optional UTF-8 BOM, which YAML 1.2 permits but some
+    // editors (especially on Windows) leave behind.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    std::str::from_utf8(bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "config file {path} is not valid UTF-8 at byte {}: {e}. Re-save the file with UTF-8 encoding.",
+            e.valid_up_to()
+        )
+    })
+}

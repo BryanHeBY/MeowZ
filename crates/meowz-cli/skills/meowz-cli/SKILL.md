@@ -2,19 +2,32 @@
 name: meowz-cli
 description: Inspect and control a running MeowZ engine from the shell with meowz-cli. Use when the user asks why traffic goes where it goes, which node a proxy group uses, to switch a group's node or the routing mode, to look at or close connections, to test node delays, to query or flush DNS, to update providers or subscriptions, to read the logbook or follow the log, or to reload the config.
 license: MIT
-compatibility: Needs the meowz-cli binary and a running MeowZ engine with external-controller set.
+compatibility: Controller commands need a running meowz with external-controller. Local certificate and script tests use the sibling meowz executable.
 ---
 
 # meowz-cli
 
-`meowz-cli` talks to a running MeowZ instance over its REST API (the `external-controller`).
-It never starts or stops MeowZ; every command is one or a few HTTP requests.
+`meowz-cli` talks to a running meowz over its REST API (the `external-controller`).
+Local MITM CA commands and script tests also work offline.
 `meowz-cli --help` and `meowz-cli <command> --help` list every option.
 
 If `meowz-cli` is not on PATH, use the one that ships with this skill, two
 directories above its folder: `<dir>/meowz-cli` (`meowz-cli.exe` on Windows)
 beside `<dir>/skills/meowz-cli/`. The folder may be a link; go up from its
 real path (`cd <folder> && pwd -P`), not from the link.
+
+## Local MITM certificate
+
+Use the trusted local profile and the same path spelling and home directory as the daemon.
+Generate writes the Base64 PKCS#12 and passphrase directly to `mitm.ca-p12` and `mitm.ca-passphrase`.
+Keep the profile and its backup private. Reload the edited profile.
+Only install when the user asks to change local trust. The public PEM can also be used with curl.
+
+```bash
+meowz-cli -f ./config.yaml mitm generate
+meowz-cli -f config.yaml mitm -d /etc/meowz export meowz.crt
+meowz-cli -f ./config.yaml mitm install
+```
 
 ## Connecting
 
