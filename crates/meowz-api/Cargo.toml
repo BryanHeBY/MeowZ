@@ -26,7 +26,11 @@ listener-tun = ["meowz-listener/listener-tun"]
 # meowz `full`; excluded from `minimal` per ADR-0007 size caps).
 external-ui-download = ["meowz-config/external-ui-download"]
 
+[build-dependencies]
+zstd = { workspace = true }
+
 [dependencies]
+zstd = { workspace = true }
 meowz-common = { workspace = true }
 meowz-tunnel = { workspace = true }
 meowz-transport = { workspace = true, features = ["tls"] }
