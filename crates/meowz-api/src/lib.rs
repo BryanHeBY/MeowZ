@@ -9,6 +9,8 @@ pub mod cors;
 #[cfg(feature = "embedded-runtime")]
 pub mod embedded_runtime;
 pub mod endpoint;
+pub mod external_ui;
+pub use external_ui::ExternalUiConfig;
 pub mod log_stream;
 mod logbook;
 #[cfg(feature = "probe")]
@@ -29,7 +31,6 @@ use meowz_tunnel::Tunnel;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
@@ -469,6 +470,54 @@ impl ApiServer {
         provider_dialer_registry: meowz_proxy::dialer::ProxyRegistry,
         ntp_reconcile: Option<routes::NtpReconcile>,
     ) -> Self {
+        Self::new_with_ui_name(
+            tunnel,
+            listen_addr,
+            secret,
+            cors,
+            config_path,
+            raw_config,
+            log_tx,
+            proxy_providers,
+            rule_providers,
+            rule_provider_refresh,
+            proxy_provider_refresh,
+            listeners,
+            external_ui,
+            None,
+            dns_server,
+            provider_dialer_registry,
+            ntp_reconcile,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "startup wiring funnel: every arg is an independently owned \
+                  runtime handle assembled in main; bundling them into a \
+                  params struct would only rename the same arity"
+    )]
+    pub fn new_with_ui_name(
+        tunnel: Tunnel,
+        listen_addr: Option<SocketAddr>,
+        secret: Option<String>,
+        cors: meowz_config::ApiCorsConfig,
+        config_path: Option<String>,
+        raw_config: Arc<RwLock<RawConfig>>,
+        log_tx: broadcast::Sender<LogMessage>,
+        proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>>,
+        rule_providers: Arc<RwLock<HashMap<String, Arc<RuleProvider>>>>,
+        rule_provider_refresh: Arc<meowz_config::rule_provider_refresh::RefreshSupervisor>,
+        proxy_provider_refresh: Arc<
+            meowz_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor,
+        >,
+        listeners: Vec<NamedListener>,
+        external_ui: Option<&std::path::Path>,
+        external_ui_name: Option<&str>,
+        dns_server: Arc<RwLock<Option<routes::DnsServerHandle>>>,
+        provider_dialer_registry: meowz_proxy::dialer::ProxyRegistry,
+        ntp_reconcile: Option<routes::NtpReconcile>,
+    ) -> Self {
         Self {
             listen_addr,
             listener_status: None,
@@ -484,7 +533,7 @@ impl ApiServer {
                 rule_provider_refresh,
                 proxy_provider_refresh,
                 listeners,
-                external_ui: resolve_external_ui(external_ui),
+                external_ui: resolve_external_ui(external_ui, external_ui_name),
                 traffic_feed: Default::default(),
                 dns_server,
                 ui_storage: Default::default(),
@@ -666,14 +715,24 @@ impl ApiServer {
     }
 }
 
-/// Validate the configured external-UI directory. Returns the path only when
-/// it exists as a directory; otherwise logs a warning and falls back to the
-/// built-in panel (issue #223).
-fn resolve_external_ui(dir: Option<&std::path::Path>) -> Option<PathBuf> {
+/// Validate the configured external-UI root directory. Returns an
+/// [`ExternalUiConfig`] only when `dir` exists as a directory; otherwise logs
+/// a warning with the resolved path and falls back to the built-in panel.
+fn resolve_external_ui(
+    dir: Option<&std::path::Path>,
+    default_subdir: Option<&str>,
+) -> Option<ExternalUiConfig> {
     let dir = dir?;
     if dir.is_dir() {
         info!("Serving external Web UI from {}", dir.display());
-        Some(dir.to_path_buf())
+        let default_subdir = default_subdir
+            .filter(|s| !s.is_empty())
+            .filter(|s| meowz_config::validate_external_ui_name(Some(s)).is_ok())
+            .map(str::to_owned);
+        Some(ExternalUiConfig {
+            root: dir.to_path_buf(),
+            default_subdir,
+        })
     } else {
         warn!(
             "external-ui directory {} not found; serving the built-in panel instead",

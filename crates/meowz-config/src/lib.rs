@@ -1443,6 +1443,46 @@ pub fn validate_external_ui_name(name: Option<&str>) -> Result<(), anyhow::Error
     Ok(())
 }
 
+/// Normalize a validated `external-ui-name` to `/`-separated normal segments
+/// (trimming trailing slashes) so URLs and filesystem joins stay consistent.
+fn normalize_external_ui_name(name: Option<&str>) -> Option<String> {
+    let name = name.filter(|s| !s.is_empty())?;
+    let parts: Vec<&str> = std::path::Path::new(name)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Resolve `external-ui` against `cache_dir` (which prefers `-d`, then the
+/// config file's directory, then XDG home) rather than the process CWD.
+fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> PathBuf {
+    let path = PathBuf::from(base);
+    if path.is_absolute() {
+        return path;
+    }
+    let primary = match cache_dir {
+        Some(dir) => dir.join(&path),
+        None => meowz_common::resolved_home_dir().join(&path),
+    };
+    // Backwards-compatibility fallback when `-d` was not specified and the user
+    // launched from a working directory containing a pre-extracted `external-ui`
+    // while `primary` does not exist yet. Auto-download still targets `primary`
+    // when neither exists on disk.
+    if meowz_common::meow_home_dir().is_none() && !primary.is_dir() && path.is_dir() {
+        path
+    } else {
+        primary
+    }
+}
+
 /// Validate a TUN section against the candidate DNS configuration before
 /// committing a reload or stopping the current listener.
 pub fn parse_tun_config_with_dns(
@@ -2189,12 +2229,14 @@ pub struct ApiConfig {
     /// `external-controller-cors` resolved for serving.
     pub cors: ApiCorsConfig,
     pub secret: Option<String>,
-    /// Resolved directory of static files for a third-party web UI, served at
-    /// `/ui` in place of the built-in panel. `None` keeps the built-in panel.
-    /// Already joined with `external-ui-name` when that was set (issue #223).
+    /// Resolved root directory of static files for a third-party web UI,
+    /// mounted at `/ui/` in place of the built-in panel. `None` keeps the
+    /// built-in panel.
     pub external_ui: Option<PathBuf>,
-    /// Download URL recorded from `external-ui-url`; auto-download is not
-    /// performed, but it is surfaced in a warning when the directory is absent.
+    /// Validated relative sub-directory under `external_ui` (e.g. `metacubexd`).
+    pub external_ui_name: Option<String>,
+    /// Zip archive URL from `external-ui-url` used to populate the target UI
+    /// directory when absent or empty.
     pub external_ui_url: Option<String>,
 }
 
@@ -4559,7 +4601,14 @@ fn materialize_proxy_providers(
     for (name, def) in raw_map {
         let mut inherited: Option<String> = None;
         if let Some(provider) = live.get(name) {
-            if provider.matches_def(def, ipv6, global_fp) {
+            // Escalating `strict: false` -> `strict: true` on `PUT /configs`
+            // must not reuse a local (`inline` / `file`) provider that was
+            // only ingested leniently — otherwise malformed nodes warn-skipped
+            // during lenient load would commit under `strict: true` even though
+            // the next boot and `-t` reject them.
+            let strict_reuse_ok =
+                !strict || !provider.is_local_vehicle() || provider.is_strictly_validated();
+            if strict_reuse_ok && provider.matches_def(def, ipv6, global_fp) {
                 out.insert(name.clone(), Arc::clone(provider));
                 continue;
             }
@@ -5618,6 +5667,24 @@ fn rebuild_from_raw_impl(
                     node.get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("<unnamed>")
+                );
+            }
+        }
+    }
+    for (provider_name, provider) in &candidate_providers {
+        if !provider.is_local_vehicle() {
+            continue;
+        }
+        for proxy in provider.proxies() {
+            let Some(block) = proxy.rematch_action().and_then(|a| a.sub_rule) else {
+                continue;
+            };
+            if !block.is_empty() && !sub_rules.contains_key(block) {
+                warn!(
+                    provider = %provider_name,
+                    "rematch '{}': target-sub-rule '{block}' is not a declared \
+                     sub-rules block — flows selecting it fall back to the main rules",
+                    proxy.name()
                 );
             }
         }
@@ -10999,18 +11066,12 @@ async fn build_config_inner(
 
     // API config
     validate_external_ui_name(raw.external_ui_name.as_deref())?;
+    let external_ui_name = normalize_external_ui_name(raw.external_ui_name.as_deref());
     let external_ui = raw
         .external_ui
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|base| {
-            let mut dir = PathBuf::from(base);
-            // mihomo nests the actual files under `external-ui-name` when present.
-            if let Some(name) = raw.external_ui_name.as_deref().filter(|s| !s.is_empty()) {
-                dir.push(name);
-            }
-            dir
-        });
+        .map(|base| resolve_external_ui_dir(base, cache_dir));
     // `external-controller-{tls,unix,pipe}` keep their strings: `-t` must
     // validate shape only, and each is resolved at endpoint bind (like
     // upstream, which never parses them into SockAddrs). `""` disables.
@@ -11066,6 +11127,7 @@ async fn build_config_inner(
         cors: ApiCorsConfig::from_raw(raw.external_controller_cors.as_ref()),
         secret: raw.secret.clone(),
         external_ui,
+        external_ui_name,
         external_ui_url: raw
             .external_ui_url
             .as_deref()

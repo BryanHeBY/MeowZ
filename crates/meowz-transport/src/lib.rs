@@ -175,10 +175,10 @@ pub fn enable_raw_passthrough(stream: &mut dyn Stream) -> bool {
 }
 
 /// Switch a TLS stream's reads, one-way, to the raw transport under it
-/// (XTLS-Vision DIRECT).  Plaintext already decrypted from the current
-/// record is returned first.  `false` if the stream cannot switch (see
-/// [`supports_raw_passthrough`]) or refuses because bytes past the
-/// switch point were already buffered inside TLS.
+/// (XTLS-Vision DIRECT). Plaintext already decrypted from the current record is
+/// returned first. Returns `false` if the stream cannot switch (see
+/// [`supports_raw_passthrough`]), if [`enable_bulk_read`] is already active, or
+/// if bytes past the switch point were already buffered inside TLS.
 pub fn enable_raw_read_passthrough(stream: &mut dyn Stream) -> bool {
     #[cfg(feature = "tls")]
     {
@@ -222,6 +222,72 @@ pub fn enable_raw_write_passthrough(stream: &mut dyn Stream) -> bool {
 
     let _ = stream;
     false
+}
+
+/// Opt in to multi-record bulk decryption per `poll_read` on a TLS/REALITY
+/// stream once the caller guarantees [`enable_raw_read_passthrough`] will
+/// never be requested on this connection (for example after Vision's
+/// `PaddingCommand::End`, or on non-Vision TLS connections).
+pub fn enable_bulk_read(stream: &mut dyn Stream) -> bool {
+    #[cfg(feature = "tls")]
+    {
+        let any = stream.as_any_mut();
+        #[cfg(feature = "reality")]
+        {
+            if let Some(reality) = any.downcast_mut::<reality_tls::RealityTlsStream>() {
+                return reality.enable_bulk_read();
+            }
+        }
+        if let Some(boring) = any.downcast_mut::<tls::boring_stream::BoringTlsStream>() {
+            return boring.enable_bulk_read();
+        }
+    }
+
+    let _ = stream;
+    false
+}
+
+/// Owned, lock-free read and write halves returned by [`try_split_stream`].
+pub type SplitStream = (
+    Box<dyn AsyncRead + Unpin + Send>,
+    Box<dyn AsyncWrite + Unpin + Send>,
+);
+
+/// Side-effect-free predicate reporting whether [`try_split_stream`] can split
+/// `stream` into independent read and write halves without locking.
+pub fn can_split_stream(stream: &dyn Stream) -> bool {
+    let any = stream.as_any();
+    #[cfg(all(feature = "tls", feature = "reality"))]
+    if let Some(reality) = any.downcast_ref::<reality_tls::RealityTlsStream>() {
+        return reality.can_split();
+    }
+    any.is::<tokio::net::TcpStream>()
+}
+
+/// Split `stream` into lock-free read and write halves when its transport layer
+/// keeps read and write state disjoint (`TcpStream`, `RealityTlsStream`).
+/// Returns `Err(stream)` untouched when the stream cannot be split.
+pub fn try_split_stream(
+    stream: Box<dyn Stream>,
+) -> std::result::Result<SplitStream, Box<dyn Stream>> {
+    // Deref explicitly: `Box<dyn Stream>` itself implements `Stream` via the
+    // blanket impl, so `stream.as_any()` / `stream.into_any()` without `(*stream)`
+    // / `<dyn Stream>::into_any` would inspect the `Box` type instead of the inner stream.
+    if (*stream).as_any().is::<tokio::net::TcpStream>() {
+        let tcp = <dyn Stream>::into_any(stream)
+            .downcast::<tokio::net::TcpStream>()
+            .expect("type checked above");
+        let (r, w) = tcp.into_split();
+        return Ok((Box::new(r), Box::new(w)));
+    }
+    #[cfg(all(feature = "tls", feature = "reality"))]
+    if (*stream).as_any().is::<reality_tls::RealityTlsStream>() {
+        let reality = <dyn Stream>::into_any(stream)
+            .downcast::<reality_tls::RealityTlsStream>()
+            .expect("type checked above");
+        return reality.into_split();
+    }
+    Err(stream)
 }
 
 /// A transport layer that wraps an inner [`Stream`] and produces a new one.

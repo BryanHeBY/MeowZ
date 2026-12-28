@@ -52,7 +52,47 @@ pub trait WriteBytes: Unpin {
     fn want_write_headroom(&self) -> usize {
         0
     }
+
+    /// Optional recycled buffer from the transport's return pool. Callers that
+    /// produce `BytesMut` slabs for `poll_write_bytes` check this before
+    /// allocating so cross-thread consumers can return written slabs instead of
+    /// dropping large allocations into the allocator.
+    fn take_write_buf(&mut self, _min_cap: usize) -> Option<BytesMut> {
+        None
+    }
+
+    /// `true` when this writer recycles uniquely-owned `BytesMut` slabs back
+    /// into [`Self::take_write_buf`]. Callers may then move exhausted slabs
+    /// whole (avoiding `Arc` promotion and stale producer refcounts); writers
+    /// without a pool keep `false` so callers can `split_to` and `try_reclaim`
+    /// in place once the consumer drops its slice.
+    fn recycles_write_bufs(&self) -> bool {
+        false
+    }
 }
+
+/// Read half of a lock-free split [`ProxyConn`].
+pub trait ConnReadHalf: AsyncRead + Unpin + Send {}
+impl<T: AsyncRead + Unpin + Send> ConnReadHalf for T {}
+
+/// Write half of a lock-free split [`ProxyConn`], preserving optional
+/// [`WriteBytes`] slab-recycling and bulk-sizing hints across the split.
+pub trait ConnWriteHalf: AsyncWrite + Unpin + Send {
+    fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+        None
+    }
+
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl ConnWriteHalf for tokio::net::tcp::OwnedWriteHalf {}
+
+impl ConnWriteHalf for Box<dyn AsyncWrite + Unpin + Send> {}
+
+/// Independent read and write halves returned by [`ProxyConn::into_split`].
+pub type SplitConn = (Box<dyn ConnReadHalf>, Box<dyn ConnWriteHalf>);
 
 pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn remote_destination(&self) -> String {
@@ -83,9 +123,29 @@ pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
         None
     }
+
+    /// Preferred bulk write chunk size for `meowz-tunnel`'s relay scratch, or
+    /// `None` for the default 64 KiB bulk buffer. AEAD/framed codecs can use
+    /// this so each bulk fill aligns cleanly to whole records without trailing
+    /// runt records or outer TLS/AnyTLS batch overflow.
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether [`Self::into_split`] can separate this connection into lock-free
+    /// read and write halves right now. Wrappers with in-flight handshake or
+    /// padding state must return `false` until that phase drains.
+    fn can_split(&self) -> bool {
+        false
+    }
+
+    /// Consume this connection into independent read and write halves. Callers
+    /// must check [`Self::can_split`] first; returning `None` drops `self`.
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        None
+    }
 }
 
-// Blanket impl for TcpStream etc.
 impl ProxyConn for tokio::net::TcpStream {
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         Some(self)
@@ -98,9 +158,17 @@ impl ProxyConn for tokio::net::TcpStream {
     fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
         Some(self)
     }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        let (r, w) = (*self).into_split();
+        Some((Box::new(r), Box::new(w)))
+    }
 }
 
-// Impl for Box<dyn ProxyConn>
 impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         (**self).tcp_stream()
@@ -116,6 +184,18 @@ impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
 
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
         (**self).write_bytes()
+    }
+
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        (**self).preferred_bulk_write_size()
+    }
+
+    fn can_split(&self) -> bool {
+        (**self).can_split()
+    }
+
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        (*self).into_split()
     }
 }
 

@@ -252,13 +252,43 @@ fn split_exclude_types(raw: Option<&[String]>) -> Vec<String> {
 
 enum Vehicle {
     File(PathBuf),
-    Inline(String),
     Http {
         url: String,
         /// `None` = fetch to memory only (no containment root available for
         /// an on-disk cache; issue #429).
         cache_path: Option<PathBuf>,
     },
+    /// Operator-authored proxy list embedded directly in the config document
+    /// (`type: inline`, `payload: [...]`). Already parsed on the config parse
+    /// thread (including `<<:` merge-key expansion), so `ingest` feeds these
+    /// maps straight into node parsing without re-invoking the YAML parser.
+    /// `hash` is a deterministic same-process digest of the maps for
+    /// `content_hash` dedup.
+    Inline {
+        maps: Arc<[HashMap<String, serde_json::Value>]>,
+        hash: u64,
+    },
+}
+
+/// Payload handed from source acquisition into [`ProxyProvider::ingest`].
+/// `File` and `Http` acquire raw text (YAML or share links) that still needs
+/// parsing; `Inline` carries the maps `parse_raw_yaml` already decoded, plus
+/// their precomputed deterministic digest.
+enum FetchedPayload {
+    Text(String),
+    Inline {
+        maps: Arc<[HashMap<String, serde_json::Value>]>,
+        hash: u64,
+    },
+}
+
+impl FetchedPayload {
+    fn content_hash(&self) -> u64 {
+        match self {
+            Self::Text(text) => content_hash(text),
+            Self::Inline { hash, .. } => *hash,
+        }
+    }
 }
 
 /// mihomo's `override:` block on a proxy-provider (`OverrideSchema`),
@@ -491,15 +521,42 @@ impl ProxyProvider {
                 (Vehicle::Http { url, cache_path }, "HTTP")
             }
             "inline" => {
-                // JSON is accepted by the shared YAML ingest and preserves
-                // scalar types. No temp file, fetch, or cache is involved.
-                let payload = raw.payload.as_deref().unwrap_or_default();
-                let text = serde_json::to_string(payload)
-                    .map_err(|e| format!("proxy-provider '{name}': invalid inline payload: {e}"))?;
-                (Vehicle::Inline(text), "Inline")
+                if raw.interval.is_some_and(|i| i > 0) {
+                    return Err(format!(
+                        "proxy-provider '{name}': inline providers cannot refresh; \
+                         remove the `interval:` field (Class A per ADR-0002)"
+                    ));
+                }
+                let payload = raw
+                    .payload
+                    .as_ref()
+                    .ok_or("inline proxy-provider requires 'payload'")?;
+                if raw.url.is_some() {
+                    warn!(
+                        provider = %name,
+                        "proxy-provider 'url' has no effect on an 'inline' provider"
+                    );
+                }
+                if raw.path.is_some() {
+                    warn!(
+                        provider = %name,
+                        "proxy-provider 'path' has no effect on an 'inline' provider"
+                    );
+                }
+                let maps: Arc<[HashMap<String, serde_json::Value>]> = Arc::from(payload.as_slice());
+                let hash = inline_maps_hash(&maps);
+                (Vehicle::Inline { maps, hash }, "Inline")
             }
             t => return Err(format!("unknown proxy-provider type '{t}'")),
         };
+
+        if raw.payload.is_some() && raw.provider_type != "inline" {
+            warn!(
+                provider = %name,
+                provider_type = %raw.provider_type,
+                "proxy-provider 'payload' is only used with type 'inline' and will be ignored"
+            );
+        }
 
         let filter = compile_opt_regex(&raw.filter, "filter")?;
         let exclude_filter = compile_opt_regex(&raw.exclude_filter, "exclude-filter")?;
@@ -539,11 +596,13 @@ impl ProxyProvider {
                 ));
             }
         };
-        if download_proxy.is_some() && raw.provider_type != "http" {
+        if download_proxy.is_some() && matches!(raw.provider_type.as_str(), "file" | "inline") {
             warn!(
                 provider = %name,
-                "proxy-provider 'proxy' has no effect on a local provider — \
-                 there is no fetch to chain"
+                provider_type = %raw.provider_type,
+                "proxy-provider 'proxy' has no effect on a '{}' provider — \
+                 there is no fetch to chain",
+                raw.provider_type
             );
         }
 
@@ -647,8 +706,17 @@ impl ProxyProvider {
     /// so an interval-only change respawns the task without rebuilding the
     /// provider or refetching its payload (issue #625).
     fn def_identity(raw: &RawProxyProvider) -> RawProxyProvider {
+        // Inline providers reject `interval > 0`, so preserve any non-zero
+        // interval on inline declarations so a `PUT /configs` that adds
+        // `interval > 0` to a live inline provider fails `matches_def` and
+        // is rejected instead of silently reusing the old instance.
+        let interval = if raw.provider_type == "inline" {
+            raw.interval.filter(|&i| i > 0)
+        } else {
+            None
+        };
         RawProxyProvider {
-            interval: None,
+            interval,
             ..raw.clone()
         }
     }
@@ -758,13 +826,12 @@ impl ProxyProvider {
     ///
     /// An HTTP fetch also returns the plan usage the response reported in
     /// its `subscription-userinfo` header.
-    async fn fetch_source(&self) -> Result<(String, Option<SubscriptionUserinfo>), String> {
+    async fn fetch_source(&self) -> Result<(FetchedPayload, Option<SubscriptionUserinfo>), String> {
         let registry = &self.dialer_registry;
         match &self.vehicle {
-            Vehicle::Inline(text) => Ok((text.clone(), None)),
             Vehicle::File(path) => tokio::fs::read_to_string(path)
                 .await
-                .map(|text| (text, None))
+                .map(|text| (FetchedPayload::Text(text), None))
                 .map_err(|e| {
                     format!(
                         "proxy-provider '{}': failed to read {:?}: {}",
@@ -803,8 +870,15 @@ impl ProxyProvider {
                     .and_then(SubscriptionUserinfo::parse);
                 let text = String::from_utf8(response.body)
                     .map_err(|e| format!("response body is not UTF-8: {e}"))?;
-                Ok((text, userinfo))
+                Ok((FetchedPayload::Text(text), userinfo))
             }
+            Vehicle::Inline { maps, hash } => Ok((
+                FetchedPayload::Inline {
+                    maps: Arc::clone(maps),
+                    hash: *hash,
+                },
+                None,
+            )),
         }
     }
 
@@ -820,9 +894,12 @@ impl ProxyProvider {
     /// may still be rejected (see [`Self::initial_load_blocking`]) — the
     /// rejection itself is already reported, and the provider might never
     /// be committed under this name.
-    async fn fetch_content(&self, record_failure: bool) -> Result<(String, Source), String> {
+    async fn fetch_content(
+        &self,
+        record_failure: bool,
+    ) -> Result<(FetchedPayload, Source), String> {
         let e = match self.fetch_source().await {
-            Ok((text, userinfo)) => return Ok((text, Source::Fetched(userinfo))),
+            Ok((payload, userinfo)) => return Ok((payload, Source::Fetched(userinfo))),
             Err(e) => e,
         };
         // Before the first route map is published a `proxy:` name cannot
@@ -835,9 +912,9 @@ impl ProxyProvider {
                 warn!(provider = %self.name, error = %e, "HTTP provider fetch failed, trying cache");
                 read_cache(cache_path.as_deref(), &self.name)
                     .await
-                    .map(|text| (text, Source::Cache))
+                    .map(|text| (FetchedPayload::Text(text), Source::Cache))
             }
-            Vehicle::File(_) | Vehicle::Inline(_) => Err(e),
+            Vehicle::File(_) | Vehicle::Inline { .. } => Err(e),
         }
     }
 
@@ -916,14 +993,14 @@ impl ProxyProvider {
 
     async fn ingest(
         &self,
-        content: String,
+        content: FetchedPayload,
         source: Source,
         ech: EchResolution,
         record: bool,
         scope: CommitScope<'_>,
     ) -> Result<bool, anyhow::Error> {
         let strict = self.strict.load(Ordering::Relaxed);
-        let hash = content_hash(&content);
+        let hash = content.content_hash();
         let from_remote = matches!(source, Source::Fetched(_));
         if *self.content_hash.lock() == Some((hash, strict))
             && !self.ech_pending.load(Ordering::Relaxed)
@@ -932,7 +1009,9 @@ impl ProxyProvider {
             if let Source::Fetched(userinfo) = source {
                 let now = SystemTime::now();
                 self.fetched_remote.store(true, Ordering::Relaxed);
-                self.touch_cache(content, now).await;
+                if let FetchedPayload::Text(text) = content {
+                    self.touch_cache(text, now).await;
+                }
                 self.set_updated_at(now);
                 if self.set_userinfo(userinfo) {
                     self.persist_userinfo(userinfo).await;
@@ -943,10 +1022,17 @@ impl ProxyProvider {
             }
             return Ok(false);
         }
-        let (proxies, ech_resolved) = self.parse_proxies(&content, ech).await?;
+        let (proxies, ech_resolved) = match &content {
+            FetchedPayload::Text(text) => self.parse_proxies(text, ech).await?,
+            FetchedPayload::Inline { maps, .. } => {
+                self.parse_proxy_maps(maps.to_vec(), ech).await?
+            }
+        };
         match source {
             Source::Fetched(userinfo) => {
-                self.write_cache(content.clone()).await;
+                if let FetchedPayload::Text(ref text) = content {
+                    self.write_cache(text.clone()).await;
+                }
                 self.set_userinfo(userinfo);
                 self.persist_userinfo(userinfo).await;
             }
@@ -960,9 +1046,10 @@ impl ProxyProvider {
         self.commit(proxies, scope);
         *self.content_hash.lock() = Some((hash, strict));
         self.load_failed.store(false, Ordering::Release);
-        // Committed bytes are retained for a fingerprint-only rebuild to
-        // re-parse — the content counterpart of the hash above.
-        *self.last_payload.lock() = Some(content);
+        *self.last_payload.lock() = match content {
+            FetchedPayload::Text(text) => Some(text),
+            FetchedPayload::Inline { .. } => None,
+        };
         self.ech_pending.store(!ech_resolved, Ordering::Relaxed);
         if from_remote {
             if ech_resolved {
@@ -1048,7 +1135,13 @@ impl ProxyProvider {
             }
         };
         if let Err(e) = self
-            .ingest(content, Source::Cache, EchResolution::Resolve, true, scope)
+            .ingest(
+                FetchedPayload::Text(content),
+                Source::Cache,
+                EchResolution::Resolve,
+                true,
+                scope,
+            )
             .await
         {
             warn!(provider = %self.name, path = ?path, error = %e, "ignoring unparseable provider cache");
@@ -1061,10 +1154,27 @@ impl ProxyProvider {
         true
     }
 
-    /// Local payloads are operator-authored and can be validated during
-    /// synchronous materialize without downloading third-party bytes.
+    /// `true` when this provider's payload is operator-authored local content
+    /// (`file:` or `inline:`) — the vehicles whose payloads are validated
+    /// synchronously during materialize and stay fail-closed under `strict`.
     pub(crate) fn is_local_vehicle(&self) -> bool {
-        matches!(self.vehicle, Vehicle::File(_) | Vehicle::Inline(_))
+        matches!(self.vehicle, Vehicle::File(_) | Vehicle::Inline { .. })
+    }
+
+    /// `true` when this provider embeds its proxy list inline in the config
+    /// document (`type: inline`).
+    pub(crate) fn is_inline_vehicle(&self) -> bool {
+        matches!(self.vehicle, Vehicle::Inline { .. })
+    }
+
+    /// `true` when the live payload was ingested under `strict: true`.
+    ///
+    /// Used during `PUT /configs` reload reuse: escalating top-level
+    /// `strict: false` -> `strict: true` must not reuse a local (`inline` /
+    /// `file`) provider that previously warn-skipped malformed nodes in
+    /// lenient mode.
+    pub(crate) fn is_strictly_validated(&self) -> bool {
+        matches!(*self.content_hash.lock(), Some((_, true)))
     }
 
     /// The startup fetch for a provider without a usable cache. An unsupported
@@ -1236,7 +1346,7 @@ impl ProxyProvider {
                     rt.block_on(async {
                         let _generation = self.refresh_lock.lock().await;
                         self.ingest(
-                            content,
+                            FetchedPayload::Text(content),
                             Source::Cache,
                             EchResolution::Defer,
                             false,
@@ -1325,7 +1435,6 @@ impl ProxyProvider {
         content: &str,
         ech: EchResolution,
     ) -> Result<(Vec<Arc<dyn Proxy>>, bool), anyhow::Error> {
-        let strict = self.strict.load(Ordering::Relaxed);
         // `<<:` merge keys expand under `MergeKeyPolicy::Merge` (the
         // shared ingest-options default) — remote payloads legitimately
         // carry anchors, and an unexpanded merge would silently drop the
@@ -1339,7 +1448,16 @@ impl ProxyProvider {
         // airports answer a `mihomo` User-Agent with base64-encoded
         // `ss://`/`vmess://`/... links instead of YAML, and mihomo's
         // provider parser has the same fallback (`convert.ConvertsV2Ray`).
-        let mut proxy_maps = parse_payload_maps(content)?;
+        let proxy_maps = parse_payload_maps(content)?;
+        self.parse_proxy_maps(proxy_maps, ech).await
+    }
+
+    async fn parse_proxy_maps(
+        &self,
+        mut proxy_maps: Vec<HashMap<String, serde_json::Value>>,
+        ech: EchResolution,
+    ) -> Result<(Vec<Arc<dyn Proxy>>, bool), anyhow::Error> {
+        let strict = self.strict.load(Ordering::Relaxed);
 
         // Pre-resolve any DNS-sourced ECH configs into inline base64 — keeps
         // `parse_proxy` itself sync. An `ech-opts.enable: true` node with no
@@ -1713,6 +1831,12 @@ impl ProxyProvider {
         // refreshes could otherwise interleave slot/derived/declared_dialers
         // from different payloads.
         let _generation = self.refresh_lock.lock().await;
+        if self.is_inline_vehicle()
+            && self.has_content()
+            && !self.ech_pending.load(Ordering::Relaxed)
+        {
+            return Ok(());
+        }
         match self.fetch_source().await {
             Ok((content, userinfo)) => {
                 match self
@@ -1942,12 +2066,12 @@ pub async fn load_proxy_providers_within(
             }
         };
         if provider.is_local_vehicle() {
-            // A `file:` payload is local, operator-authored content — it
-            // must read identically under `-t` and at boot, so it loads
-            // before the offline short-circuit below (mirroring the
+            // `file:` and `inline:` payloads are local, operator-authored
+            // content — they must load identically under `-t` and at boot, so
+            // they run before the offline short-circuit below (mirroring the
             // rule-provider `file:`/`inline:` loads, which already run
-            // offline). Its strict verdict therefore cannot differ
-            // between validation and a real start.
+            // offline). Their strict verdict therefore cannot differ between
+            // validation and a real start.
             provider.initial_load(strict).await?;
         } else if provider.load_from_cache(CommitScope::Candidate).await {
             provider.background_pending.store(true, Ordering::Relaxed);
@@ -2103,7 +2227,13 @@ enum Payload {
 async fn background_fetch_loop(provider: Weak<ProxyProvider>) {
     // A provider a config commit just created starts empty; a startup-loaded
     // one already tried its cache (this re-check is then a no-op).
+    // An inline payload is immutable in memory — `spawn_initial_fetch` only
+    // ever owes work when `materialize_proxy_providers` deferred ECH DNS
+    // pre-resolution (`ech_pending == true`). Exit immediately otherwise.
     if let Some(p) = provider.upgrade() {
+        if p.is_inline_vehicle() && !p.ech_pending.load(Ordering::Relaxed) {
+            return;
+        }
         p.load_from_cache(CommitScope::Live).await;
     }
     let mut delay = BACKGROUND_RETRY_MIN;
@@ -2115,6 +2245,13 @@ async fn background_fetch_loop(provider: Weak<ProxyProvider>) {
         let Err(e) = p.background_attempt().await else {
             return;
         };
+        if p.is_inline_vehicle() {
+            // Inline payloads are immutable in memory; never sleep and retry
+            // a failed inline attempt with backoff.
+            warn!(provider = %p.name, error = %e,
+                "inline proxy-provider background resolve failed; not retrying");
+            return;
+        }
         if p.deferred_initial.load(Ordering::Relaxed) {
             // Unresolvable against the *published* map: a config defect,
             // not an outage. The next commit retries a flagged provider.
@@ -2261,6 +2398,61 @@ fn content_hash(content: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     content.hash(&mut h);
     h.finish()
+}
+
+/// Deterministic same-process digest for pre-parsed `type: inline` node maps.
+/// Sorts map keys at every level so `HashMap` iteration order cannot perturb
+/// the hash.
+fn inline_maps_hash(maps: &[HashMap<String, serde_json::Value>]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    maps.len().hash(&mut h);
+    for map in maps {
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys.len().hash(&mut h);
+        for key in keys {
+            key.hash(&mut h);
+            hash_json_value(&map[key], &mut h);
+        }
+    }
+    h.finish()
+}
+
+fn hash_json_value<H: std::hash::Hasher>(value: &serde_json::Value, h: &mut H) {
+    use std::hash::Hash;
+    match value {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            n.hash(h);
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_json_value(item, h);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            5u8.hash(h);
+            let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            keys.len().hash(h);
+            for key in keys {
+                key.hash(h);
+                hash_json_value(&obj[key], h);
+            }
+        }
+    }
 }
 
 async fn read_cache(path: Option<&Path>, name: &str) -> Result<String, String> {
@@ -6063,5 +6255,417 @@ header:
             providers["slow"].proxies().len() == 1
         })
         .await;
+    }
+
+    fn node_map(value: serde_json::Value) -> HashMap<String, serde_json::Value> {
+        serde_json::from_value(value).expect("test node must be a JSON object")
+    }
+
+    fn raw_inline_provider(
+        payload: Option<Vec<HashMap<String, serde_json::Value>>>,
+    ) -> RawProxyProvider {
+        RawProxyProvider {
+            provider_type: "inline".to_string(),
+            url: None,
+            path: None,
+            interval: None,
+            filter: None,
+            exclude_filter: None,
+            exclude_type: None,
+            health_check: None,
+            header: None,
+            allow_external_plugin: None,
+            override_: None,
+            payload,
+            proxy: None,
+            dialer_proxy: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_provider_loads_proxies_and_reports_inline_vehicle() {
+        let raw = raw_inline_provider(Some(vec![
+            node_map(serde_json::json!({
+                "name": "node-a",
+                "type": "http",
+                "server": "127.0.0.1",
+                "port": 8080
+            })),
+            node_map(serde_json::json!({
+                "name": "node-b",
+                "type": "socks5",
+                "server": "127.0.0.1",
+                "port": 1080
+            })),
+        ]));
+        let p = ProxyProvider::new("inline-p", &raw, None, false, true, Default::default())
+            .expect("inline provider must construct without cache_dir");
+        assert_eq!(p.vehicle_type, "Inline");
+        assert!(p.is_local_vehicle());
+        assert!(p.is_inline_vehicle());
+
+        assert!(p.initial_load(true).await.unwrap());
+        let names: Vec<String> = p.proxies().iter().map(|n| n.name().to_string()).collect();
+        assert_eq!(names, vec!["node-a", "node-b"]);
+
+        // Manual refresh on an already-loaded inline provider is a clean no-op.
+        let before_ts = p.updated_at_secs();
+        p.refresh().await.expect("inline refresh must be a no-op");
+        assert_eq!(p.updated_at_secs(), before_ts);
+        assert_eq!(p.proxies().len(), 2);
+    }
+
+    #[test]
+    fn inline_provider_requires_payload_and_rejects_nonzero_interval() {
+        let missing = raw_inline_provider(None);
+        let err = ProxyProvider::new("missing", &missing, None, false, false, Default::default())
+            .err()
+            .expect("inline provider without payload must fail");
+        assert!(err.contains("requires 'payload'"), "unexpected: {err}");
+
+        let mut with_interval = raw_inline_provider(Some(vec![]));
+        with_interval.interval = Some(60);
+        let err = ProxyProvider::new(
+            "bad-interval",
+            &with_interval,
+            None,
+            false,
+            false,
+            Default::default(),
+        )
+        .err()
+        .expect("inline provider with interval > 0 must hard-error");
+        assert!(err.contains("inline providers cannot refresh"), "{err}");
+
+        // `interval: 0` is explicitly disabled and accepted.
+        let mut zero_interval = raw_inline_provider(Some(vec![]));
+        zero_interval.interval = Some(0);
+        let p = ProxyProvider::new(
+            "zero-interval",
+            &zero_interval,
+            None,
+            false,
+            true,
+            Default::default(),
+        )
+        .expect("interval: 0 on inline must succeed");
+        assert_eq!(p.vehicle_type, "Inline");
+
+        // Adding interval > 0 on reload must fail `matches_def` so the live
+        // inline provider is not silently reused past the rejection gate.
+        assert!(!p.matches_def(&with_interval, false, None));
+    }
+
+    #[tokio::test]
+    async fn inline_provider_stray_path_not_containment_checked() {
+        let mut raw = raw_inline_provider(Some(vec![node_map(serde_json::json!({
+            "name": "n1",
+            "type": "http",
+            "server": "127.0.0.1",
+            "port": 8080
+        }))]));
+        raw.path = Some("../../etc/passwd".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        let map = HashMap::from([("inline-p".to_string(), raw)]);
+        validate_paths(&map, Some(dir.path()))
+            .expect("stray path on inline proxy-provider must not fail containment");
+        let loaded = load_proxy_providers(&map, Some(dir.path()), false, true, &Default::default())
+            .await
+            .expect("inline provider with stray path must load");
+        assert_eq!(loaded["inline-p"].proxies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn inline_provider_strict_vs_lenient_and_filters_override() {
+        // Strict mode fails closed on a malformed node in operator-authored inline payload.
+        let bad = raw_inline_provider(Some(vec![
+            node_map(serde_json::json!({
+                "name": "ok-node",
+                "type": "http",
+                "server": "127.0.0.1",
+                "port": 8080
+            })),
+            node_map(serde_json::json!({
+                "name": "broken",
+                "type": "vless",
+                "server": "127.0.0.1",
+                "port": 443,
+                "uuid": "not-a-uuid"
+            })),
+        ]));
+        let map = HashMap::from([("bad".to_string(), bad.clone())]);
+        let err = load_proxy_providers(&map, None, false, true, &Default::default())
+            .await
+            .err()
+            .expect("strict mode must reject malformed inline node");
+        assert!(err.to_string().contains("bad"), "{err}");
+
+        // Lenient mode skips the broken node and keeps the valid sibling.
+        let loaded = load_proxy_providers(&map, None, false, false, &Default::default())
+            .await
+            .expect("lenient mode must tolerate malformed inline node");
+        let names: Vec<String> = loaded["bad"]
+            .proxies()
+            .iter()
+            .map(|n| n.name().to_string())
+            .collect();
+        assert_eq!(names, vec!["ok-node"]);
+
+        // Filters and overrides apply to inline payloads identically to file/http.
+        let mut filtered = raw_inline_provider(Some(vec![
+            node_map(serde_json::json!({
+                "name": "keep-me",
+                "type": "http",
+                "server": "127.0.0.1",
+                "port": 8080
+            })),
+            node_map(serde_json::json!({
+                "name": "drop-me",
+                "type": "socks5",
+                "server": "127.0.0.1",
+                "port": 1080
+            })),
+        ]));
+        filtered.filter = Some("^keep".to_string());
+        filtered.override_ = Some(HashMap::from([(
+            "additional-prefix".to_string(),
+            serde_json::json!("[IN] "),
+        )]));
+        let p = ProxyProvider::new("filt", &filtered, None, false, true, Default::default())
+            .expect("filtered inline provider must build");
+        assert!(p.initial_load_blocking(true).unwrap());
+        let names: Vec<String> = p.proxies().iter().map(|n| n.name().to_string()).collect();
+        assert_eq!(names, vec!["[IN] keep-me"]);
+    }
+
+    #[tokio::test]
+    async fn inline_provider_rejects_scalar_payload_items_at_yaml_parse() {
+        for (case, payload_yaml) in [
+            (
+                "string share-link item",
+                "[\"ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388#n1\"]",
+            ),
+            ("integer item", "[123]"),
+            ("boolean item", "[true]"),
+        ] {
+            let yaml = format!(
+                "\
+mode: rule
+proxy-providers:
+  bad-inline:
+    type: inline
+    payload: {payload_yaml}
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - bad-inline
+rules:
+  - MATCH,G
+"
+            );
+            let err = crate::load_config_from_str(&yaml)
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("{case}: non-mapping inline payload item must fail config parsing")
+                });
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("line ")
+                    && msg.contains("column ")
+                    && msg.contains("payload")
+                    && (msg.contains("expected mapping")
+                        || msg.contains("expected a map")
+                        || msg.contains("invalid type")),
+                "{case}: expected line:column YAML mapping diagnostic, got: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_provider_background_fetch_exits_without_retrying() {
+        // 1. Already loaded with `!ech_pending` -> exits immediately.
+        let ok_raw = raw_inline_provider(Some(vec![node_map(serde_json::json!({
+            "name": "n1",
+            "type": "http",
+            "server": "127.0.0.1",
+            "port": 8080
+        }))]));
+        let loaded = Arc::new(
+            ProxyProvider::new("ok", &ok_raw, None, false, false, Default::default()).unwrap(),
+        );
+        assert!(loaded.initial_load_blocking(false).unwrap());
+        assert!(!loaded.ech_pending.load(Ordering::Relaxed));
+        tokio::time::timeout(Duration::from_secs(1), loaded.spawn_initial_fetch())
+            .await
+            .expect("loaded inline provider with !ech_pending must exit immediately")
+            .unwrap();
+
+        // 2. Unloaded with `!ech_pending` -> exits immediately without looping.
+        let unloaded = Arc::new(
+            ProxyProvider::new("unloaded", &ok_raw, None, false, false, Default::default())
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(1), unloaded.spawn_initial_fetch())
+            .await
+            .expect("unloaded inline provider with !ech_pending must exit immediately")
+            .unwrap();
+
+        // 3. Deferred ECH (`ech_pending == true`) whose background re-parse fails
+        //    under strict mode must run at most once and exit immediately rather
+        //    than sleeping in the retry backoff loop.
+        let _serial = crate::test_support::ech_dns_serial().lock().await;
+        crate::ech_dns::ECH_LOOKUPS.store(0, Ordering::Relaxed);
+        let failing_ech = raw_inline_provider(Some(vec![
+            node_map(serde_json::json!({
+                "name": "ech-node",
+                "type": "direct",
+                "server": "inline-failure.invalid",
+                "ech-opts": { "enable": true }
+            })),
+            node_map(serde_json::json!({
+                "name": "broken",
+                "type": "vless",
+                "server": "127.0.0.1",
+                "port": 443,
+                "uuid": "not-a-uuid"
+            })),
+        ]));
+        let p = Arc::new(
+            ProxyProvider::new(
+                "ech-fail",
+                &failing_ech,
+                None,
+                false,
+                false,
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        assert!(p.initial_load_blocking(false).unwrap());
+        assert!(p.ech_pending.load(Ordering::Relaxed));
+        // Flip to strict so the background resolve fails parsing deterministically.
+        p.set_strict(true);
+        tokio::time::timeout(Duration::from_secs(2), p.spawn_initial_fetch())
+            .await
+            .expect("failing inline background attempt must exit immediately without backoff sleep")
+            .unwrap();
+        assert_eq!(
+            crate::ech_dns::ECH_LOOKUPS.load(Ordering::Relaxed),
+            1,
+            "inline background loop must attempt deferred ECH resolve at most once"
+        );
+    }
+
+    #[test]
+    fn inline_maps_hash_is_deterministic_across_map_insertion_order() {
+        let mut a = HashMap::new();
+        a.insert("name".to_string(), serde_json::json!("n1"));
+        a.insert("type".to_string(), serde_json::json!("http"));
+        a.insert(
+            "opts".to_string(),
+            serde_json::json!({ "b": 2, "a": [1, true, null, "x"] }),
+        );
+
+        let mut b = HashMap::new();
+        b.insert(
+            "opts".to_string(),
+            serde_json::json!({ "a": [1, true, null, "x"], "b": 2 }),
+        );
+        b.insert("type".to_string(), serde_json::json!("http"));
+        b.insert("name".to_string(), serde_json::json!("n1"));
+
+        assert_eq!(inline_maps_hash(&[a]), inline_maps_hash(&[b]));
+    }
+
+    #[tokio::test]
+    async fn inline_provider_with_rematch_node_loads_and_warns_on_undeclared_target_sub_rule() {
+        let valid_yaml = r#"
+mode: rule
+proxies:
+  - name: exit-a
+    type: http
+    server: 127.0.0.1
+    port: 8080
+proxy-providers:
+  MODE_HOME:
+    type: inline
+    payload:
+      - name: MODE_HOME_ADAPTER
+        type: rematch
+        target-sub-rule: HOME_RULES
+proxy-groups:
+  - name: Mode
+    type: select
+    proxies:
+      - Home
+  - name: Home
+    type: select
+    hidden: true
+    proxies: []
+    use:
+      - MODE_HOME
+sub-rules:
+  HOME_RULES:
+    - MATCH,exit-a
+rules:
+  - MATCH,Mode
+"#;
+        let warnings = crate::test_support::WarnCapture::start();
+        let cfg = crate::load_config_from_str(valid_yaml)
+            .await
+            .expect("config with inline rematch proxy-provider must load");
+        assert!(cfg.proxy_providers.contains_key("MODE_HOME"));
+        assert_eq!(cfg.proxy_providers["MODE_HOME"].vehicle_type, "Inline");
+        assert_eq!(cfg.proxy_providers["MODE_HOME"].proxies().len(), 1);
+        assert!(cfg.proxies.contains_key("Home"));
+        assert!(cfg.proxies.contains_key("Mode"));
+        let valid_logs = warnings.take();
+        assert!(
+            !valid_logs.contains("is not a declared sub-rules block"),
+            "declared sub-rules block must not warn; got: {valid_logs}"
+        );
+
+        let typo_yaml = r#"
+mode: rule
+proxies:
+  - name: exit-a
+    type: http
+    server: 127.0.0.1
+    port: 8080
+proxy-providers:
+  MODE_HOME:
+    type: inline
+    payload:
+      - name: MODE_HOME_ADAPTER
+        type: rematch
+        target-sub-rule: TYPO_RULES
+proxy-groups:
+  - name: Mode
+    type: select
+    proxies:
+      - Home
+  - name: Home
+    type: select
+    hidden: true
+    proxies: []
+    use:
+      - MODE_HOME
+sub-rules:
+  HOME_RULES:
+    - MATCH,exit-a
+rules:
+  - MATCH,Mode
+"#;
+        let _cfg = crate::load_config_from_str(typo_yaml)
+            .await
+            .expect("typo'd target-sub-rule warns rather than failing load");
+        let typo_logs = warnings.take();
+        assert!(
+            typo_logs.contains("target-sub-rule 'TYPO_RULES' is not a declared sub-rules block"),
+            "expected undeclared target-sub-rule warning for inline provider; got: {typo_logs}"
+        );
     }
 }

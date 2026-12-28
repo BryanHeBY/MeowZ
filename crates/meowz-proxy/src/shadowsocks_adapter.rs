@@ -506,7 +506,12 @@ impl SsCore {
     /// (possibly plugin-wrapped) stream to this server. Every TCP dial goes
     /// through here, so every SS connection gets [`SsConn`]'s handling of
     /// the deferred request header.
-    fn ss_conn<T>(&self, transport: T, addr: Address) -> Box<dyn ProxyConn>
+    fn ss_conn_with_write_bytes<T>(
+        &self,
+        transport: T,
+        addr: Address,
+        wb_view: Option<crate::shadowsocks_fast::InnerWriteBytesView<T>>,
+    ) -> Box<dyn ProxyConn>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
@@ -519,13 +524,14 @@ impl SsCore {
             // re-rolls on collision — what upstream
             // `CryptoStream::from_stream` passes for the AEAD category.
             self.context.generate_nonce(method, &mut salt, true);
-            let fast = crate::shadowsocks_fast::SsFastStream::new(
+            let fast = crate::shadowsocks_fast::SsFastStream::new_with_write_bytes(
                 transport,
                 method,
                 self.server_config.key(),
                 &salt,
                 Arc::clone(&self.context),
                 &addr,
+                wb_view,
             );
             return Box::new(SsConn::new(fast, method));
         }
@@ -538,6 +544,13 @@ impl SsCore {
             ),
             method,
         ))
+    }
+
+    fn ss_conn<T>(&self, transport: T, addr: Address) -> Box<dyn ProxyConn>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
+        self.ss_conn_with_write_bytes(transport, addr, None)
     }
 
     /// Dial a raw (or plugin-transported) TCP stream to the SS server and
@@ -668,7 +681,13 @@ impl SsCore {
                     }
                 }
                 .map_err(|e| MeowZError::io_with("ss tcp connect", e))?;
-                Ok(self.ss_conn(tcp, addr))
+                Ok(self.ss_conn_with_write_bytes(
+                    tcp,
+                    addr,
+                    Some(|s: &mut Box<dyn meowz_transport::Stream>| {
+                        crate::dialer::stream_write_bytes(&mut **s)
+                    }),
+                ))
             }
             PluginKind::External(_) => {
                 // SIP003 plugin subprocess: ``tcp_external_addr`` returns the
@@ -696,7 +715,13 @@ impl SsCore {
         addr: Address,
     ) -> Result<Box<dyn ProxyConn>> {
         match &self.plugin {
-            PluginKind::None => Ok(self.ss_conn(stream, addr)),
+            PluginKind::None => Ok(self.ss_conn_with_write_bytes(
+                stream,
+                addr,
+                Some(|s: &mut Box<dyn meowz_transport::Stream>| {
+                    crate::dialer::stream_write_bytes(&mut **s)
+                }),
+            )),
             #[cfg(feature = "ss-obfs")]
             PluginKind::Obfs(obfs) => {
                 let stream = match obfs.clone() {
@@ -1099,6 +1124,7 @@ struct SsConn<S> {
     /// Mux.Cool frames) takes less than a large first payload. The header
     /// alone is short enough for any transport to take whole.
     coalesce: bool,
+    preferred_bulk_write: Option<usize>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
@@ -1107,6 +1133,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
             inner,
             header: HeaderState::Deferred(None),
             coalesce: method != CipherKind::NONE,
+            preferred_bulk_write: crate::shadowsocks_fast::is_aead_v1(method)
+                .then_some(crate::shadowsocks_fast::SS_PREFERRED_BULK_WRITE),
         }
     }
 
@@ -1238,7 +1266,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ProxyConn for SsConn<S> {}
+trait SsConnInnerSplit {
+    fn can_split_inner(&self) -> bool {
+        false
+    }
+
+    fn into_split_inner(self) -> Option<meowz_common::SplitConn>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+
+impl<S: 'static> SsConnInnerSplit for crate::shadowsocks_fast::SsFastStream<S> {
+    fn can_split_inner(&self) -> bool {
+        self.can_split()
+    }
+
+    fn into_split_inner(self) -> Option<meowz_common::SplitConn> {
+        self.into_split()
+    }
+}
+
+impl<S> SsConnInnerSplit for ProxyClientStream<S> {}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + SsConnInnerSplit + 'static> ProxyConn
+    for SsConn<S>
+{
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        self.preferred_bulk_write
+    }
+
+    fn can_split(&self) -> bool {
+        matches!(self.header, HeaderState::Done) && self.inner.can_split_inner()
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meowz_common::SplitConn> {
+        if !matches!(self.header, HeaderState::Done) {
+            return None;
+        }
+        self.inner.into_split_inner()
+    }
+}
 
 /// Per-association SIP022 client session for AEAD-2022 UDP (§3.2.2).
 ///

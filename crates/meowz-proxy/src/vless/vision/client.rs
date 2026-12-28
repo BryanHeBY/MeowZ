@@ -173,8 +173,6 @@ impl VisionConn {
         }
     }
 
-    /// One-shot `first_write_ms` marker — the first caller payload bytes
-    /// accepted by the inner stream (deferred VLESS header included).
     fn note_first_write(&mut self) {
         if !self.logged_first_write {
             self.logged_first_write = true;
@@ -185,8 +183,6 @@ impl VisionConn {
         }
     }
 
-    /// One-shot `first_read_ms` marker — the first server bytes delivered
-    /// to the caller.
     fn note_first_read(&mut self) {
         if !self.logged_first_read {
             self.logged_first_read = true;
@@ -413,6 +409,8 @@ impl AsyncRead for VisionConn {
                             )));
                         }
                         tracing::debug!("XTLS Vision direct passthrough enabled");
+                    } else if command == PaddingCommand::End {
+                        meowz_transport::enable_bulk_read(&mut *this.inner.inner);
                     }
                     this.reader.complete_frame(command);
                 }
@@ -469,7 +467,21 @@ impl AsyncWrite for VisionConn {
 
 impl Unpin for VisionConn {}
 
-impl ProxyConn for VisionConn {}
+impl ProxyConn for VisionConn {
+    fn can_split(&self) -> bool {
+        self.reader.phase() == PaddingReadPhase::Through
+            && !self.write_padding
+            && self.write_pending.is_none()
+            && self.inner.can_split()
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meowz_common::SplitConn> {
+        if !self.can_split() {
+            return None;
+        }
+        Box::new(self.inner).into_split()
+    }
+}
 
 #[cfg(test)]
 mod tests {

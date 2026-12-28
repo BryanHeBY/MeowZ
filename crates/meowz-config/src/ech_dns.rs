@@ -77,6 +77,12 @@ async fn system_nameservers() -> Vec<SocketAddr> {
 pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
     #[cfg(test)]
     ECH_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A deterministic failure for the inline-provider retry test. It tests
+    // the number of attempts, not the host's resolver or its timeout.
+    #[cfg(test)]
+    if name == "inline-failure.invalid" {
+        return Err("test ECH lookup failed".into());
+    }
     let nameservers = system_nameservers().await;
     #[allow(
         unused_mut,

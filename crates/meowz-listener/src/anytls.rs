@@ -6,7 +6,7 @@
 //! AnyTLS auth preface (`SHA256(password)` + padding) against the multi-user
 //! table → v1/v2 session. Every SYN'd logical stream carries a SOCKS-serialized
 //! destination: ordinary destinations route through
-//! [`route_inbound_tcp`] like every other inbound; exactly
+//! [`route_inbound_tcp_conn`] like every other inbound; exactly
 //! `sp.v2.udp-over-tcp.arpa:0` opens a UoT v2 association whose packets
 //! route through the tunnel's UDP machinery (`pre_handle_metadata` →
 //! `resolve_udp_dst` → `dial_udp`) — never a direct dial.
@@ -20,7 +20,7 @@ use meowz_anytls::session::{Session, StreamIo};
 use meowz_anytls::uot;
 use meowz_anytls::util::{authenticate_user, AnyTlsError, UserMap};
 use meowz_common::{ConnType, Metadata, Network, TcpKeepaliveConfig};
-use meowz_tunnel::{route_inbound_tcp, Tunnel};
+use meowz_tunnel::{route_inbound_tcp_conn, Tunnel};
 use smol_str::SmolStr;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -285,7 +285,7 @@ impl AnytlsListener {
                 let acceptor = Arc::clone(acceptor);
                 let tls = match tokio::time::timeout_at(
                     deadline,
-                    tokio_boring::accept(&acceptor, stream),
+                    tokio_boring::accept(&acceptor, BufferedTcpIo::new(stream)),
                 )
                 .await
                 {
@@ -305,7 +305,7 @@ impl AnytlsListener {
                         return;
                     }
                 };
-                Box::new(tls)
+                Box::new(BufferedServerTls::new(tls))
             }
             None => Box::new(stream),
         };
@@ -340,61 +340,43 @@ impl AnytlsListener {
             }
         };
 
-        let (session, mut stream_rx) = Session::new_inbound(io, Arc::clone(&self.padding));
-        let runner = {
-            let session = Arc::clone(&session);
-            tokio::spawn(async move { session.run_server().await })
-        };
         let inner = Arc::clone(self.tunnel.inner());
-        let in_name = self.name.clone();
-        let route_override = self.route_override.clone();
-        let user: SmolStr = user.into();
-        let session_end = Arc::clone(&session);
-        let dispatch = tokio::spawn(async move {
-            // Every per-stream task the session spawns lives in ONE
-            // supervision set: when the session dies, `JoinSet::abort_all`
-            // retires the handlers (they drop their `Arc<Stream>` and
-            // unblock) instead of leaking dials past connection teardown.
-            let mut children = tokio::task::JoinSet::new();
-            loop {
-                while children.try_join_next().is_some() {}
-                tokio::select! {
-                    biased;
-                    // Reap ahead of admission and cap live JoinSet tasks at
-                    // `STREAM_ACCEPT_QUEUE` so rapid SYN/FIN churn cannot
-                    // outrun reaping and grow `children` past the 128 cap (N02).
-                    _ = children.join_next(), if !children.is_empty() => {}
-                    stream = stream_rx.recv(), if children.len() < Session::STREAM_ACCEPT_QUEUE => match stream {
-                        Some(stream) => {
-                            let session = Arc::clone(&session);
-                            let inner = Arc::clone(&inner);
-                            let ctx = FlowCtx {
-                                peer,
-                                in_name: in_name.clone(),
-                                in_port,
-                                user: user.clone(),
-                                route_override: route_override.clone(),
-                            };
-                            children.spawn(async move {
-                                handle_stream(stream, session, inner, ctx).await;
-                            });
-                        }
-                        None => break,
-                    },
-                }
-            }
-            // Admission closed (session teardown dropped its sender):
-            // cancel every in-flight handler and WAIT for the cleanup —
-            // dropping a JoinSet only *requests* cancellation.
-            children.abort_all();
-            while children.join_next().await.is_some() {}
+        let flow_ctx = Arc::new(FlowCtx {
+            peer,
+            in_name: self.name.clone(),
+            in_port,
+            user: user.into(),
+            route_override: self.route_override.clone(),
         });
-        // Await the session's death; `run_server`'s teardown drops the
-        // accept sender, ending the dispatch loop above — so JOIN it
-        // rather than abort: its exit is what retires the children.
-        let _ = runner.await;
-        let _ = session_end.close().await;
-        let _ = dispatch.await;
+        // Bounded per-session stream concurrency (N02): `recv_loop` acquires a
+        // permit synchronously and spawns `handle_stream` directly after the
+        // current TLS read batch finishes decoding, eliminating the extra
+        // `mpsc` + dispatcher task hop while preserving exact teardown draining.
+        let stream_slots = Arc::new(Semaphore::new(Session::STREAM_ACCEPT_QUEUE));
+        let session = Session::new_inbound_with_spawner(
+            io,
+            Arc::clone(&self.padding),
+            Arc::clone(&stream_slots),
+            move |stream, weak_session, permit| {
+                let Some(session) = weak_session.upgrade() else {
+                    return;
+                };
+                let inner = Arc::clone(&inner);
+                let ctx = Arc::clone(&flow_ctx);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_stream(stream, session, inner, ctx).await;
+                });
+            },
+        );
+        // Drive the session until teardown, then close (which evicts all live
+        // streams and triggers every handler's `died` arm) and wait for all
+        // in-flight handlers to release their concurrency permits.
+        session.run_server().await;
+        let _ = session.close().await;
+        let _ = stream_slots
+            .acquire_many(Session::STREAM_ACCEPT_QUEUE as u32)
+            .await;
     }
 }
 
@@ -431,7 +413,7 @@ async fn handle_stream(
     stream: Arc<meowz_anytls::session::Stream>,
     session: Arc<Session>,
     inner: Arc<meowz_tunnel::TunnelInner>,
-    ctx: FlowCtx,
+    ctx: Arc<FlowCtx>,
 ) {
     let _owner = StreamOwner(Arc::clone(&stream));
     let stream_id = stream.id();
@@ -467,7 +449,7 @@ async fn handle_stream_inner(
     stream: Arc<meowz_anytls::session::Stream>,
     session: Arc<Session>,
     inner: Arc<meowz_tunnel::TunnelInner>,
-    ctx: FlowCtx,
+    ctx: Arc<FlowCtx>,
 ) {
     let FlowCtx {
         peer,
@@ -475,21 +457,32 @@ async fn handle_stream_inner(
         in_port,
         user,
         route_override,
-    } = &ctx;
+    } = &*ctx;
     let stream_id = stream.id();
-    let mut io = StreamIo(Arc::clone(&stream));
-    let dest = match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, uot::read_socks_addr(&mut io))
-        .await
-    {
-        Ok(Ok(d)) => d,
-        Ok(Err(e)) => {
+    let mut io = StreamIo::new(Arc::clone(&stream));
+    let dest = match io.try_read_socks_addr() {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, uot::read_socks_addr(&mut io))
+                .await
+            {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => {
+                    if !uot::is_eof(&e) {
+                        debug!("anytls stream {stream_id}: bad destination: {e}");
+                    }
+                    return;
+                }
+                Err(_) => {
+                    debug!("anytls stream {stream_id}: destination read timed out");
+                    return;
+                }
+            }
+        }
+        Err(e) => {
             if !uot::is_eof(&e) {
                 debug!("anytls stream {stream_id}: bad destination: {e}");
             }
-            return;
-        }
-        Err(_) => {
-            debug!("anytls stream {stream_id}: destination read timed out");
             return;
         }
     };
@@ -516,12 +509,13 @@ async fn handle_stream_inner(
     }
 
     // SynAck ordering (spec §4): exactly one empty SynAck to a v2+ peer,
-    // queued after destination validation and BEFORE any rule lookup or
-    // dial — a blocked route must never reorder it behind stream data.
-    // `handshake_success` checks the stream instance is still live so a
-    // recycled SID can't be ACK'd under a stale handler, and awaits the
-    // queue admission so the invariant is deterministic. No frame to v1.
-    if let Err(e) = session.handshake_success(&stream).await {
+    // admitted to the session's single FIFO after destination validation and
+    // BEFORE any rule lookup or dial — a blocked route must never reorder it
+    // behind stream data. `enqueue_handshake_success` checks the stream
+    // instance is still live and hands the writer an owner token so a recycled
+    // SID can't be ACK'd under a stale handler (F05), without blocking dial
+    // startup on a wire flush. No frame to v1.
+    if let Err(e) = session.enqueue_handshake_success(&stream).await {
         debug!("anytls stream {stream_id}: synack: {e}");
         return;
     }
@@ -540,11 +534,10 @@ async fn handle_stream_inner(
                 "anytls stream {stream_id}: {peer} -> {}",
                 metadata.remote_address()
             );
-            // `Box<dyn ProxyConn>`: the tunnel's downcast finds the
-            // stream's `WriteBytes` path, so relay bulk moves into a
-            // frame slot without a per-frame copy (F14).
-            let mut conn: Box<dyn meowz_common::ProxyConn> = Box::new(io);
-            route_inbound_tcp(&inner, &mut conn, metadata, &[]).await;
+            // `Box<dyn ProxyConn>`: exposes both `WriteBytes` zero-copy framing
+            // and lock-free split for Phase-2 dual-task relay.
+            let conn: Box<dyn meowz_common::ProxyConn> = Box::new(io);
+            route_inbound_tcp_conn(&inner, conn, metadata, &[]).await;
         }
         StreamTarget::Uot => {
             crate::anytls_uot::run_uot_stream(io, inner, &ctx).await;
@@ -553,9 +546,6 @@ async fn handle_stream_inner(
     }
 }
 
-/// Map a parsed SOCKS destination + connection context into `Metadata`
-/// for the tunnel (same shape as the shadowsocks builder, `conn_type`
-/// `Anytls` and the authenticated `in_user` stamped).
 fn build_tcp_metadata(
     dest: &uot::UotAddr,
     peer: SocketAddr,
@@ -587,9 +577,9 @@ fn build_tcp_metadata(
     metadata
 }
 
-/// The conn half a `type: anytls` preamble authenticates — BoringSSL's
-/// `SslStream<TcpStream>` in TLS mode, the bare `TcpStream` in the
-/// plaintext opt-in. `Session::new_inbound` consumes it directly.
+/// The conn half a `type: anytls` preamble authenticates — [`BufferedServerTls`]
+/// in TLS mode, the bare `TcpStream` in the plaintext opt-in.
+/// `Session::new_inbound` consumes it directly.
 pub(crate) trait InboundIo:
     tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static
 {
@@ -597,6 +587,332 @@ pub(crate) trait InboundIo:
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static> InboundIo
     for T
 {
+}
+
+const TLS_INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
+const TLS_BULK_READ_AHEAD: usize = 68 * 1024;
+const TLS_RECORD_PLAINTEXT_CAP: usize = 16 * 1024;
+const TLS_RECORD_OVERHEAD_CAP: usize = 256;
+const TLS_MAX_WRITE_BATCH: usize = 4 * TLS_RECORD_PLAINTEXT_CAP;
+
+#[derive(Debug)]
+struct BufferedTcpIo<S> {
+    inner: S,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_end: usize,
+    grow_read_buf: bool,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    write_batching: bool,
+}
+
+impl<S> BufferedTcpIo<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            read_end: 0,
+            grow_read_buf: false,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            write_batching: false,
+        }
+    }
+
+    fn has_pending_write(&self) -> bool {
+        self.write_pos < self.write_buf.len()
+    }
+
+    fn begin_write_batch(&mut self, expected_wire_bytes: usize) {
+        debug_assert!(!self.has_pending_write());
+        self.write_pos = 0;
+        self.write_buf.clear();
+        self.write_buf.reserve(expected_wire_bytes);
+        self.write_batching = true;
+    }
+
+    fn has_complete_tls_record(&self) -> bool {
+        let avail = self.read_end - self.read_pos;
+        if avail < 5 {
+            return false;
+        }
+        let body_len = u16::from_be_bytes([
+            self.read_buf[self.read_pos + 3],
+            self.read_buf[self.read_pos + 4],
+        ]) as usize;
+        avail >= 5 + body_len
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> BufferedTcpIo<S> {
+    fn poll_drain_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "anytls server tls: zero write while draining batch",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.write_pos += n,
+            }
+        }
+        self.write_pos = 0;
+        self.write_buf.clear();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BufferedTcpIo<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::{ready, Poll};
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let avail = this.read_end - this.read_pos;
+        if avail > 0 {
+            let take = avail.min(buf.remaining());
+            buf.put_slice(&this.read_buf[this.read_pos..this.read_pos + take]);
+            this.read_pos += take;
+            if this.read_pos == this.read_end {
+                this.read_pos = 0;
+                this.read_end = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+
+        if this.read_buf.is_empty() {
+            this.read_buf.resize(TLS_INITIAL_READ_AHEAD, 0);
+        } else if this.grow_read_buf && this.read_buf.len() < TLS_BULK_READ_AHEAD {
+            this.read_buf.resize(TLS_BULK_READ_AHEAD, 0);
+            this.grow_read_buf = false;
+        }
+        let mut rb = tokio::io::ReadBuf::new(&mut this.read_buf);
+        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+        let n = rb.filled().len();
+        if n == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if n == this.read_buf.len() && this.read_buf.len() < TLS_BULK_READ_AHEAD {
+            this.grow_read_buf = true;
+        }
+        let take = n.min(buf.remaining());
+        buf.put_slice(&this.read_buf[..take]);
+        if take < n {
+            this.read_pos = take;
+            this.read_end = n;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BufferedTcpIo<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::pin::Pin;
+        use std::task::{ready, Poll};
+        let this = self.get_mut();
+        if this.write_batching {
+            this.write_buf.extend_from_slice(buf);
+            return Poll::Ready(Ok(buf.len()));
+        }
+        ready!(this.poll_drain_write(cx))?;
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::ready;
+        let this = self.get_mut();
+        ready!(this.poll_drain_write(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::ready;
+        let this = self.get_mut();
+        ready!(this.poll_drain_write(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+struct BufferedServerTls<S> {
+    tls: tokio_boring::SslStream<BufferedTcpIo<S>>,
+    tls_write_pending: bool,
+    pending_read_err: Option<std::io::Error>,
+    pending_write_err: Option<std::io::Error>,
+}
+
+impl<S> BufferedServerTls<S> {
+    fn new(tls: tokio_boring::SslStream<BufferedTcpIo<S>>) -> Self {
+        Self {
+            tls,
+            tls_write_pending: false,
+            pending_read_err: None,
+            pending_write_err: None,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRead
+    for BufferedServerTls<S>
+{
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::{ready, Poll};
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(err) = this.pending_read_err.take() {
+            return Poll::Ready(Err(err));
+        }
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.tls).poll_read(cx, buf))?;
+        if buf.filled().len() == before {
+            return Poll::Ready(Ok(()));
+        }
+        while buf.remaining() > 0
+            && (this.tls.ssl().pending() > 0 || this.tls.get_ref().has_complete_tls_record())
+        {
+            let prev = buf.filled().len();
+            match Pin::new(&mut this.tls).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) => {
+                    if buf.filled().len() == prev {
+                        break;
+                    }
+                }
+                Poll::Pending => break,
+                Poll::Ready(Err(e)) => {
+                    this.pending_read_err = Some(e);
+                    break;
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
+    for BufferedServerTls<S>
+{
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::pin::Pin;
+        use std::task::{ready, Poll};
+        let this = self.get_mut();
+        if this.tls.get_ref().has_pending_write() {
+            ready!(this.tls.get_mut().poll_drain_write(cx))?;
+        }
+        if let Some(err) = this.pending_write_err.take() {
+            return Poll::Ready(Err(err));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if this.tls_write_pending || buf.len() <= TLS_RECORD_PLAINTEXT_CAP {
+            let poll = Pin::new(&mut this.tls).poll_write(cx, buf);
+            this.tls_write_pending = poll.is_pending();
+            return poll;
+        }
+
+        let chunk_len = buf.len().min(TLS_MAX_WRITE_BATCH);
+        let records = chunk_len.div_ceil(TLS_RECORD_PLAINTEXT_CAP);
+        this.tls
+            .get_mut()
+            .begin_write_batch(chunk_len + records * TLS_RECORD_OVERHEAD_CAP);
+        let mut written = 0usize;
+        while written < chunk_len {
+            match Pin::new(&mut this.tls).poll_write(cx, &buf[written..chunk_len]) {
+                Poll::Ready(Ok(0)) => break,
+                Poll::Pending => {
+                    this.tls_write_pending = true;
+                    break;
+                }
+                Poll::Ready(Ok(n)) => written += n,
+                Poll::Ready(Err(e)) => {
+                    this.tls.get_mut().write_batching = false;
+                    if written == 0 {
+                        return Poll::Ready(Err(e));
+                    }
+                    this.pending_write_err = Some(e);
+                    break;
+                }
+            }
+        }
+        this.tls.get_mut().write_batching = false;
+        if written == 0 {
+            return Poll::Pending;
+        }
+        match this.tls.get_mut().poll_drain_write(cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            _ => Poll::Ready(Ok(written)),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::ready;
+        let this = self.get_mut();
+        if this.tls.get_ref().has_pending_write() {
+            ready!(this.tls.get_mut().poll_drain_write(cx))?;
+        }
+        if let Some(err) = this.pending_write_err.take() {
+            return std::task::Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.tls).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::pin::Pin;
+        use std::task::ready;
+        let this = self.get_mut();
+        if this.tls.get_ref().has_pending_write() {
+            ready!(this.tls.get_mut().poll_drain_write(cx))?;
+        }
+        if let Some(err) = this.pending_write_err.take() {
+            return std::task::Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.tls).poll_shutdown(cx)
+    }
 }
 
 /// BoringSSL acceptor for the AnyTLS inbound: `mozilla_intermediate_v5`
@@ -645,6 +961,7 @@ fn build_tls_acceptor(
             "anytls certificate and private-key do not form a pair: {e}"
         ))
     })?;
+    builder.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
     Ok(builder.build())
 }
 
@@ -1274,5 +1591,144 @@ mod tests {
         })
         .await
         .expect("bad-auth test timed out");
+    }
+
+    #[tokio::test]
+    async fn buffered_server_tls_bulk_roundtrip_batches_reads_and_writes() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let acceptor = build_tls_acceptor(
+            cert.cert.pem().as_bytes(),
+            cert.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let mut conn_builder =
+            boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).unwrap();
+        conn_builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+        let connector = conn_builder.build();
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let srv = tokio::spawn(async move {
+            let tls = tokio_boring::accept(&acceptor, BufferedTcpIo::new(server_io))
+                .await
+                .unwrap();
+            let mut srv_tls = BufferedServerTls::new(tls);
+            let mut buf = vec![0u8; 256 * 1024];
+            srv_tls.read_exact(&mut buf).await.unwrap();
+            for chunk in buf.chunks(64 * 1024) {
+                srv_tls.write_all(chunk).await.unwrap();
+            }
+            srv_tls.flush().await.unwrap();
+        });
+
+        let cfg = connector.configure().unwrap();
+        let mut cli = tokio_boring::connect(cfg, "localhost", client_io)
+            .await
+            .unwrap();
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        cli.write_all(&payload).await.unwrap();
+        cli.flush().await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        cli.read_exact(&mut got).await.unwrap();
+        srv.await.unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn buffered_server_tls_survives_backpressure_and_moving_write_buffers() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let acceptor = build_tls_acceptor(
+            cert.cert.pem().as_bytes(),
+            cert.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let mut conn_builder =
+            boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).unwrap();
+        conn_builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+        let connector = conn_builder.build();
+
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 239) as u8).collect();
+        let expected = payload.clone();
+
+        let srv = tokio::spawn(async move {
+            let tls = tokio_boring::accept(&acceptor, BufferedTcpIo::new(server_io))
+                .await
+                .unwrap();
+            let mut srv_tls = BufferedServerTls::new(tls);
+            let first = &payload[..8 * 1024];
+            let mut pos = 0usize;
+            while pos < first.len() {
+                let moved = first[pos..].to_vec();
+                let poll = std::future::poll_fn(|cx| {
+                    let mut r = Some(Pin::new(&mut srv_tls).poll_write(cx, &moved));
+                    Poll::Ready(r.take().unwrap())
+                })
+                .await;
+                match poll {
+                    Poll::Ready(Ok(n)) => pos += n,
+                    Poll::Pending => tokio::task::yield_now().await,
+                    Poll::Ready(Err(e)) => panic!("moving write failed: {e}"),
+                }
+            }
+            srv_tls.write_all(&payload[8 * 1024..]).await.unwrap();
+            srv_tls.flush().await.unwrap();
+        });
+
+        let cfg = connector.configure().unwrap();
+        let mut cli = tokio_boring::connect(cfg, "localhost", client_io)
+            .await
+            .unwrap();
+        let mut got = Vec::with_capacity(expected.len());
+        let mut chunk = [0u8; 2048];
+        while got.len() < expected.len() {
+            let n = cli.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&chunk[..n]);
+            tokio::task::yield_now().await;
+        }
+        srv.await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn buffered_server_tls_preserves_decrypted_prefix_before_corrupt_record_error() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let acceptor = build_tls_acceptor(
+            cert.cert.pem().as_bytes(),
+            cert.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let mut conn_builder =
+            boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).unwrap();
+        conn_builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+        let connector = conn_builder.build();
+
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let srv = tokio::spawn(async move {
+            tokio_boring::accept(&acceptor, BufferedTcpIo::new(server_io))
+                .await
+                .map(BufferedServerTls::new)
+                .unwrap()
+        });
+        let cfg = connector.configure().unwrap();
+        let mut cli = tokio_boring::connect(cfg, "localhost", client_io)
+            .await
+            .unwrap();
+        let mut srv_tls = srv.await.unwrap();
+
+        cli.write_all(b"first-record").await.unwrap();
+        cli.flush().await.unwrap();
+        let raw_client = cli.get_mut();
+        raw_client
+            .write_all(&[0x17, 0x03, 0x03, 0x00, 0x20])
+            .await
+            .unwrap();
+        raw_client.write_all(&[0xFF; 0x20]).await.unwrap();
+        raw_client.flush().await.unwrap();
+
+        let mut out = [0u8; 64];
+        let n = srv_tls.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"first-record");
+        assert!(srv_tls.read(&mut out).await.is_err());
     }
 }

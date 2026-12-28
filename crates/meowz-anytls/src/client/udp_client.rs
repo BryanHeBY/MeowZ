@@ -55,13 +55,13 @@ impl Client {
         // latency measure.
         let initial_request = encode_initial_request(target_addr)?;
         let magic_destination = (UDP_OVER_TCP_MAGIC_ADDR.to_string(), 0);
-        let (stream, _session) = self
+        let pooled = self
             .create_proxy_stream_with_payload(magic_destination, Some(initial_request))
             .await?;
 
         tracing::debug!(
             "[UDP Client] Created stream {} for UDP over TCP",
-            stream.id()
+            pooled.id()
         );
 
         // Step 2: Create local UDP socket via the socket-protect helper so a
@@ -79,12 +79,13 @@ impl Client {
         tracing::debug!("[UDP Client] Local UDP socket bound to {}", bound_addr);
 
         // Step 3: Start bidirectional forwarding
-        let stream_clone = stream.clone();
+        let stream_clone = Arc::clone(pooled.stream());
 
         tokio::spawn(async move {
             if let Err(e) = udp_proxy_loop(local_udp, stream_clone).await {
                 tracing::error!("[UDP Client] Proxy loop error: {}", e);
             }
+            pooled.close().await;
         });
 
         tracing::debug!(
@@ -204,7 +205,7 @@ async fn stream_to_udp(
     last_peer: Arc<Mutex<Option<SocketAddr>>>,
 ) -> Result<()> {
     let stream_id = stream.id();
-    let reader = stream.reader();
+    let mut reader_guard = stream.read_guard().await;
 
     tracing::debug!(
         "[UDP Client] Stream → UDP task started for stream {}",
@@ -215,8 +216,6 @@ async fn stream_to_udp(
     // In a real implementation, the first packet might contain address info
     // For now, we'll just send to a fixed address or handle it differently
     loop {
-        let mut reader_guard = reader.lock().await;
-
         // Read one UDP packet (Length + Data format)
         let payload = match read_udp_packet(&mut reader_guard).await {
             Ok(data) => data,
@@ -229,8 +228,6 @@ async fn stream_to_udp(
                 return Err(e);
             }
         };
-
-        drop(reader_guard);
 
         if payload.is_empty() {
             tracing::debug!("[UDP Client] Empty packet, stream might be closed");
@@ -266,7 +263,9 @@ async fn stream_to_udp(
 /// Read one UDP packet from stream
 ///
 /// Format: | Length (2 bytes BE) | Payload |
-async fn read_udp_packet(reader: &mut crate::session::StreamReader) -> Result<Vec<u8>> {
+async fn read_udp_packet(
+    reader: &mut crate::session::stream::StreamReadGuard<'_>,
+) -> Result<Vec<u8>> {
     // Read 2-byte length (Big-Endian)
     let mut len_buf = [0u8; 2];
     reader

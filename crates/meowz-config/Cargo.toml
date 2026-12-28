@@ -71,9 +71,8 @@ kcptun = ["ss", "mux", "meowz-proxy/kcptun"]
 # sing-mux multiplexing (forwarded to meowz-proxy; opt-out in `minimal`).
 mux = ["meowz-proxy/mux"]
 # Auto-download + unzip a third-party dashboard from `external-ui-url` (issue
-# #223). Off by default: pulls in the `zip` crate, which grows the binary
-# against the ADR-0007 size caps. Even when enabled, the code path is
-# force-disabled on iOS/Android targets (see `src/lib.rs`).
+# #223). In `meowz/full`; excluded from `minimal` (ADR-0007 binary-size
+# caps) and force-disabled on iOS/Android targets (see `src/lib.rs`).
 external-ui-download = ["dep:zip"]
 # Encrypted DNS (DoT/DoH) support for DNS config and ECH HTTPS RR DoH fallback.
 # Included in `default` and `meowz/full`; excluded from `meowz/minimal`.

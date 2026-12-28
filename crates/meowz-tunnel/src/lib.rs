@@ -100,11 +100,14 @@ pub use health_check::HealthCheckSupervisor;
 pub use relay::{
     copy_bidirectional_buf, copy_bidirectional_buf_tracked, copy_bidirectional_buf_tracked_idle,
     copy_bidirectional_buf_tracked_splice, copy_bidirectional_buf_tracked_splice_idle,
-    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, relay_owned_tcp,
-    tcp_view, RelayOptions, TcpView, WriteBytesView, RELAY_BUF_SIZE,
+    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, relay_owned_conn,
+    relay_owned_tcp, relay_owned_tcp_conn, tcp_view, RelayOptions, TcpView, WriteBytesView,
+    RELAY_BUF_SIZE,
 };
 pub use statistics::{ProxyTraffic, Statistics};
-pub use tcp::{route_inbound_tcp, route_inbound_tcp_owned, ConnectionGuard};
+pub use tcp::{
+    route_inbound_tcp, route_inbound_tcp_conn, route_inbound_tcp_owned, ConnectionGuard,
+};
 pub use tunnel::{
     ConnectionOwnerLookup, DirectBypassPredicate, MatchedRule, OutboundFlush, PreHandleOutcome,
     PreHandleVerdict, ResolvedTarget, TrackedTcp, TunHandle, TunOwner, Tunnel, TunnelInner,

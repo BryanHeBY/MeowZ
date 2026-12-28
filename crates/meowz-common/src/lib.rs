@@ -72,8 +72,8 @@ pub use chain_health::{
     CLOSED_BEFORE_REPLY,
 };
 pub use conn::{
-    PollPacketConn, ProxyConn, ProxyPacketConn, UdpPacket, WriteBytes, WritePermit,
-    WritePermitBatch, WriteTracker,
+    ConnReadHalf, ConnWriteHalf, PollPacketConn, ProxyConn, ProxyPacketConn, SplitConn, UdpPacket,
+    WriteBytes, WritePermit, WritePermitBatch, WriteTracker,
 };
 pub use dial::{with_dial_timeout, DIAL_TIMEOUT};
 pub use dns_mode::DnsMode;

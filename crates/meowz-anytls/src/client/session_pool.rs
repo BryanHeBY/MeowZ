@@ -1,16 +1,15 @@
-//! Session pool for connection reuse with configurable cleanup
+//! Exclusive checkout-and-return session pool (issue #1015).
 
 use crate::session::Session;
-use meowz_common::atomic::{AtomicU, Uint};
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, RwLock};
+use meowz_common::atomic::Uint;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, interval};
 use tracing::{field, info_span};
 
-/// Configuration for session pool
 #[derive(Debug, Clone)]
 pub struct SessionPoolConfig {
     /// Interval for checking idle sessions (default: 30s)
@@ -33,39 +32,250 @@ impl Default for SessionPoolConfig {
     }
 }
 
-/// Pooled session with metadata
-struct PooledSession {
-    seq: u64,
-    session: Arc<Session>,
-    idle_since: Instant,
-    /// Pool generation the session was dialled under (see
-    /// [`SessionPool::reset`]).
-    generation: Uint,
+enum LiveState {
+    Idle,
+    CheckedOut { checkout_id: u64, closing: bool },
 }
 
-/// SessionPool manages idle sessions for reuse with automatic cleanup
-pub struct SessionPool {
-    // Sessions stored by seq (BTreeMap for ordered access)
-    idle_sessions: Arc<RwLock<BTreeMap<u64, PooledSession>>>,
+struct LiveEntry {
+    session: Arc<Session>,
+    seq: u64,
+    idle_since: Instant,
+    generation: Uint,
+    state: LiveState,
+}
 
-    // Sequence counter (monotonically increasing)
-    next_seq: Arc<AtomicU>,
+struct PoolState {
+    generation: Uint,
+    /// All managed sessions keyed by [`Session::id`].
+    live: HashMap<u64, LiveEntry>,
+    /// Idle sessions only, ordered by return seq (newest last).
+    idle: BTreeMap<u64, u64>,
+    closing_count: usize,
+    closing_waiters: usize,
+    next_seq: u64,
+    next_checkout: u64,
+}
 
-    // Configuration
+impl PoolState {
+    /// Remove `session_id` from `live` and its `seq` slot from `idle`.
+    /// O(log n) via `LiveEntry::seq`; do not scan `idle` with `retain`.
+    fn take_live(&mut self, session_id: u64) -> Option<Arc<Session>> {
+        let seq = self.live.get(&session_id).map(|e| e.seq);
+        if let Some(seq) = seq {
+            self.idle.remove(&seq);
+        }
+        self.live.remove(&session_id).map(|e| {
+            if matches!(e.state, LiveState::CheckedOut { closing: true, .. }) {
+                self.closing_count = self.closing_count.saturating_sub(1);
+            }
+            e.session
+        })
+    }
+}
+
+pub(crate) struct PoolInner {
+    state: Mutex<PoolState>,
     config: SessionPoolConfig,
+    this: Weak<PoolInner>,
+    return_notify: Notify,
+}
 
-    // Cleanup task handle
-    cleanup_task: Arc<Mutex<Option<JoinHandle<()>>>>,
-    runtime: tokio::runtime::Handle,
+pub(crate) struct ClosingWaitGuard(Weak<PoolInner>);
 
-    // Bound eviction to one finite detached batch per pool, including if a
-    // cleanup caller or the automatic scheduler is cancelled mid-close.
-    cleanup_flight: Arc<Mutex<()>>,
-    reset_running: Arc<AtomicBool>,
+impl Drop for ClosingWaitGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.upgrade() {
+            let mut state = pool.state.lock().unwrap();
+            state.closing_waiters = state.closing_waiters.saturating_sub(1);
+        }
+    }
+}
 
-    // Bumped by `reset`; sessions from an older generation are never handed
-    // out again. Compared for equality only, so the MIPS32 wrap is harmless.
-    generation: Arc<AtomicU>,
+pub(crate) enum CheckoutAttempt {
+    CheckedOut(Checkout),
+    WaitClosing(ClosingWaitGuard),
+    Dial(Uint),
+}
+
+/// Identity of one exclusive checkout.
+pub struct Checkout {
+    session: Arc<Session>,
+    generation: Uint,
+    session_id: u64,
+    checkout_id: u64,
+    pool: Weak<PoolInner>,
+    armed: bool,
+}
+
+impl Checkout {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(pool) = self.pool.upgrade() {
+            pool.discard_checkout(self.generation, self.session_id, self.checkout_id);
+        } else {
+            spawn_close(Arc::clone(&self.session));
+        }
+    }
+}
+
+const CHECKOUT_UNSETTLED: u8 = 0;
+const CHECKOUT_CLEAN: u8 = 1;
+const CHECKOUT_BROKEN: u8 = 2;
+
+/// Shared checkout identity used by the open-window guard and owner-end
+/// callback. Completing return or discard is a no-op for late duplicates.
+/// `taken` claims the one-shot; `settled` publishes the lease shutdown
+/// outcome only after the pool transition so waiters cannot observe
+/// completion before idle insert / discard.
+pub(crate) struct CheckoutState {
+    pool: Weak<PoolInner>,
+    generation: Uint,
+    session_id: u64,
+    checkout_id: u64,
+    session: Arc<Session>,
+    taken: AtomicBool,
+    closing_marked: AtomicBool,
+    settled: AtomicU8,
+    done: Notify,
+    /// Test hook: park [`finish_return`](Self::finish_return) after `taken`
+    /// and before `return_checkout`.
+    #[cfg(test)]
+    return_hold: std::sync::Mutex<Option<(Arc<std::sync::Barrier>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl CheckoutState {
+    pub(crate) fn from_checkout(pool: Weak<PoolInner>, mut checkout: Checkout) -> Arc<Self> {
+        checkout.disarm();
+        Arc::new(Self {
+            pool,
+            generation: checkout.generation,
+            session_id: checkout.session_id,
+            checkout_id: checkout.checkout_id,
+            session: Arc::clone(&checkout.session),
+            taken: AtomicBool::new(false),
+            closing_marked: AtomicBool::new(false),
+            settled: AtomicU8::new(CHECKOUT_UNSETTLED),
+            done: Notify::new(),
+            #[cfg(test)]
+            return_hold: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Park the next [`finish_return`](Self::finish_return) after `taken`
+    /// until `release` fires, after the `entered` barrier.
+    #[cfg(test)]
+    pub(crate) fn hold_finish_return(
+        &self,
+        entered: Arc<std::sync::Barrier>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.return_hold.lock().unwrap() = Some((entered, release));
+    }
+
+    pub(crate) fn session(&self) -> &Arc<Session> {
+        &self.session
+    }
+
+    /// Idempotent.
+    pub(crate) fn mark_closing(&self) {
+        if self.taken.load(Ordering::Acquire) || self.closing_marked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(pool) = self.pool.upgrade() {
+            pool.mark_closing(self.generation, self.session_id, self.checkout_id);
+        }
+    }
+
+    pub(crate) fn done(&self) -> &Notify {
+        &self.done
+    }
+
+    pub(crate) fn is_completed(&self) -> bool {
+        self.settled.load(Ordering::SeqCst) != CHECKOUT_UNSETTLED
+    }
+
+    pub(crate) fn lease_shutdown_succeeded(&self) -> bool {
+        self.settled.load(Ordering::SeqCst) == CHECKOUT_CLEAN
+    }
+
+    pub(crate) fn checkout_is_current(&self) -> bool {
+        self.pool.upgrade().is_some_and(|pool| {
+            pool.checkout_is_current(self.generation, self.session_id, self.checkout_id)
+        })
+    }
+
+    /// Whether this checkout belongs to the pool generation that owned it.
+    /// Session-close unregisters the live entry before a deferred handoff can
+    /// run; reset, by contrast, linearizes by bumping the generation.
+    pub(crate) fn checkout_generation_is_current(&self) -> bool {
+        self.pool
+            .upgrade()
+            .is_some_and(|pool| pool.generation_is_current(self.generation))
+    }
+
+    pub(crate) fn finish_return(&self) {
+        if self.taken.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let hold = self.return_hold.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                entered.wait();
+                let _ = release.recv();
+            }
+        }
+        if let Some(pool) = self.pool.upgrade() {
+            pool.return_checkout(
+                self.generation,
+                self.session_id,
+                self.checkout_id,
+                &self.session,
+            );
+        }
+        self.settled.store(CHECKOUT_CLEAN, Ordering::SeqCst);
+        self.done.notify_waiters();
+    }
+
+    pub(crate) fn finish_discard(&self) {
+        self.finish_discard_with_outcome(CHECKOUT_BROKEN);
+    }
+
+    /// Discard the session without poisoning the lease outcome: the owner's
+    /// FIN already committed (or the peer ended first), but the session is
+    /// no longer reusable.
+    pub(crate) fn finish_discard_after_clean_end(&self) {
+        self.finish_discard_with_outcome(CHECKOUT_CLEAN);
+    }
+
+    fn finish_discard_with_outcome(&self, outcome: u8) {
+        if self.taken.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(pool) = self.pool.upgrade() {
+            pool.discard_checkout(self.generation, self.session_id, self.checkout_id);
+        } else {
+            spawn_close(Arc::clone(&self.session));
+        }
+        self.settled.store(outcome, Ordering::SeqCst);
+        self.done.notify_waiters();
+    }
+}
+
+/// SessionPool manages exclusive session checkouts with automatic idle cleanup.
+pub struct SessionPool {
+    inner: Arc<PoolInner>,
+    cleanup_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Default for SessionPool {
@@ -75,327 +285,581 @@ impl Default for SessionPool {
 }
 
 impl SessionPool {
-    /// Create a new session pool with default configuration
     pub fn new() -> Self {
         Self::with_config(SessionPoolConfig::default())
     }
 
-    /// Create a new session pool with custom configuration
     pub fn with_config(config: SessionPoolConfig) -> Self {
-        let pool = Self {
-            idle_sessions: Arc::new(RwLock::new(BTreeMap::new())),
-            next_seq: Arc::new(AtomicU::new(1)),
+        let inner = Arc::new_cyclic(|weak| PoolInner {
+            state: Mutex::new(PoolState {
+                generation: 0,
+                live: HashMap::new(),
+                idle: BTreeMap::new(),
+                closing_count: 0,
+                closing_waiters: 0,
+                next_seq: 1,
+                next_checkout: 1,
+            }),
             config,
-            cleanup_task: Arc::new(Mutex::new(None)),
-            runtime: tokio::runtime::Handle::current(),
-            cleanup_flight: Arc::new(Mutex::new(())),
-            reset_running: Arc::new(AtomicBool::new(false)),
-            generation: Arc::new(AtomicU::new(0)),
+            this: weak.clone(),
+            return_notify: Notify::new(),
+        });
+        let pool = Self {
+            inner,
+            cleanup_task: Mutex::new(None),
         };
-
-        // Start automatic cleanup task
         pool.start_cleanup_task();
-
         pool
     }
 
-    /// Get the next sequence number
+    pub(crate) fn inner(&self) -> &Arc<PoolInner> {
+        &self.inner
+    }
+
+    #[cfg(test)]
     pub fn next_seq(&self) -> u64 {
-        // `AtomicU` is 32-bit on targets without 64-bit atomics (MIPS32); the
-        // public sequence stays u64 and simply wraps sooner there.
-        #[allow(
-            clippy::useless_conversion,
-            reason = "identity on 64-bit; widens u32 on targets without 64-bit atomics"
-        )]
-        self.next_seq.fetch_add(1, Ordering::Relaxed).into()
+        let mut state = self.inner.state.lock().unwrap();
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        seq
     }
 
-    /// Current pool generation. Capture it before dialling a session and hand
-    /// it to [`add_idle_session_from`](Self::add_idle_session_from) so a
-    /// session whose dial straddles a [`reset`](Self::reset) is never pooled.
+    /// Current pool generation. Capture it as a dial ticket when checkout
+    /// misses; a session whose dial straddles a [`reset`](Self::reset) is
+    /// never registered.
+    #[cfg(test)]
     pub fn generation(&self) -> Uint {
-        self.generation.load(Ordering::SeqCst)
+        self.inner.state.lock().unwrap().generation
     }
 
-    /// Close every pooled session — streams still on them fail with
-    /// `SessionClosed` — so the next stream dials a fresh connection. Called
-    /// when the host's outbound-interface binding changes (MeowZ issue
-    /// #695): a session's socket dialled before the binding stays unbound.
+    /// Close every managed session — idle and in-use — so the next stream
+    /// dials a fresh connection. Called when the host's outbound-interface
+    /// binding changes (MeowZ issue #695).
     ///
-    /// Non-blocking: stale sessions stop being handed out at once, and the
-    /// close itself (async) runs on a spawned task. Pooled sessions keep
-    /// themselves alive through their own tasks, so dropping them from the
-    /// map without `close` would leak their sockets.
+    /// Linearization is the generation bump plus live drain under the pool
+    /// lock. Close itself runs outside the lock.
     pub fn reset(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if self.reset_running.swap(true, Ordering::SeqCst) {
-            return;
+        let stale = self.inner.take_all(true);
+        tracing::debug!("[SessionPool] Reset: closing {} sessions", stale.len());
+        for session in stale {
+            spawn_close(session);
         }
-        let idle_sessions = Arc::clone(&self.idle_sessions);
-        let generation = Arc::clone(&self.generation);
-        let running = Arc::clone(&self.reset_running);
-        let cleanup_flight = Arc::clone(&self.cleanup_flight);
-        self.runtime.spawn(async move {
-            loop {
-                let flight = Arc::clone(&cleanup_flight).lock_owned().await;
-                let (retired, handled) = {
-                    let mut sessions = idle_sessions.write().await;
-                    let current = generation.load(Ordering::SeqCst);
-                    let stale: Vec<u64> = sessions
-                        .iter()
-                        .filter(|(_, pooled)| pooled.generation != current)
-                        .map(|(seq, _)| *seq)
-                        .collect();
-                    let retired = stale
-                        .into_iter()
-                        .filter_map(|seq| sessions.remove(&seq))
-                        .collect();
-                    (retired, current)
-                };
-                close_retired_sessions(retired, flight).await;
-
-                // Recheck the generation after releasing the worker slot.
-                // A reset before release is picked up here; a reset after
-                // release can independently take the slot and start a worker.
-                running.store(false, Ordering::SeqCst);
-                if generation.load(Ordering::SeqCst) == handled
-                    || running.swap(true, Ordering::SeqCst)
-                {
-                    break;
-                }
-            }
-        });
     }
 
-    /// Get an idle session for reuse (the most recent live one, largest seq).
-    ///
-    /// The session is **left in the pool** (peek-and-touch, not remove): AnyTLS
-    /// multiplexes many streams over one session, so the same session stays
-    /// available for concurrent and subsequent streams and is only retired by
-    /// the cleanup task once it is genuinely idle. Removing-without-returning
-    /// here was the FD-leak root cause (issue MeowZ#201): a reused session
-    /// became orphaned — held alive forever by its own heartbeat task — and
-    /// never freed its socket, exhausting file descriptors under churn.
-    ///
-    /// Closed sessions encountered along the way are pruned.
-    pub async fn get_idle_session(&self) -> Option<Arc<Session>> {
-        let mut sessions = self.idle_sessions.write().await;
-
-        let mut closed = Vec::new();
-        let mut chosen = None;
-        let generation = self.generation();
-        // Iterate newest-first; reuse the first live session.
-        for (seq, pooled) in sessions.iter_mut().rev() {
-            if pooled.session.is_closed() {
-                closed.push(*seq);
-                continue;
-            }
-            // Pre-reset: the reset's task closes and removes it.
-            if pooled.generation != generation {
-                continue;
-            }
-            pooled.idle_since = Instant::now();
-            tracing::debug!("[SessionPool] Reusing idle session (seq={})", pooled.seq);
-            chosen = Some(Arc::clone(&pooled.session));
-            break;
-        }
-
-        for seq in closed {
-            sessions.remove(&seq);
-        }
-
-        if chosen.is_none() {
-            tracing::debug!("[SessionPool] No idle sessions available");
-        }
-        chosen
+    /// Take the newest idle session and mark it `CheckedOut`. `Err(generation)`
+    /// is the dial ticket captured in the same critical section.
+    pub fn checkout(&self) -> Result<Checkout, Uint> {
+        self.inner.checkout()
     }
 
-    /// Add a session to the idle pool
-    pub async fn add_idle_session(&self, session: Arc<Session>) {
-        self.add_idle_session_from(session, self.generation()).await;
+    pub(crate) fn checkout_or_claim_closing_wait(&self) -> CheckoutAttempt {
+        self.inner.checkout_or_claim_closing_wait()
     }
 
-    /// Add a session dialled under `generation` to the idle pool. Returns
-    /// `false` (and does not pool it) if a [`reset`](Self::reset) has run
-    /// since — the caller must close it.
-    pub async fn add_idle_session_from(&self, session: Arc<Session>, generation: Uint) -> bool {
+    pub(crate) fn poll_closing_checkout(&self) -> Result<Option<Checkout>, Uint> {
+        self.inner.poll_closing_checkout()
+    }
+
+    pub(crate) fn return_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.return_notify.notified()
+    }
+
+    /// Register a newly dialled session as `CheckedOut` only. Returns `None`
+    /// (caller must close) if a reset ran, the session is already closed, or
+    /// close won the register race.
+    pub fn register_checked_out(
+        &self,
+        session: Arc<Session>,
+        generation: Uint,
+    ) -> Option<Checkout> {
+        let checkout = self
+            .inner
+            .register_checked_out(Arc::clone(&session), generation)?;
+        let inner = Arc::downgrade(&self.inner);
+        let session_id = checkout.session_id;
+        session.set_pool_close_notify(Box::new(move || {
+            if let Some(inner) = inner.upgrade() {
+                inner.unregister_session(session_id);
+            }
+        }));
         if session.is_closed() {
-            tracing::debug!("[SessionPool] Session already closed, skipping add to pool");
-            return true;
+            self.inner.unregister_session(session_id);
+            return None;
         }
-        let seq = session.seq();
+        tracing::debug!("[SessionPool] Registered checked-out session (id={session_id})");
+        Some(checkout)
+    }
 
-        let pooled = PooledSession {
-            seq,
-            session,
-            idle_since: Instant::now(),
-            generation,
-        };
-
-        let mut sessions = self.idle_sessions.write().await;
-        // Checked under the map lock the reset's drain takes, after the
-        // bump: a stale session can never slip in behind the drain.
-        if generation != self.generation() {
-            return false;
-        }
-        sessions.insert(seq, pooled);
-
-        tracing::debug!(
-            "[SessionPool] ➕ Added session to pool (seq={}, total_idle={})",
-            seq,
-            sessions.len()
+    /// Return a matching healthy checkout to idle. Stale/duplicate calls are
+    /// no-ops. A matching but unhealthy checkout is unregistered and closed.
+    #[cfg(test)]
+    pub fn return_checkout(&self, checkout: &Checkout) {
+        self.inner.return_checkout(
+            checkout.generation,
+            checkout.session_id,
+            checkout.checkout_id,
+            &checkout.session,
         );
-        true
     }
 
-    /// Get current number of idle sessions
-    pub async fn idle_count(&self) -> usize {
-        self.idle_sessions.read().await.len()
+    /// Unregister a matching checkout and close that session. Stale/duplicate
+    /// calls are no-ops and do not close a later checkout of the same session.
+    #[cfg(test)]
+    pub fn discard_checkout(&self, checkout: &Checkout) {
+        self.inner.discard_checkout(
+            checkout.generation,
+            checkout.session_id,
+            checkout.checkout_id,
+        );
     }
 
-    /// Clean up expired idle sessions
+    #[cfg(test)]
+    pub fn idle_count(&self) -> usize {
+        self.inner.idle_count()
+    }
+
+    #[cfg(test)]
+    pub fn live_count(&self) -> usize {
+        self.inner.live_count()
+    }
+
+    pub fn idle_len(&self) -> usize {
+        self.inner.idle_count()
+    }
+
+    pub fn live_len(&self) -> usize {
+        self.inner.live_count()
+    }
+
+    #[cfg(test)]
     pub async fn cleanup_expired(&self) {
-        cleanup_expired_sessions(&self.idle_sessions, &self.cleanup_flight, &self.config).await;
+        self.inner.cleanup_expired().await;
     }
 
-    /// Start automatic cleanup task
     fn start_cleanup_task(&self) {
-        let idle_sessions = Arc::clone(&self.idle_sessions);
-        let cleanup_flight = Arc::clone(&self.cleanup_flight);
-        let config = self.config.clone();
-        let handle = self.runtime.spawn(async move {
-            let mut timer = interval(config.check_interval);
+        let inner = Arc::downgrade(&self.inner);
+        let check_interval = self.inner.config.check_interval;
+
+        let handle = tokio::spawn(async move {
+            let mut interval_timer = interval(check_interval);
+            tracing::debug!(
+                "[SessionPool] Cleanup task started (interval={:?})",
+                check_interval
+            );
             loop {
-                timer.tick().await;
-                cleanup_expired_sessions(&idle_sessions, &cleanup_flight, &config).await;
+                interval_timer.tick().await;
+                let Some(inner) = inner.upgrade() else {
+                    break;
+                };
+                inner.cleanup_expired().await;
             }
+            tracing::debug!("[SessionPool] Cleanup task stopped");
         });
-        if let Ok(mut task) = self.cleanup_task.try_lock() {
+
+        if let Ok(mut task) = self.cleanup_task.lock() {
             *task = Some(handle);
-        };
+        }
     }
 
     /// Stop cleanup task (called on drop)
     pub async fn stop_cleanup_task(&self) {
-        let mut task_guard = self.cleanup_task.lock().await;
-        if let Some(handle) = task_guard.take() {
+        let handle = self.cleanup_task.lock().unwrap().take();
+        if let Some(handle) = handle {
             handle.abort();
             tracing::debug!("[SessionPool] Cleanup task stopped");
         }
     }
 }
 
-async fn cleanup_expired_sessions(
-    idle_sessions: &RwLock<BTreeMap<u64, PooledSession>>,
-    cleanup_flight: &Arc<Mutex<()>>,
-    config: &SessionPoolConfig,
-) {
-    let flight = Arc::clone(cleanup_flight).lock_owned().await;
-    let now = Instant::now();
-    let mut sessions = idle_sessions.write().await;
-    if sessions.is_empty() {
-        return;
-    }
-
-    let cleanup_span = info_span!(
-        "anytls.session_pool.cleanup",
-        idle_initial = sessions.len() as u64,
-        removed = field::Empty,
-        remaining = field::Empty
-    );
-    let mut to_remove = Vec::new();
-    let mut kept = 0;
-    // Count recent idle sessions toward the minimum before retaining expired ones.
-    for (seq, pooled) in sessions.iter().rev() {
-        if !pooled.session.is_closed()
-            && (now.saturating_duration_since(pooled.idle_since) < config.idle_timeout
-                || kept < config.min_idle_sessions
-                || pooled.session.has_active_streams().await)
-        {
-            kept += 1;
-        } else {
-            to_remove.push(*seq);
-        }
-    }
-    let retired: Vec<_> = to_remove
-        .into_iter()
-        .filter_map(|seq| sessions.remove(&seq))
-        .collect();
-    cleanup_span.record("removed", retired.len() as u64);
-    cleanup_span.record("remaining", sessions.len() as u64);
-    drop(sessions);
-    close_retired_sessions(retired, flight).await;
-}
-
-/// The first poll transfers the already-detached batch to an owned task before
-/// awaiting anything. Cancelling its caller cannot skip later entries; holding
-/// the flight token in the task prevents concurrent sweeps from spawning a
-/// second batch for this pool. Reset keeps its existing generation path.
-async fn close_retired_sessions(
-    retired: Vec<PooledSession>,
-    flight: tokio::sync::OwnedMutexGuard<()>,
-) {
-    if retired.is_empty() {
-        return;
-    }
-    let task = tokio::spawn(async move {
-        let _flight = flight;
-        for pooled in retired {
-            if let Err(error) = pooled.session.close().await {
-                tracing::warn!(
-                    "[SessionPool] Failed to close session {}: {error}",
-                    pooled.seq
-                );
-            }
-        }
-    });
-    if let Err(error) = task.await {
-        tracing::warn!("[SessionPool] Session retirement task failed: {error}");
-    }
-}
-
 impl Drop for SessionPool {
     fn drop(&mut self) {
-        // Attempt to stop cleanup task
-        // Note: This is best-effort since Drop is sync
-        if let Ok(mut task) = self.cleanup_task.try_lock()
+        if let Ok(mut task) = self.cleanup_task.lock()
             && let Some(handle) = task.take()
         {
             handle.abort();
         }
-        let sessions = Arc::clone(&self.idle_sessions);
-        let flight = Arc::clone(&self.cleanup_flight);
-        let generation = self.generation();
-        // The runtime is captured at creation, so dropping a client from
-        // another thread can still retire its independently running sessions.
-        self.runtime.spawn(async move {
-            let _flight = flight.lock().await;
-            let sessions = std::mem::take(&mut *sessions.write().await);
-            for pooled in sessions.into_values() {
-                let result = if pooled.generation == generation {
-                    pooled.session.retire_from_pool().await
-                } else {
-                    // A previously requested network reset remains forceful.
-                    pooled.session.close().await
+        let remaining = self.inner.take_all(true);
+        for session in remaining {
+            spawn_close(session);
+        }
+    }
+}
+
+impl PoolInner {
+    fn pop_idle_locked(
+        &self,
+        state: &mut PoolState,
+        stale: &mut Vec<Arc<Session>>,
+    ) -> Option<Checkout> {
+        let generation = state.generation;
+        loop {
+            let (seq, session_id) = state.idle.iter().next_back().map(|(&s, &id)| (s, id))?;
+            state.idle.remove(&seq);
+            let closed_or_stale = match state.live.get(&session_id) {
+                Some(entry) => entry.session.is_closed() || entry.generation != generation,
+                None => continue,
+            };
+            if closed_or_stale {
+                if let Some(entry) = state.live.remove(&session_id) {
+                    stale.push(entry.session);
+                }
+                continue;
+            }
+            let checkout_id = state.next_checkout;
+            state.next_checkout = state.next_checkout.wrapping_add(1);
+            let entry = state.live.get_mut(&session_id).expect("live entry");
+            entry.state = LiveState::CheckedOut {
+                checkout_id,
+                closing: false,
+            };
+            tracing::debug!("[SessionPool] Checking out idle session (id={session_id})");
+            return Some(Checkout {
+                session: Arc::clone(&entry.session),
+                generation,
+                session_id,
+                checkout_id,
+                pool: self.this.clone(),
+                armed: true,
+            });
+        }
+    }
+
+    fn checkout(&self) -> Result<Checkout, Uint> {
+        let mut stale = Vec::new();
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            self.pop_idle_locked(&mut state, &mut stale)
+                .ok_or(state.generation)
+        };
+        for session in stale {
+            spawn_close(session);
+        }
+        result
+    }
+
+    fn checkout_or_claim_closing_wait(&self) -> CheckoutAttempt {
+        let mut stale = Vec::new();
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(checkout) = self.pop_idle_locked(&mut state, &mut stale) {
+                CheckoutAttempt::CheckedOut(checkout)
+            } else if state.closing_count > state.closing_waiters {
+                state.closing_waiters += 1;
+                CheckoutAttempt::WaitClosing(ClosingWaitGuard(self.this.clone()))
+            } else {
+                CheckoutAttempt::Dial(state.generation)
+            }
+        };
+        for session in stale {
+            spawn_close(session);
+        }
+        result
+    }
+
+    fn poll_closing_checkout(&self) -> Result<Option<Checkout>, Uint> {
+        let mut stale = Vec::new();
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(checkout) = self.pop_idle_locked(&mut state, &mut stale) {
+                Ok(Some(checkout))
+            } else if state.closing_count == 0 {
+                Err(state.generation)
+            } else {
+                Ok(None)
+            }
+        };
+        for session in stale {
+            spawn_close(session);
+        }
+        result
+    }
+
+    fn register_checked_out(&self, session: Arc<Session>, generation: Uint) -> Option<Checkout> {
+        let mut state = self.state.lock().unwrap();
+        if generation != state.generation || session.is_closed() {
+            return None;
+        }
+        let session_id = session.id();
+        if state.live.contains_key(&session_id) {
+            return None;
+        }
+        let checkout_id = state.next_checkout;
+        state.next_checkout = state.next_checkout.wrapping_add(1);
+        state.live.insert(
+            session_id,
+            LiveEntry {
+                session: Arc::clone(&session),
+                seq: 0,
+                idle_since: Instant::now(),
+                generation,
+                state: LiveState::CheckedOut {
+                    checkout_id,
+                    closing: false,
+                },
+            },
+        );
+        Some(Checkout {
+            session,
+            generation,
+            session_id,
+            checkout_id,
+            pool: self.this.clone(),
+            armed: true,
+        })
+    }
+
+    fn mark_closing(&self, generation: Uint, session_id: u64, checkout_id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if generation != state.generation {
+            return;
+        }
+        if let Some(entry) = state.live.get_mut(&session_id)
+            && let LiveState::CheckedOut {
+                checkout_id: id,
+                closing,
+            } = &mut entry.state
+            && *id == checkout_id
+            && !*closing
+        {
+            *closing = true;
+            state.closing_count += 1;
+        }
+    }
+
+    fn return_checkout(
+        &self,
+        generation: Uint,
+        session_id: u64,
+        checkout_id: u64,
+        session: &Arc<Session>,
+    ) {
+        let (to_close, notify) = {
+            let mut state = self.state.lock().unwrap();
+            if generation != state.generation {
+                return;
+            }
+            let matches = match state.live.get(&session_id) {
+                Some(entry) => {
+                    matches!(entry.state, LiveState::CheckedOut { checkout_id: id, .. } if id == checkout_id)
+                }
+                None => false,
+            };
+            if !matches {
+                return;
+            }
+            if session.is_closed()
+                || state
+                    .live
+                    .get(&session_id)
+                    .is_some_and(|e| e.session.is_closed())
+            {
+                let was_closing = state.live.get(&session_id).is_some_and(|e| {
+                    matches!(e.state, LiveState::CheckedOut { closing: true, .. })
+                });
+                (state.take_live(session_id), was_closing)
+            } else {
+                let seq = state.next_seq;
+                state.next_seq = state.next_seq.wrapping_add(1);
+                let mut was_closing = false;
+                if let Some(entry) = state.live.get_mut(&session_id) {
+                    if matches!(entry.state, LiveState::CheckedOut { closing: true, .. }) {
+                        was_closing = true;
+                    }
+                    entry.state = LiveState::Idle;
+                    entry.idle_since = Instant::now();
+                    entry.seq = seq;
+                }
+                if was_closing {
+                    state.closing_count = state.closing_count.saturating_sub(1);
+                }
+                state.idle.insert(seq, session_id);
+                tracing::debug!(
+                    "[SessionPool] Returned session to idle (id={session_id}, idle={})",
+                    state.idle.len()
+                );
+                (None, true)
+            }
+        };
+        if notify {
+            self.return_notify.notify_waiters();
+        }
+        if let Some(session) = to_close {
+            spawn_close(session);
+        }
+    }
+
+    fn discard_checkout(&self, generation: Uint, session_id: u64, checkout_id: u64) {
+        let (to_close, notify) = {
+            let mut state = self.state.lock().unwrap();
+            if generation != state.generation {
+                return;
+            }
+            let matches = match state.live.get(&session_id) {
+                Some(entry) => {
+                    matches!(entry.state, LiveState::CheckedOut { checkout_id: id, .. } if id == checkout_id)
+                }
+                None => false,
+            };
+            if !matches {
+                return;
+            }
+            let was_closing = state
+                .live
+                .get(&session_id)
+                .is_some_and(|e| matches!(e.state, LiveState::CheckedOut { closing: true, .. }));
+            (state.take_live(session_id), was_closing)
+        };
+        if notify {
+            self.return_notify.notify_waiters();
+        }
+        if let Some(session) = to_close {
+            spawn_close(session);
+        }
+    }
+
+    fn unregister_session(&self, session_id: u64) {
+        let notify = {
+            let mut state = self.state.lock().unwrap();
+            let was_closing = state
+                .live
+                .get(&session_id)
+                .is_some_and(|e| matches!(e.state, LiveState::CheckedOut { closing: true, .. }));
+            state.take_live(session_id);
+            was_closing
+        };
+        if notify {
+            self.return_notify.notify_waiters();
+        }
+    }
+
+    fn checkout_is_current(&self, generation: Uint, session_id: u64, checkout_id: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.generation != generation {
+            return false;
+        }
+        match state.live.get(&session_id) {
+            Some(entry) => {
+                !entry.session.is_closed()
+                    && matches!(entry.state, LiveState::CheckedOut { checkout_id: id, .. } if id == checkout_id)
+            }
+            None => false,
+        }
+    }
+
+    fn generation_is_current(&self, generation: Uint) -> bool {
+        self.state.lock().unwrap().generation == generation
+    }
+
+    fn take_all(&self, bump_generation: bool) -> Vec<Arc<Session>> {
+        let (sessions, notify) = {
+            let mut state = self.state.lock().unwrap();
+            if bump_generation {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            let had_closing = state.closing_count > 0;
+            state.closing_count = 0;
+            state.idle.clear();
+            (
+                state.live.drain().map(|(_, e)| e.session).collect(),
+                had_closing,
+            )
+        };
+        if notify {
+            self.return_notify.notify_waiters();
+        }
+        sessions
+    }
+
+    fn idle_count(&self) -> usize {
+        self.state.lock().unwrap().idle.len()
+    }
+
+    fn live_count(&self) -> usize {
+        self.state.lock().unwrap().live.len()
+    }
+
+    async fn cleanup_expired(&self) {
+        let now = Instant::now();
+        let timeout = self.config.idle_timeout;
+        let min_idle = self.config.min_idle_sessions;
+        let to_close = {
+            let mut state = self.state.lock().unwrap();
+            if state.idle.is_empty() {
+                return;
+            }
+            let initial_count = state.idle.len();
+            let cleanup_span = info_span!(
+                "anytls.session_pool.cleanup",
+                idle_initial = initial_count as u64,
+                removed = field::Empty,
+                remaining = field::Empty
+            );
+            let mut keep = 0usize;
+            let mut remove_seqs = Vec::new();
+            // Keep the sessions checkout will reuse, not the oldest expired ones.
+            for (&seq, &session_id) in state.idle.iter().rev() {
+                let Some(entry) = state.live.get(&session_id) else {
+                    remove_seqs.push(seq);
+                    continue;
                 };
-                if let Err(error) = result {
-                    tracing::warn!(
-                        "[SessionPool] Failed to retire session {}: {error}",
-                        pooled.seq
+                if entry.session.is_closed() {
+                    remove_seqs.push(seq);
+                    continue;
+                }
+                if now.duration_since(entry.idle_since) < timeout {
+                    keep += 1;
+                    continue;
+                }
+                if keep < min_idle {
+                    keep += 1;
+                    tracing::trace!(
+                        "[SessionPool] Keeping expired session (id={session_id}) to maintain min_idle={min_idle}"
                     );
+                    continue;
+                }
+                tracing::debug!(
+                    "[SessionPool] Marking session for cleanup (id={session_id}, idle_for={:.1}s)",
+                    now.duration_since(entry.idle_since).as_secs_f64()
+                );
+                remove_seqs.push(seq);
+            }
+            let mut sessions = Vec::new();
+            for seq in &remove_seqs {
+                if let Some(session_id) = state.idle.remove(seq)
+                    && let Some(entry) = state.live.remove(&session_id)
+                {
+                    sessions.push(entry.session);
                 }
             }
-        });
+            if !sessions.is_empty() {
+                tracing::debug!(
+                    "[SessionPool] Cleaned up {} expired sessions ({} -> {} idle)",
+                    sessions.len(),
+                    initial_count,
+                    state.idle.len()
+                );
+            }
+            cleanup_span.record("removed", sessions.len() as u64);
+            cleanup_span.record("remaining", state.idle.len() as u64);
+            sessions
+        };
+        // Spawn each close independently so aborting the cleanup task
+        // cannot drop already-evicted sessions without `Session::close`.
+        for session in to_close {
+            spawn_close(session);
+        }
     }
+}
+
+fn spawn_close(session: Arc<Session>) {
+    session.spawn_close();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use tokio::io::AsyncWrite;
-    use tokio::sync::oneshot;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
 
     #[test]
     fn test_default_config() {
@@ -421,7 +885,9 @@ mod tests {
     #[tokio::test]
     async fn test_session_pool_creation() {
         let pool = SessionPool::new();
-        assert_eq!(pool.idle_count().await, 0);
+        assert_eq!(pool.idle_count(), 0);
+        assert_eq!(pool.live_count(), 0);
+        pool.stop_cleanup_task().await;
     }
 
     #[tokio::test]
@@ -437,343 +903,333 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_idle_session_empty() {
+    async fn test_checkout_empty() {
         let pool = SessionPool::new();
-        let session = pool.get_idle_session().await;
-        assert!(session.is_none());
+        assert!(pool.checkout().is_err());
     }
 
-    #[tokio::test]
-    async fn fresh_idle_session_counts_toward_minimum_before_expired_one() {
-        let pool = SessionPool::new();
-        pool.stop_cleanup_task().await;
-        pool.add_idle_session(test_session(1)).await;
-        pool.add_idle_session(test_session(2)).await;
-        pool.idle_sessions
-            .write()
-            .await
-            .get_mut(&1)
-            .unwrap()
-            .idle_since -= Duration::from_secs(90);
-        pool.cleanup_expired().await;
-        assert_eq!(pool.idle_count().await, 1);
-        assert_eq!(pool.get_idle_session().await.unwrap().seq(), 2);
-    }
-
-    fn test_session(seq: u64) -> Arc<Session> {
-        let session = Arc::new(Session::new_client(
+    fn test_session() -> Arc<Session> {
+        Arc::new(Session::new_client(
             tokio::io::empty(),
             tokio::io::sink(),
             crate::padding::PaddingFactory::default().into_shared(),
             None,
-        ));
-        session.set_seq(seq);
-        session
+        ))
     }
 
-    struct ParkedShutdown {
-        entered: Option<oneshot::Sender<()>>,
-        release: oneshot::Receiver<()>,
-        finished: Option<oneshot::Sender<()>>,
-    }
-
-    impl AsyncWrite for ParkedShutdown {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            bytes: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            Poll::Ready(Ok(bytes.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            if let Some(entered) = self.entered.take() {
-                let _ = entered.send(());
-            }
-            match std::future::Future::poll(Pin::new(&mut self.release), cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(())) => {
-                    if let Some(finished) = self.finished.take() {
-                        let _ = finished.send(());
-                    }
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
-            }
-        }
+    fn register_idle(pool: &SessionPool, session: Arc<Session>) -> Checkout {
+        let generation = pool.generation();
+        let checkout = pool
+            .register_checked_out(Arc::clone(&session), generation)
+            .expect("register");
+        pool.return_checkout(&checkout);
+        checkout
     }
 
     #[tokio::test]
-    async fn dropping_pool_retires_idle_sessions_from_another_thread() {
+    async fn checkout_removes_from_idle_and_return_restores() {
         let pool = SessionPool::new();
-        let session = test_session(1);
-        pool.add_idle_session(Arc::clone(&session)).await;
-        std::thread::spawn(move || drop(pool)).join().unwrap();
-        wait_for_closed(&session).await;
-    }
+        let session = test_session();
+        register_idle(&pool, Arc::clone(&session));
+        assert_eq!(pool.idle_len(), 1);
+        assert_eq!(pool.live_len(), 1);
 
-    async fn wait_for_closed(session: &Session) {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !session.is_closed() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let checkout = pool.checkout().expect("idle session");
+        assert!(Arc::ptr_eq(&checkout.session, &session));
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 1);
+
+        pool.return_checkout(&checkout);
+        assert_eq!(pool.idle_len(), 1);
+        assert_eq!(pool.live_len(), 1);
     }
 
     #[tokio::test]
-    async fn dropping_pool_keeps_active_stream_until_it_finishes() {
+    async fn exclusive_checkout_second_misses() {
         let pool = SessionPool::new();
-        let (transport, mut peer) = tokio::io::duplex(16 * 1024);
-        let (read, write) = tokio::io::split(transport);
-        let session = Arc::new(Session::new_client(
-            read,
-            write,
-            crate::padding::PaddingFactory::default().into_shared(),
-            None,
-        ));
-        session.set_seq(1);
-        Arc::clone(&session).start_client().await.unwrap();
-        pool.add_idle_session(Arc::clone(&session)).await;
-        let (stream, _synack) = session.open_stream().await.unwrap();
-        let sessions = Arc::clone(&pool.idle_sessions);
-        let flight = Arc::clone(&pool.cleanup_flight);
-        drop(pool);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !sessions.read().await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let guard = flight.lock().await;
-        assert!(!session.is_closed(), "a live stream must not be cut off");
+        let session = test_session();
+        register_idle(&pool, session);
+        let first = pool.checkout().expect("first checkout");
         assert!(
-            session.open_stream().await.is_err(),
-            "retired sessions must refuse opens"
+            pool.checkout().is_err(),
+            "idle must be empty while checked out"
         );
-        drop(guard);
-        let payload = bytes::Bytes::from_static(b"active-stream-payload");
-        stream.send_data(payload.clone()).await.unwrap();
-        stream.close();
-        wait_for_closed(&session).await;
-
-        // The peer receives the active stream's last write and then EOF.
-        use tokio::io::AsyncReadExt as _;
-        let mut wire = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut wire))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            wire.windows(payload.len())
-                .any(|window| window == payload.as_ref())
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reset_coalesces_while_retirement_is_in_flight() {
-        let pool = SessionPool::new();
-        pool.stop_cleanup_task().await;
-        let (entered, writer_entered) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        let first = Arc::new(Session::new_client(
-            tokio::io::empty(),
-            ParkedShutdown {
-                entered: Some(entered),
-                release: released,
-                finished: None,
-            },
-            crate::padding::PaddingFactory::default().into_shared(),
-            None,
-        ));
-        first.set_seq(1);
-        pool.add_idle_session(Arc::clone(&first)).await;
-        pool.reset();
-        writer_entered.await.unwrap();
-
-        let second = test_session(2);
-        pool.add_idle_session(Arc::clone(&second)).await;
-        pool.reset();
-        pool.reset();
-        let newest = test_session(3);
-        pool.add_idle_session(Arc::clone(&newest)).await;
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
-        }
-        assert!(!second.is_closed(), "a second retirement ran in parallel");
-        assert!(Arc::ptr_eq(
-            &pool.get_idle_session().await.unwrap(),
-            &newest
-        ));
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while pool.reset_running.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(first.is_closed());
-        assert!(
-            second.is_closed(),
-            "a generation bump during close was lost"
-        );
-        assert!(!newest.is_closed());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn expiry_close_releases_pool_lock_and_survives_sweep_cancellation() {
-        for automatic in [false, true] {
-            tokio::time::timeout(Duration::from_secs(5), check_expiry_cancel(automatic))
-                .await
-                .expect("expiry cancellation fixture must finish under virtual time");
-        }
-    }
-
-    async fn check_expiry_cancel(automatic: bool) {
-        let pool = Arc::new(SessionPool::with_config(SessionPoolConfig {
-            check_interval: Duration::from_secs(3600),
-            idle_timeout: Duration::from_secs(1),
-            min_idle_sessions: 1,
-        }));
-        pool.stop_cleanup_task().await;
-        let (entered, writer_entered) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        let (finished, writer_finished) = oneshot::channel();
-        let parked = Arc::new(Session::new_client(
-            tokio::io::empty(),
-            ParkedShutdown {
-                entered: Some(entered),
-                release: released,
-                finished: Some(finished),
-            },
-            crate::padding::PaddingFactory::default().into_shared(),
-            None,
-        ));
-        parked.set_seq(2);
-        // The newest session satisfies min_idle_sessions. Both older ones must close.
-        let retained = test_session(3);
-        let tail = test_session(1);
-        pool.add_idle_session(Arc::clone(&retained)).await;
-        pool.add_idle_session(Arc::clone(&parked)).await;
-        pool.add_idle_session(Arc::clone(&tail)).await;
-        {
-            let mut map = pool.idle_sessions.write().await;
-            for pooled in map.values_mut() {
-                pooled.idle_since = Instant::now() - Duration::from_secs(2);
-            }
-        }
-
-        let manual = if automatic {
-            pool.start_cleanup_task();
-            None
-        } else {
-            let working = Arc::clone(&pool);
-            Some(tokio::spawn(async move { working.cleanup_expired().await }))
-        };
-        writer_entered
-            .await
-            .expect("retired close must reach the mock writer");
-        {
-            let rows = pool
-                .idle_sessions
-                .try_read()
-                .expect("close held the pool lock");
-            assert_eq!(rows.keys().copied().collect::<Vec<_>>(), vec![3]);
-        }
-        let fresh = test_session(4);
-        pool.add_idle_session(Arc::clone(&fresh)).await;
-        assert!(Arc::ptr_eq(&pool.get_idle_session().await.unwrap(), &fresh));
-        if let Some(manual) = manual {
-            manual.abort();
-            assert!(manual.await.unwrap_err().is_cancelled());
-        } else {
-            pool.stop_cleanup_task().await;
-        }
-        assert!(pool.cleanup_flight.try_lock().is_err());
-        release.send(()).unwrap();
-        // The mock must finish before the real writer's one-second shutdown deadline.
-        tokio::time::timeout(Duration::from_millis(500), writer_finished)
-            .await
-            .expect("released mock writer should finish without the production timeout")
-            .expect("mock completion sender disappeared");
-        let flight = pool.cleanup_flight.lock().await;
-        assert!(
-            tail.is_closed(),
-            "cancellation skipped the next detached session"
-        );
-        assert!(!retained.is_closed());
-        drop(flight);
+        pool.return_checkout(&first);
+        assert!(pool.checkout().is_ok());
     }
 
     #[tokio::test]
-    async fn resetting_pool_off_runtime_closes_active_sessions() {
-        let pool = Arc::new(SessionPool::new());
-        let session = test_session(1);
-        pool.add_idle_session(Arc::clone(&session)).await;
-        let (_stream, synack) = session.open_stream().await.unwrap();
-        let resetting = Arc::clone(&pool);
-        std::thread::spawn(move || resetting.reset())
-            .join()
-            .unwrap();
-        assert!(pool.get_idle_session().await.is_none());
-        let result = tokio::time::timeout(Duration::from_secs(2), synack)
-            .await
-            .expect("off-runtime reset must notify active streams")
-            .unwrap();
-        assert!(matches!(result, Err(crate::AnyTlsError::SessionClosed)));
-        assert_eq!(pool.idle_count().await, 0);
+    async fn newest_returned_is_checked_out_first() {
+        let pool = SessionPool::new();
+        let older = test_session();
+        let newer = test_session();
+        register_idle(&pool, Arc::clone(&older));
+        register_idle(&pool, Arc::clone(&newer));
+        let checkout = pool.checkout().expect("newest");
+        assert!(Arc::ptr_eq(&checkout.session, &newer));
     }
 
-    /// MeowZ issue #695: a reset stops handing out pooled sessions at once,
-    /// closes them (they keep themselves alive otherwise), refuses a session
-    /// dialled across it, and pools post-reset sessions normally.
     #[tokio::test]
-    async fn reset_closes_pooled_sessions_and_refuses_straddling_ones() {
+    async fn stale_return_does_not_close_next_checkout() {
         let pool = SessionPool::new();
-        let pooled = test_session(1);
-        pool.add_idle_session(Arc::clone(&pooled)).await;
-        assert!(pool.get_idle_session().await.is_some());
+        let session = test_session();
+        register_idle(&pool, Arc::clone(&session));
+        let first = pool.checkout().expect("first");
+        pool.return_checkout(&first);
+        let second = pool.checkout().expect("second");
+        pool.return_checkout(&first);
+        assert!(
+            !second.session.is_closed(),
+            "stale return must not close the new checkout"
+        );
+        assert_eq!(pool.live_len(), 1);
+        assert_eq!(
+            pool.idle_len(),
+            0,
+            "stale return must not double-insert idle"
+        );
+        pool.return_checkout(&second);
+        assert_eq!(pool.idle_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_return_is_noop() {
+        let pool = SessionPool::new();
+        let session = test_session();
+        register_idle(&pool, session);
+        let checkout = pool.checkout().expect("checkout");
+        pool.return_checkout(&checkout);
+        pool.return_checkout(&checkout);
+        assert_eq!(pool.idle_len(), 1);
+        assert_eq!(pool.live_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn discard_unregisters_and_closes() {
+        let pool = SessionPool::new();
+        let session = test_session();
+        let generation = pool.generation();
+        let checkout = pool
+            .register_checked_out(Arc::clone(&session), generation)
+            .expect("register");
+        pool.discard_checkout(&checkout);
+        tokio::time::timeout(Duration::from_secs(5), session.wait_closed())
+            .await
+            .expect("discard closes the session");
+        assert_eq!(pool.live_len(), 0);
+        assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn session_close_unregisters_from_live_and_idle() {
+        let pool = SessionPool::new();
+        let session = test_session();
+        register_idle(&pool, Arc::clone(&session));
+        session.close().await.unwrap();
+        assert_eq!(pool.live_len(), 0);
+        assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn unregister_many_idle_sessions_clears_indexes() {
+        let pool = SessionPool::new();
+        let sessions: Vec<Arc<Session>> = (0..32).map(|_| test_session()).collect();
+        for session in &sessions {
+            register_idle(&pool, Arc::clone(session));
+        }
+        assert_eq!(pool.idle_len(), 32);
+        assert_eq!(pool.live_len(), 32);
+        for session in &sessions {
+            session.close().await.unwrap();
+        }
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 0);
+    }
+
+    /// MeowZ issue #695: reset closes idle and in-use sessions, refuses a
+    /// session dialled across it, and pools post-reset sessions normally.
+    #[tokio::test]
+    async fn reset_closes_live_sessions_and_refuses_straddling_ones() {
+        let pool = SessionPool::new();
+        let idle = test_session();
+        register_idle(&pool, Arc::clone(&idle));
+        let busy = test_session();
         let dialled_at = pool.generation();
+        let busy_checkout = pool
+            .register_checked_out(Arc::clone(&busy), dialled_at)
+            .expect("busy register");
+        assert_eq!(pool.live_len(), 2);
+        assert_eq!(pool.idle_len(), 1);
 
         pool.reset();
         assert!(
-            pool.get_idle_session().await.is_none(),
+            pool.checkout().is_err(),
             "a pre-reset session is never handed out again"
         );
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !pooled.is_closed() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            idle.wait_closed().await;
+            busy.wait_closed().await;
+        })
+        .await
+        .expect("the reset closes idle and in-use sessions");
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 0);
+
+        assert!(
+            pool.register_checked_out(test_session(), dialled_at)
+                .is_none(),
+            "a session dialled before the reset is refused"
+        );
+        assert_eq!(pool.idle_len(), 0);
+
+        let fresh = test_session();
+        let checkout = pool
+            .register_checked_out(Arc::clone(&fresh), pool.generation())
+            .expect("post-reset session registered");
+        assert!(Arc::ptr_eq(&checkout.session, &fresh));
+        pool.return_checkout(&busy_checkout);
+        assert_eq!(
+            pool.live_len(),
+            1,
+            "late old return must not mutate the new generation"
+        );
+        assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_skips_checked_out_sessions() {
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(30),
+            idle_timeout: Duration::ZERO,
+            min_idle_sessions: 0,
+        });
+        let idle = test_session();
+        register_idle(&pool, Arc::clone(&idle));
+        let busy = test_session();
+        let busy_checkout = pool
+            .register_checked_out(Arc::clone(&busy), pool.generation())
+            .expect("busy");
+        pool.cleanup_expired().await;
+        tokio::time::timeout(Duration::from_secs(5), idle.wait_closed())
+            .await
+            .expect("expired idle is closed");
+        assert!(
+            !busy.is_closed(),
+            "cleanup must not close a checked-out session"
+        );
+        assert_eq!(pool.live_len(), 1);
+        assert_eq!(pool.idle_len(), 0);
+        pool.return_checkout(&busy_checkout);
+        assert_eq!(pool.idle_len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_cleanup_keeps_the_newest_session() {
+        let pool = SessionPool::new();
+        pool.stop_cleanup_task().await;
+        let old = test_session();
+        register_idle(&pool, Arc::clone(&old));
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let recent = test_session();
+        register_idle(&pool, Arc::clone(&recent));
+
+        pool.cleanup_expired().await;
+        assert_eq!(pool.idle_len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), old.wait_closed())
+            .await
+            .expect("the unused session is closed");
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        pool.cleanup_expired().await;
+        let checkout = pool.checkout().expect("keep one idle session");
+        assert!(Arc::ptr_eq(&checkout.session, &recent));
+    }
+
+    #[tokio::test]
+    async fn concurrent_checkouts_are_exclusive() {
+        let pool = Arc::new(SessionPool::new());
+        for _ in 0..4 {
+            register_idle(&pool, test_session());
+        }
+        let start = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let pool = Arc::clone(&pool);
+            let start = Arc::clone(&start);
+            handles.push(tokio::spawn(async move {
+                start.wait().await;
+                pool.checkout()
+            }));
+        }
+        let mut seen = Vec::new();
+        let mut checkouts = Vec::new();
+        for handle in handles {
+            let checkout = handle.await.unwrap().expect("idle available");
+            seen.push(checkout.session.id());
+            checkouts.push(checkout);
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 4, "each checkout must be a distinct session");
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 4);
+        drop(checkouts);
+    }
+
+    #[tokio::test]
+    async fn dropped_checkout_discards_and_closes() {
+        let pool = SessionPool::new();
+        let session = test_session();
+        register_idle(&pool, Arc::clone(&session));
+        let checkout = pool.checkout().expect("checkout");
+        assert_eq!(pool.live_len(), 1);
+        assert_eq!(pool.idle_len(), 0);
+        drop(checkout);
+        tokio::time::timeout(Duration::from_secs(5), session.wait_closed())
+            .await
+            .expect("dropped Checkout must close the session");
+        assert_eq!(pool.live_len(), 0);
+        assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn aborting_cleanup_closes_already_evicted_sessions() {
+        let pool = Arc::new(SessionPool::with_config(SessionPoolConfig {
+            check_interval: Duration::from_secs(60),
+            idle_timeout: Duration::ZERO,
+            min_idle_sessions: 0,
+        }));
+        let sessions: Vec<Arc<Session>> = (0..3).map(|_| test_session()).collect();
+        for session in &sessions {
+            register_idle(&pool, Arc::clone(session));
+        }
+        assert_eq!(pool.live_len(), 3);
+        assert_eq!(pool.idle_len(), 3);
+
+        let entered = Arc::new(Barrier::new(2));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        sessions[0].hold_close(Arc::clone(&entered), release_rx);
+
+        let cleanup = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move {
+                pool.cleanup_expired().await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.wait())
+            .await
+            .expect("cleanup must start closing an evicted session");
+        cleanup.abort();
+        let _ = cleanup.await;
+        drop(release_tx);
+        drop(pool);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for session in &sessions {
+                session.wait_closed().await;
             }
         })
         .await
-        .expect("the reset closes the pooled session");
-        assert_eq!(pool.idle_count().await, 0);
-
-        let straddling = test_session(2);
-        assert!(
-            !pool
-                .add_idle_session_from(Arc::clone(&straddling), dialled_at)
-                .await,
-            "a session dialled before the reset is refused"
-        );
-        assert_eq!(pool.idle_count().await, 0);
-
-        let fresh = test_session(3);
-        pool.add_idle_session(Arc::clone(&fresh)).await;
-        let reused = pool
-            .get_idle_session()
-            .await
-            .expect("post-reset session pooled");
-        assert!(Arc::ptr_eq(&reused, &fresh));
+        .expect("aborting cleanup must still close every evicted session");
     }
 }
