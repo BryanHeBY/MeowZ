@@ -23,7 +23,7 @@ static DNS_CACHE: Lazy<DnsCache> = Lazy::new(DnsCache::new);
 static DNS_RESOLVER: Lazy<RwLock<Option<Arc<TokioResolver>>>> = Lazy::new(|| RwLock::new(None));
 
 struct CacheEntry {
-    addresses: Vec<IpAddr>,
+    addresses: Vec<SocketAddr>,
     expires_at: Instant,
     next_index: usize,
 }
@@ -39,7 +39,7 @@ impl DnsCache {
         }
     }
 
-    async fn get(&self, host: &str) -> Option<IpAddr> {
+    async fn get(&self, host: &str) -> Option<SocketAddr> {
         let cache = self.inner.read().await;
         if let Some(entry) = cache.get(host)
             && Instant::now() <= entry.expires_at
@@ -51,7 +51,7 @@ impl DnsCache {
         None
     }
 
-    async fn insert(&self, host: String, addresses: Vec<IpAddr>) {
+    async fn insert(&self, host: String, addresses: Vec<SocketAddr>) {
         let mut cache = self.inner.write().await;
         cache.insert(
             host,
@@ -82,13 +82,16 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
         return Ok(SocketAddr::new(ip, port));
     }
 
-    if let Some(addr) = DNS_CACHE.get(host).await {
+    if let Some(mut addr) = DNS_CACHE.get(host).await {
         DNS_CACHE.advance(host).await;
-        return Ok(SocketAddr::new(addr, port));
+        // Scope and flow information belong to the system resolver's
+        // address. Only the port belongs to this particular request.
+        addr.set_port(port);
+        return Ok(addr);
     }
 
     let resolver_opt = DNS_RESOLVER.read().await.clone();
-    let mut addresses: Vec<IpAddr> = if let Some(resolver) = resolver_opt {
+    let mut addresses: Vec<SocketAddr> = if let Some(resolver) = resolver_opt {
         let lookup = tokio::time::timeout(DNS_TIMEOUT, resolver.lookup_ip(host))
             .await
             .map_err(|_| {
@@ -104,7 +107,7 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
                     host, err
                 )))
             })?;
-        lookup.iter().collect()
+        lookup.iter().map(|ip| SocketAddr::new(ip, port)).collect()
     } else {
         let lookup_future = lookup_host((host, port));
         tokio::time::timeout(DNS_TIMEOUT, lookup_future)
@@ -122,7 +125,6 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
                     host, err
                 )))
             })?
-            .map(|address| address.ip())
             .collect()
     };
 
@@ -146,7 +148,7 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
     let first = addresses[0];
     DNS_CACHE.insert(host.to_string(), addresses).await;
     DNS_CACHE.advance(host).await;
-    Ok(SocketAddr::new(first, port))
+    Ok(first)
 }
 
 pub async fn set_custom_dns_servers(servers: &[String]) -> Result<()> {
@@ -232,6 +234,9 @@ fn parse_dns_server(entry: &str) -> std::io::Result<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
     #[tokio::test]
     async fn a_cached_address_uses_each_callers_port() {
         let first = super::resolve_host_with_cache("localhost", 10053)
@@ -242,5 +247,21 @@ mod tests {
             .unwrap();
         assert_eq!(first.port(), 10053);
         assert_eq!(cached.port(), 20053);
+    }
+
+    #[tokio::test]
+    async fn cached_address_uses_each_requests_port_and_preserves_scope() {
+        let host = "cached-port.test";
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        let cached = SocketAddr::V6(SocketAddrV6::new(ip, 10053, 0x1234, 7));
+        DNS_CACHE.insert(host.into(), vec![cached]).await;
+
+        for port in [10053, 20053, 30053] {
+            let address = resolve_host_with_cache(host, port).await.unwrap();
+            assert_eq!(
+                address,
+                SocketAddr::V6(SocketAddrV6::new(ip, port, 0x1234, 7))
+            );
+        }
     }
 }
