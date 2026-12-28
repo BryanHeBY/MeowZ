@@ -13,7 +13,10 @@ Packaging sources for the official OpenWrt `.ipk` and `.apk` release artifacts
   post-upgrade / pre-deinstall scripts). Versions are `X.Y.Z-rN`. Packages are
   unsigned: install with `apk add --allow-untrusted`. Must run as root.
 - `install-apk-tools.sh` — fetches the pinned static apk-tools 3 binary
-  (Alpine `apk-tools-static`, sha256-verified) used by CI and `build-apk.sh`.
+  (Alpine `apk-tools-static`, SHA256-verified) used by CI and `build-apk.sh`.
+  If Alpine has removed the pinned package (404 or 410), the index helper
+  verifies the signed v3.24 index and package with the architecture's pinned
+  Alpine public key. Checksum failures stop the build.
 - `meowz/files/` — procd init scripts (`meowz.init`, `meowz-arp.init`),
   `/etc/config/meowz` UCI settings, the default `/etc/meowz/config.yaml`,
   `gateway.sh` (transparent-proxy nftables rules for gateway / side-router

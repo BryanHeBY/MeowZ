@@ -1195,7 +1195,7 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/apk-tools
-          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
+          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools*.sh') }}
 
       - name: Install apk-tools 3 (pinned)
         run: bash openwrt/install-apk-tools.sh "$HOME/.cache/apk-tools"

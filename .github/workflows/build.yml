@@ -454,7 +454,7 @@ jobs:
         with:
           path: ~/.cache/apk-tools
           # Key on the pin: bumping install-apk-tools.sh busts the cache.
-          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
+          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools*.sh') }}
 
       - name: Package OpenWrt apks (OpenWrt 25.12+)
         if: matrix.openwrt_archs != ''

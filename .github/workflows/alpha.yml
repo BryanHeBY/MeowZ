@@ -124,7 +124,7 @@ jobs:
           # Same key as build.yml/test.yml/release.yml: a stale Alpine pin
           # must never reach the CDN from a publish job — a warm cache
           # makes install-apk-tools.sh exit before downloading.
-          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
+          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools*.sh') }}
 
       - name: Package luci-app-meowz apk (arch-independent)
         if: steps.fresh.outputs.stale != 'true'

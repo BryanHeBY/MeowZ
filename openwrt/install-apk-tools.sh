@@ -8,10 +8,9 @@
 # reliable from GitHub runners. The download is verified against the sha256
 # pinned below.
 #
-# Alpine's CDN only keeps the current build of each package, so a stale pin
-# fails loudly (404 or checksum mismatch). To bump: pick the new version from
-# https://dl-cdn.alpinelinux.org/alpine/<branch>/main/<arch>/, update the four
-# variables below, and refresh both sha256 values with `sha256sum`.
+# Alpine drops superseded versions from the repository. Only for an
+# explicit 404/410, use the signed v3 index and verify the active package.
+# A failed checksum or a transient download error is always fatal.
 #
 # Usage: install-apk-tools.sh <dir>
 #   If <dir>/apk already reports the pinned version, nothing is downloaded
@@ -41,8 +40,15 @@ fi
 mkdir -p "$dest"
 pkg="$dest/apk-tools-static-${APK_TOOLS_VERSION}.${arch}.apk"
 if [ ! -f "$pkg" ]; then
-    curl -fsSL --retry 3 -o "$pkg" \
-        "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/${arch}/apk-tools-static-${APK_TOOLS_VERSION}.apk"
+    url="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/${arch}/apk-tools-static-${APK_TOOLS_VERSION}.apk"
+    staged="$(mktemp "$dest/.apk-tools.XXXXXX")"
+    trap 'rm -f "$staged"' EXIT
+    code="$(curl -sSL --retry 3 --write-out '%{http_code}' -o "$staged" "$url")"
+    case "$code" in
+        200) mv "$staged" "$pkg" ;;
+        404|410) bash "$(dirname "$0")/install-apk-tools-index.sh" "$dest"; exit ;;
+        *) echo "install-apk-tools.sh: pinned download returned HTTP $code" >&2; exit 1 ;;
+    esac
 fi
 
 got="$(sha256sum "$pkg" | cut -d' ' -f1)"

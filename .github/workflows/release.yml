@@ -114,7 +114,7 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/apk-tools
-          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
+          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools*.sh') }}
 
       - name: Package LuCI app for opkg and apk
         run: |

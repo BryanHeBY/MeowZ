@@ -234,7 +234,7 @@ jobs:
         with:
           path: ~/.cache/apk-tools
           # Mirrors build.yml/test.yml/release.yml/alpha.yml exactly.
-          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
+          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools*.sh') }}
 
       # Also the staleness canary: a 404 here means Alpine pruned the
       # pinned build — bump APK_TOOLS_VERSION/SHA256_* in the script.
@@ -248,7 +248,7 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: ~/.cache/apk-tools
-          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools.sh') }}
+          key: apk-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('openwrt/install-apk-tools*.sh') }}
 
   warmup-macos:
     runs-on: macos-latest
