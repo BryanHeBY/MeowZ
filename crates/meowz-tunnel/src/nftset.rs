@@ -458,8 +458,7 @@ pub fn install(tunnel: &Tunnel, cfg: Option<NftsetConfig>) {
     }
     #[cfg(target_os = "linux")]
     meowz_dns::answer_hook::install(cfg.map(|cfg| {
-        Arc::new(NftsetHook::new(tunnel, cfg))
-            as Arc<dyn meowz_dns::answer_hook::AnswerHook>
+        Arc::new(NftsetHook::new(tunnel, cfg)) as Arc<dyn meowz_dns::answer_hook::AnswerHook>
     }));
 }
 

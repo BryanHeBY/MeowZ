@@ -1,4 +1,4 @@
-use super::{handle_tcp_flow, sniff_first_payload, acquire_lwip};
+use super::{acquire_lwip, handle_tcp_flow, sniff_first_payload};
 use crate::sniffer::{tests::build_client_hello, SnifferRuntime};
 use futures::{SinkExt, StreamExt};
 use meowz_common::{AdapterType, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn};

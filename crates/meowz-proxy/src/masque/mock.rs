@@ -53,7 +53,8 @@ mod tests {
 
     fn pin_of(identity: &ClientIdentity) -> ServerPin {
         let spki = identity
-            .fresh_certificate().unwrap()
+            .fresh_certificate()
+            .unwrap()
             .public_key()
             .unwrap()
             .public_key_to_der()
@@ -63,7 +64,8 @@ mod tests {
 
     fn server_config(server: &ClientIdentity) -> quiche::Config {
         let mut ssl = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
-        ssl.set_certificate(&server.fresh_certificate().unwrap()).unwrap();
+        ssl.set_certificate(&server.fresh_certificate().unwrap())
+            .unwrap();
         ssl.set_private_key(server.key()).unwrap();
         ssl.check_private_key().unwrap();
         let mut config =

@@ -74,7 +74,9 @@ pub fn parse_rules_full(
     sub_rules: &SubRuleBlocks,
     strict: bool,
 ) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
-    parse_rules_full_with_lenient_items(raw_rules, providers, ctx, sub_rules, strict, strict, None, None)
+    parse_rules_full_with_lenient_items(
+        raw_rules, providers, ctx, sub_rules, strict, strict, None, None,
+    )
 }
 
 #[allow(
