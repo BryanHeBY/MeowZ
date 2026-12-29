@@ -115,6 +115,34 @@ else:
         self.env['GITHUB_REF'] = 'refs/tags/v1.0.1'
         self.run_script('verify-release.sh', error='does not match workspace version')
 
+    def test_apple_runner_cancellation_only_is_admissible(self):
+        self.make_tag()
+        self.env.update(GITHUB_EVENT_NAME='push', GITHUB_REF='refs/tags/v1.0.0')
+        runs = json.loads(self.env['TEST_RUNS'])
+        runs['workflow_runs'][0]['conclusion'] = 'failure'
+        self.env['TEST_RUNS'] = json.dumps(runs)
+        jobs = json.loads(self.env['TEST_JOBS'])['jobs']
+        jobs.append(dict(name='ios', conclusion='success'))
+        for name in ('macos', 'ios'):
+            with self.subTest(cancelled=name):
+                job = next(job for job in jobs if job['name'] == name)
+                job['conclusion'] = 'cancelled'
+                self.env['TEST_JOBS'] = json.dumps({'jobs': jobs})
+                self.run_script('verify-release.sh')
+                job['conclusion'] = 'success'
+        for name, conclusion in [('macos', 'failure'), ('ios', 'failure'),
+                                 ('lint', 'cancelled'), ('android-native / Android Full x86_64', 'skipped'),
+                                 ('tproxy', 'timed_out')]:
+            with self.subTest(name=name, conclusion=conclusion):
+                macos = next(job for job in jobs if job['name'] == 'macos')
+                macos['conclusion'] = 'cancelled'
+                job = next(job for job in jobs if job['name'] == name)
+                job['conclusion'] = conclusion
+                self.env['TEST_JOBS'] = json.dumps({'jobs': jobs})
+                self.run_script('verify-release.sh', error='No full Test run succeeded')
+                job['conclusion'] = 'success'
+                macos['conclusion'] = 'success'
+
     def test_tag_push_selects_stable_publication(self):
         self.make_tag()
         self.env.update(GITHUB_EVENT_NAME='push', GITHUB_REF='refs/tags/v1.0.0')
