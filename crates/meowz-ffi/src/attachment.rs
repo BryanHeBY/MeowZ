@@ -235,6 +235,8 @@ where
         packets,
         policy,
         error: parking_lot::Mutex::new(None),
+        #[cfg(any(target_os = "android", test))]
+        mixed: parking_lot::Mutex::new(meowz_listener::mixed::MixedStatus::Starting),
     });
     let worker = Arc::clone(&attachment);
     let owner = Arc::clone(engine);
@@ -297,10 +299,7 @@ pub(crate) async fn forward(
             .ready
             .as_ref()
             .and_then(|ready| ready.profile_mixed.clone());
-        match plan {
-            Some(plan) => Some(plan.bind(tunnel.clone()).await?),
-            None => None,
-        }
+        start_mixed(plan, tunnel.clone(), &worker.mixed).await
     };
     let (signal, readiness) = tokio::sync::oneshot::channel();
     let forwarding = meowz_listener::tun::embedded::run_with_scope(
@@ -322,14 +321,13 @@ pub(crate) async fn forward(
     );
     #[cfg(target_os = "android")]
     let forwarding = async {
-        if let Some(mixed) = mixed {
-            tokio::select! {
-                result = forwarding => result,
-                result = mixed.run() => result,
-            }
+        let result = if let Some((address, mixed)) = mixed {
+            forward_with_mixed(forwarding, mixed.run(), address, &worker.mixed).await
         } else {
             forwarding.await
-        }
+        };
+        *worker.mixed.lock() = meowz_listener::mixed::MixedStatus::Inactive;
+        result
     };
     let (_, result) = tokio::join!(
         async {
@@ -342,6 +340,70 @@ pub(crate) async fn forward(
         forwarding
     );
     result
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) async fn start_mixed(
+    plan: Option<crate::mixed::MixedPlan>,
+    tunnel: Tunnel,
+    state: &parking_lot::Mutex<meowz_listener::mixed::MixedStatus>,
+) -> Option<(std::net::SocketAddr, crate::mixed::BoundMixed)> {
+    use meowz_listener::mixed::MixedStatus;
+    let Some(plan) = plan else {
+        *state.lock() = MixedStatus::Disabled;
+        return None;
+    };
+    let requested = plan.address();
+    match plan
+        .bind(tunnel)
+        .await
+        .and_then(|bound| Ok((bound.local_addr()?, bound)))
+    {
+        Ok((address, bound)) => {
+            *state.lock() = MixedStatus::Listening(address);
+            Some((address, bound))
+        }
+        Err(error) => {
+            tracing::warn!(address = %requested, errno = error.raw_os_error(), "Mixed bind failed");
+            *state.lock() = MixedStatus::Failed {
+                stage: "bind",
+                address: requested,
+                errno: error.raw_os_error(),
+            };
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+async fn forward_with_mixed(
+    forwarding: impl Future<Output = io::Result<()>>,
+    mixed: impl Future<Output = io::Result<()>> + Send + 'static,
+    address: std::net::SocketAddr,
+    state: &parking_lot::Mutex<meowz_listener::mixed::MixedStatus>,
+) -> io::Result<()> {
+    use meowz_listener::mixed::MixedStatus;
+
+    // Own the optional worker for exactly this attachment's lifetime. A
+    // worker error or panic must not resolve the required forwarding future.
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(mixed);
+    tokio::pin!(forwarding);
+    tokio::select! {
+        result = &mut forwarding => {
+            tasks.shutdown().await;
+            result
+        }
+        mixed = tasks.join_next() => {
+            let errno = match mixed {
+                Some(Ok(Err(error))) => error.raw_os_error(),
+                _ => None,
+            };
+            tracing::warn!(%address, errno, "Mixed worker stopped");
+            *state.lock() = MixedStatus::Failed { stage: "serve", address, errno };
+            forwarding.await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -403,8 +465,49 @@ pub(crate) mod tests {
             packets: None,
             policy: ForwardingPolicy::new(&settings, true),
             error: parking_lot::Mutex::new(None),
+            mixed: parking_lot::Mutex::new(meowz_listener::mixed::MixedStatus::Inactive),
         });
         (engine, attachment, config)
+    }
+
+    #[tokio::test]
+    async fn mixed_worker_exit_does_not_finish_required_forwarding() {
+        use meowz_listener::mixed::MixedStatus;
+        let address = "127.0.0.1:7895".parse().unwrap();
+        let shared = Arc::new(parking_lot::Mutex::new(MixedStatus::Listening(address)));
+        let state = Arc::clone(&shared);
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            forward_with_mixed(
+                async move {
+                    stop_rx.await.unwrap();
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "required forwarding failure",
+                    ))
+                },
+                async { Err(io::Error::other("Mixed worker failure")) },
+                address,
+                &state,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !matches!(*shared.lock(), MixedStatus::Failed { stage: "serve", .. }) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !task.is_finished(),
+            "Mixed failure must leave forwarding alive"
+        );
+        stop.send(()).unwrap();
+        assert_eq!(
+            task.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]

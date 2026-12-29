@@ -55,6 +55,50 @@ pub struct MixedListener {
     accepted_socket_inspector: Option<AcceptedSocketInspector>,
 }
 
+/// Receipt for the socket owned by this runtime. Failed binds retain the
+/// requested endpoint without claiming it was listening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MixedStatus {
+    #[default]
+    Inactive,
+    Disabled,
+    Starting,
+    Listening(SocketAddr),
+    Failed {
+        stage: &'static str,
+        address: SocketAddr,
+        errno: Option<i32>,
+    },
+}
+
+impl MixedStatus {
+    pub fn bound_address(self) -> Option<SocketAddr> {
+        match self {
+            Self::Listening(address) => Some(address),
+            _ => None,
+        }
+    }
+
+    pub fn to_json(self) -> serde_json::Value {
+        match self {
+            Self::Inactive => serde_json::json!({"state": "inactive"}),
+            Self::Disabled => serde_json::json!({"state": "disabled"}),
+            Self::Starting => serde_json::json!({"state": "starting"}),
+            Self::Listening(address) => serde_json::json!({
+                "state": "listening", "address": address.ip(), "port": address.port(),
+            }),
+            Self::Failed {
+                stage,
+                address,
+                errno,
+            } => serde_json::json!({
+                "state": "failed", "stage": stage, "address": address.ip(),
+                "port": address.port(), "errno": errno,
+            }),
+        }
+    }
+}
+
 impl MixedListener {
     pub fn new(tunnel: Tunnel, listen_addr: SocketAddr, name: String) -> Self {
         Self {

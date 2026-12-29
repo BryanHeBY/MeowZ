@@ -237,3 +237,31 @@ pub unsafe extern "C" fn meowz_attachment_error(
     unsafe { copy_message(error.as_deref().unwrap_or(""), buffer, capacity, required) };
     Status::Ok
 }
+
+/// Return current Mixed socket state as JSON. The state belongs to the
+/// attachment and is independent of TUN readiness.
+///
+/// # Safety
+/// The handle and optional output storage are valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn meowz_attachment_mixed_status(
+    attachment: *const AttachmentHandle,
+    buffer: *mut c_char,
+    capacity: usize,
+    required: *mut usize,
+) -> Status {
+    let Some(_attachment) = (unsafe { attachment.as_ref() }) else {
+        return Status::Invalid;
+    };
+    #[cfg(any(target_os = "android", test))]
+    {
+        let text = _attachment.mixed.lock().to_json().to_string();
+        unsafe { copy_message(&text, buffer, capacity, required) };
+        Status::Ok
+    }
+    #[cfg(not(any(target_os = "android", test)))]
+    {
+        let _ = (buffer, capacity, required);
+        Status::Unsupported
+    }
+}

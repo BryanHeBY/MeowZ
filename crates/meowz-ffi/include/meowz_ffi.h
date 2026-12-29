@@ -153,6 +153,10 @@ uint64_t meowz_capabilities(void);
 const char *meowz_native_version(void); /* Library-owned and NUL-terminated. */
 /* 1 when Android TUN attachments honor valid profile mixed-port settings; otherwise 0. */
 uint32_t meowz_android_profile_mixed_version(void);
+/* Optional Mixed runtime receipt, independent of attachment readiness.
+ * JSON string with the same output contract as attachment_error. */
+meowz_status meowz_attachment_mixed_status(const meowz_attachment *, char *buffer,
+                                         size_t capacity, size_t *required);
 
 /* Validate without starting an engine or fetching remote providers. Call on a
  * host control thread. The return value describes validation. The optional

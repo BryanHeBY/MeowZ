@@ -43,13 +43,12 @@ impl MixedPlan {
         }))
     }
 
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
     pub(crate) async fn bind(self, tunnel: Tunnel) -> io::Result<BoundMixed> {
-        let socket = TcpListener::bind(self.address).await.map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("mixed proxy cannot bind {}: {error}", self.address),
-            )
-        })?;
+        let socket = TcpListener::bind(self.address).await?;
         let handler = MixedListener::new(tunnel, self.address, "mixed".to_owned())
             .with_auth(self.auth)
             .with_lan_acl_slot(self.acl)
@@ -65,11 +64,18 @@ pub(crate) struct BoundMixed {
 }
 
 impl BoundMixed {
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
     pub(crate) async fn run(self) -> io::Result<()> {
         self.handler
             .run_on_scoped(self.socket)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(|error| match error.downcast::<io::Error>() {
+                Ok(error) => *error,
+                Err(error) => io::Error::other(error),
+            })?;
         Err(io::Error::other("mixed proxy listener exited unexpectedly"))
     }
 }
@@ -96,6 +102,48 @@ mod tests {
         *config.listeners.lan_acl_slot.write() = Arc::new(meowz_common::LanAcl::allow_all());
         assert!(plan.acl.read().allows(peer));
         assert!(plan.address.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn mixed_bind_receipt_uses_real_socket_and_preserves_owner() {
+        use meowz_listener::mixed::MixedStatus;
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = busy.local_addr().unwrap();
+        let mut plan = snapshot("mixed-port: 7895\n").await.unwrap();
+        plan.address = address;
+        let tunnel = Tunnel::new(Arc::new(meowz_dns::Resolver::new(
+            vec![],
+            vec![],
+            meowz_common::DnsMode::Normal,
+            Default::default(),
+            false,
+            true,
+        )));
+        let state = parking_lot::Mutex::new(MixedStatus::Starting);
+        assert!(
+            crate::attachment::start_mixed(Some(plan.clone()), tunnel.clone(), &state)
+                .await
+                .is_none()
+        );
+        assert!(
+            matches!(*state.lock(), MixedStatus::Failed { stage: "bind", address: got, errno: Some(_) } if got == address)
+        );
+        assert!(
+            TcpStream::connect(address).await.is_ok(),
+            "original owner still listens"
+        );
+
+        drop(busy);
+        let (installed, bound) = crate::attachment::start_mixed(Some(plan), tunnel, &state)
+            .await
+            .unwrap();
+        assert_eq!(installed, address);
+        assert_eq!(*state.lock(), MixedStatus::Listening(address));
+        drop(bound);
+        assert!(
+            TcpListener::bind(address).await.is_ok(),
+            "the scoped owner released its port"
+        );
     }
 
     #[tokio::test]

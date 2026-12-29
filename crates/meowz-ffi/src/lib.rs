@@ -211,6 +211,8 @@ pub struct Attachment {
     packets: Option<Arc<packets::Queues>>,
     policy: attachment::ForwardingPolicy,
     error: Mutex<Option<String>>,
+    #[cfg(any(target_os = "android", test))]
+    mixed: Mutex<meowz_listener::mixed::MixedStatus>,
 }
 
 impl Attachment {
